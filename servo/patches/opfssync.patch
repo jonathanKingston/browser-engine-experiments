@@ -1,0 +1,647 @@
+Subject: [PATCH] servo: Add FileSystemFileHandle.createSyncAccessHandle()
+
+diff --git a/components/script/dom/filesystem/filesystemfilehandle.rs b/components/script/dom/filesystem/filesystemfilehandle.rs
+index 1aa3949ae1a738c4e5d23ef8bf76924d792bf8b7..81fcdb6f559f9fb6472c77e9a3a4519d9382d614 100644
+--- a/components/script/dom/filesystem/filesystemfilehandle.rs
++++ b/components/script/dom/filesystem/filesystemfilehandle.rs
+@@ -17,6 +17,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::file::File;
+ use crate::dom::filesystemhandle::FileSystemHandle;
++use crate::dom::filesystemsyncaccesshandle::FileSystemSyncAccessHandle;
+ use crate::dom::filesystemwritablefilestream::FileSystemWritableFileStream;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::RootedPromise;
+@@ -78,4 +79,19 @@ impl FileSystemFileHandleMethods<crate::DomTypeHolder> for FileSystemFileHandle
+                 }
+             })
+     }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle>
++    fn CreateSyncAccessHandle(&self, cx: &mut JSContext) -> RootedPromise {
++        let request = FileSystemRequest::CreateSyncAccessHandle {
++            path: self.handle.path().clone(),
++        };
++        let this = Trusted::new(self);
++        self.global()
++            .request_file_system(cx, request, move |cx, promise, response| {
++                if let FileSystemResponse::Opened(file) = response {
++                    let handle = FileSystemSyncAccessHandle::new(cx, &this.root().global(), file);
++                    promise.resolve_native(cx, &handle);
++                }
++            })
++    }
+ }
+diff --git a/components/script/dom/filesystem/filesystemsyncaccesshandle.rs b/components/script/dom/filesystem/filesystemsyncaccesshandle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..020c030da3c3ea152eb96aed306fe92f387127bb
+--- /dev/null
++++ b/components/script/dom/filesystem/filesystemsyncaccesshandle.rs
+@@ -0,0 +1,156 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::sync::mpsc;
++
++use dom_struct::dom_struct;
++use js::context::{JSContext, NoGC};
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use storage_traits::client_storage::connection::{
++    FileSystemRequest, FileSystemResponse, OpenFileId,
++};
++
++use crate::dom::bindings::codegen::Bindings::FileSystemSyncAccessHandleBinding::{
++    FileSystemReadWriteOptions, FileSystemSyncAccessHandleMethods,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::filesystemhandle::file_system_error_to_dom_error;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://fs.spec.whatwg.org/#filesystemsyncaccesshandle>
++#[dom_struct]
++pub(crate) struct FileSystemSyncAccessHandle {
++    reflector_: Reflector,
++    /// The file that the storage thread keeps open, along with the handle's
++    /// [file position cursor].
++    ///
++    /// [file position cursor]: https://fs.spec.whatwg.org/#filesystemsyncaccesshandle-file-position-cursor
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in storage_traits"]
++    file: OpenFileId,
++    /// Whether the handle's [state] is "closed".
++    ///
++    /// [state]: https://fs.spec.whatwg.org/#filesystemsyncaccesshandle-state
++    is_closed: Cell<bool>,
++}
++
++impl FileSystemSyncAccessHandle {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        file: OpenFileId,
++    ) -> DomRoot<FileSystemSyncAccessHandle> {
++        reflect_dom_object(
++            cx,
++            Box::new(FileSystemSyncAccessHandle {
++                reflector_: Reflector::new(),
++                file,
++                is_closed: Cell::new(false),
++            }),
++            global,
++        )
++    }
++
++    /// Sends `request` and blocks the worker until the response arrives.
++    fn request(&self, request: FileSystemRequest) -> Fallible<FileSystemResponse> {
++        // If this’s state is "closed", throw an "InvalidStateError" DOMException.
++        if self.is_closed.get() {
++            return Err(Error::InvalidState(Some("The handle is closed".to_owned())));
++        }
++        let (sender, receiver) = mpsc::channel();
++        self.global()
++            .send_file_system_request(request, move |result| {
++                let _ = sender.send(result);
++            });
++        receiver
++            .recv()
++            .map_err(|_| Error::InvalidState(Some("Storage is gone".to_owned())))?
++            .map_err(file_system_error_to_dom_error)
++    }
++}
++
++impl FileSystemSyncAccessHandleMethods<crate::DomTypeHolder> for FileSystemSyncAccessHandle {
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-read>
++    fn Read(
++        &self,
++        no_gc: &NoGC,
++        mut buffer: ArrayBufferViewOrArrayBuffer,
++        options: &FileSystemReadWriteOptions,
++    ) -> Fallible<u64> {
++        // Let bufferSize be buffer’s byte length.
++        let buffer = match &mut buffer {
++            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.as_mut_slice_safe(no_gc),
++            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_mut_slice_safe(no_gc),
++        }
++        .unwrap_or_default();
++        let response = self.request(FileSystemRequest::Read {
++            file: self.file,
++            position: options.at,
++            length: buffer.len() as u64,
++        })?;
++        let FileSystemResponse::Data(data) = response else {
++            return Err(Error::Operation(None));
++        };
++        // Write result into buffer, and return its length.
++        for (byte, read) in buffer.iter_mut().zip(&data) {
++            *byte = *read;
++        }
++        Ok(data.len() as u64)
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-write>
++    fn Write(
++        &self,
++        no_gc: &NoGC,
++        buffer: ArrayBufferViewOrArrayBuffer,
++        options: &FileSystemReadWriteOptions,
++    ) -> Fallible<u64> {
++        let data = match &buffer {
++            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.as_slice_safe(no_gc),
++            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_slice_safe(no_gc),
++        }
++        .unwrap_or_default();
++        self.request(FileSystemRequest::Write {
++            file: self.file,
++            position: options.at,
++            data: data.to_vec(),
++        })?;
++        Ok(data.len() as u64)
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-truncate>
++    fn Truncate(&self, new_size: u64) -> Fallible<()> {
++        self.request(FileSystemRequest::Truncate {
++            file: self.file,
++            size: new_size,
++        })
++        .map(|_| ())
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-getsize>
++    fn GetSize(&self) -> Fallible<u64> {
++        match self.request(FileSystemRequest::GetSize(self.file))? {
++            FileSystemResponse::Size(size) => Ok(size),
++            _ => Err(Error::Operation(None)),
++        }
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-flush>
++    fn Flush(&self) -> Fallible<()> {
++        self.request(FileSystemRequest::Flush(self.file))
++            .map(|_| ())
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-close>
++    fn Close(&self) {
++        // This waits for the lock to be released. It fails if the handle is already closed, and
++        // then there is nothing left to do.
++        let _ = self.request(FileSystemRequest::Close(self.file));
++        self.is_closed.set(true);
++    }
++}
+diff --git a/components/script/dom/filesystem/mod.rs b/components/script/dom/filesystem/mod.rs
+index 142982a1a16130da34f264ab7a54bc334aa555c7..385246322d4f877234bbb0baacf55b6b72bad9ef 100644
+--- a/components/script/dom/filesystem/mod.rs
++++ b/components/script/dom/filesystem/mod.rs
+@@ -13,5 +13,6 @@ pub(crate) mod filesystementry;
+ pub(crate) mod filesystemfileentry;
+ pub(crate) mod filesystemfilehandle;
+ pub(crate) mod filesystemhandle;
++pub(crate) mod filesystemsyncaccesshandle;
+ pub(crate) mod filesystemwritablefilestream;
+ pub(crate) mod path;
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 6617252c16b911a4fad34caa8a6e4a4a9890bdf5..be48cfd776ba4940c3e71c12c3f56700e7dc79b5 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -703,13 +703,17 @@ DOMInterfaces = {
+ },
+ 
+ 'FileSystemFileHandle': {
+-    'cx': ['CreateWritable', 'GetFile'],
++    'cx': ['CreateSyncAccessHandle', 'CreateWritable', 'GetFile'],
+ },
+ 
+ 'FileSystemHandle': {
+     'cx': ['IsSameEntry'],
+ },
+ 
++'FileSystemSyncAccessHandle': {
++    'no_gc': ['Read', 'Write'],
++},
++
+ 'FileSystemWritableFileStream': {
+     'realm': ['Seek', 'Truncate', 'Write'],
+ },
+diff --git a/components/script_bindings/webidls/FileSystemFileHandle.webidl b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+index 752fe9279e3b580d1874712022ec28c7a75aae74..afbe2388fe3dd388655cb0b2338302f14b5dddf3 100644
+--- a/components/script_bindings/webidls/FileSystemFileHandle.webidl
++++ b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+@@ -14,4 +14,6 @@ interface FileSystemFileHandle : FileSystemHandle {
+   Promise<File> getFile();
+   [NewObject]
+   Promise<FileSystemWritableFileStream> createWritable(optional FileSystemCreateWritableOptions options = {});
++  [NewObject, Exposed=DedicatedWorker]
++  Promise<FileSystemSyncAccessHandle> createSyncAccessHandle();
+ };
+diff --git a/components/script_bindings/webidls/FileSystemSyncAccessHandle.webidl b/components/script_bindings/webidls/FileSystemSyncAccessHandle.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..803bba437fc55fa8deebfd22a79c9d55bfcfa4c0
+--- /dev/null
++++ b/components/script_bindings/webidls/FileSystemSyncAccessHandle.webidl
+@@ -0,0 +1,25 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://fs.spec.whatwg.org/#api-filesystemsyncaccesshandle
++
++dictionary FileSystemReadWriteOptions {
++  [EnforceRange] unsigned long long at;
++};
++
++[Exposed=DedicatedWorker, SecureContext, Pref="dom_origin_private_file_system_enabled"]
++interface FileSystemSyncAccessHandle {
++  [Throws]
++  unsigned long long read(/*AllowShared*/BufferSource buffer, optional FileSystemReadWriteOptions options = {});
++  [Throws]
++  unsigned long long write(/*AllowShared*/BufferSource buffer, optional FileSystemReadWriteOptions options = {});
++
++  [Throws]
++  undefined truncate([EnforceRange] unsigned long long newSize);
++  [Throws]
++  unsigned long long getSize();
++  [Throws]
++  undefined flush();
++  undefined close();
++};
+diff --git a/components/shared/storage/client_storage/connection.rs b/components/shared/storage/client_storage/connection.rs
+index 88b515b6abbea435e3e1cbe1df9fec92bc534d70..f8319a709949f86f461a22df0ceb3c9dcf0b3606 100644
+--- a/components/shared/storage/client_storage/connection.rs
++++ b/components/shared/storage/client_storage/connection.rs
+@@ -110,6 +110,18 @@ pub enum FileSystemRequest {
+         path: FileSystemPath,
+         keep_existing_data: bool,
+     },
++    /// Opens the file at `path` itself, for a client that nobody else can share
++    /// it with.
++    CreateSyncAccessHandle {
++        path: FileSystemPath,
++    },
++    /// Reads at most `length` bytes from `position`, or from the file's cursor,
++    /// and moves the cursor to the end of them.
++    Read {
++        file: OpenFileId,
++        position: Option<u64>,
++        length: u64,
++    },
+     /// Writes `data` at `position`, or at the file's cursor, and moves the
+     /// cursor to the end of it.
+     Write {
+@@ -127,9 +139,12 @@ pub enum FileSystemRequest {
+         file: OpenFileId,
+         size: u64,
+     },
++    GetSize(OpenFileId),
++    /// Waits until what was written is on disk.
++    Flush(OpenFileId),
+     /// Closes the file and keeps what was written.
+     Close(OpenFileId),
+-    /// Closes the file and discards what was written.
++    /// Closes the file and discards what was written to a copy.
+     Abort(OpenFileId),
+ }
+ 
+@@ -138,6 +153,8 @@ pub enum FileSystemResponse {
+     Done,
+     File(SelectedFile),
+     Opened(OpenFileId),
++    Data(#[serde(with = "serde_bytes")] Vec<u8>),
++    Size(u64),
+     /// The name and kind of the next child, or `None` after the last one.
+     NextEntry(Option<(String, FileSystemEntryKind)>),
+ }
+diff --git a/components/storage/client_storage/file_system.rs b/components/storage/client_storage/file_system.rs
+index b3b17ae8b7f4c20d5486f9528df1cfdb3cc38aa7..c573bceaef80ac8fcf6da7c424e21768fd622b26 100644
+--- a/components/storage/client_storage/file_system.rs
++++ b/components/storage/client_storage/file_system.rs
+@@ -13,7 +13,7 @@
+ //! contain.
+ 
+ use std::fs::{self, File};
+-use std::io::{self, Seek, SeekFrom, Write};
++use std::io::{self, Read, Seek, SeekFrom, Write};
+ use std::path::PathBuf;
+ 
+ use log::warn;
+@@ -87,6 +87,8 @@ impl Entry {
+ ///
+ /// A file without a lock is not in use.
+ enum Lock {
++    /// A sync access handle uses the file.
++    Exclusive,
+     /// The number of writable streams that use the file.
+     Shared(usize),
+ }
+@@ -97,7 +99,9 @@ struct OpenFile {
+     connection: ConnectionId,
+     /// The entry that is locked.
+     entry: i64,
+-    content: Uuid,
++    /// The contents that replace those of the entry when the file is closed, or
++    /// `None` if the client uses the contents of the entry directly.
++    new_content: Option<Uuid>,
+     file: File,
+     size: u64,
+     /// Where the next read or write starts, unless it says otherwise.
+@@ -401,6 +405,11 @@ impl FileSystem {
+         keep_existing_data: bool,
+     ) -> Result<OpenFileId, FileSystemError> {
+         let (entry, old_content) = self.file(path)?;
++        // If taking a "shared" lock on entry fails, reject result with a
++        // "NoModificationAllowedError".
++        if matches!(self.locks.get(&entry), Some(Lock::Exclusive)) {
++            return Err(FileSystemError::Locked);
++        }
+         let (content, mut file) = self.create_content()?;
+         let mut size = 0;
+         if keep_existing_data {
+@@ -413,24 +422,53 @@ impl FileSystem {
+                 },
+             }
+         }
+-        // Take a "shared" lock on entry.
+-        match self.locks.entry(entry).or_insert(Lock::Shared(0)) {
+-            Lock::Shared(count) => *count += 1,
++        if let Lock::Shared(count) = self.locks.entry(entry).or_insert(Lock::Shared(0)) {
++            *count += 1;
+         }
++        Ok(self.add_open_file(OpenFile {
++            connection,
++            entry,
++            new_content: Some(content),
++            file,
++            size,
++            cursor: 0,
++        }))
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle>
++    fn create_sync_access_handle(
++        &mut self,
++        connection: ConnectionId,
++        path: &[String],
++    ) -> Result<OpenFileId, FileSystemError> {
++        let (entry, content) = self.file(path)?;
++        // If taking an "exclusive" lock on entry fails, reject result with a
++        // "NoModificationAllowedError".
++        if self.locks.contains_key(&entry) {
++            return Err(FileSystemError::Locked);
++        }
++        let file = File::options()
++            .read(true)
++            .write(true)
++            .open(self.content_path(content))
++            .map_err(io_error)?;
++        let size = file.metadata().map_err(io_error)?.len();
++        self.locks.insert(entry, Lock::Exclusive);
++        Ok(self.add_open_file(OpenFile {
++            connection,
++            entry,
++            new_content: None,
++            file,
++            size,
++            cursor: 0,
++        }))
++    }
++
++    fn add_open_file(&mut self, file: OpenFile) -> OpenFileId {
+         let id = OpenFileId(self.next_file_id);
+         self.next_file_id += 1;
+-        self.open_files.insert(
+-            id,
+-            OpenFile {
+-                connection,
+-                entry,
+-                content,
+-                file,
+-                size,
+-                cursor: 0,
+-            },
+-        );
+-        Ok(id)
++        self.open_files.insert(id, file);
++        id
+     }
+ 
+     /// Returns a file that `connection` opened.
+@@ -445,7 +483,28 @@ impl FileSystem {
+             .ok_or(FileSystemError::InvalidState)
+     }
+ 
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-read>
++    fn read(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++        position: Option<u64>,
++        length: u64,
++    ) -> Result<Vec<u8>, FileSystemError> {
++        let file = self.open_file(connection, id)?;
++        // Reading past the end moves the cursor to the end.
++        let position = position.unwrap_or(file.cursor).min(file.size);
++        let mut data = Vec::new();
++        file.file
++            .seek(SeekFrom::Start(position))
++            .and_then(|_| (&file.file).take(length).read_to_end(&mut data))
++            .map_err(io_error)?;
++        file.cursor = position + data.len() as u64;
++        Ok(data)
++    }
++
+     /// <https://fs.spec.whatwg.org/#write-a-chunk>
++    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-write>
+     fn write(
+         &mut self,
+         connection: ConnectionId,
+@@ -517,30 +576,44 @@ impl FileSystem {
+             return Err(FileSystemError::InvalidState);
+         };
+         // Release the lock on the entry.
+-        if let Some(Lock::Shared(count)) = self.locks.get_mut(&file.entry) {
+-            *count -= 1;
+-            if *count == 0 {
++        match self.locks.get_mut(&file.entry) {
++            Some(Lock::Shared(count)) if *count > 1 => *count -= 1,
++            _ => {
+                 self.locks.remove(&file.entry);
+-            }
++            },
+         }
++        let Some(new_content) = file.new_content else {
++            return Ok(());
++        };
+         // The entry can't have been removed, because it was locked.
+         let result = if commit {
+-            self.replace_content(&file)
++            self.replace_content(&file, new_content)
+         } else {
+-            Ok(file.content)
++            Ok(new_content)
+         };
+-        self.free_content(*result.as_ref().unwrap_or(&file.content));
++        self.free_content(*result.as_ref().unwrap_or(&new_content));
+         result.map(|_| ())
+     }
+ 
+-    /// Closes a file without keeping the changes to it, if it is still open.
++    /// Closes the copy of a file that a stream writes to after an error. A sync
++    /// access handle stays open.
++    fn discard_copy(&mut self, connection: ConnectionId, id: OpenFileId) {
++        if self
++            .open_file(connection, id)
++            .is_ok_and(|file| file.new_content.is_some())
++        {
++            self.discard(connection, id);
++        }
++    }
++
++    /// Closes a file without keeping the changes to a copy, if it is still open.
+     fn discard(&mut self, connection: ConnectionId, id: OpenFileId) {
+         let _ = self.close(connection, id, false);
+     }
+ 
+     /// Makes the contents of `file` the contents of its entry, and returns the
+     /// previous ones.
+-    fn replace_content(&self, file: &OpenFile) -> Result<Uuid, FileSystemError> {
++    fn replace_content(&self, file: &OpenFile, content: Uuid) -> Result<Uuid, FileSystemError> {
+         // The database must not refer to contents that are not on disk yet.
+         file.file.sync_all().map_err(io_error)?;
+         let old_content = self
+@@ -554,7 +627,7 @@ impl FileSystem {
+         self.connection
+             .execute(
+                 "UPDATE entries SET content = ?2 WHERE id = ?1;",
+-                params![file.entry, file.content],
++                params![file.entry, content],
+             )
+             .map_err(database_error)?;
+         Ok(old_content)
+@@ -615,13 +688,32 @@ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+         } => file_system
+             .create_writable(connection, &path, keep_existing_data)
+             .map(FileSystemResponse::Opened),
++        FileSystemRequest::CreateSyncAccessHandle { path } => file_system
++            .create_sync_access_handle(connection, &path)
++            .map(FileSystemResponse::Opened),
++        FileSystemRequest::Read {
++            file,
++            position,
++            length,
++        } => file_system
++            .read(connection, file, position, length)
++            .map(FileSystemResponse::Data),
++        FileSystemRequest::GetSize(file) => file_system
++            .open_file(connection, file)
++            .map(|file| FileSystemResponse::Size(file.size)),
++        FileSystemRequest::Flush(file) => file_system
++            .open_file(connection, file)?
++            .file
++            .sync_all()
++            .map(|()| FileSystemResponse::Done)
++            .map_err(io_error),
+         FileSystemRequest::Write {
+             file,
+             position,
+             data,
+         } => file_system
+             .write(connection, file, position, &data)
+-            .inspect_err(|_| file_system.discard(connection, file))
++            .inspect_err(|_| file_system.discard_copy(connection, file))
+             .map(|()| FileSystemResponse::Done),
+         FileSystemRequest::Seek { file, position } => {
+             file_system.open_file(connection, file)?.cursor = position;
+@@ -629,7 +721,7 @@ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+         },
+         FileSystemRequest::Truncate { file, size } => file_system
+             .truncate(connection, file, size)
+-            .inspect_err(|_| file_system.discard(connection, file))
++            .inspect_err(|_| file_system.discard_copy(connection, file))
+             .map(|()| FileSystemResponse::Done),
+         FileSystemRequest::Close(file) => file_system
+             .close(connection, file, true)
+@@ -1060,4 +1152,79 @@ mod tests {
+         file_system.remove_entry(&path(&["a"]), false).unwrap();
+         assert_eq!(file_system.available, available);
+     }
++
++    #[test]
++    fn test_sync_access_handle() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        write_file(&mut file_system, "a", b"abc");
++        let available = file_system.available;
++        let name = path(&["a"]);
++        let file = file_system
++            .create_sync_access_handle(CLIENT, &name)
++            .unwrap();
++        let mut read = |file_system: &mut FileSystem, position, length| {
++            file_system.read(CLIENT, file, position, length).unwrap()
++        };
++        assert_eq!(read(&mut file_system, None, 2), b"ab");
++        assert_eq!(read(&mut file_system, None, u64::MAX), b"c");
++        assert_eq!(read(&mut file_system, None, 1), b"");
++        assert_eq!(read(&mut file_system, Some(1), 0), b"");
++        assert_eq!(read(&mut file_system, None, 1), b"b");
++        assert_eq!(read(&mut file_system, Some(u64::MAX), 1), b"");
++
++        // The last read moved the cursor to the end.
++        file_system.write(CLIENT, file, None, b"d").unwrap();
++        assert_eq!(contents(&file_system, &["a"]), b"abcd");
++        assert_eq!(file_system.available, available - 1);
++
++        // It stays open after an error.
++        assert_eq!(
++            file_system.write(CLIENT, file, Some(u64::MAX), b"a"),
++            Err(FileSystemError::QuotaExceeded)
++        );
++        file_system.discard_copy(CLIENT, file);
++        assert_eq!(file_system.open_file(CLIENT, file).unwrap().size, 4);
++
++        // Closing it either way keeps the contents.
++        file_system.discard(CLIENT, file);
++        assert_eq!(contents(&file_system, &["a"]), b"abcd");
++        assert_eq!(files_on_disk(&directory).len(), 1);
++    }
++
++    #[test]
++    fn test_sync_access_handle_is_exclusive() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], FILE);
++        let name = path(&["a"]);
++        let handle = file_system
++            .create_sync_access_handle(CLIENT, &name)
++            .unwrap();
++        assert_eq!(
++            file_system.create_sync_access_handle(CLIENT, &name),
++            Err(FileSystemError::Locked)
++        );
++        assert_eq!(
++            file_system.create_writable(CLIENT, &name, false),
++            Err(FileSystemError::Locked)
++        );
++        assert_eq!(
++            file_system.remove_entry(&name, false),
++            Err(FileSystemError::Locked)
++        );
++        file_system.close(CLIENT, handle, true).unwrap();
++        let first = file_system.create_writable(CLIENT, &name, false).unwrap();
++        let second = file_system.create_writable(CLIENT, &name, false).unwrap();
++        for writable in [first, second] {
++            assert_eq!(
++                file_system.create_sync_access_handle(CLIENT, &name),
++                Err(FileSystemError::Locked)
++            );
++            file_system.discard(CLIENT, writable);
++        }
++        file_system
++            .create_sync_access_handle(CLIENT, &name)
++            .unwrap();
++    }
+ }

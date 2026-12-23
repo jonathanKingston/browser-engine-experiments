@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    run_summary, write,
+    multiprocess_measure, run_summary, site_measures, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -104,6 +104,38 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(gap, checks[2])
         with self.assertRaisesRegex(ValueError, "wasn"):
             readiness([{"name": "Group", "checks": [{"name": "Typo", "directories": ["wasn"]}]}], {}, modules, areas)
+
+    def test_site_checks_stay_empty_until_a_run_is_saved(self):
+        self.assertEqual(site_measures(None), {"sites": {}, "site_failures": {}})
+        row = dict.fromkeys(("load", "error"), 0)
+        rows = {"servo": {**row, "timeout": 3, "crash": 1, "shown": 60},
+                "nightly": {**row, "timeout": 5, "crash": 4, "shown": 50},
+                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80},
+                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78}}
+        found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
+        # Chrome reaches every site in the share by definition, so Firefox is the one to compare with.
+        self.assertEqual(found["sites"], {"passed": 60, "urls": 80, "best": "firefox",
+                                          "browsers": {"chrome": 80, "firefox": 78}})
+        self.assertEqual(found["site_failures"], {"count": 4, "unpatched": 9})
+        del rows["nightly"], rows["firefox"]
+        found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
+        self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
+                                 "site_failures": {"count": 4}})
+
+    def test_a_landing_check_does_not_replace_the_wide_comparison(self):
+        self.assertEqual(multiprocess_measure({}), {})
+        wide = {"stage": "a", "number": 1289, "pages": 4047, "results": 87201, "differs": [None] * 17,
+                "tabs": {"cases": 21, "known": ["w", "x", "y", "z"], "wrong": ["v"]}}
+        found = multiprocess_measure({"wide": wide})
+        self.assertEqual(found["value"], "17 of 87,201 differ")
+        self.assertIn("4,047 pages at stage 1,289 (a). 5 of 21 tab test cases failed.", found["note"])
+        self.assertIn("No landing round", found["note"])
+        batch = {"stage": "b", "number": 1300, "pages": 404, "results": 3663, "differs": [],
+                 "tabs": {"cases": 21, "known": ["w", "x", "y", "z"], "wrong": []}}
+        found = multiprocess_measure({"wide": wide, "batch": batch})
+        self.assertEqual(found["value"], "17 of 87,201 differ")
+        self.assertIn("0 of 3,663 differ, on 404 pages at stage 1,300 (b). Its pages leave out the known differences. "
+                      "4 of 21 tab test cases failed.", found["note"])
 
     def test_saved_results_add_up(self):
         data = build()
