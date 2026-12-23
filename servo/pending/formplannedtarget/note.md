@@ -1,1 +1,1 @@
-**Keep a form's submissions to different targets.** Only a later navigation of the same target replaces an earlier one.
+**Keep a form's submissions to different targets.** Calls to `submit()` for other targets no longer cancel each other. A submission by a button still replaces them.
