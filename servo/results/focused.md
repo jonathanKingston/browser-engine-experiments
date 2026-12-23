@@ -455,3 +455,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [backdroproot](focused/backdroproot.json.gz) on `audiocompressor` (recorded trees) | 445 / 667 (66.72%) | 452 / 667 (67.77%) | 8 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [touchactions](focused/touchactions.json.gz) on `backdroproot` (recorded trees) | 378 / 788 (47.97%) | 383 / 788 (48.60%) | 6 | 1 | 6 | 0 | 7 | 7 | 0 | 0 |
 | [opaqueorigins](focused/opaqueorigins.json.gz) on `touchactions` (recorded trees) | 360 / 549 (65.57%) | 368 / 549 (67.03%) | 8 | 0 | 7 | 0 | 16 | 0 | 0 | 0 |
+| [workerstreams – workerrequestbody](focused/workerrequestbody.json.gz) on `workerfetchbody` (recorded trees) | 2,387 / 3,588 (66.53%) | 2,423 / 3,588 (67.53%) | 41 | 5 | 23 | 4 | 288 | 11 | 1 | 0 |
