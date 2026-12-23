@@ -63,7 +63,7 @@ These pages do not reach the limit of `rtcsendlimit`. A page that sent 400 messa
 * **Download.** The build script fetches [LiveKit’s prebuilt library](https://github.com/livekit/rust-sdks/releases/tag/webrtc-a6e4448), 156 MB, and checks its SHA-256. It needs `curl` and `unzip`. Set `LIBWEBRTC_DIR` to use an unpacked copy, for example without network access.
 * **Compiler.** The library has its own libc++, which needs clang 21.1 or later. Ubuntu 24.04 has 18, and up to 20 in its archive. Set `LIBWEBRTC_CXX` to a newer one. Only the shim is compiled with it.
 * **Size.** The binary grows from 237.5 MB to 243.8 MB, or from 259.8 MB to 266.1 MB after stage 1210, with no new shared libraries. The [25 MB measured earlier](webrtc-data-channels.md#libwebrtc) was for a separate program. The codecs that `rtctransceivers` needs add 10 MB to it.
-* **Targets.** Only Linux x86_64 has a checksum, so the build stops on others. LiveKit publishes more, which are untested here.
+* **Targets.** `rtclibplatforms` adds macOS and Linux arm64 to Linux x86_64. The build stops on others. [The page on platforms](webrtc-libwebrtc-platforms.md) says what was tested, and covers licenses, CI and the default.
 
 ## How it works
 
@@ -113,7 +113,7 @@ What to know:
 
 * **Order.** libwebrtc reports most changes from its signaling thread, but those of the DTLS and SCTP transports from its network thread. Passed on directly, they overtook the others: in 60 connections a page saw 19 different orders, such as SCTP connected before ICE was checking or before a channel had its id. The shim now sends them through the signaling thread.
 * **Early checks.** libwebrtc starts to check when a check from the other peer overtakes its answer. The state stays `new` until there is a remote description.
-* **ICE restart.** libwebrtc reports `checking` during a restart although the old pair still works. The driver leaves the state as it is.
+* **ICE restart.** libwebrtc reports `checking` during a restart although the old pair still works. The driver leaves the state as it is. It may do that only for a connection that is already `connected`: ICE and DTLS can both be reported before a first connection is `connecting`, and an earlier version then skipped that state.
 * **Statistics.** libwebrtc’s own JSON does not escape strings, and labels and candidates come from pages and other peers. The shim writes the JSON itself. The names of SRTP profiles are translated to the ones that WebRTC statistics use.
 * **Unknown candidates.** For a moment, a remote candidate may be known only from its checks, because its `.local` name has not been resolved. In about one connection in ten, `getSelectedCandidatePair()` had no candidate line for it when the first message arrived. It had one 1.5 seconds later. Chromium 159 was as likely to have a different line, and kept it.
 
@@ -125,12 +125,17 @@ Chromium’s log shows why. After the restart, the offerer still has a working p
 
 This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build. A fix in the shim would have to remove the old pairs when an answer changes the fingerprint.
 
+## With GStreamer
+
+A browser with GStreamer uses the same crate, so it changes backend too. [It works](webrtc-gstreamer.md#gstreamer-and-libwebrtc): the same pages change as with the dummy backend, and nothing crashed.
+
+Those runs found that `connectionState` often [skipped `connecting`](webrtc-gstreamer.md#a-missing-connecting-state). That is fixed.
+
 ## Not checked
 
 * Any page with `rtcreusedid`, `rtcpriority` and `rtcdtlsrole` on this backend. The tests in `components/webrtc` ran with them on `rtclibtransports` at stage 1210, with LLVM 21.1.8: 50 pass and 6 are ignored, against 49 and 6 before. The browser was not built.
 
 * A connection between two machines.
-* A browser with GStreamer, which uses the same crate and so changes backend too. [Checks of the library and the plugins](webrtc-gstreamer.md#gstreamer-and-libwebrtc) found no conflict.
 * Any target but Linux x86_64.
 * The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.
