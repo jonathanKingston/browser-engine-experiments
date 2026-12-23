@@ -111,6 +111,7 @@ def run(out, stage, wpt, evidence):
             with report.with_suffix(".log").open("xb") as log:
                 subprocess.run([python, ROOT / "scripts/servo_wpt.py", "--out", tmp, "--wpt", wpt,
                                 "--stage", stage, "--urls", urls, "--report", report,
+                                "--raw-log", report.with_suffix(".raw.log"),
                                 "--processes", "2"], env=env, stdout=log, stderr=subprocess.STDOUT,
                                check=True)
             if sha256(binary) != digest:

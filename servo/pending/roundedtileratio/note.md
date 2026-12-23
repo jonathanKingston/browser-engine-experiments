@@ -1,0 +1,1 @@
+**Keep the aspect ratio of rounded background tiles.** When `background-repeat: round` changes one side of a tile and the other is `auto`, scale both. Drop when upstream Servo follows the rounding rules.
