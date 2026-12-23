@@ -1,0 +1,441 @@
+Subject: [PATCH] rtc: Restart ICE with the answer
+
+Copyright (c) 2021 WebRTC.rs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/src/peer_connection/internal.rs b/src/peer_connection/internal.rs
+index 8ba4a2301ea3e9cc3a31d02719b1d807f197365a..af99f2c672ddb3590b688978e612eea0043bbbd6 100644
+--- a/src/peer_connection/internal.rs
++++ b/src/peer_connection/internal.rs
+@@ -34,6 +34,9 @@ use rand::RngExt;
+ use std::collections::VecDeque;
+ use std::collections::{HashMap, HashSet};
+ 
++/// As many as an ICE agent accepts.
++const MAX_PENDING_CANDIDATES: usize = 256;
++
+ // Recycling a rejected slot gives it a fresh MID, which may equal the
+ // section count normally used for the application section.
+ fn application_mid(sections: &[MediaSection]) -> String {
+@@ -1985,6 +1988,51 @@ impl RTCPeerConnection {
+         Ok(())
+     }
+ 
++    /// Applies the ICE restart of the pending descriptions, if there is one, now that there is an
++    /// answer.
++    pub(super) fn apply_pending_ice_restart(&mut self, now: Instant) -> Result<()> {
++        let Some(restart) = self.ice_transport_mut().pending_restart.take() else {
++            return Ok(());
++        };
++        // `create_offer` may have staged another restart since.
++        let (ufrag, pwd) = self.ice_transport().get_local_user_credentials();
++        let staged = (ufrag.to_owned(), pwd.to_owned());
++        let applied = (restart.local.ufrag, restart.local.pwd);
++        self.ice_transport_mut()
++            .generate_restart_credentials(applied.0.clone(), applied.1.clone())?;
++        self.apply_ice_restart(now)?;
++        if staged != applied {
++            self.stage_ice_restart(staged)?;
++        }
++        if let Some(remote) = restart.remote {
++            let username_fragment = remote.parameters.username_fragment.clone();
++            self.ice_transport_mut()
++                .start_checks(now, remote.role, remote.parameters)?;
++            self.pipeline_context.stats.transport.ice_role = remote.role;
++            for candidate in remote.candidates {
++                self.add_remote_candidate_to_agent(candidate, &username_fragment)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Drops an ICE restart that was not answered, along with the offer that has its credentials.
++    pub(super) fn discard_ice_restart(&mut self) {
++        let ice = self.ice_transport_mut();
++        ice.pending_restart = None;
++        if !ice.has_pending_restart() {
++            return;
++        }
++        ice.agent.discard_restart();
++        ice.ice_gathering_state = RTCIceGatheringState::Complete;
++        let (ufrag, _) = ice.get_local_user_credentials();
++        self.pipeline_context
++            .stats
++            .transport
++            .ice_local_username_fragment = ufrag.to_owned();
++        self.last_offer.clear();
++    }
++
+     pub(super) fn start_transports(
+         &mut self,
+         now: Instant,
+@@ -2049,6 +2097,13 @@ impl RTCPeerConnection {
+         candidate: Candidate,
+         username_fragment: &str,
+     ) -> Result<bool> {
++        let restart = self.ice_transport_mut().pending_restart.as_mut();
++        if let Some(remote) = restart.and_then(|restart| restart.remote.as_mut()) {
++            if remote.candidates.len() < MAX_PENDING_CANDIDATES {
++                remote.candidates.push(candidate);
++            }
++            return Ok(false);
++        }
+         let rtc_candidate = RTCIceCandidate::from(&candidate);
+         let added = self.ice_transport_mut().add_remote_candidate(candidate)?;
+         if added {
+diff --git a/src/peer_connection/mod.rs b/src/peer_connection/mod.rs
+index 7bf57dff45266528e6db55b4faea90bde4895b32..6043b6d41ba3ac58f97e3f93d38d951445429118 100644
+--- a/src/peer_connection/mod.rs
++++ b/src/peer_connection/mod.rs
+@@ -288,11 +288,11 @@ use crate::peer_connection::transport::dtls::role::{
+     DEFAULT_DTLS_ROLE_ANSWER, DEFAULT_DTLS_ROLE_OFFER, RTCDtlsRole,
+ };
+ use crate::peer_connection::transport::dtls::{DtlsTransport, RTCDtlsTransportConfig};
+-use crate::peer_connection::transport::ice::IceTransport;
+ use crate::peer_connection::transport::ice::candidate::RTCIceCandidateInit;
+ use crate::peer_connection::transport::ice::parameters::RTCIceParameters;
+ use crate::peer_connection::transport::ice::role::RTCIceRole;
+ use crate::peer_connection::transport::ice::sped;
++use crate::peer_connection::transport::ice::{IceTransport, PendingRemote, PendingRestart};
+ use crate::peer_connection::transport::sctp::SctpTransport;
+ use crate::peer_connection::transport::sctp::capabilities::SCTPTransportCapabilities;
+ use crate::rtp_transceiver::direction::RTCRtpTransceiverDirection;
+@@ -1187,12 +1187,6 @@ impl RTCPeerConnection {
+             return Err(Error::ErrConnectionClosed);
+         }
+ 
+-        // Apply an ICE restart staged by `create_offer`. A no-op if none was staged, so an offer
+-        // that was created and then discarded leaves the existing session untouched.
+-        if self.ice_transport().has_pending_restart() {
+-            self.apply_ice_restart(now)?;
+-        }
+-
+         // JSEP 5.4
+         if local_description.sdp.is_empty() {
+             match local_description.sdp_type {
+@@ -1215,6 +1209,25 @@ impl RTCPeerConnection {
+         }
+         self.set_description(now, &local_description, StateChangeOp::SetLocal)?;
+ 
++        match local_description.sdp_type {
++            // An ICE restart staged by `create_offer`, if any.
++            RTCSdpType::Offer if self.ice_transport().has_pending_restart() => {
++                if self.ice_transport().can_defer_restart() {
++                    let ice = self.ice_transport_mut();
++                    let local = ice.agent.get_local_credentials().clone();
++                    ice.pending_restart = Some(PendingRestart {
++                        local,
++                        remote: None,
++                    });
++                } else {
++                    self.apply_ice_restart(now)?;
++                }
++            }
++            RTCSdpType::Answer | RTCSdpType::Pranswer => self.apply_pending_ice_restart(now)?,
++            RTCSdpType::Rollback => self.discard_ice_restart(),
++            _ => {}
++        }
++
+         if local_description.sdp_type == RTCSdpType::Offer
+             && !matches!(self.ice_transport().sped, sped::IceSped::Disabled)
+             && let Some(description) = &local_description.parsed
+@@ -1440,6 +1453,12 @@ impl RTCPeerConnection {
+         // By the description as it is: a section that only the answer rejects keeps its transceiver
+         // until then, in case the offer is rolled back.
+         self.set_description(now, &remote_description, StateChangeOp::SetRemote)?;
++        match remote_description.sdp_type {
++            RTCSdpType::Answer | RTCSdpType::Pranswer => self.apply_pending_ice_restart(now)?,
++            // An offer that was created but not used can have staged a restart.
++            RTCSdpType::Offer | RTCSdpType::Rollback => self.discard_ice_restart(),
++            _ => {}
++        }
+         remote_description.parsed = checked;
+         if let Some(pending) = &mut self.pending_remote_description {
+             pending.parsed.clone_from(&remote_description.parsed);
+@@ -1527,15 +1546,6 @@ impl RTCPeerConnection {
+                     .ice_transport()
+                     .have_remote_credentials_change(&remote_ufrag, &remote_pwd)
+             {
+-                // An ICE Restart only happens implicitly for a set_remote_description of type offer
+-
+-                if let Some(credentials) = ice_restart {
+-                    // The answerer restarts in one step: it has `now`, and the answer it generates
+-                    // next must already carry the new local credentials.
+-                    self.stage_ice_restart(credentials)?;
+-                    self.apply_ice_restart(now)?;
+-                }
+-
+                 // RFC 8445 §6.1.1 keeps the roles across restarts, even if the offerer
+                 // changes. A controlling peer that becomes lite must yield to a full agent.
+                 let role = if remote_is_lite && !self.setting_engine.candidates.ice_lite {
+@@ -1543,16 +1553,40 @@ impl RTCPeerConnection {
+                 } else {
+                     self.ice_transport().role()
+                 };
+-                self.ice_transport_mut().start_checks(
+-                    now,
+-                    role,
+-                    RTCIceParameters {
+-                        username_fragment: remote_ufrag.clone(),
+-                        password: remote_pwd.clone(),
+-                        ice_lite: remote_is_lite,
+-                    },
+-                )?;
+-                self.pipeline_context.stats.transport.ice_role = role;
++                let parameters = RTCIceParameters {
++                    username_fragment: remote_ufrag.clone(),
++                    password: remote_pwd.clone(),
++                    ice_lite: remote_is_lite,
++                };
++
++                // An ICE Restart only happens implicitly for a set_remote_description of type offer
++                let mut is_deferred = false;
++                if let Some(credentials) = ice_restart {
++                    // The answer that is generated next must already carry the new local
++                    // credentials.
++                    is_deferred = remote_description.sdp_type == RTCSdpType::Offer
++                        && self.ice_transport().can_defer_restart();
++                    self.stage_ice_restart(credentials)?;
++                    if !is_deferred {
++                        self.apply_ice_restart(now)?;
++                    }
++                }
++                if is_deferred {
++                    let ice = self.ice_transport_mut();
++                    let local = ice.agent.get_local_credentials().clone();
++                    ice.pending_restart = Some(PendingRestart {
++                        local,
++                        remote: Some(PendingRemote {
++                            role,
++                            parameters,
++                            candidates: vec![],
++                        }),
++                    });
++                } else {
++                    self.ice_transport_mut()
++                        .start_checks(now, role, parameters)?;
++                    self.pipeline_context.stats.transport.ice_role = role;
++                }
+             }
+ 
+             for candidate in candidates {
+diff --git a/src/peer_connection/transport/ice/mod.rs b/src/peer_connection/transport/ice/mod.rs
+index 1511fc218c29253175eb7371a10afd0714034328..49ed8ed185899cbf4999cb286f9ea1d283e9ac45 100644
+--- a/src/peer_connection/transport/ice/mod.rs
++++ b/src/peer_connection/transport/ice/mod.rs
+@@ -12,7 +12,7 @@ use crate::peer_connection::transport::ice::state::RTCIceTransportState;
+ use crypto::RTCCryptoProvider;
+ use ice::candidate::Candidate;
+ use ice::tcp_type::TcpType;
+-use ice::{Agent, AgentConfig};
++use ice::{Agent, AgentConfig, Credentials};
+ use shared::error::{Error, Result};
+ use std::sync::Arc;
+ use std::time::Instant;
+@@ -29,6 +29,20 @@ pub(crate) mod server;
+ pub(crate) mod sped;
+ pub(crate) mod state;
+ 
++/// An ICE restart that is in a pending description. The current session stays in use until there is
++/// an answer, so the remote peer's checks are answered and a rollback has nothing to restore.
++pub(crate) struct PendingRestart {
++    pub(crate) local: Credentials,
++    /// What the remote peer offered, if it restarts ICE.
++    pub(crate) remote: Option<PendingRemote>,
++}
++
++pub(crate) struct PendingRemote {
++    pub(crate) role: RTCIceRole,
++    pub(crate) parameters: RTCIceParameters,
++    pub(crate) candidates: Vec<Candidate>,
++}
++
+ /// ICETransport allows an application access to information about the ICE
+ /// transport over which packets are sent and received.
+ pub(crate) struct IceTransport {
+@@ -39,6 +53,7 @@ pub(crate) struct IceTransport {
+     pub(crate) ice_gathering_state: RTCIceGatheringState,
+     pub(crate) ice_connection_state: RTCIceConnectionState,
+     pub(crate) sped: IceSped,
++    pub(crate) pending_restart: Option<PendingRestart>,
+ }
+ 
+ impl IceTransport {
+@@ -66,6 +81,7 @@ impl IceTransport {
+             ice_gathering_state: RTCIceGatheringState::New,
+             ice_connection_state: RTCIceConnectionState::default(),
+             sped: IceSped::new(sped),
++            pending_restart: None,
+         })
+     }
+ 
+@@ -225,6 +241,12 @@ impl IceTransport {
+         self.agent.has_pending_restart()
+     }
+ 
++    /// Whether a restart can wait for the answer. The SPED handshake runs its checks before that,
++    /// and without remote credentials there is no session to keep.
++    pub(crate) fn can_defer_restart(&self) -> bool {
++        matches!(self.sped, IceSped::Disabled) && self.agent.get_remote_credentials().is_some()
++    }
++
+     /// Applies a staged ICE restart, restarting the agent's timers at `now`.
+     pub(crate) fn apply_restart(
+         &mut self,
+diff --git a/tests/ice_restart_credentials.rs b/tests/ice_restart_credentials.rs
+index 7431bf0e9231644d2367ad5d8576aafaa87b7d9d..715da152b83ee3c254101ec1d31d4a894dc8cb05 100644
+--- a/tests/ice_restart_credentials.rs
++++ b/tests/ice_restart_credentials.rs
+@@ -218,3 +218,47 @@ fn an_initial_offer_does_not_restart() -> Result<()> {
+     assert_eq!(credentials(&offer), [UFRAG, PWD]);
+     Ok(())
+ }
++
++/// Until there is an answer, the current session keeps its credentials.
++#[test]
++fn a_restart_that_is_rolled_back_leaves_the_session_alone() -> Result<()> {
++    let now = Instant::now();
++    let restart = || Some(RTCOfferOptions { ice_restart: true });
++    let mut a = peer(SettingEngineBuilder::new())?;
++    let mut b = peer(SettingEngineBuilder::new())?;
++    let [first_a, first_b] = negotiate(&mut a, &mut b, false)?;
++
++    let offer = a.create_offer(restart())?;
++    assert_ne!(credentials(&offer), first_a);
++    a.set_local_description(now, offer.clone())?;
++    b.set_remote_description(now, offer)?;
++    let answer = b.create_answer(None)?;
++    assert_ne!(credentials(&answer), first_b);
++    a.set_local_description(now, RTCSessionDescription::rollback(None)?)?;
++    b.set_remote_description(now, RTCSessionDescription::rollback(None)?)?;
++    assert_eq!(
++        negotiate(&mut a, &mut b, false)?,
++        [first_a.clone(), first_b.clone()]
++    );
++
++    // An offer that was never applied does not restart the answerer either.
++    a.create_offer(restart())?;
++    assert_eq!(
++        negotiate(&mut b, &mut a, false)?,
++        [first_b.clone(), first_a.clone()]
++    );
++
++    // Nor does it replace the credentials of the offer that was applied.
++    let offer = a.create_offer(restart())?;
++    a.set_local_description(now, offer.clone())?;
++    a.create_offer(restart())?;
++    b.set_remote_description(now, offer.clone())?;
++    let answer = b.create_answer(None)?;
++    b.set_local_description(now, answer.clone())?;
++    a.set_remote_description(now, answer)?;
++    // It has the credentials of the later offer staged.
++    assert_ne!(credentials(&a.create_offer(None)?), credentials(&offer));
++    a.set_local_description(now, RTCSessionDescription::rollback(None)?)
++        .unwrap_err();
++    Ok(())
++}
+diff --git a/tests/ice_sped_rtc2rtc.rs b/tests/ice_sped_rtc2rtc.rs
+index 423f3451812a5ba428f8f7c48b1490e35123284d..9a9ae4a03bf854c4c108742f36fd7ab9039c5bac 100644
+--- a/tests/ice_sped_rtc2rtc.rs
++++ b/tests/ice_sped_rtc2rtc.rs
+@@ -1011,19 +1011,15 @@ fn restart_before_write(mode: Option<IceSpedMode>, close: bool) -> Result<()> {
+             answerer.pc.restart_ice();
+             let restart = answerer.pc.create_offer(None)?;
+             answerer.pc.set_local_description(now, restart)?;
+-            assert!(!answerer.has_selected_pair());
++            // Without SPED, the session stays in use until the restart is answered.
++            if mode.is_none() {
++                assert!(answerer.has_selected_pair());
++                return Ok(());
++            }
+             while let Some(packet) = answerer.pc.poll_write() {
+                 if let Some((id, _)) = stun_transaction(&packet.message) {
+                     assert_ne!(id, nomination, "old nomination response survived restart");
+                 }
+-                // SPED may already have handed its DTLS flight to a selected pair.
+-                if mode.is_none() {
+-                    assert_ne!(
+-                        first_handshake_type(&packet.message),
+-                        Some(HandshakeType::ClientHello),
+-                        "ClientHello escaped on the previous pair"
+-                    );
+-                }
+             }
+             return Ok(());
+         }
+diff --git a/tests/statistics_candidate_pairs_rtc2rtc.rs b/tests/statistics_candidate_pairs_rtc2rtc.rs
+index 0798c1b6a317a10f9098bee38076ef64dbfe75a4..ceab3a637618d4566c3f5c680cd4e63b5ed79aa5 100644
+--- a/tests/statistics_candidate_pairs_rtc2rtc.rs
++++ b/tests/statistics_candidate_pairs_rtc2rtc.rs
+@@ -14,6 +14,7 @@ use rtc::data_channel::RTCDataChannelInit;
+ use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+ use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+ use rtc::peer_connection::event::RTCPeerConnectionEvent;
++use rtc::peer_connection::sdp::RTCSessionDescription;
+ use rtc::peer_connection::state::RTCPeerConnectionState;
+ use rtc::peer_connection::transport::{
+     CandidateConfig, CandidateHostConfig, RTCDtlsRole, RTCIceCandidate, RTCIceCandidateInit,
+@@ -330,6 +331,23 @@ fn an_ice_restart_deletes_the_previous_generation() -> Result<()> {
+         .pc
+         .set_local_description(call.now, offer.clone())?;
+ 
++    // Nothing changes until there is an answer.
++    assert_eq!(pairs(&call.offerer.report(call.now)).len(), 2);
++    call.answerer.pc.set_remote_description(call.now, offer)?;
++    let answer = call.answerer.pc.create_answer(None)?;
++    call.answerer
++        .pc
++        .set_local_description(call.now, answer.clone())?;
++    // The new pairs come with the candidates.
++    let without_candidates = answer
++        .sdp
++        .split_inclusive('\n')
++        .filter(|line| !line.starts_with("a=candidate:"))
++        .collect();
++    call.offerer
++        .pc
++        .set_remote_description(call.now, RTCSessionDescription::answer(without_candidates)?)?;
++
+     // Only the current pair survives the restart, with the candidates it uses.
+     let restarted = call.offerer.report(call.now);
+     let pair_ids: Vec<_> = pairs(&restarted)
+@@ -353,12 +371,16 @@ fn an_ice_restart_deletes_the_previous_generation() -> Result<()> {
+         "local candidates kept across the restart stay"
+     );
+ 
+-    call.answerer.pc.set_remote_description(call.now, offer)?;
+-    let answer = call.answerer.pc.create_answer(None)?;
+-    call.answerer
+-        .pc
+-        .set_local_description(call.now, answer.clone())?;
+-    call.offerer.pc.set_remote_description(call.now, answer)?;
++    for line in answer.sdp.lines() {
++        if let Some(candidate) = line.strip_prefix("a=") {
++            if candidate.starts_with("candidate:") {
++                call.offerer.pc.add_remote_candidate(RTCIceCandidateInit {
++                    candidate: candidate.to_owned(),
++                    ..Default::default()
++                })?;
++            }
++        }
++    }
+     call.run_until(|call| {
+         let report = call.offerer.pc.get_stats(call.now, StatsSelector::None);
+         let selected = selected_pair_id(&report);

@@ -1,0 +1,494 @@
+Subject: [PATCH] servo: Transfer an OffscreenCanvas that has a placeholder
+
+diff --git a/components/script/dom/canvas/offscreencanvas.rs b/components/script/dom/canvas/offscreencanvas.rs
+index 6e9aa471ca38fdf5f7e80aeb6d8ea249c88cb560..e6a5f75cf0caf5c74d82ff7983d047c2915d6f15 100644
+--- a/components/script/dom/canvas/offscreencanvas.rs
++++ b/components/script/dom/canvas/offscreencanvas.rs
+@@ -3,12 +3,14 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use euclid::default::Size2D;
+ use js::error::throw_type_error;
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
++use parking_lot::Mutex;
+ use pixels::{EncodedImageType, Snapshot};
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::{DomRefCell, Ref};
+@@ -17,10 +19,13 @@ use script_bindings::reflector::DomObject;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::structuredclone::StructuredData;
+ use script_bindings::weakref::WeakRef;
++use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::{OffscreenCanvasId, OffscreenCanvasIndex};
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
+-use servo_constellation_traits::{BlobImpl, TransferableOffscreenCanvas};
++use servo_constellation_traits::{
++    BlobImpl, PlaceholderCanvasUpdate, TransferableOffscreenCanvas, TransferablePlaceholderCanvas,
++};
+ 
+ use crate::canvas_context::{CanvasContext, OffscreenRenderingContext};
+ #[cfg(feature = "webgl")]
+@@ -43,11 +48,13 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::transferable::Transferable;
+ use crate::dom::blob::Blob;
++use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+ use crate::dom::imagebitmap::ImageBitmap;
+ use crate::dom::imagebitmaprenderingcontext::ImageBitmapRenderingContext;
++use crate::dom::node::NodeTraits;
+ use crate::dom::offscreencanvasrenderingcontext2d::OffscreenCanvasRenderingContext2D;
+ use crate::dom::promise::Promise;
+ #[cfg(feature = "webgl")]
+@@ -55,6 +62,7 @@ use crate::dom::types::WebGLRenderingContext;
+ #[cfg(feature = "webgl")]
+ use crate::dom::webgl::webgl2renderingcontext::WebGL2RenderingContext;
+ use crate::dom::window::Window;
++use crate::event_loop::script_thread::ScriptThread;
+ 
+ /// <https://html.spec.whatwg.org/multipage/#offscreencanvas>
+ #[dom_struct]
+@@ -70,7 +78,12 @@ pub(crate) struct OffscreenCanvas {
+     context: DomRefCell<Option<OffscreenRenderingContext>>,
+ 
+     /// <https://html.spec.whatwg.org/multipage/#offscreencanvas-placeholder>
+-    placeholder: Option<WeakRef<HTMLCanvasElement>>,
++    placeholder: DomRefCell<Option<WeakRef<HTMLCanvasElement>>>,
++
++    /// The placeholder canvas element of a canvas that was transferred. The element can be on
++    /// another thread.
++    #[no_trace]
++    transferred_placeholder: DomRefCell<Option<TransferablePlaceholderCanvas>>,
+ 
+     /// Whether the placeholder canvas element does not have the current bitmap yet.
+     dirty: Cell<bool>,
+@@ -87,7 +100,8 @@ impl OffscreenCanvas {
+             width: Cell::new(width),
+             height: Cell::new(height),
+             context: DomRefCell::new(None),
+-            placeholder,
++            placeholder: DomRefCell::new(placeholder),
++            transferred_placeholder: DomRefCell::new(None),
+             dirty: Cell::new(false),
+         }
+     }
+@@ -307,6 +321,7 @@ impl OffscreenCanvas {
+ 
+     pub(crate) fn placeholder(&self) -> Option<DomRoot<HTMLCanvasElement>> {
+         self.placeholder
++            .borrow()
+             .as_ref()
+             .and_then(|placeholder| placeholder.root())
+     }
+@@ -314,12 +329,18 @@ impl OffscreenCanvas {
+     /// Update the placeholder canvas element, if there is one, the next time that this global
+     /// updates its rendering.
+     pub(crate) fn mark_as_dirty(&self) {
+-        if self.placeholder.is_none() || self.dirty.get() {
++        if self.dirty.get() ||
++            (self.placeholder.borrow().is_none() &&
++                self.transferred_placeholder.borrow().is_none())
++        {
+             return;
+         }
+         if let Some(window) = self.global().downcast::<Window>() {
+             self.dirty.set(true);
+             window.Document().mark_offscreen_canvas_as_dirty(self);
++        } else if let Some(worker) = self.global().downcast::<DedicatedWorkerGlobalScope>() {
++            self.dirty.set(true);
++            worker.mark_offscreen_canvas_as_dirty(self);
+         }
+     }
+ 
+@@ -328,13 +349,66 @@ impl OffscreenCanvas {
+     /// <https://html.spec.whatwg.org/multipage/#offscreencanvas-placeholder>
+     pub(crate) fn update_placeholder(&self, cx: &mut js::context::JSContext) {
+         self.dirty.set(false);
+-        let Some(canvas) = self.placeholder() else {
+-            return;
++        let get_snapshot = || {
++            self.context()
++                .and_then(|canvas_context| canvas_context.get_image_data())
+         };
+-        let snapshot = self
+-            .context()
+-            .and_then(|canvas_context| canvas_context.get_image_data());
+-        canvas.update_placeholder(cx, self.get_size(), snapshot, self.origin_is_clean());
++        if let Some(canvas) = self.placeholder() {
++            canvas.update_placeholder(cx, self.get_size(), get_snapshot(), self.origin_is_clean());
++        } else if self.placeholder.borrow().is_none() &&
++            let Some(placeholder) = &*self.transferred_placeholder.borrow()
++        {
++            let _ = placeholder.update.send(PlaceholderCanvasUpdate {
++                size: self.get_size(),
++                snapshot: get_snapshot().map(Snapshot::into_shared),
++                origin_clean: self.origin_is_clean(),
++            });
++        }
++    }
++
++    /// Take the reference to the placeholder canvas element in a form that works on any thread.
++    fn take_placeholder_for_transfer(&self) -> Option<TransferablePlaceholderCanvas> {
++        let placeholder = self.placeholder.borrow_mut().take();
++        if let Some(transferred_placeholder) = self.transferred_placeholder.borrow_mut().take() {
++            return Some(transferred_placeholder);
++        }
++
++        let canvas = placeholder?.root()?;
++        let id = OffscreenCanvasId::new();
++        ScriptThread::add_placeholder_canvas(id, &canvas);
++
++        // The sender can be faster than this thread, so only keep its last bitmap.
++        let pending_update = Arc::new(Mutex::new(None));
++        let task_source = canvas
++            .owner_global()
++            .task_manager()
++            .rendering_task_source()
++            .to_sendable();
++        let update = GenericCallback::new(move |update| {
++            let Ok(update) = update else {
++                return;
++            };
++            if pending_update.lock().replace(update).is_some() {
++                // The queued task will use the new bitmap.
++                return;
++            }
++            let pending_update = pending_update.clone();
++            task_source.queue(task!(update_placeholder_canvas: move |cx| {
++                let update: Option<PlaceholderCanvasUpdate> = pending_update.lock().take();
++                if let Some(update) = update &&
++                    let Some(canvas) = ScriptThread::find_placeholder_canvas(id)
++                {
++                    canvas.update_placeholder(
++                        cx,
++                        update.size,
++                        update.snapshot.map(|snapshot| snapshot.to_owned()),
++                        update.origin_clean,
++                    );
++                }
++            }));
++        })
++        .ok()?;
++        Some(TransferablePlaceholderCanvas { id, update })
+     }
+ }
+ 
+@@ -361,11 +435,6 @@ impl Transferable for OffscreenCanvas {
+             return Err(Error::InvalidState(None));
+         }
+ 
+-        // TODO(#37882): Allow to transfer with a placeholder canvas element.
+-        if self.placeholder.is_some() {
+-            return Err(Error::InvalidState(None));
+-        }
+-
+         // Step 2. Set value's context mode to detached.
+         *self.context.safe_borrow_mut(cx.no_gc()) = Some(OffscreenRenderingContext::Detached);
+ 
+@@ -383,10 +452,14 @@ impl Transferable for OffscreenCanvas {
+         // TODO(#37918) Step 7. Set dataHolder.[[Language]] to language and
+         // dataHolder.[[Direction]] to direction.
+ 
+-        // TODO(#37882) Step 8. Set dataHolder.[[PlaceholderCanvas]] to be a
+-        // weak reference to value's placeholder canvas element, if value has
+-        // one, or null if it does not.
+-        let transferred = TransferableOffscreenCanvas { width, height };
++        // Step 8. Set dataHolder.[[PlaceholderCanvas]] to be a weak reference
++        // to value's placeholder canvas element, if value has one, or null if
++        // it does not.
++        let transferred = TransferableOffscreenCanvas {
++            width,
++            height,
++            placeholder: self.take_placeholder_for_transfer(),
++        };
+ 
+         Ok((OffscreenCanvasId::new(), transferred))
+     }
+@@ -406,18 +479,24 @@ impl Transferable for OffscreenCanvas {
+         // dataHolder.[[Language]] and its inherited direction to
+         // dataHolder.[[Direction]].
+ 
+-        // TODO(#37882) Step 3. If dataHolder.[[PlaceholderCanvas]] is not null,
+-        // set value's placeholder canvas element to
+-        // dataHolder.[[PlaceholderCanvas]] (while maintaining the weak
+-        // reference semantics).
+-        Ok(OffscreenCanvas::new(
++        // Step 3. If dataHolder.[[PlaceholderCanvas]] is not null, set value's
++        // placeholder canvas element to dataHolder.[[PlaceholderCanvas]]
++        // (while maintaining the weak reference semantics).
++        let placeholder = transferred
++            .placeholder
++            .as_ref()
++            .and_then(|placeholder| ScriptThread::find_placeholder_canvas(placeholder.id))
++            .map(|canvas| WeakRef::new(&*canvas));
++        let canvas = OffscreenCanvas::new(
+             cx,
+             owner,
+             None,
+             transferred.width,
+             transferred.height,
+-            None,
+-        ))
++            placeholder,
++        );
++        *canvas.transferred_placeholder.borrow_mut() = transferred.placeholder;
++        Ok(canvas)
+     }
+ 
+     fn serialized_storage<'a>(
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index f701dea5cc6e659f61d88d0d7c708f37ea5d0e20..5a720b1827b0ce539ec2124332baeeb7e1f681b8 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -52,7 +52,7 @@ use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::structuredclone;
+ use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
+@@ -63,6 +63,7 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlscriptelement::Script;
+ use crate::dom::messageevent::MessageEvent;
++use crate::dom::offscreencanvas::OffscreenCanvas;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ #[cfg(feature = "devtools")]
+ use crate::dom::types::DebuggerGlobalScope;
+@@ -226,6 +227,8 @@ pub(crate) struct DedicatedWorkerGlobalScope {
+     running_animation_callbacks: Cell<bool>,
+     /// Whether Constellation currently treats this worker as having callbacks.
+     animation_frame_callbacks_active: Cell<bool>,
++    /// The `OffscreenCanvas` objects that have a new bitmap for their placeholder canvas element.
++    dirty_offscreen_canvases: DomRefCell<Vec<Dom<OffscreenCanvas>>>,
+     /// A sender for animation frame ticks.
+     #[no_trace]
+     animation_frame_tick_sender: Option<GenericSender<WorkerAnimationFrameTick>>,
+@@ -345,6 +348,7 @@ impl DedicatedWorkerGlobalScope {
+             current_animation_frame_list: DomRefCell::new(VecDeque::new()),
+             running_animation_callbacks: Cell::new(false),
+             animation_frame_callbacks_active: Cell::new(false),
++            dirty_offscreen_canvases: Default::default(),
+             animation_frame_tick_sender,
+             animation_frame_tick_receiver,
+             control_receiver,
+@@ -765,6 +769,33 @@ impl DedicatedWorkerGlobalScope {
+             !self.current_animation_frame_list.borrow().is_empty()
+     }
+ 
++    /// Whether there is anything to do the next time that this worker updates its rendering.
++    fn needs_rendering_update(&self) -> bool {
++        self.has_animation_frame_callbacks() || !self.dirty_offscreen_canvases.borrow().is_empty()
++    }
++
++    pub(crate) fn mark_offscreen_canvas_as_dirty(&self, canvas: &OffscreenCanvas) {
++        self.dirty_offscreen_canvases
++            .borrow_mut()
++            .push(Dom::from_ref(canvas));
++        if self.animation_frame_provider_supported() {
++            self.register_animation_frame_provider();
++            self.set_animation_frame_callbacks_active(true);
++        }
++    }
++
++    /// Step 6.1.3 of <https://html.spec.whatwg.org/multipage/#event-loop-processing-model>
++    fn update_the_rendering(&self, cx: &mut JSContext) {
++        if self.upcast::<WorkerGlobalScope>().is_closing() {
++            return;
++        }
++        rooted_vec!(let mut dirty_offscreen_canvases);
++        dirty_offscreen_canvases.append(&mut *self.dirty_offscreen_canvases.borrow_mut());
++        for canvas in dirty_offscreen_canvases.iter() {
++            canvas.update_placeholder(cx);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-animationframeprovider-requestanimationframe>
+     pub(crate) fn request_animation_frame(
+         &self,
+@@ -813,7 +844,7 @@ impl DedicatedWorkerGlobalScope {
+         Self::remove_animation_frame_callback_from(&self.current_animation_frame_list, ident);
+         log::debug!("Cancelled dedicated worker animation frame callback: handle={ident} ---->");
+ 
+-        if !self.running_animation_callbacks.get() && !self.has_animation_frame_callbacks() {
++        if !self.running_animation_callbacks.get() && !self.needs_rendering_update() {
+             self.set_animation_frame_callbacks_active(false);
+         }
+ 
+@@ -864,7 +895,10 @@ impl DedicatedWorkerGlobalScope {
+         self.current_animation_frame_list.borrow_mut().clear();
+         self.running_animation_callbacks.set(false);
+ 
+-        if !self.has_animation_frame_callbacks() {
++        // Step 6.1.3. Update the rendering of that dedicated worker to reflect the current state.
++        self.update_the_rendering(cx);
++
++        if !self.needs_rendering_update() {
+             self.set_animation_frame_callbacks_active(false);
+         } else {
+             // Acknowledge the consumed worker tick while staying active; Paint
+@@ -881,6 +915,7 @@ impl DedicatedWorkerGlobalScope {
+         );
+         self.animation_frame_list.borrow_mut().clear();
+         self.current_animation_frame_list.borrow_mut().clear();
++        self.dirty_offscreen_canvases.borrow_mut().clear();
+         self.running_animation_callbacks.set(false);
+         self.animation_frame_callbacks_active.set(false);
+         self.unregister_animation_frame_provider();
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 047ca34fcb4e0d3dbfdf97a05eada79a3d7a0726..84230d74b74ca4a71842027a5c5557636c881a38 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -79,8 +79,9 @@ use profile_traits::time::ProfilerCategory;
+ use profile_traits::time_profile;
+ use rand::TryRng;
+ use rand::rngs::SysRng;
+-use rustc_hash::{FxHashMap, FxHashSet};
++use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+ use script_bindings::cell::DomRefCell;
++use script_bindings::weakref::WeakRef;
+ use script_traits::{
+     ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, HistoryReactivation,
+     InitialScriptState, NewPipelineInfo, Painter, ScriptThreadMessage, UpdatePipelineIdReason,
+@@ -90,8 +91,8 @@ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::GenericSender;
+ use servo_base::id::{
+-    BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespace, ScriptEventLoopId,
+-    ServiceWorkerClientId, WebViewId, WorkerId,
++    BrowsingContextId, HistoryStateId, OffscreenCanvasId, PipelineId, PipelineNamespace,
++    ScriptEventLoopId, ServiceWorkerClientId, WebViewId, WorkerId,
+ };
+ use servo_base::threadboost::{BoostAffinity, ThreadPriority};
+ use servo_base::{Epoch, generic_channel};
+@@ -134,6 +135,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::LivePromiseReferences;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::HashMapTracedValues;
+ use crate::dom::csp::{CspReporting, GlobalCspReporting, Violation};
+ use crate::dom::customelementregistry::{
+     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
+@@ -142,6 +144,7 @@ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
+ use crate::dom::element::Element;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmliframeelement::{HTMLIFrameElement, ProcessingMode};
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+@@ -461,6 +464,11 @@ pub struct ScriptThread {
+ 
+     /// <https://w3c.github.io/webdriver/#dfn-webdriver-active-flag>
+     webdriver_active: Cell<bool>,
++
++    /// The placeholder canvas elements of transferred `OffscreenCanvas` objects.
++    placeholder_canvases: DomRefCell<
++        HashMapTracedValues<OffscreenCanvasId, WeakRef<HTMLCanvasElement>, FxBuildHasher>,
++    >,
+ }
+ 
+ struct BHMExitSignal {
+@@ -772,6 +780,30 @@ impl ScriptThread {
+         with_script_thread(|script_thread| script_thread.documents.borrow().find_window(id))
+     }
+ 
++    /// Let other threads refer to a placeholder canvas element of this thread. This does not keep
++    /// the element alive.
++    pub(crate) fn add_placeholder_canvas(id: OffscreenCanvasId, canvas: &HTMLCanvasElement) {
++        with_script_thread(|script_thread| {
++            let mut placeholder_canvases = script_thread.placeholder_canvases.borrow_mut();
++            placeholder_canvases
++                .0
++                .retain(|_, canvas| canvas.root().is_some());
++            placeholder_canvases.insert(id, WeakRef::new(canvas));
++        })
++    }
++
++    pub(crate) fn find_placeholder_canvas(
++        id: OffscreenCanvasId,
++    ) -> Option<DomRoot<HTMLCanvasElement>> {
++        with_script_thread(|script_thread| {
++            script_thread
++                .placeholder_canvases
++                .borrow()
++                .get(&id)
++                .and_then(|canvas| canvas.root())
++        })
++    }
++
+     pub(crate) fn find_document(id: PipelineId) -> Option<DomRoot<Document>> {
+         with_script_thread(|script_thread| script_thread.documents.borrow().find_document(id))
+     }
+@@ -1080,6 +1112,7 @@ impl ScriptThread {
+                     devtools_state: Default::default(),
+                     online: state.online.into(),
+                     webdriver_active: state.webdriver_active.into(),
++                    placeholder_canvases: Default::default(),
+                 }
+             }),
+             cx,
+diff --git a/components/script/tasks/task_manager.rs b/components/script/tasks/task_manager.rs
+index 3f65a6d6b174886424a1448351357e7674fdbc74..d17ed0808f9b76d162f17caee88230b6fa3779fc 100644
+--- a/components/script/tasks/task_manager.rs
++++ b/components/script/tasks/task_manager.rs
+@@ -157,6 +157,7 @@ impl TaskManager {
+     task_source_functions!(self, port_message_queue, PortMessage);
+     task_source_functions!(self, posted_task_source, PostedTask);
+     task_source_functions!(self, remote_event_task_source, RemoteEvent);
++    task_source_functions!(self, rendering_task_source, Rendering);
+     task_source_functions!(self, timer_task_source, Timer);
+     task_source_functions!(self, user_interaction_task_source, UserInteraction);
+     task_source_functions!(self, websocket_task_source, WebSocket);
+diff --git a/components/shared/constellation/structured_data/transferable.rs b/components/shared/constellation/structured_data/transferable.rs
+index 49f18a88b8ff80884cdf6c010830d385b3e22c16..a44d01c4bd6b8eb7def30e45d71266de366f9b9e 100644
+--- a/components/shared/constellation/structured_data/transferable.rs
++++ b/components/shared/constellation/structured_data/transferable.rs
+@@ -8,9 +8,12 @@
+ 
+ use std::collections::VecDeque;
+ 
++use euclid::default::Size2D;
+ use malloc_size_of_derive::MallocSizeOf;
++use pixels::SharedSnapshot;
+ use serde::{Deserialize, Serialize};
+-use servo_base::id::MessagePortId;
++use servo_base::generic_channel::GenericCallback;
++use servo_base::id::{MessagePortId, OffscreenCanvasId};
+ use strum::EnumIter;
+ 
+ use crate::PortMessageTask;
+@@ -199,4 +202,23 @@ impl MessagePortImpl {
+ pub struct TransferableOffscreenCanvas {
+     pub width: u64,
+     pub height: u64,
++    pub placeholder: Option<TransferablePlaceholderCanvas>,
++}
++
++/// A weak reference to a placeholder canvas element, which can be on another thread.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct TransferablePlaceholderCanvas {
++    /// Identifies the element in its script thread.
++    pub id: OffscreenCanvasId,
++    /// Replaces the bitmap of the element.
++    pub update: GenericCallback<PlaceholderCanvasUpdate>,
++}
++
++/// A new bitmap for a placeholder canvas element.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct PlaceholderCanvasUpdate {
++    pub size: Size2D<u32>,
++    /// The pixels, or `None` if they are all transparent black.
++    pub snapshot: Option<SharedSnapshot>,
++    pub origin_clean: bool,
+ }

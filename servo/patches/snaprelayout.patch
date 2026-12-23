@@ -1,0 +1,1068 @@
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 9f40cd9978ff1c182d677d2d723c339eefc7a02a..ce0b4824d92fb63ed4316973e49a17b966fe99f8 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -98,6 +98,7 @@ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
++pub(crate) use scroll_snap::ScrollSnapState;
+ pub(crate) use stacking_context::*;
+ 
+ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
+diff --git a/components/layout/display_list/scroll_snap.rs b/components/layout/display_list/scroll_snap.rs
+index 8cabac189167da093fcce287cc98e9203ff71e01..f24c52f13b8f13f5162e19fb3594f8f62bc6e185 100644
+--- a/components/layout/display_list/scroll_snap.rs
++++ b/components/layout/display_list/scroll_snap.rs
+@@ -5,11 +5,15 @@
+ //! Snap positions for scroll containers.
+ //! <https://drafts.csswg.org/css-scroll-snap-1/>
+ 
+-use layout_api::{ScrollIntent, WritingModeExt};
++use std::cell::LazyCell;
++
++use layout_api::{LayoutNode, ScrollIntent, ScrollSnapPreferences, WritingModeExt};
+ use malloc_size_of_derive::MallocSizeOf;
+-use paint_api::display_list::{ScrollTree, SpatialTreeNodeInfo};
+-use rustc_hash::FxHashMap;
++use paint_api::display_list::{ScrollTree, ScrollType, SpatialTreeNodeInfo};
++use rustc_hash::{FxHashMap, FxHashSet};
++use script::layout_dom::ServoLayoutNode;
+ use servo_base::id::ScrollTreeNodeId;
++use style::dom::OpaqueNode;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::{
+@@ -53,6 +57,13 @@ fn flipped_axes(writing_mode: WritingMode) -> [bool; 2] {
+     }
+ }
+ 
++/// Keep only the tags that match, unless that would be none of them.
++fn retain_if_any(tags: &mut Vec<Tag>, matches: impl Fn(Tag) -> bool) {
++    if tags.iter().any(|tag| matches(*tag)) {
++        tags.retain(|tag| matches(*tag));
++    }
++}
++
+ /// The difference below which two offsets are the same one. Offsets are `f32`, so this
+ /// has to grow with them.
+ fn tolerance(offset: f32) -> f32 {
+@@ -81,6 +92,7 @@ struct SnapAreaStyle {
+ /// A box that can be snapped to within its [`SnapContainer`].
+ #[derive(MallocSizeOf)]
+ struct SnapArea {
++    tag: Tag,
+     /// The border box and scroll margin, in the coordinates of the unscrolled contents
+     /// of the container.
+     rect: LayoutRect,
+@@ -112,6 +124,186 @@ struct SnapSelection {
+     area: usize,
+ }
+ 
++/// The area that a scroll container is snapped to on one axis.
++#[derive(Clone, Copy, MallocSizeOf)]
++struct SnapTarget {
++    tag: Tag,
++    /// Whether the area is aligned with the snapport. Otherwise, it covers the snapport.
++    is_aligned: bool,
++}
++
++/// The snapping state that outlives a [`super::StackingContextTree`].
++#[derive(Default, MallocSizeOf)]
++pub(crate) struct ScrollSnapState {
++    /// The areas that each container is snapped to. An axis without a target selects one
++    /// before the next change to the layout.
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    targets: FxHashMap<ExternalScrollId, [Option<SnapTarget>; 2]>,
++    /// Scroll containers that a smooth scroll or the user is still moving.
++    #[ignore_malloc_size_of = "Contains a foreign type"]
++    scrolling: FxHashSet<ExternalScrollId>,
++}
++
++impl ScrollSnapState {
++    /// Forget the snap targets of a scroll container, which it does whenever it scrolls.
++    pub(crate) fn clear_targets(&mut self, id: ExternalScrollId) {
++        self.targets.remove(&id);
++    }
++
++    /// Set whether something is still moving the scroll container. It must not be snapped back
++    /// in the meantime.
++    pub(crate) fn set_scrolling(&mut self, id: ExternalScrollId, scrolling: bool) {
++        self.clear_targets(id);
++        if scrolling {
++            self.scrolling.insert(id);
++        } else {
++            self.scrolling.remove(&id);
++        }
++    }
++
++    /// Snap all containers in `scroll_tree` again after a change to the layout. Returns the
++    /// ones that scrolled.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#re-snap>
++    pub(crate) fn resnap(
++        &mut self,
++        old: Option<(
++            &ScrollSnapData,
++            &FxHashMap<ExternalScrollId, LayoutVector2D>,
++        )>,
++        new: &ScrollSnapData,
++        scroll_tree: &mut ScrollTree,
++        document: ServoLayoutNode<'_>,
++        preferences: ScrollSnapPreferences,
++    ) -> Vec<ExternalScrollId> {
++        let mut old_targets = std::mem::take(&mut self.targets);
++        self.scrolling
++            .retain(|id| scroll_tree.scroll_offset(*id).is_some());
++        if new.containers.is_empty() {
++            return Vec::new();
++        }
++
++        let order = LazyCell::new(|| {
++            let old_containers = old.iter().flat_map(|(old, _)| old.containers.values());
++            let areas = new
++                .containers
++                .values()
++                .chain(old_containers)
++                .flat_map(|container| &container.areas);
++            FlatTreeOrder::new(document, areas.map(|area| area.tag.node), preferences)
++        });
++
++        let mut scrolled = Vec::new();
++        for container in new.containers.values() {
++            let id = container.external_scroll_id;
++            if self.scrolling.contains(&id) {
++                continue;
++            }
++            let Some(offset) = scroll_tree.scroll_offset(id) else {
++                continue;
++            };
++
++            let mut targets = old_targets.remove(&id).unwrap_or_default();
++            let mut can_select = [true, true];
++            if targets.iter().any(Option::is_none) &&
++                let Some((old, old_offsets)) = old &&
++                let Some(old_offset) = old_offsets.get(&id) &&
++                let Some(old_container) = old.container(id)
++            {
++                let selected = old_container.select_targets(*old_offset, &order);
++                targets = [X, Y].map(|axis| targets[axis].or(selected[axis]));
++                // A scroll can leave a container with `proximity` between snap positions. Don't
++                // move it just because something else needed a layout.
++                can_select = [X, Y].map(|axis| {
++                    targets[axis].is_some() ||
++                        old_container.strictness[axis] == ScrollSnapStrictness::None ||
++                        container.strictness[axis] != ScrollSnapStrictness::Proximity
++                });
++            }
++
++            let (new_offset, targets) = container.resnap(offset, targets, can_select, &order);
++            self.targets.insert(id, targets);
++            if new_offset != offset &&
++                scroll_tree
++                    .set_scroll_offset_for_node_with_external_scroll_id(
++                        id,
++                        new_offset,
++                        ScrollType::Script,
++                    )
++                    .is_some()
++            {
++                scrolled.push(id);
++            }
++        }
++        scrolled
++    }
++}
++
++/// Where snap areas, the focused element and the `:target` element are in the flat tree.
++struct FlatTreeOrder {
++    /// The indices of the first node in the subtree and of the first node after it.
++    ranges: FxHashMap<OpaqueNode, (usize, usize)>,
++    preferences: ScrollSnapPreferences,
++}
++
++impl FlatTreeOrder {
++    fn new(
++        document: ServoLayoutNode<'_>,
++        nodes: impl Iterator<Item = OpaqueNode>,
++        preferences: ScrollSnapPreferences,
++    ) -> Self {
++        let interesting_nodes: FxHashSet<_> = nodes
++            .chain(preferences.focused_element)
++            .chain(preferences.target_element)
++            .collect();
++        let mut ranges = FxHashMap::default();
++        let mut index = 0;
++        let mut open_nodes = vec![(document.opaque(), 0, vec![document].into_iter())];
++        while let Some((_, _, children)) = open_nodes.last_mut() {
++            if let Some(node) = children.next() {
++                let children: Vec<_> = node.flat_tree_children().collect();
++                open_nodes.push((node.opaque(), index, children.into_iter()));
++                index += 1;
++            } else if let Some((node, start, _)) = open_nodes.pop() &&
++                interesting_nodes.contains(&node)
++            {
++                ranges.insert(node, (start, index));
++            }
++        }
++        Self {
++            ranges,
++            preferences,
++        }
++    }
++
++    /// The position of a snap area in tree order. Areas that are gone come last.
++    fn index(&self, tag: Tag) -> usize {
++        self.ranges
++            .get(&tag.node)
++            .map_or(usize::MAX, |(start, _)| *start)
++    }
++
++    fn contains(&self, ancestor: Tag, node: OpaqueNode) -> bool {
++        let Some(((start, end), (index, _))) =
++            self.ranges.get(&ancestor.node).zip(self.ranges.get(&node))
++        else {
++            return false;
++        };
++        ancestor.pseudo_element_chain.primary.is_none() && (*start..*end).contains(index)
++    }
++
++    fn contains_focus(&self, tag: Tag) -> bool {
++        self.preferences
++            .focused_element
++            .is_some_and(|node| self.contains(tag, node))
++    }
++
++    fn contains_target(&self, tag: Tag) -> bool {
++        self.preferences
++            .target_element
++            .is_some_and(|node| self.contains(tag, node))
++    }
++}
++
+ /// The snap containers of a [`super::StackingContextTree`].
+ #[derive(Default, MallocSizeOf)]
+ pub(crate) struct ScrollSnapData {
+@@ -229,7 +421,7 @@ impl ScrollSnapData {
+ 
+         // A box can have several fragments. They form a single area.
+         let mut area_indices = FxHashMap::default();
+-        let mut merged_areas: Vec<(usize, LayoutRect, SnapAreaStyle)> = Vec::new();
++        let mut merged_areas: Vec<(usize, Tag, LayoutRect, SnapAreaStyle)> = Vec::new();
+         for area in collected_areas {
+             let Some((scroll_node_id, rect)) =
+                 rect_in_nearest_scroll_node(scroll_tree, area.spatial_node_id, area.border_box)
+@@ -243,23 +435,33 @@ impl ScrollSnapData {
+                 .entry((scroll_node_id.index, area.tag))
+                 .or_insert(merged_areas.len());
+             match merged_areas.get_mut(index) {
+-                Some((_, merged_rect, _)) => {
++                Some((_, _, merged_rect, _)) => {
+                     *merged_rect = LayoutRect::new(
+                         merged_rect.min.min(rect.min),
+                         merged_rect.max.max(rect.max),
+                     );
+                 },
+-                None => merged_areas.push((scroll_node_id.index, rect, area.style)),
++                None => merged_areas.push((scroll_node_id.index, area.tag, rect, area.style)),
+             }
+         }
+ 
+-        for (container_index, border_box, style) in merged_areas {
++        for (container_index, tag, border_box, style) in merged_areas {
+             if let Some(container) = self.containers.get_mut(&container_index) {
+-                container.add_area(border_box, style);
++                container.add_area(tag, border_box, style);
+             }
+         }
+     }
+ 
++    pub(crate) fn has_container(&self, external_scroll_id: ExternalScrollId) -> bool {
++        self.container(external_scroll_id).is_some()
++    }
++
++    fn container(&self, external_scroll_id: ExternalScrollId) -> Option<&SnapContainer> {
++        self.containers
++            .values()
++            .find(|container| container.external_scroll_id == external_scroll_id)
++    }
++
+     /// Find where a scroll that asks for `destination` should end up. Both offsets have to be
+     /// within the scroll range of the container.
+     pub(crate) fn snap_scroll_offset(
+@@ -269,9 +471,7 @@ impl ScrollSnapData {
+         destination: LayoutVector2D,
+         intent: ScrollIntent,
+     ) -> LayoutVector2D {
+-        self.containers
+-            .values()
+-            .find(|container| container.external_scroll_id == external_scroll_id)
++        self.container(external_scroll_id)
+             .map_or(destination, |container| {
+                 container.snap(start, destination, intent)
+             })
+@@ -305,7 +505,7 @@ fn rect_in_nearest_scroll_node(
+ 
+ impl SnapContainer {
+     /// <https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align>
+-    fn add_area(&mut self, border_box: LayoutRect, style: SnapAreaStyle) {
++    fn add_area(&mut self, tag: Tag, border_box: LayoutRect, style: SnapAreaStyle) {
+         let min = LayoutPoint::new(
+             border_box.min.x - style.margin.left,
+             border_box.min.y - style.margin.top,
+@@ -358,6 +558,7 @@ impl SnapContainer {
+         });
+ 
+         self.areas.push(SnapArea {
++            tag,
+             rect,
+             positions,
+             always_stop: style.stop == ScrollSnapStop::Always,
+@@ -461,6 +662,19 @@ impl SnapContainer {
+         destination: LayoutVector2D,
+         intent: ScrollIntent,
+     ) -> LayoutVector2D {
++        let selections = self.select_both(start, destination, intent);
++        let [x, y] = [X, Y].map(|axis| {
++            selections[axis].map_or(destination.to_array()[axis], |selection| selection.position)
++        });
++        LayoutVector2D::new(x, y)
++    }
++
++    fn select_both(
++        &self,
++        start: LayoutVector2D,
++        destination: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> [Option<SnapSelection>; 2] {
+         let start = start.to_array();
+         let destination = destination.to_array();
+         let search = |axis: usize, cross_offset: f32, visible_area: Option<usize>| {
+@@ -473,10 +687,6 @@ impl SnapContainer {
+                 intent,
+             )
+         };
+-        let offset = |axis: usize, selection: Option<SnapSelection>| {
+-            selection.map_or(destination[axis], |selection| selection.position)
+-        };
+-
+         let mut selections = [
+             search(X, destination[Y], None),
+             search(Y, destination[X], None),
+@@ -490,15 +700,13 @@ impl SnapContainer {
+             }
+         }
+         if selections == [None, None] {
+-            selections = self.closest_on_both_axes(destination);
++            return self.closest_on_both_axes(destination);
+         }
+         if let [Some(x), Some(y)] = selections {
+             // Snapping one axis can move the area chosen for the other one out of view. The
+             // closer position is the better match, so look for something visible from there. If
+             // only one axis is being scrolled in a direction, then that is the one to keep.
+-            if !self.is_visible(&self.areas[x.area], Y, y.position) ||
+-                !self.is_visible(&self.areas[y.area], X, x.position)
+-            {
++            if !self.are_mutually_visible(x, y) {
+                 let distance = |axis: usize, selection: SnapSelection| {
+                     (selection.position - destination[axis]).abs()
+                 };
+@@ -517,7 +725,7 @@ impl SnapContainer {
+                 selections[other] = search(other, kept.position, Some(kept.area));
+             }
+         }
+-        LayoutVector2D::new(offset(X, selections[X]), offset(Y, selections[Y]))
++        selections
+     }
+ 
+     /// A container that is mandatory on both axes has to snap even if there is nothing to see
+@@ -547,6 +755,192 @@ impl SnapContainer {
+             .map_or([None, None], |selections| selections.map(Some))
+     }
+ 
++    /// Whether the area on each axis can be seen once the container is at both positions.
++    fn are_mutually_visible(&self, x: SnapSelection, y: SnapSelection) -> bool {
++        self.is_visible(&self.areas[x.area], Y, y.position) &&
++            self.is_visible(&self.areas[y.area], X, x.position)
++    }
++
++    /// Choose the areas that a container is snapped to at the given offset.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#re-snap>
++    fn select_targets(
++        &self,
++        offset: LayoutVector2D,
++        order: &LazyCell<FlatTreeOrder, impl FnOnce() -> FlatTreeOrder>,
++    ) -> [Option<SnapTarget>; 2] {
++        let offset = offset.to_array();
++        let aligned = [X, Y].map(|axis| {
++            self.candidates(axis, offset[other_axis(axis)])
++                .filter(|candidate| {
++                    (candidate.position - offset[axis]).abs() <= tolerance(offset[axis])
++                })
++                .map(|candidate| self.areas[candidate.area].tag)
++                .collect::<Vec<_>>()
++        });
++        [X, Y].map(|axis| {
++            let is_aligned = !aligned[axis].is_empty();
++            let mut tags = aligned[axis].clone();
++            if !is_aligned {
++                let cross_offset = offset[other_axis(axis)];
++                let sorted_positions = self.sorted_positions(axis, cross_offset);
++                tags.extend(
++                    self.areas
++                        .iter()
++                        .filter(|area| {
++                            self.covering_position(
++                                area,
++                                axis,
++                                offset[axis],
++                                cross_offset,
++                                &sorted_positions,
++                            ) == Some(offset[axis])
++                        })
++                        .map(|area| area.tag),
++                );
++            }
++            if tags.len() > 1 {
++                // Each of these only applies if it leaves something to choose from.
++                retain_if_any(&mut tags, |tag| order.contains_focus(tag));
++                retain_if_any(&mut tags, |tag| order.contains_target(tag));
++                let all_tags = tags.clone();
++                retain_if_any(&mut tags, |tag| {
++                    !all_tags
++                        .iter()
++                        .any(|other| *other != tag && order.contains(tag, other.node))
++                });
++                retain_if_any(&mut tags, |tag| aligned[other_axis(axis)].contains(&tag));
++                tags.sort_by_key(|tag| order.index(*tag));
++            }
++            tags.first().map(|tag| SnapTarget {
++                tag: *tag,
++                is_aligned,
++            })
++        })
++    }
++
++    /// Find the offset at which the container is snapped to the same areas as before, or to the
++    /// closest ones if that isn't possible and `can_select` allows it for the axis. Also returns
++    /// the areas that it could follow.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#re-snap>
++    fn resnap(
++        &self,
++        offset: LayoutVector2D,
++        targets: [Option<SnapTarget>; 2],
++        can_select: [bool; 2],
++        order: &LazyCell<FlatTreeOrder, impl FnOnce() -> FlatTreeOrder>,
++    ) -> (LayoutVector2D, [Option<SnapTarget>; 2]) {
++        let old_offset = offset;
++        let offset = offset.to_array();
++        let select = |axis: usize, cross_offset: f32, visible_area: Option<usize>| {
++            self.select(
++                axis,
++                offset[axis],
++                offset[axis],
++                cross_offset,
++                visible_area,
++                ScrollIntent::EndPosition,
++            )
++            .filter(|_| can_select[axis])
++        };
++
++        let mut selections = [X, Y].map(|axis| {
++            let target = targets[axis]?;
++            let index = self.areas.iter().position(|area| area.tag == target.tag)?;
++            let area = &self.areas[index];
++            let position = area.positions[axis]?;
++            let cross_offset = offset[other_axis(axis)];
++            let covering_position = self.covering_position(
++                area,
++                axis,
++                offset[axis],
++                cross_offset,
++                &self.sorted_positions(axis, cross_offset),
++            );
++            let position = match covering_position {
++                // The current position is still a valid one.
++                Some(covering_position) if covering_position == offset[axis] => covering_position,
++                Some(covering_position) if !target.is_aligned => covering_position,
++                _ => position,
++            };
++            Some(SnapSelection {
++                position,
++                area: index,
++            })
++        });
++        let mut followed = selections.map(|selection| selection.is_some());
++
++        match selections {
++            [Some(x), Some(y)] if !self.are_mutually_visible(x, y) => {
++                // Only one of the areas can be followed. Prefer the block axis unless one of
++                // them is more important.
++                let tags = [x, y].map(|selection| self.areas[selection.area].tag);
++                let kept_axis = [
++                    tags.map(|tag| order.contains_focus(tag)),
++                    tags.map(|tag| order.contains_target(tag)),
++                ]
++                .into_iter()
++                .find_map(|preferred| match preferred {
++                    [true, false] => Some(X),
++                    [false, true] => Some(Y),
++                    _ => None,
++                })
++                .unwrap_or(if self.writing_mode.is_horizontal() {
++                    Y
++                } else {
++                    X
++                });
++                let kept = [x, y][kept_axis];
++                let other = other_axis(kept_axis);
++                let kept_area = &self.areas[kept.area];
++                let aligned = kept_area.positions[other]
++                    .filter(|position| self.is_visible(kept_area, other, *position))
++                    .map(|position| SnapSelection {
++                        position,
++                        area: kept.area,
++                    });
++                followed[other] = aligned.is_some();
++                selections[other] =
++                    aligned.or_else(|| select(other, kept.position, Some(kept.area)));
++            },
++            [Some(..), Some(..)] => {},
++            _ => {
++                for axis in [X, Y] {
++                    let other = other_axis(axis);
++                    let Some(selection) = selections[axis] else {
++                        continue;
++                    };
++                    if self.is_visible(&self.areas[selection.area], other, offset[other]) {
++                        selections[other] = select(other, selection.position, Some(selection.area));
++                    } else {
++                        selections[axis] = None;
++                        followed[axis] = false;
++                    }
++                    break;
++                }
++                if selections == [None, None] {
++                    selections =
++                        self.select_both(old_offset, old_offset, ScrollIntent::EndPosition);
++                    for axis in [X, Y] {
++                        selections[axis] = selections[axis].filter(|_| can_select[axis]);
++                    }
++                }
++            },
++        }
++
++        let [x, y] = [X, Y]
++            .map(|axis| selections[axis].map_or(offset[axis], |selection| selection.position));
++        // Anything else becomes a target once the final layout is known.
++        let targets = [X, Y].map(|axis| {
++            let selection = selections[axis].filter(|_| followed[axis])?;
++            let area = &self.areas[selection.area];
++            Some(SnapTarget {
++                tag: area.tag,
++                is_aligned: area.positions[axis] == Some(selection.position),
++            })
++        });
++        (LayoutVector2D::new(x, y), targets)
++    }
++
+     /// Choose a snap position on one axis. The other axis ends up at `cross_offset`, and
+     /// `visible_area` has to remain visible if it is given.
+     fn select(
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 7b947df42d2af045140e4ba67b9cc7618f280094..28c2637e7ff5566f59f28dfdf3d2d2ca31b5c90e 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -28,7 +28,7 @@ use layout_api::{
+     NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
+     ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+     ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent,
+-    TextSegmentQuery, TrustedNodeAddress, with_layout_state,
++    ScrollSnapPreferences, TextSegmentQuery, TrustedNodeAddress, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -101,8 +101,8 @@ use crate::context::{
+ };
+ use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+-    DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler, StackingContextTree,
+-    TextHighlight, TopLayerContents,
++    DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler, ScrollSnapState,
++    StackingContextTree, TextHighlight, TopLayerContents,
+ };
+ use crate::dom::NodeExt;
+ use crate::query::{
+@@ -328,6 +328,16 @@ pub struct LayoutThread {
+     /// The [`StackingContextTree`] cached from previous layouts.
+     stacking_context_tree: RefCell<Option<StackingContextTree>>,
+ 
++    /// What the scroll containers are snapped to.
++    scroll_snap_state: RefCell<ScrollSnapState>,
++
++    /// Scroll containers that were snapped again after a layout, which script doesn't know yet.
++    resnapped_scroll_nodes: RefCell<Vec<ExternalScrollId>>,
++
++    /// Scroll containers that were snapped again since `Paint` received a display list. It
++    /// applies its own scroll offsets to that, so it needs to hear about the new ones.
++    resnapped_scroll_nodes_for_paint: RefCell<Vec<ExternalScrollId>>,
++
+     // A cache that maps image resources specified in CSS (e.g as the `url()` value
+     // for `background-image` or `content` properties) to either the final resolved
+     // image data, or an error if the image cache failed to load/decode the image.
+@@ -952,14 +962,19 @@ impl Layout for LayoutThread {
+         )
+     }
+ 
+-    fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails) {
++    fn ensure_stacking_context_tree(
++        &self,
++        viewport_details: ViewportDetails,
++        document: TrustedNodeAddress,
++        scroll_snap_preferences: ScrollSnapPreferences,
++    ) {
+         with_layout_state(|| {
+             if self.stacking_context_tree.borrow().is_some() &&
+                 !self.need_new_stacking_context_tree.get()
+             {
+                 return;
+             }
+-            self.build_stacking_context_tree(viewport_details);
++            self.build_stacking_context_tree(viewport_details, document, scroll_snap_preferences);
+         })
+     }
+ 
+@@ -1029,6 +1044,7 @@ impl Layout for LayoutThread {
+     ) -> Option<LayoutVector2D> {
+         let stacking_context_tree = self.stacking_context_tree.borrow();
+         let stacking_context_tree = stacking_context_tree.as_ref()?;
++        self.scroll_snap_state.borrow_mut().clear_targets(id);
+         let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
+         let (start, destination) = scroll_tree.script_scroll_offsets(id, requested)?;
+         Some(stacking_context_tree.scroll_snap_data.snap_scroll_offset(
+@@ -1039,6 +1055,23 @@ impl Layout for LayoutThread {
+         ))
+     }
+ 
++    fn is_scroll_snap_container(&self, id: ExternalScrollId) -> bool {
++        self.stacking_context_tree
++            .borrow()
++            .as_ref()
++            .is_some_and(|tree| tree.scroll_snap_data.has_container(id))
++    }
++
++    fn clear_scroll_snap_targets(&self, id: ExternalScrollId) {
++        self.scroll_snap_state.borrow_mut().clear_targets(id);
++    }
++
++    fn set_scroll_snap_suspended(&self, id: ExternalScrollId, suspended: bool) {
++        self.scroll_snap_state
++            .borrow_mut()
++            .set_scrolling(id, suspended);
++    }
++
+     fn needs_new_display_list(&self) -> bool {
+         self.need_new_display_list.get()
+     }
+@@ -1173,6 +1206,9 @@ impl LayoutThread {
+             box_tree: Default::default(),
+             fragment_tree: Default::default(),
+             stacking_context_tree: Default::default(),
++            scroll_snap_state: Default::default(),
++            resnapped_scroll_nodes: Default::default(),
++            resnapped_scroll_nodes_for_paint: Default::default(),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+@@ -1502,6 +1538,7 @@ impl LayoutThread {
+                 container_timing_records: std::mem::take(
+                     &mut *self.pending_container_timing_records.borrow_mut(),
+                 ),
++                resnapped_scroll_nodes: self.resnapped_scroll_nodes.take(),
+                 ..Default::default()
+             })
+         } else {
+@@ -1997,11 +2034,20 @@ impl LayoutThread {
+             return false;
+         }
+ 
+-        self.build_stacking_context_tree(reflow_request.viewport_details)
++        self.build_stacking_context_tree(
++            reflow_request.viewport_details,
++            reflow_request.document,
++            reflow_request.scroll_snap_preferences,
++        )
+     }
+ 
+     #[servo_tracing::instrument(name = "Stacking Context Tree Construction", skip_all)]
+-    fn build_stacking_context_tree(&self, viewport_details: ViewportDetails) -> bool {
++    fn build_stacking_context_tree(
++        &self,
++        viewport_details: ViewportDetails,
++        document: TrustedNodeAddress,
++        scroll_snap_preferences: ScrollSnapPreferences,
++    ) -> bool {
+         let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
+             return false;
+         };
+@@ -2030,13 +2076,30 @@ impl LayoutThread {
+         // When a new StackingContextTree is built, it contains a freshly built
+         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
+         // adjusted by any new scroll constraints.
+-        if let Some(old_scroll_offsets) = old_scroll_offsets {
++        if let Some(old_scroll_offsets) = &old_scroll_offsets {
+             new_stacking_context_tree
+                 .paint_info
+                 .scroll_tree
+-                .set_all_scroll_offsets(&old_scroll_offsets);
++                .set_all_scroll_offsets(old_scroll_offsets);
+         }
+ 
++        let resnapped_scroll_nodes = self.scroll_snap_state.borrow_mut().resnap(
++            stacking_context_tree
++                .as_ref()
++                .map(|tree| &tree.scroll_snap_data)
++                .zip(old_scroll_offsets.as_ref()),
++            &new_stacking_context_tree.scroll_snap_data,
++            &mut new_stacking_context_tree.paint_info.scroll_tree,
++            unsafe { ServoLayoutNode::new(&document) },
++            scroll_snap_preferences,
++        );
++        self.resnapped_scroll_nodes_for_paint
++            .borrow_mut()
++            .extend(&resnapped_scroll_nodes);
++        self.resnapped_scroll_nodes
++            .borrow_mut()
++            .extend(resnapped_scroll_nodes);
++
+         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
+             new_stacking_context_tree
+                 .paint_info
+@@ -2141,6 +2204,16 @@ impl LayoutThread {
+             &stacking_context_tree.paint_info,
+             built_display_list,
+         );
++        for id in self.resnapped_scroll_nodes_for_paint.take() {
++            if let Some(offset) = stacking_context_tree
++                .paint_info
++                .scroll_tree
++                .scroll_offset(id)
++            {
++                self.paint_api
++                    .scroll_node_by_delta(self.webview_id, self.id.into(), offset, id);
++            }
++        }
+ 
+         let (keys, instance_keys) = self
+             .font_context
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 80fddf5bb372fd9463a458bce6b2d8623016fdb1..8c09b0964594b24af9e602cb26a597c644d0ab90 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -42,7 +42,7 @@ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
+     AccessibilityDamage, ContainerTimingRecord, LCPCandidate, PendingRestyle, QueryMsg, ReflowGoal,
+-    ReflowPhasesRun, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags,
++    ReflowPhasesRun, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollIntent,
+     TrustedNodeAddress,
+ };
+ use malloc_size_of::MallocSizeOfOps;
+@@ -2020,9 +2020,12 @@ impl Document {
+     }
+ 
+     pub(crate) fn cancel_smooth_scroll(&self, id: ExternalScrollId) {
+-        self.smooth_scrolls
+-            .borrow_mut()
+-            .retain(|scroll| scroll.id != id);
++        let mut scrolls = self.smooth_scrolls.borrow_mut();
++        let count = scrolls.len();
++        scrolls.retain(|scroll| scroll.id != id);
++        if scrolls.len() != count {
++            self.window.layout().set_scroll_snap_suspended(id, false);
++        }
+     }
+ 
+     pub(crate) fn start_smooth_scroll(
+@@ -2036,6 +2039,7 @@ impl Document {
+             self.cancel_smooth_scroll(id);
+             return;
+         }
++        self.window.layout().set_scroll_snap_suspended(id, true);
+         self.request_frame_if_idle();
+         let mut scrolls = self.smooth_scrolls.borrow_mut();
+         if let Some(scroll) = scrolls.iter_mut().find(|scroll| scroll.id == id) {
+@@ -2086,14 +2090,22 @@ impl Document {
+             }
+ 
+             let id = scroll.id;
+-            let position = scroll.position(frame_timestamp);
+-            let completed_after_scrolling = position == scroll.to && scroll.did_scroll;
+-            if position == scroll.to {
++            let mut position = scroll.position(frame_timestamp);
++            let completed = position == scroll.to;
++            let completed_after_scrolling = completed && scroll.did_scroll;
++            if completed {
+                 scrolls.remove(index);
+             } else {
+                 index += 1;
+             }
+             drop(scrolls);
++            if completed {
++                // The layout may have changed since the scroll chose its destination.
++                self.window.layout().set_scroll_snap_suspended(id, false);
++                position =
++                    self.window
++                        .snap_scroll_position(id, position, ScrollIntent::EndPosition);
++            }
+             needs_frame |= self.window.apply_scroll_position(cx, id, position, element);
+ 
+             // Layout can clamp the offset before the final sample, for example
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index c1c045f9a882d6db9690b554eba23c1df5383e3d..529bcdecf4188f6c516e78f17ebf41cc88cc0d5e 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -1086,6 +1086,8 @@ impl Element {
+                 {
+                     pending_translation += (current - destination).map(Au::from_f32_px).cast_unit();
+                 }
++            } else {
++                scrolling_box.reselect_snap_targets();
+             }
+ 
+             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
+diff --git a/components/script/dom/window/scrolling_box.rs b/components/script/dom/window/scrolling_box.rs
+index fc444c0d9407980bb3b3bd42e1bd20c6d783919d..360ad77f95b6c99c2f6ef2d4e0ab6235884bb640 100644
+--- a/components/script/dom/window/scrolling_box.rs
++++ b/components/script/dom/window/scrolling_box.rs
+@@ -254,6 +254,17 @@ impl ScrollingBox {
+         }
+     }
+ 
++    /// Follow whatever is the most important of the areas that the box is snapped to now, as
++    /// it would after scrolling to its current position.
++    pub(crate) fn reselect_snap_targets(&self) {
++        let window = self.node().owner_window();
++        let scroll_id = match &self.target {
++            ScrollingBoxSource::Element(element) => window.scroll_id_for_element(element),
++            ScrollingBoxSource::Viewport(..) => window.pipeline_id().root_scroll_id(),
++        };
++        window.layout().clear_scroll_snap_targets(scroll_id);
++    }
++
+     pub(crate) fn can_keyboard_scroll_in_axis(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 2313d9ab9e029557f9578bba9a56a6450beed5d6..e2065d777537edca5fe055f48bb1a79859be75d2 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -50,8 +50,8 @@ use layout_api::{
+     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
+     PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent, SegmentGranularity,
+-    TextSegmentQuery, TrustedNodeAddress, combine_id_with_fragment_type,
++    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent, ScrollSnapPreferences,
++    SegmentGranularity, TextSegmentQuery, TrustedNodeAddress, combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+@@ -2753,10 +2753,24 @@ impl Window {
+         self.scroll_with_intent(cx, x, y, behavior, ScrollIntent::EndPosition);
+     }
+ 
++    fn scroll_snap_preferences(&self) -> ScrollSnapPreferences {
++        let document = self.Document();
++        ScrollSnapPreferences {
++            focused_element: document
++                .focus_handler()
++                .focused_area()
++                .element()
++                .map(|element| element.upcast::<Node>().to_opaque()),
++            target_element: document
++                .target_element()
++                .map(|element| element.upcast::<Node>().to_opaque()),
++        }
++    }
++
+     /// <https://drafts.csswg.org/css-scroll-snap-1/#choosing>
+     ///
+     /// The caller must have updated the stacking context tree.
+-    fn snap_scroll_position(
++    pub(crate) fn snap_scroll_position(
+         &self,
+         scroll_id: ExternalScrollId,
+         position: LayoutVector2D,
+@@ -2888,6 +2902,7 @@ impl Window {
+             return;
+         }
+         document.cancel_smooth_scroll(scroll_id);
++        self.layout().set_scroll_snap_suspended(scroll_id, false);
+         if self.apply_scroll_position(cx, scroll_id, position, element) {
+             self.paint_api()
+                 .generate_frame(vec![self.webview_id().into()]);
+@@ -3081,6 +3096,7 @@ impl Window {
+             document_context,
+             accessibility,
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
++            scroll_snap_preferences: self.scroll_snap_preferences(),
+             svg_path_clips: document.svg_path_clips(cx.no_gc()),
+             highlighted_text,
+         };
+@@ -3133,6 +3149,12 @@ impl Window {
+ 
+         document.update_animations_post_reflow(cx);
+ 
++        for scroll_id in reflow_result.resnapped_scroll_nodes {
++            document
++                .event_handler()
++                .handle_embedder_scroll_event(scroll_id);
++        }
++
+         (
+             reflow_result.reflow_phases_run,
+             reflow_result.reflow_statistics,
+@@ -3403,7 +3425,11 @@ impl Window {
+         exclude_transform_and_inline: bool,
+     ) -> Option<Rect<Au, CSSPixel>> {
+         let layout = self.layout.borrow();
+-        layout.ensure_stacking_context_tree(self.viewport_details.get());
++        layout.ensure_stacking_context_tree(
++            self.viewport_details.get(),
++            self.Document().upcast::<Node>().to_trusted_node_address(),
++            self.scroll_snap_preferences(),
++        );
+         layout.query_box_area(
+             node.to_trusted_node_address(),
+             area,
+@@ -3520,6 +3546,16 @@ impl Window {
+             .unwrap_or_default()
+     }
+ 
++    pub(crate) fn scroll_id_for_element(&self, element: &Element) -> ExternalScrollId {
++        ExternalScrollId(
++            combine_id_with_fragment_type(
++                element.upcast::<Node>().to_opaque().id(),
++                FragmentType::FragmentBody,
++            ),
++            self.pipeline_id().into(),
++        )
++    }
++
+     /// <https://drafts.csswg.org/cssom-view/#scroll-an-element>
+     // TODO(stevennovaryo): Need to update the scroll API to follow the spec since it is quite outdated.
+     pub(crate) fn scroll_an_element(
+@@ -3531,13 +3567,7 @@ impl Window {
+         behavior: ScrollBehavior,
+         intent: ScrollIntent,
+     ) {
+-        let scroll_id = ExternalScrollId(
+-            combine_id_with_fragment_type(
+-                element.upcast::<Node>().to_opaque().id(),
+-                FragmentType::FragmentBody,
+-            ),
+-            self.pipeline_id().into(),
+-        );
++        let scroll_id = self.scroll_id_for_element(element);
+         let LayoutVector2D { x, y, .. } =
+             self.snap_scroll_position(scroll_id, LayoutVector2D::new(x, y), intent);
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 047ca34fcb4e0d3dbfdf97a05eada79a3d7a0726..ca25949cdbd61b8abf8b629d65039684a71d7c0c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2141,6 +2141,15 @@ impl ScriptThread {
+ 
+         let document = window.Document();
+         document.cancel_smooth_scroll(scroll_states.scrolled_node);
++        // Snapping back while the user is still scrolling would fight them.
++        let is_snap_container = window
++            .layout()
++            .is_scroll_snap_container(scroll_states.scrolled_node);
++        if is_snap_container {
++            window
++                .layout()
++                .set_scroll_snap_suspended(scroll_states.scrolled_node, true);
++        }
+         document
+             .event_handler()
+             .handle_embedder_scroll_event(scroll_states.scrolled_node);
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index ce4ff2698cba43b16b32db49b13b0825e4339b84..56f575f20ab274c39bea135c49fbaacb121a720d 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -444,7 +444,12 @@ pub trait Layout {
+ 
+     /// Do not request a reflow, but ensure that any previous reflow completes building a stacking
+     /// context tree so that it is ready to query the final size of any elements in script.
+-    fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails);
++    fn ensure_stacking_context_tree(
++        &self,
++        viewport_details: ViewportDetails,
++        document: TrustedNodeAddress,
++        scroll_snap_preferences: ScrollSnapPreferences,
++    );
+ 
+     /// Tells layout that script has added some paint worklet modules.
+     fn register_paint_worklet_modules(
+@@ -474,6 +479,9 @@ pub trait Layout {
+     /// Find where a script scroll that asks for the given offset has to end up, according to
+     /// the scroll range and the snap positions of the scroll container. Returns `None` if the
+     /// node does not exist in the scroll tree.
++    ///
++    /// The scroll container then selects new snap targets to follow after layout changes, even
++    /// if it doesn't move.
+     fn snap_script_scroll_offset(
+         &self,
+         id: ExternalScrollId,
+@@ -481,6 +489,16 @@ pub trait Layout {
+         intent: ScrollIntent,
+     ) -> Option<LayoutVector2D>;
+ 
++    /// Whether the scroll container with this id snaps in any axis.
++    fn is_scroll_snap_container(&self, id: ExternalScrollId) -> bool;
++
++    /// Select new snap targets the next time that the layout changes.
++    fn clear_scroll_snap_targets(&self, id: ExternalScrollId);
++
++    /// Set whether to stop following snap targets after layout changes, because the scroll
++    /// container is still moving. Its next snap targets depend on where it ends up.
++    fn set_scroll_snap_suspended(&self, id: ExternalScrollId, suspended: bool);
++
+     /// Returns true if this layout needs to produce a new display list for rendering updates.
+     fn needs_new_display_list(&self) -> bool;
+ 
+@@ -867,6 +885,8 @@ pub struct ReflowResult {
+     pub pending_accessibility_actions: Vec<AccessibilityActionRequest>,
+     /// The containers whose painted area grew during this layout pass, if any.
+     pub container_timing_records: Vec<ContainerTimingRecord>,
++    /// The scroll containers that scrolled in order to stay snapped after a layout change.
++    pub resnapped_scroll_nodes: Vec<ExternalScrollId>,
+ }
+ 
+ bitflags! {
+@@ -952,6 +972,15 @@ pub struct HighlightedText {
+     pub highlights: Vec<(PseudoElement, Arc<[Range<Utf32CodeUnits>]>)>,
+ }
+ 
++/// Elements that matter when choosing which of several snap areas to follow.
++/// <https://drafts.csswg.org/css-scroll-snap-1/#re-snap>
++#[derive(Clone, Copy, Debug, Default)]
++pub struct ScrollSnapPreferences {
++    pub focused_element: Option<OpaqueNode>,
++    /// The element that matches `:target`.
++    pub target_element: Option<OpaqueNode>,
++}
++
+ /// Information needed for a script-initiated reflow.
+ #[derive(Debug)]
+ pub struct ReflowRequest {
+@@ -994,6 +1023,8 @@ pub struct ReflowRequest {
+     pub accessibility: Option<ReflowRequestAccessibility>,
+     /// The nodes in the top layer in painting order.
+     pub new_top_layer: Vec<OpaqueNode>,
++    /// The elements to stay snapped to after layout changes, if there is a choice.
++    pub scroll_snap_preferences: ScrollSnapPreferences,
+     /// Local SVG clip paths indexed by their resolved URLs.
+     pub svg_path_clips: SVGPathClips,
+     /// The text with custom highlights, or `None` if neither that nor its style changed.

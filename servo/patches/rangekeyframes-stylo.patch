@@ -1,0 +1,290 @@
+Subject: [PATCH] style: Compute keyframes of named timeline ranges in Servo
+
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index 2336f111f4..6c2ba413f0 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -27,7 +27,9 @@ use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags};
+ use crate::selector_parser::PseudoElement;
+ use crate::shared_lock::{Locked, SharedRwLock};
+ use crate::style_resolver::StyleResolverForElement;
+-use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
++use crate::stylesheets::keyframes_rule::{
++    KeyframeSelector, KeyframesAnimation, KeyframesStep, KeyframesStepValue,
++};
+ use crate::stylesheets::layer_rule::LayerOrder;
+ use crate::values::animated::{Animate, Procedure};
+ use crate::values::computed::{
+@@ -521,6 +523,15 @@ impl Animation {
+                 }
+             }
+         }
++        let range_keyframes = self.range_keyframes.iter_mut();
++        for old in range_keyframes.flat_map(|keyframes| keyframes.underlying.iter_mut()) {
++            if let Some(new) = AnimationValue::from_computed_values(old.id(), base)
++                && *old != new
++            {
++                *old = new;
++                changed = true;
++            }
++        }
+         // Refresh any reflected CSSAnimation without restarting its clock.
+         self.is_new |= changed;
+         changed
+@@ -528,6 +539,12 @@ impl Animation {
+ 
+     /// Whether the values that keyframes inherit or refer to are still the same.
+     fn has_same_keyframes(&self, other: &Self) -> bool {
++        fn range_steps(animation: &Animation) -> &[RangeKeyframe] {
++            animation
++                .range_keyframes
++                .as_ref()
++                .map_or(&[], |keyframes| &keyframes.steps)
++        }
+         self.computed_steps.len() == other.computed_steps.len()
+             && self
+                 .computed_steps
+@@ -541,6 +558,7 @@ impl Animation {
+                             .zip(&other.values)
+                             .all(|(value, other)| value.has_same_declaration(other))
+                 })
++            && range_steps(self) == range_steps(other)
+     }
+ 
+     /// Whether the effect may still have the keyframes from its @keyframes rule. Script
+@@ -564,6 +582,14 @@ impl ComputedKeyframe {
+             .filter_map(AnimationValueOrReference::keyframe_value)
+     }
+ 
++    /// Like [`Self::values`], but without the values of generated keyframes.
++    pub fn specified_values(&self) -> impl Iterator<Item = &AnimationValue> {
++        self.values
++            .iter()
++            .filter(|value| !matches!(value, AnimationValueOrReference::Underlying(_)))
++            .filter_map(AnimationValueOrReference::keyframe_value)
++    }
++
+     fn generate_for_keyframes<E>(
+         element: E,
+         animation: &KeyframesAnimation,
+@@ -731,6 +757,117 @@ impl ComputedKeyframe {
+     }
+ }
+ 
++/// A keyframe attached to a named timeline range. Its position is only known for a sampled
++/// timeline, so that the owner of the timeline evaluates it instead of the native clock.
++/// <https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes>
++#[derive(Clone, Debug, MallocSizeOf, PartialEq)]
++pub struct RangeKeyframe {
++    /// The specified position.
++    pub selector: KeyframeSelector,
++    /// The timing function to use for transitions between this step and the next one.
++    pub timing_function: TimingFunction,
++    /// The specified composite operation, if any.
++    pub composition: Option<AnimationComposition>,
++    /// The computed declarations.
++    pub values: Box<[AnimationValue]>,
++}
++
++/// The parts of an animation that depend on the position of its [`RangeKeyframe`]s.
++#[derive(Clone, Debug, MallocSizeOf)]
++pub struct RangeKeyframes {
++    /// The keyframes with a range name, in the specified keyframe order.
++    pub steps: Box<[RangeKeyframe]>,
++    /// The values for generated initial and final keyframes.
++    pub underlying: Box<[AnimationValue]>,
++    /// The timing function of generated keyframes.
++    pub timing_function: TimingFunction,
++    depends_on_style: bool,
++    dependency_flags: ComputedValueFlags,
++}
++
++impl RangeKeyframes {
++    /// <https://drafts.csswg.org/css-animations-2/#keyframe-processing>
++    fn new<E: TElement>(
++        element: E,
++        animation: &KeyframesAnimation,
++        context: &SharedStyleContext,
++        base_style: &Arc<ComputedValues>,
++        default_timing_function: TimingFunction,
++        resolver: &mut StyleResolverForElement<E>,
++        animating_properties: &PropertyDeclarationIdSet,
++    ) -> Option<Box<Self>> {
++        if animation.steps_with_range_name.is_empty() {
++            return None;
++        }
++        let mut groups = Vec::<(KeyframeSelector, IntermediateComputedKeyframe)>::new();
++        for step in &animation.steps_with_range_name {
++            let mut frame = IntermediateComputedKeyframe::new(0.);
++            frame.update_from_step(step, context, base_style);
++            let group = groups.iter().position(|(selector, other)| {
++                let timing_function = |frame: &IntermediateComputedKeyframe| {
++                    frame
++                        .timing_function
++                        .clone()
++                        .unwrap_or_else(|| default_timing_function.clone())
++                };
++                *selector == step.start_offset
++                    && other.composition == frame.composition
++                    && timing_function(other) == timing_function(&frame)
++            });
++            let mut frame = match group {
++                Some(index) => {
++                    let mut merged = groups.remove(index).1;
++                    merged.update_from_step(step, context, base_style);
++                    merged
++                },
++                None => frame,
++            };
++            frame.start_percentage = 0.;
++            groups.push((step.start_offset, frame));
++        }
++
++        let mut depends_on_style = false;
++        let mut dependency_flags = ComputedValueFlags::empty();
++        let steps = groups
++            .into_iter()
++            .map(|(selector, frame)| {
++                depends_on_style |= frame.depends_on_style();
++                let timing_function = frame
++                    .timing_function
++                    .clone()
++                    .unwrap_or_else(|| default_timing_function.clone());
++                let composition = frame.composition;
++                let properties = frame.declarations.property_ids().clone();
++                let style = frame.resolve_style(element, context, base_style, resolver, None);
++                dependency_flags |= style.flags & ComputedValueFlags::keyframe_dependency_flags();
++                RangeKeyframe {
++                    selector,
++                    timing_function,
++                    composition,
++                    values: properties
++                        .iter()
++                        .filter_map(|property| {
++                            AnimationValue::from_computed_values(property, &style)
++                        })
++                        .collect(),
++                }
++            })
++            .collect();
++        Some(Box::new(Self {
++            steps,
++            underlying: animating_properties
++                .iter()
++                .filter_map(|property| {
++                    AnimationValue::from_computed_values(property, &**base_style)
++                })
++                .collect(),
++            timing_function: default_timing_function,
++            depends_on_style,
++            dependency_flags,
++        }))
++    }
++}
++
+ /// A CSS Animation
+ #[derive(Clone, MallocSizeOf)]
+ pub struct Animation {
+@@ -822,6 +959,9 @@ pub struct Animation {
+     pub range_start: AnimationRangeStart,
+     /// The end of the declared animation attachment range.
+     pub range_end: AnimationRangeEnd,
++
++    /// The keyframes of named timeline ranges, if there are any.
++    pub range_keyframes: Option<Box<RangeKeyframes>>,
+ }
+ 
+ impl Animation {
+@@ -2569,18 +2709,37 @@ pub fn maybe_start_animations<E>(
+         }
+ 
+         let composition = style.animation_composition_mod(i);
+-        let (computed_steps, has_implicit_endpoints, depends_on_style, dependency_flags) =
+-            ComputedKeyframe::generate_for_keyframes(
+-                element,
+-                &keyframe_animation,
+-                context,
+-                new_style,
+-                style.animation_timing_function_mod(i),
+-                composition,
+-                resolver,
+-                animating_properties,
+-                number_of_animating_properties,
+-            );
++        let range_keyframes = RangeKeyframes::new(
++            element,
++            &keyframe_animation,
++            context,
++            new_style,
++            style.animation_timing_function_mod(i),
++            resolver,
++            &animating_properties,
++        );
++        let (
++            computed_steps,
++            mut has_implicit_endpoints,
++            mut depends_on_style,
++            mut dependency_flags,
++        ) = ComputedKeyframe::generate_for_keyframes(
++            element,
++            &keyframe_animation,
++            context,
++            new_style,
++            style.animation_timing_function_mod(i),
++            composition,
++            resolver,
++            animating_properties,
++            number_of_animating_properties,
++        );
++
++        if let Some(keyframes) = &range_keyframes {
++            has_implicit_endpoints = true;
++            depends_on_style |= keyframes.depends_on_style;
++            dependency_flags |= keyframes.dependency_flags;
++        }
+ 
+         let mut new_animation = Animation {
+             script_id: 0,
+@@ -2610,6 +2769,7 @@ pub fn maybe_start_animations<E>(
+             timeline: style.animation_timeline_mod(i),
+             range_start: style.animation_range_start_mod(i),
+             range_end: style.animation_range_end_mod(i),
++            range_keyframes,
+         };
+ 
+         // If we started with a negative delay, make sure we iterate the animation if
+diff --git a/style/servo/animation/script.rs b/style/servo/animation/script.rs
+index 7af36ca343..5fe7939f24 100644
+--- a/style/servo/animation/script.rs
++++ b/style/servo/animation/script.rs
+@@ -563,19 +563,25 @@ impl PropertyTrack {
+         let progress = effect.sample.progress;
+         let values = &self.values;
+         let offset = |point: &KeyframeValue| effect.keyframes[point.frame].offset;
+-        let mut right =
+-            values.partition_point(|point| offset(point) <= progress && offset(point) < 1.);
++        // Only keyframes of named timeline ranges can be positioned outside of [0, 1].
++        let first_offset = offset(&values[0]).min(0.);
++        let last_offset = offset(&values[values.len() - 1]).max(1.);
++        let mut right = values
++            .partition_point(|point| offset(point) <= progress && offset(point) < last_offset);
+         // At repeated offsets the rightmost keyframe wins, except when
+         // extrapolating past a pair of keyframes at the first endpoint.
+-        if progress < 0. && offset(&values[0]) == 0. {
+-            if values.get(1).is_some_and(|point| offset(point) == 0.) {
++        if progress < first_offset && offset(&values[0]) == first_offset {
++            if values
++                .get(1)
++                .is_some_and(|point| offset(point) == first_offset)
++            {
+                 return self
+                     .endpoint(effect, underlying, values.first())
+                     .into_owned();
+             }
+             right = 1;
+         }
+-        if progress >= 1. && right + 1 < values.len() {
++        if progress >= last_offset && right + 1 < values.len() {
+             return self
+                 .endpoint(effect, underlying, values.last())
+                 .into_owned();
