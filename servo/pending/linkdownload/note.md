@@ -1,1 +1,0 @@
-**Fetch links with a `download` attribute instead of navigating.** The request goes out as a download, but Servo has no embedder API to save it, so the body is read and dropped. Before this stage the page navigated to the file.
