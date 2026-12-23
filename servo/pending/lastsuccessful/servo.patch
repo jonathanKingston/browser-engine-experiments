@@ -1,0 +1,329 @@
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index c848f031eb..03dea8710c 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -37,7 +37,7 @@ use crate::cell::{ArcRefCell, WeakRefCell};
+ use crate::counters::CounterValues;
+ use crate::dom::LayoutBox;
+ use crate::geom::LogicalVec2;
+-use crate::positioned::AnchorInputs;
++use crate::positioned::{AnchorInputs, PositionOptions};
+ use crate::sizing::ContentSizes;
+ use crate::style_ext::ComputedValuesExt;
+ 
+@@ -146,6 +146,9 @@ pub(crate) struct LayoutContext<'a> {
+     /// What the positions of anchors depended on when they were last used.
+     pub anchor_inputs: &'a Mutex<AnchorInputs>,
+ 
++    /// The position options in use, including the last successful ones.
++    pub position_options: &'a Mutex<PositionOptions>,
++
+     /// Counter output resolved before parallel box construction.
+     pub counter_values: &'a mut CounterValues,
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 6b046033b7..81987e89af 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -100,7 +100,7 @@ use crate::display_list::{
+     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+ };
+ use crate::dom::NodeExt;
+-use crate::positioned::{AnchorInputs, AnchorTree};
++use crate::positioned::{AnchorInputs, AnchorTree, PositionOptions};
+ use crate::query::{
+     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
+     process_box_area_request, process_box_areas_request, process_client_rect_request,
+@@ -255,6 +255,9 @@ pub struct LayoutThread {
+     /// Styles outside anchor-positioned boxes that their last layout used.
+     anchor_inputs: Mutex<AnchorInputs>,
+ 
++    /// The position options in use, including the last successful ones.
++    position_options: Mutex<PositionOptions>,
++
+     /// Generated text from the last counter traversal.
+     counter_values: RefCell<CounterValues>,
+ 
+@@ -912,7 +915,10 @@ impl Layout for LayoutThread {
+     }
+ 
+     fn remember_intrinsic_sizes(&mut self) {
+-        with_layout_state(|| self.remembered_sizes.get_mut().update(true));
++        with_layout_state(|| {
++            self.remembered_sizes.get_mut().update(true);
++            self.position_options.get_mut().remember();
++        });
+     }
+ 
+     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
+@@ -1148,6 +1154,7 @@ impl LayoutThread {
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+             anchor_inputs: Default::default(),
++            position_options: Default::default(),
+             counter_values: Default::default(),
+             counters_removed: Default::default(),
+             resolved_images_cache: Default::default(),
+@@ -1635,6 +1642,7 @@ impl LayoutThread {
+         let mut layout_context = LayoutContext {
+             anchor_tree: &anchor_tree,
+             anchor_inputs: &self.anchor_inputs,
++            position_options: &self.position_options,
+             top_layer: &reflow_request.new_top_layer,
+             intrinsic_queries: None,
+             query_contributions: Default::default(),
+@@ -1686,6 +1694,9 @@ impl LayoutThread {
+                         .cascade_data_difference
+                         .changed_position_try_names
+                         .is_empty());
++            if position_rules_changed {
++                self.position_options.lock().forget_named_options();
++            }
+             let traversal =
+                 RecalcStyle::new(&layout_context, device_changed, position_rules_changed);
+             let styled_root = {
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index b491b59040..81692bd29b 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -19,7 +19,9 @@ use style::values::computed::PositionVisibility;
+ use style::values::specified::align::AlignFlags;
+ 
+ use self::anchor::AnchorMap;
+-pub(crate) use self::anchor::{AnchorInputs, AnchorQuery, AnchorScopes, AnchorTree};
++pub(crate) use self::anchor::{
++    AnchorInputs, AnchorQuery, AnchorScopes, AnchorTree, PositionOptions,
++};
+ use crate::PropagatedBoxTreeData;
+ use crate::cell::{ArcRefCell, RefOrAtomicRef};
+ use crate::containing_block::{
+@@ -685,6 +687,7 @@ impl HoistedAbsolutelyPositionedBox {
+         let containing_block_rect = if let Some(query) = &mut query {
+             query.apply_area(
+                 layout_context,
++                self.absolutely_positioned_box.downgrade(),
+                 independent_formatting_context,
+                 &containing_block_style,
+             );
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 59569a16b3..0f797896f2 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -36,7 +36,7 @@ use style::values::generics::position::{AnchorSideKeyword, TreeScoped};
+ use style::values::specified::align::AlignFlags;
+ use style::values::specified::position::{
+     PositionAnchorKeyword, PositionArea, PositionAreaTrack, PositionTryFallbacksItem,
+-    PositionTryOrder,
++    PositionTryFallbacksList, PositionTryOrder,
+ };
+ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{LayoutTransform, LayoutVector2D};
+@@ -514,6 +514,71 @@ impl AnchorInputs {
+     }
+ }
+ 
++/// The position options that boxes with fallbacks have used.
++/// <https://drafts.csswg.org/css-anchor-position-1/#last-successful-position-option>
++#[derive(Default)]
++pub(crate) struct PositionOptions(FxHashMap<Tag, PositionOption>);
++
++struct PositionOption {
++    query: WeakRefCell<AbsolutelyPositionedBox>,
++    fallbacks: PositionTryFallbacksList,
++    /// The index of the fallback, or `None` for the base style.
++    current: Option<usize>,
++    last_successful: Option<Option<usize>>,
++}
++
++impl PositionOptions {
++    fn last_successful(
++        &self,
++        tag: Tag,
++        fallbacks: &PositionTryFallbacksList,
++    ) -> Option<Option<usize>> {
++        self.0
++            .get(&tag)
++            .filter(|option| option.fallbacks == *fallbacks)?
++            .last_successful
++    }
++
++    fn use_option(
++        &mut self,
++        tag: Tag,
++        query: WeakRefCell<AbsolutelyPositionedBox>,
++        fallbacks: PositionTryFallbacksList,
++        current: Option<usize>,
++    ) {
++        let last_successful = self.last_successful(tag, &fallbacks);
++        self.0.insert(
++            tag,
++            PositionOption {
++                query,
++                fallbacks,
++                current,
++                last_successful,
++            },
++        );
++    }
++
++    /// Only a rendering update makes an option the last successful one, never
++    /// a layout for a CSSOM query.
++    pub(crate) fn remember(&mut self) {
++        self.0.retain(|_, option| {
++            option.last_successful = Some(option.current);
++            option.query.upgrade().is_some()
++        });
++    }
++
++    /// The options using a rule start again when it can have changed.
++    pub(crate) fn forget_named_options(&mut self) {
++        self.0.retain(|_, option| {
++            !option
++                .fallbacks
++                .0
++                .iter()
++                .any(|item| matches!(item, PositionTryFallbacksItem::IdentAndOrTactic(item) if !item.ident.is_empty()))
++        });
++    }
++}
++
+ pub(super) struct AnchorMap<'a> {
+     tree: &'a dyn AnchorScopes,
+     boxes: FxHashMap<(NameScope, DashedIdent), AnchorBox>,
+@@ -919,6 +984,7 @@ impl AnchorQuery<'_> {
+     pub(super) fn apply_area(
+         &mut self,
+         context: &LayoutContext,
++        query: WeakRefCell<AbsolutelyPositionedBox>,
+         formatting_context: &IndependentFormattingContext,
+         cb_style: &ServoArc<ComputedValues>,
+     ) {
+@@ -927,41 +993,19 @@ impl AnchorQuery<'_> {
+         let Some(tag) = self.tag else {
+             return;
+         };
+-        let fallbacks = &self.style.get_position_try_fallbacks().value;
++        let fallbacks = self.style.get_position_try_fallbacks().value.clone();
+         if fallbacks.is_none() || formatting_context.is_table() {
+             return;
+         }
+-        // <https://drafts.csswg.org/css-anchor-position-1/#position-try-order-property>
+-        // Compare inset-modified containing blocks. Keep the earliest fit
+-        // in a tie, including the original style.
+-        let order = self.style.get_position().position_try_order;
+-        let score = |space: LogicalVec2<Au>| match order {
+-            PositionTryOrder::Normal => Au::zero(),
+-            PositionTryOrder::MostWidth => space.to_physical_size(self.writing_mode).width,
+-            PositionTryOrder::MostHeight => space.to_physical_size(self.writing_mode).height,
+-            PositionTryOrder::MostBlockSize => space.block,
+-            PositionTryOrder::MostInlineSize => space.inline,
+-        };
+-        let Some((fits, space)) = self.fit_and_space(context, formatting_context, cb_style) else {
+-            return;
+-        };
+-        if fits && order.is_normal() {
+-            return;
+-        }
+-        let mut best = fits.then(|| score(space));
+-        let mut selected = None;
+-
+         // <https://drafts.csswg.org/css-anchor-position-1/#fallback-apply>
+         // Bound the number of styles tried, excluding missing named rules.
+-        let styles = fallbacks.0.iter().filter_map(|item| {
+-            self.anchors.tree.position_try_style(
++        let resolve = |item| {
++            let style = self.anchors.tree.position_try_style(
+                 tag.node,
+                 &context.style_context,
+                 &self.style,
+                 item,
+-            )
+-        });
+-        for style in styles.take(5) {
++            )?;
+             let mut candidate = Self {
+                 style,
+                 containing_block: original,
+@@ -970,20 +1014,71 @@ impl AnchorQuery<'_> {
+                 ..self.clone()
+             };
+             candidate.resolve_position();
+-            if let Some((true, space)) =
+-                candidate.fit_and_space(context, formatting_context, cb_style) &&
+-                best.is_none_or(|best| score(space) > best)
+-            {
+-                best = Some(score(space));
+-                selected = Some(candidate);
+-                if order.is_normal() {
+-                    break;
++            Some(candidate)
++        };
++        let resolve_index = |index: Option<usize>| match index {
++            Some(index) => fallbacks.0.get(index).and_then(resolve),
++            None => Some(self.clone()),
++        };
++        let last_successful = context
++            .position_options
++            .lock()
++            .last_successful(tag, &fallbacks)
++            .and_then(|index| Some((index, resolve_index(index)?)));
++        let fits = |option: &Self| option.fit_and_space(context, formatting_context, cb_style);
++        let selected = match last_successful {
++            // Keep the last successful option for as long as it fits.
++            Some((index, option)) if fits(&option).is_some_and(|(fits, _)| fits) => {
++                Some((index, option))
++            },
++            last_successful => {
++                // <https://drafts.csswg.org/css-anchor-position-1/#position-try-order-property>
++                // Compare inset-modified containing blocks. Keep the earliest fit
++                // in a tie, including the original style.
++                let order = self.style.get_position().position_try_order;
++                let score = |space: LogicalVec2<Au>| match order {
++                    PositionTryOrder::Normal => Au::zero(),
++                    PositionTryOrder::MostWidth => space.to_physical_size(self.writing_mode).width,
++                    PositionTryOrder::MostHeight => {
++                        space.to_physical_size(self.writing_mode).height
++                    },
++                    PositionTryOrder::MostBlockSize => space.block,
++                    PositionTryOrder::MostInlineSize => space.inline,
++                };
++                let Some((base_fits, space)) = fits(self) else {
++                    return;
++                };
++                let mut best = base_fits.then(|| score(space));
++                let mut selected = base_fits.then(|| (None, self.clone()));
++                if !base_fits || !order.is_normal() {
++                    let candidates = fallbacks
++                        .0
++                        .iter()
++                        .enumerate()
++                        .filter_map(|(index, item)| Some((Some(index), resolve(item)?)));
++                    for (index, candidate) in candidates.take(5) {
++                        if let Some((true, space)) = fits(&candidate) &&
++                            best.is_none_or(|best| score(space) > best)
++                        {
++                            best = Some(score(space));
++                            selected = Some((index, candidate));
++                            if order.is_normal() {
++                                break;
++                            }
++                        }
++                    }
+                 }
+-            }
+-        }
++                selected.or(last_successful)
++            },
++        };
++        let mut index = None;
+         if let Some(selected) = selected {
+-            *self = selected;
++            (index, *self) = selected;
+         }
++        context
++            .position_options
++            .lock()
++            .use_option(tag, query, fallbacks, index);
+     }
+ 
+     fn fit_and_space(

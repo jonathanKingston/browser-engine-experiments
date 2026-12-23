@@ -1,0 +1,1 @@
+**Let position areas cover the scrollable containing block.** When the containing block is a scroll container, `position-area` divides its whole scrollable area. Without an area, position options have to fit the part that is scrolled into view.

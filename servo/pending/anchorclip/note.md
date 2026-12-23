@@ -1,0 +1,1 @@
+**Hide boxes whose anchor is clipped.** `position-visibility: anchor-visible` now sees anchors that a box between them and the containing block clips or scrolls out of view, and anchors that are hidden themselves.
