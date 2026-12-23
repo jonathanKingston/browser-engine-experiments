@@ -54,6 +54,11 @@ CRATES = {
     "rtc-sctp": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-sctp", "0.21.5",
                       "5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7",
                       "rtc-sctp"),
+    "rtc-ice": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-ice", "0.21.5",
+                     "377f4a3207a4dfc3da18806b71e0903112142fc2a44c51567bfab2a47719cef7",
+                     "rtc-ice"),
+    "rtc": Crate("https://github.com/webrtc-rs/rtc.git", "rtc", "0.21.5",
+                 "b72ae76f3444669450dc085a058739abeccd53178d215c06a71c7c59b01d50bd"),
 }
 STYLO = {
     "selectors": "selectors",
