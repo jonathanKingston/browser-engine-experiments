@@ -97,7 +97,7 @@ The adapted check differs in what it exposes and when, in handling late answers,
 
 * Everything ran on Ubuntu 24.04 x86_64. macOS, Windows, Android and OpenHarmony were not tested or compiled.
 * The final stage builds with the GStreamer backend (GStreamer 1.24.2), and the unit tests of the `servo-media-gstreamer` crate pass. Two of them are new and cover removing a source. **No real camera or microphone was used.** The WPT runs all use the dummy backend.
-* The entries were measured on stage 1058. Together they also apply, compile and pass the lint at the end of the current series, stage 1077. They were not run there.
+* The entries were measured on stage 1058. Together they also apply, compile and pass the lint at the end of the current series, stage 1143. They were not run there.
 * Every stage compiles and passes the rooting lint on its own.
 * The machine has no IPv6, which the runner’s HTTP/3 server needs, so the runs left that server out on all builds. No selected page passes or fails because of it.
 * The runner read preferences from the unpatched checkout before. It now uses those of each stage, since Servo stops at a name it does not know.
