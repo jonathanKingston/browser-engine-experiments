@@ -1,0 +1,2242 @@
+Subject: [PATCH] servo: Offer downloads to the embedder
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1ca9f8d7711ea67dee62adea792e7f75ee43ce4a..59b110d83783f1efa62899c2932164d2ccc658c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8921,6 +8921,7 @@ dependencies = [
+  "arboard",
+  "base64 0.23.1",
+  "bitflags 2.13.2",
++ "bytes",
+  "content-security-policy",
+  "cookie 0.18.3",
+  "crossbeam-channel",
+@@ -9948,6 +9949,7 @@ dependencies = [
+  "mime_guess",
+  "nom 8.0.0",
+  "parking_lot",
++ "percent-encoding",
+  "postcard",
+  "quick_cache",
+  "quinn",
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index d4f62eca68f91ccbd1da705c8d553746c75dc35c..fb28dbe2a12804f8c0ebeba8ef18e4e5c95c1eae 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -63,6 +63,7 @@ net_traits = { workspace = true }
+ nom = { workspace = true }
+ paint_api = { workspace = true }
+ parking_lot = { workspace = true }
++percent-encoding = { workspace = true }
+ pixels = { workspace = true }
+ profile_traits = { workspace = true }
+ postcard = { workspace = true }
+diff --git a/components/net/download.rs b/components/net/download.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2687aa377c93496bbdb270c7218320aa93fc537d
+--- /dev/null
++++ b/components/net/download.rs
+@@ -0,0 +1,468 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://html.spec.whatwg.org/multipage/#downloading-resources>
++//!
++//! Once the headers of a download have arrived, the fetch belongs to the embedder and no longer to
++//! the page that started it. The body goes to the embedder through a bounded channel, and the
++//! network is only read as fast as the embedder takes the data.
++
++use std::error::Error;
++use std::fmt;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++
++use bytes::Bytes;
++use content_security_policy::sandboxing_directive::SandboxingFlagSet;
++use content_security_policy::{CspList, PolicyDisposition, PolicySource};
++use headers::{ContentLength, HeaderMap, HeaderMapExt};
++use http::header::{CONTENT_ENCODING, CONTENT_SECURITY_POLICY};
++use http::{HeaderValue, StatusCode};
++use net_traits::NetworkError;
++use net_traits::fetch::headers::{
++    extract_mime_type_as_mime, get_attachment, get_content_disposition_filename,
++};
++use net_traits::http_status::HttpStatus;
++use net_traits::request::{DownloadMode, Origin, Request};
++use net_traits::response::{Response, ResponseBody};
++use percent_encoding::percent_decode_str;
++use servo_url::ServoUrl;
++use tokio::sync::mpsc::{Receiver, Sender, channel};
++
++use crate::embedder::NetToEmbedderMsg;
++use crate::fetch::methods::{CancellationListener, Data, DoneChannel, FetchContext, Target};
++
++/// The number of chunks that wait for the embedder before the download pauses.
++const CHUNKS_IN_FLIGHT: usize = 8;
++
++/// The number of bytes to read from the network ahead of the embedder.
++pub(crate) const BYTES_IN_FLIGHT: u64 = 512 * 1024;
++
++/// The longest name to suggest, in bytes. Most file systems allow 255 bytes. This leaves room for
++/// the embedder to add to the name.
++const MAX_FILENAME_BYTES: usize = 200;
++
++/// The name of a download for which there is no better one.
++const DEFAULT_FILENAME: &str = "download";
++
++/// Why a download did not complete.
++#[derive(Clone, Debug, PartialEq)]
++pub enum DownloadError {
++    /// The embedder canceled the download.
++    Cancelled,
++    /// The server responded with a status that does not come with the requested resource.
++    HttpStatus(u16),
++    /// The resource could not be fetched, or the connection broke off before its end.
++    Network(String),
++}
++
++impl fmt::Display for DownloadError {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            DownloadError::Cancelled => formatter.write_str("Download canceled"),
++            DownloadError::HttpStatus(status) => {
++                write!(formatter, "The server responded with status {status}")
++            },
++            DownloadError::Network(error) => formatter.write_str(error),
++        }
++    }
++}
++
++impl Error for DownloadError {}
++
++impl From<&NetworkError> for DownloadError {
++    fn from(error: &NetworkError) -> Self {
++        DownloadError::Network(format!("{error:?}"))
++    }
++}
++
++/// The part of a download that follows its headers.
++#[derive(Debug)]
++pub enum DownloadEvent {
++    Chunk(Bytes),
++    /// The last event. A channel that closes without it belongs to a download that broke off.
++    Finished(Result<(), DownloadError>),
++}
++
++/// A response to save instead of show. Dropping the offer cancels the download.
++pub struct DownloadOffer {
++    /// The URL of the response, after any redirects.
++    pub url: ServoUrl,
++    /// A name without any path that is safe to use on the platforms that Servo supports.
++    pub suggested_filename: String,
++    pub mime_type: Option<String>,
++    /// The size of the resource in bytes, if the server gave it.
++    pub size: Option<u64>,
++    pub events: Receiver<DownloadEvent>,
++    pub cancellation_listener: Arc<CancellationListener>,
++}
++
++/// Whether a response is a download, for a request that may become one.
++pub(crate) fn is_download(request: &Request, response: &Response) -> bool {
++    match request.download_mode {
++        DownloadMode::Never => false,
++        // <https://html.spec.whatwg.org/multipage/#navigation-as-a-download>
++        DownloadMode::Attachment => {
++            let headers = &response.actual_response().headers;
++            !response.is_network_error() &&
++                get_attachment(headers).is_some() &&
++                !is_sandboxed_by_response(headers)
++        },
++        DownloadMode::Hyperlink(_) => true,
++    }
++}
++
++/// Whether the body of a response goes from the network to the embedder without being stored.
++pub(crate) fn is_streamed_download(request: &Request, response: &Response) -> bool {
++    has_resource(&response.actual_response().status) && is_download(request, response)
++}
++
++/// Whether a response with this status carries the whole requested resource.
++fn has_resource(status: &HttpStatus) -> bool {
++    status.is_success() &&
++        !matches!(
++            status.try_code(),
++            Some(StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::PARTIAL_CONTENT)
++        )
++}
++
++/// Whether the response's own policy sandboxes it without allowing downloads.
++fn is_sandboxed_by_response(headers: &HeaderMap) -> bool {
++    headers
++        .get_all(CONTENT_SECURITY_POLICY)
++        .iter()
++        .filter_map(|value| value.to_str().ok())
++        .filter_map(|value| {
++            CspList::parse(value, PolicySource::Header, PolicyDisposition::Enforce)
++                .get_sandboxing_flag_set_for_document()
++        })
++        .any(|flags| flags.contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG))
++}
++
++/// <https://html.spec.whatwg.org/multipage/#handle-as-a-download>
++///
++/// The target of the fetch gets the response without its body. This returns once the embedder has
++/// everything, or once the download has failed.
++pub(crate) async fn handle_as_a_download(
++    request: &Request,
++    response: &Response,
++    target: Target<'_>,
++    done_chan: &mut DoneChannel,
++    context: &FetchContext,
++) {
++    // The page may go away, or stop the load, without an effect on the download.
++    context.cancellation_listener.detach();
++
++    let error = if let Some(error) = response.get_network_error() {
++        Some(error.into())
++    } else {
++        let status = &response.actual_response().status;
++        (!has_resource(status)).then(|| DownloadError::HttpStatus(status.raw_code()))
++    };
++
++    let (sender, events) = channel(CHUNKS_IN_FLIGHT);
++    let actual_response = response.actual_response();
++    let headers = &actual_response.headers;
++    context
++        .state
++        .embedder_proxy
++        .send(NetToEmbedderMsg::RequestDownload(
++            request.target_webview_id,
++            DownloadOffer {
++                url: actual_response
++                    .url()
++                    .cloned()
++                    .unwrap_or_else(|| request.current_url()),
++                suggested_filename: suggested_filename(request, headers),
++                mime_type: extract_mime_type_as_mime(headers).map(|mime| mime.to_string()),
++                size: resource_size(actual_response),
++                events,
++                cancellation_listener: context.cancellation_listener.clone(),
++            },
++        ));
++
++    target.process_response(request, response);
++    target.process_response_eof(request, response);
++
++    if let Some(error) = error {
++        let _ = sender.send(DownloadEvent::Finished(Err(error))).await;
++        // Nobody reads the body, but other fetches may be waiting for its end in the cache.
++        context.cancellation_listener.cancel();
++        if let Some((_, receiver)) = done_chan {
++            while !matches!(
++                receiver.recv().await,
++                None | Some(Data::Done | Data::Cancelled | Data::Error(_))
++            ) {}
++        }
++        response
++            .actual_response()
++            .aborted
++            .store(true, Ordering::Release);
++        return;
++    }
++
++    let result = send_body(response, &sender, done_chan, context).await;
++    if result == Err(DownloadError::Cancelled) {
++        context.cancellation_listener.cancel();
++        return;
++    }
++    let _ = sender.send(DownloadEvent::Finished(result)).await;
++}
++
++async fn send_body(
++    response: &Response,
++    sender: &Sender<DownloadEvent>,
++    done_chan: &mut DoneChannel,
++    context: &FetchContext,
++) -> Result<(), DownloadError> {
++    let Some((_, receiver)) = done_chan else {
++        // A cached body, or the body of a scheme that does not use the network.
++        let body = match *response.actual_response().body.lock() {
++            ResponseBody::Done(ref body) => Bytes::copy_from_slice(body),
++            _ => Bytes::new(),
++        };
++        return send_chunk(body, sender, context).await;
++    };
++
++    let mut bytes_sent = 0;
++    let mut credit = None;
++    loop {
++        let data = tokio::select! {
++            data = receiver.recv() => data,
++            _ = sender.closed() => return Err(DownloadError::Cancelled),
++        };
++        match data {
++            Some(Data::ContentLength(_)) => {},
++            Some(Data::Payload(chunk, guard)) => {
++                if let Some(guard) = guard {
++                    credit = guard.into_credit();
++                }
++                bytes_sent += chunk.len() as u64;
++                send_chunk(chunk, sender, context).await?;
++                if let Some(credit) = &credit {
++                    credit.send_replace(bytes_sent + BYTES_IN_FLIGHT);
++                }
++            },
++            Some(Data::Done) => return Ok(()),
++            Some(Data::Error(error)) => return Err((&error).into()),
++            Some(Data::Cancelled) => return Err(DownloadError::Cancelled),
++            None => return Err((&NetworkError::ConnectionFailure).into()),
++        }
++    }
++}
++
++async fn send_chunk(
++    chunk: Bytes,
++    sender: &Sender<DownloadEvent>,
++    context: &FetchContext,
++) -> Result<(), DownloadError> {
++    if chunk.is_empty() {
++        return Ok(());
++    }
++    tokio::select! {
++        result = sender.send(DownloadEvent::Chunk(chunk)) => {
++            result.map_err(|_| DownloadError::Cancelled)
++        },
++        _ = context.cancellation_listener.clone().cancellation_notified() => {
++            Err(DownloadError::Cancelled)
++        },
++    }
++}
++
++fn resource_size(response: &Response) -> Option<u64> {
++    if response.headers.contains_key(CONTENT_ENCODING) {
++        // The length is that of the encoded body.
++        return None;
++    }
++    match *response.body.lock() {
++        ResponseBody::Done(ref body) => Some(body.len() as u64),
++        _ => response
++            .headers
++            .typed_get::<ContentLength>()
++            .map(|length| length.0),
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#getting-the-suggested-filename>
++fn suggested_filename(request: &Request, headers: &HeaderMap) -> String {
++    let filename = claimed_filename(request, headers).unwrap_or_default();
++    let mut filename = sanitize_filename(&filename);
++
++    // Note: the specification asks for an extension that matches the type whenever the name has a
++    // different one. Servers often send a generic type, so only a missing extension is added.
++    if !filename.contains('.') &&
++        let Some(extension) = extension_for_type(headers)
++    {
++        filename.push('.');
++        filename.push_str(extension);
++    }
++    filename
++}
++
++fn claimed_filename(request: &Request, headers: &HeaderMap) -> Option<String> {
++    // Step 2. If response has a `Content-Disposition` header, that header specifies the attachment
++    // disposition type, and the header includes filename information, then let filename have the
++    // value specified by the header.
++    let attachment = get_attachment(headers);
++    if let Some(filename) = attachment.and_then(filename_in_header) {
++        return Some(filename);
++    }
++
++    // Steps 3-5. The operation is trusted if the response has the origin of the document in which
++    // the download was initiated.
++    let url = request.current_url_with_blob_claim();
++    let is_trusted = url.scheme() == "data" ||
++        matches!(&request.origin, Origin::Origin(origin) if *origin == url.origin());
++
++    // Step 6. If trusted operation is true and response has a `Content-Disposition` header and
++    // that header includes filename information, then let filename have the value specified by the
++    // header.
++    if is_trusted &&
++        let Some(filename) = headers
++            .get_all(http::header::CONTENT_DISPOSITION)
++            .iter()
++            .find_map(filename_in_header)
++    {
++        return Some(filename);
++    }
++
++    if !is_trusted && attachment.is_none() {
++        return None;
++    }
++
++    // Steps 7-10. Use the value of the download attribute.
++    if let DownloadMode::Hyperlink(ref filename) = request.download_mode &&
++        !filename.is_empty()
++    {
++        return Some(filename.clone());
++    }
++
++    // Step 11. Derive the name from the URL.
++    if matches!(url.scheme(), "data" | "blob") {
++        return None;
++    }
++    let segment = url.path_segments()?.next_back()?;
++    Some(percent_decode_str(segment).decode_utf8_lossy().into_owned())
++}
++
++fn filename_in_header(value: &HeaderValue) -> Option<String> {
++    get_content_disposition_filename(value).filter(|filename| !filename.trim().is_empty())
++}
++
++/// Make a name from a page or a server suitable for the local file system. The result is a single
++/// path component that has the same meaning on every platform.
++fn sanitize_filename(filename: &str) -> String {
++    // Path separators, characters that Windows does not allow, and control characters. The
++    // formatting characters can make one extension look like another.
++    let filename: String = filename
++        .chars()
++        .filter(|character| {
++            !character.is_control() &&
++                !matches!(
++                    character,
++                    '\u{ad}' |
++                        '\u{61c}' |
++                        '\u{180e}' |
++                        '\u{200b}'..='\u{200f}' |
++                        '\u{2028}'..='\u{202e}' |
++                        '\u{2060}'..='\u{206f}' |
++                        '\u{feff}' |
++                        '\u{fff9}'..='\u{fffb}'
++                )
++        })
++        .map(|character| match character {
++            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
++            _ => character,
++        })
++        .collect();
++
++    // A leading dot hides a file, and Windows ignores dots and spaces at the end.
++    let is_dot_or_space = |character: char| character == '.' || character.is_whitespace();
++    let filename = truncate_filename(filename.trim_matches(is_dot_or_space));
++    let filename = filename.trim_end_matches(is_dot_or_space);
++    if filename.is_empty() {
++        return DEFAULT_FILENAME.into();
++    }
++
++    // Windows gives these names to devices, with any extension.
++    let stem = filename.split('.').next().unwrap_or_default().trim_end();
++    if is_reserved_name(stem) {
++        return format!("_{filename}");
++    }
++
++    // The desktop or the file manager may act on these files without the user opening them.
++    let extension = filename.rsplit_once('.').map(|(_, extension)| extension);
++    if extension.is_some_and(|extension| {
++        ["desktop", "library-ms", "lnk", "local", "scf", "url"]
++            .iter()
++            .any(|unsafe_extension| extension.eq_ignore_ascii_case(unsafe_extension))
++    }) {
++        return format!("{filename}.download");
++    }
++    filename.into()
++}
++
++/// <https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions>
++fn is_reserved_name(stem: &str) -> bool {
++    let stem = stem.to_ascii_uppercase();
++    if matches!(
++        stem.as_str(),
++        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
++    ) {
++        return true;
++    }
++    stem.strip_prefix("COM")
++        .or_else(|| stem.strip_prefix("LPT"))
++        .is_some_and(|number| {
++            let mut characters = number.chars();
++            matches!(
++                characters.next(),
++                Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
++            ) && characters.next().is_none()
++        })
++}
++
++/// Shorten a name to [`MAX_FILENAME_BYTES`], and keep its extension if that is not itself long.
++fn truncate_filename(filename: &str) -> String {
++    if filename.len() <= MAX_FILENAME_BYTES {
++        return filename.into();
++    }
++    let extension = filename
++        .rfind('.')
++        .map(|index| &filename[index..])
++        .filter(|extension| extension.len() <= 32)
++        .unwrap_or_default();
++    let end = filename.floor_char_boundary(MAX_FILENAME_BYTES - extension.len());
++    format!("{}{extension}", &filename[..end])
++}
++
++/// The extension of the common types that pages offer without a name.
++fn extension_for_type(headers: &HeaderMap) -> Option<&'static str> {
++    let mime = extract_mime_type_as_mime(headers)?;
++    Some(match mime.essence_str() {
++        "application/gzip" => "gz",
++        "application/json" => "json",
++        "application/pdf" => "pdf",
++        "application/xml" | "text/xml" => "xml",
++        "application/zip" => "zip",
++        "audio/mpeg" => "mp3",
++        "audio/ogg" => "ogg",
++        "audio/wav" => "wav",
++        "image/avif" => "avif",
++        "image/gif" => "gif",
++        "image/jpeg" => "jpg",
++        "image/png" => "png",
++        "image/svg+xml" => "svg",
++        "image/webp" => "webp",
++        "text/calendar" => "ics",
++        "text/css" => "css",
++        "text/csv" => "csv",
++        "text/html" => "html",
++        "text/javascript" => "js",
++        "text/plain" => "txt",
++        "video/mp4" => "mp4",
++        "video/webm" => "webm",
++        _ => return None,
++    })
++}
+diff --git a/components/net/embedder.rs b/components/net/embedder.rs
+index f6ab9f7148649699342ba72c22beda421c4dfa7b..704e429b4901a911b8f06f9f5025f93d66e905c1 100644
+--- a/components/net/embedder.rs
++++ b/components/net/embedder.rs
+@@ -15,6 +15,8 @@ use servo_url::ServoUrl;
+ use tokio::sync::mpsc::UnboundedSender as TokioSender;
+ use tokio::sync::oneshot::Sender as TokioOneshotSender;
+ 
++use crate::download::DownloadOffer;
++
+ /// Messages sent from the network threads to the embedder.
+ pub enum NetToEmbedderMsg {
+     /// Open file dialog to select files. Set boolean flag to true allows to select multiple files.
+@@ -37,6 +39,8 @@ pub enum NetToEmbedderMsg {
+         bool, /* for proxy */
+         TokioOneshotSender<Option<AuthenticationResponse>>,
+     ),
++    /// Offer a response to the embedder to save it. The page does not get its body.
++    RequestDownload(Option<WebViewId>, DownloadOffer),
+     /// Response to an asynchronous request from SiteDataManager with cookies result.
+     EmbedderCookieOperationResponseWithCookies(CookieOperationId, Vec<Cookie<'static>>),
+     /// Response to an asynchronous request from SiteDataManager.
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 0fe1b1a3a5178ef02f24cda96499a8a74ec3d67e..8f5ed074c9aaf31614d489fd7566a02f51a3a517 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -55,6 +55,7 @@ use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
+ use crate::devtools::{
+     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
+ };
++use crate::download::{handle_as_a_download, is_download};
+ use crate::fetch::fetch_params::{
+     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
+ };
+@@ -181,11 +182,13 @@ pub type BackpressureListener = watch::Receiver<u64>;
+ #[derive(Default)]
+ pub struct CancellationListener {
+     cancelled: AtomicBool,
++    /// Whether the fetch goes on without the page that started it.
++    detached: AtomicBool,
+     notify: Arc<Notify>,
+ }
+ 
+ impl CancellationListener {
+-    pub(crate) fn cancelled(&self) -> bool {
++    pub fn cancelled(&self) -> bool {
+         self.cancelled.load(Ordering::Relaxed)
+     }
+ 
+@@ -206,6 +209,18 @@ impl CancellationListener {
+         self.cancelled.store(true, Ordering::Relaxed);
+         self.notify.notify_waiters();
+     }
++
++    /// Cancel on behalf of the page that started the fetch.
++    pub(crate) fn cancel_unless_detached(&self) {
++        if !self.detached.load(Ordering::Relaxed) {
++            self.cancel();
++        }
++    }
++
++    /// From now on the fetch belongs to the embedder.
++    pub(crate) fn detach(&self) {
++        self.detached.store(true, Ordering::Relaxed);
++    }
+ }
+ 
+ /// Closes the current process request body sender state when the net side fetch invocation ends.
+@@ -936,6 +951,17 @@ pub async fn main_fetch(
+         target.process_request_body(request);
+     }
+ 
++    if is_download(request, &response) {
++        handle_as_a_download(request, &response, target, done_chan, context).await;
++        send_response_to_devtools(request, context, &response, None);
++        context
++            .state
++            .http_cache
++            .update_awaiting_consumers(request, &response)
++            .await;
++        return response;
++    }
++
+     // Step 22.
+     target.process_response(request, &response);
+     // Send Response to Devtools
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 1aba8e5b25dcfd638567347a8833bb121c23b909..54d46079ac7459bc964b5c9e5c489c6b8176972a 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -75,7 +75,7 @@ use servo_url::origin::Scheme;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::futures::OwnedNotified;
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+-use tokio::sync::oneshot;
++use tokio::sync::{oneshot, watch};
+ use tokio_stream::wrappers::UnboundedReceiverStream;
+ #[cfg(feature = "tracing")]
+ use tracing::Instrument;
+@@ -96,6 +96,7 @@ use crate::devtools::{
+ use crate::devtools::{
+     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
+ };
++use crate::download::{BYTES_IN_FLIGHT, is_streamed_download};
+ use crate::embedder::NetToEmbedderMsg;
+ use crate::fetch::cors_cache::CorsCache;
+ use crate::fetch::fetch_params::FetchParams;
+@@ -1729,7 +1730,10 @@ async fn http_network_or_cache_fetch(
+ 
+                 // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
+                 // if the No-Store directive is present
+-                if http_request.cache_mode != CacheMode::NoStore {
++                // Note: the body of a streamed download is not available to store.
++                if http_request.cache_mode != CacheMode::NoStore &&
++                    !is_streamed_download(http_request, forward_response)
++                {
+                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
+                     //             "Storing Responses in Caches" chapter of HTTP Caching.
+                     cache_guard.insert(http_request, forward_response);
+@@ -2488,30 +2492,49 @@ async fn http_network_fetch(
+         4096
+     }
+     .min(pref!(network_max_content_length) as usize);
++    // The body of a download can be of any size, so it is not kept.
++    let is_streamed_download = is_streamed_download(request, &response);
++    let prealloc_size = if is_streamed_download {
++        0
++    } else {
++        prealloc_size
++    };
+     let _ = done_sender.send(Data::ContentLength(prealloc_size));
+     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+ 
+-    let backpressure_state: Option<BackpressureState> =
+-        if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
+-            context.backpressure_listener.as_ref(),
+-            request.backpressure_mode,
+-        ) {
+-            let cancellation_notified =
+-                Box::pin(cancellation_listener.clone().cancellation_notified());
+-
+-            let (guard, guard_receiver) = BackpressureGuard::new();
+-
+-            Some(BackpressureState {
+-                cancellation_notified,
+-                backpressure_receiver: backpressure_receiver.clone(),
+-                byte_limit: initial_bytes,
+-                bytes_received: 0,
+-                guard: Some(guard),
+-                guard_receiver,
+-            })
+-        } else {
+-            None
+-        };
++    let backpressure_state: Option<BackpressureState> = if is_streamed_download {
++        let (credit, backpressure_receiver) = watch::channel(BYTES_IN_FLIGHT);
++        let credit = StdArc::new(credit);
++        let (guard, guard_receiver) = BackpressureGuard::new_with_credit(credit.clone());
++        Some(BackpressureState {
++            cancellation_notified: Box::pin(cancellation_listener.clone().cancellation_notified()),
++            backpressure_receiver,
++            byte_limit: BYTES_IN_FLIGHT,
++            bytes_received: 0,
++            guard: Some(guard),
++            guard_receiver,
++            _credit: Some(credit),
++        })
++    } else if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
++        context.backpressure_listener.as_ref(),
++        request.backpressure_mode,
++    ) {
++        let cancellation_notified = Box::pin(cancellation_listener.clone().cancellation_notified());
++
++        let (guard, guard_receiver) = BackpressureGuard::new();
++
++        Some(BackpressureState {
++            cancellation_notified,
++            backpressure_receiver: backpressure_receiver.clone(),
++            byte_limit: initial_bytes,
++            bytes_received: 0,
++            guard: Some(guard),
++            guard_receiver,
++            _credit: None,
++        })
++    } else {
++        None
++    };
+ 
+     let timing_ptr2 = fetch_params.timing_info.clone();
+     let url2 = request.url();
+@@ -2524,6 +2547,7 @@ async fn http_network_fetch(
+             response_body,
+             cancellation_listener,
+             backpressure_state,
++            is_streamed_download,
+             timing_ptr2,
+             is_opaque,
+             #[cfg(feature = "devtools")]
+@@ -2583,6 +2607,7 @@ async fn handle_response_stream(
+     response_body: ServoArc<Mutex<ResponseBody>>,
+     cancellation_listener: StdArc<CancellationListener>,
+     mut backpressure_state: Option<BackpressureState>,
++    is_streamed_download: bool,
+     timing_ptr: ResourceFetchTimingContainer,
+     is_opaque: bool,
+     #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
+@@ -2629,7 +2654,9 @@ async fn handle_response_stream(
+             }
+ 
+             if let ResponseBody::Receiving(ref mut body) = *response_body2.lock() {
+-                body.extend_from_slice(&chunk);
++                if !is_streamed_download {
++                    body.extend_from_slice(&chunk);
++                }
+                 let guard = backpressure_state
+                     .as_mut()
+                     .and_then(|s| s.guard.take());
+@@ -2747,6 +2774,8 @@ struct BackpressureState {
+     bytes_received: u64,
+     guard: Option<BackpressureGuard>,
+     guard_receiver: oneshot::Receiver<()>,
++    /// Keeps the channel of a download open for a consumer that drops the guard.
++    _credit: Option<StdArc<watch::Sender<u64>>>,
+ }
+ 
+ #[cfg(feature = "devtools")]
+@@ -2764,6 +2793,8 @@ struct ResponseDevtoolsContext {
+ #[derive(Clone)]
+ pub struct BackpressureGuard {
+     arc: StdArc<Mutex<Option<oneshot::Sender<()>>>>,
++    /// Sets the total number of bytes to receive for a download.
++    credit: Option<StdArc<watch::Sender<u64>>>,
+ }
+ 
+ impl BackpressureGuard {
+@@ -2772,11 +2803,25 @@ impl BackpressureGuard {
+         (
+             Self {
+                 arc: StdArc::new(Mutex::new(Some(sender))),
++                credit: None,
+             },
+             receiver,
+         )
+     }
+ 
++    fn new_with_credit(credit: StdArc<watch::Sender<u64>>) -> (Self, oneshot::Receiver<()>) {
++        let (mut guard, receiver) = Self::new();
++        guard.credit = Some(credit);
++        (guard, receiver)
++    }
++
++    /// Accept the backpressure of a download, and control it from now on.
++    pub(crate) fn into_credit(mut self) -> Option<StdArc<watch::Sender<u64>>> {
++        let credit = self.credit.take();
++        self.disarm();
++        credit
++    }
++
+     pub fn disarm(self) {
+         *self.arc.lock() = None;
+     }
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index 86de685e164c6c47fc68746cb279513574ff58a4..2360192a27601e7ab4715bce1daef8e17b5f859c 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -11,6 +11,7 @@ pub mod cookie_storage;
+ mod decoder;
+ mod devtools;
+ mod disk_cache;
++pub mod download;
+ pub mod embedder;
+ pub mod filemanager_thread;
+ mod hosts;
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 5afa4422836edb3888e70897cf65ccebb16c6fc0..2742501d4300e97bbc1920fbd4090eb2e7e0b123 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -21,7 +21,7 @@ use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
+ use net_traits::filemanager_thread::FileTokenCheck;
+ use net_traits::pub_domains::public_suffix_list_size_of;
+ use net_traits::request::{
+-    BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
++    BackpressureMode, Destination, DownloadMode, PreloadEntry, PreloadId, RequestBuilder, RequestId,
+ };
+ use net_traits::response::{Response, ResponseInit};
+ use net_traits::{
+@@ -519,7 +519,7 @@ impl ResourceChannelManager {
+                     .into_iter()
+                     .filter_map(|request_id| self.cancellation_listener(request_id))
+                 {
+-                    cancellation_listener.cancel();
++                    cancellation_listener.cancel_unless_detached();
+                 }
+             },
+             CoreResourceMsg::SetResponseBackpressure(request_id, num_bytes) => {
+@@ -901,6 +901,10 @@ impl CoreResourceManager {
+ 
+         let request = request_builder.build();
+         let url = request.current_url();
++        if matches!(request.download_mode, DownloadMode::Hyperlink(_)) {
++            // Following a link after starting a download does not stop the download.
++            cancellation_listener.detach();
++        }
+ 
+         // In the case of a valid blob URL, acquiring a token granting access to a file,
+         // regardless if the URL is revoked after token acquisition.
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index b548aa4fe021ec38c05f90b27c132c18dabd4021..75ca1d0beb1d7075e3e30fd88ae6bff72961ef07 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -13,7 +13,7 @@ use bytes::Bytes;
+ use http::{HeaderValue, Method};
+ use log::warn;
+ use net_traits::request::{
+-    Destination, Origin, Request, RequestBuilder, RequestId, ServiceWorkersMode,
++    Destination, DownloadMode, Origin, Request, RequestBuilder, RequestId, ServiceWorkersMode,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+@@ -748,6 +748,9 @@ fn navigation_preload_request(
+     // Note: the navigation request creates the reserved client. Without one, the response to
+     // the preload request does not reveal where it redirects to.
+     preload_request.reserved_client_id = None;
++
++    // Note: the service worker decides whether this response is the one to download.
++    preload_request.download_mode = DownloadMode::Never;
+     Some(preload_request)
+ }
+ 
+diff --git a/components/net/tests/download.rs b/components/net/tests/download.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..df3a8c12394f8f9cb4044b9f2e7085c91dc85855
+--- /dev/null
++++ b/components/net/tests/download.rs
+@@ -0,0 +1,464 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::io::{Read, Write};
++use std::net::{TcpListener, TcpStream};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::thread;
++use std::time::Duration;
++
++use crossbeam_channel::Receiver;
++use net::async_runtime::spawn_task;
++use net::download::{DownloadError, DownloadEvent, DownloadOffer};
++use net::embedder::NetToEmbedderMsg;
++use net::fetch::methods::{self, FetchContext};
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{DownloadMode, Referrer, RequestBuilder, RequestMode};
++use net_traits::response::{Response, ResponseBody};
++use servo_base::id::TEST_WEBVIEW_ID;
++use servo_url::ServoUrl;
++
++use crate::{
++    FetchResponseCollector, create_generic_embedder_proxy,
++    create_generic_embedder_proxy_and_receiver, mock_origin, new_fetch_context,
++};
++
++/// Answer every connection with `respond`, after its request arrived.
++fn serve(respond: impl Fn(&mut TcpStream) + Send + 'static) -> ServoUrl {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let address = listener.local_addr().unwrap();
++    thread::spawn(move || {
++        for stream in listener.incoming() {
++            let mut stream = stream.unwrap();
++            let mut request = Vec::new();
++            let mut byte = [0];
++            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
++                request.push(byte[0]);
++            }
++            respond(&mut stream);
++        }
++    });
++    ServoUrl::parse(&format!("http://{address}/")).unwrap()
++}
++
++fn serve_bytes(response: impl Into<Vec<u8>>) -> ServoUrl {
++    let response = response.into();
++    serve(move |stream| {
++        let _ = stream.write_all(&response);
++    })
++}
++
++fn response_with_headers(headers: &str) -> String {
++    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n{headers}\r\ndata")
++}
++
++struct Fetch {
++    context: FetchContext,
++    embedder_receiver: Receiver<NetToEmbedderMsg>,
++}
++
++impl Fetch {
++    fn new() -> Self {
++        // This starts the asynchronous runtime.
++        create_generic_embedder_proxy::<NetToEmbedderMsg>();
++        let (embedder_proxy, embedder_receiver) = create_generic_embedder_proxy_and_receiver();
++        Self {
++            context: new_fetch_context(None, Some(embedder_proxy), None),
++            embedder_receiver,
++        }
++    }
++
++    fn start(&self, request: RequestBuilder) -> tokio::sync::oneshot::Receiver<Response> {
++        let (sender, receiver) = tokio::sync::oneshot::channel();
++        let mut target = FetchResponseCollector {
++            sender: Some(sender),
++        };
++        let context = self.context.clone();
++        let request = request.policy_container(Default::default()).build();
++        spawn_task(async move {
++            methods::fetch(request, &mut target, &context).await;
++        });
++        receiver
++    }
++
++    fn receive_offer(&self) -> Option<DownloadOffer> {
++        while let Ok(message) = self.embedder_receiver.recv_timeout(Duration::from_secs(10)) {
++            if let NetToEmbedderMsg::RequestDownload(webview_id, offer) = message {
++                assert_eq!(webview_id, Some(TEST_WEBVIEW_ID));
++                return Some(offer);
++            }
++        }
++        None
++    }
++
++    /// Wait for the end of a fetch that is not a download.
++    fn receive_response(&self, mut receiver: tokio::sync::oneshot::Receiver<Response>) -> Response {
++        loop {
++            // Dropping the other messages answers them with the default.
++            if let Ok(message) = self
++                .embedder_receiver
++                .recv_timeout(Duration::from_millis(10))
++            {
++                assert!(!matches!(message, NetToEmbedderMsg::RequestDownload(..)));
++            } else if let Ok(response) = receiver.try_recv() {
++                return response;
++            }
++        }
++    }
++}
++
++fn request(url: &ServoUrl, download_mode: DownloadMode) -> RequestBuilder {
++    RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::new(url.clone(), None),
++        Referrer::NoReferrer,
++    )
++    .origin(url.origin())
++    .download_mode(download_mode)
++}
++
++fn navigation_request(url: &ServoUrl) -> RequestBuilder {
++    request(url, DownloadMode::Attachment).mode(RequestMode::Navigate)
++}
++
++fn hyperlink_request(url: &ServoUrl, filename: &str) -> RequestBuilder {
++    request(url, DownloadMode::Hyperlink(filename.into()))
++}
++
++fn read_offer(offer: &mut DownloadOffer) -> (Vec<u8>, Option<Result<(), DownloadError>>) {
++    let mut data = Vec::new();
++    loop {
++        match offer.events.blocking_recv() {
++            Some(DownloadEvent::Chunk(chunk)) => data.extend_from_slice(&chunk),
++            Some(DownloadEvent::Finished(result)) => return (data, Some(result)),
++            None => return (data, None),
++        }
++    }
++}
++
++fn offer_for(request: RequestBuilder) -> DownloadOffer {
++    let fetch = Fetch::new();
++    fetch.start(request);
++    fetch.receive_offer().expect("Should be a download")
++}
++
++#[test]
++fn test_filename_in_header() {
++    let long_name = "a".repeat(5000);
++    let long_wide_name = "\u{1f980}".repeat(500);
++    let cases: &[(&[u8], &str)] = &[
++        (b"attachment; filename=a.txt", "a.txt"),
++        (b"ATTACHMENT ;FileName = \"a b;c.txt\" ; x=y", "a b;c.txt"),
++        (b"attachment; filename=\"a\\\"b\\\\c.txt\"", "a_b_c.txt"),
++        (
++            b"attachment; filename=first.txt; filename=second.txt",
++            "first.txt",
++        ),
++        (
++            b"attachment; x=\"; filename=wrong.txt\"; filename=right.txt",
++            "right.txt",
++        ),
++        (
++            b"attachment; filename=\"unterminated.txt",
++            "unterminated.txt",
++        ),
++        // The extended parameter wins, unless it is invalid.
++        (
++            b"attachment; filename=a.txt; filename*=UTF-8''%E2%82%AC%20rates.txt",
++            "\u{20ac} rates.txt",
++        ),
++        (b"attachment; filename*=iso-8859-1'en'%A3.txt", "\u{a3}.txt"),
++        (
++            b"attachment; filename*=UTF-8''%FF.txt; filename=a.txt",
++            "a.txt",
++        ),
++        (
++            b"attachment; filename*=unknown''b.txt; filename=a.txt",
++            "a.txt",
++        ),
++        (b"attachment; filename*=b.txt; filename=a.txt", "a.txt"),
++        // Raw UTF-8 and ISO-8859-1.
++        (b"attachment; filename=\"\xe2\x82\xac.txt\"", "\u{20ac}.txt"),
++        (b"attachment; filename=\"\xa3.txt\"", "\u{a3}.txt"),
++        // No name, or nothing that can be kept of it.
++        (b"attachment", "download"),
++        (b"attachment; filename", "download"),
++        (b"attachment; filename=", "download"),
++        (b"attachment; filename=\"\"", "download"),
++        (b"attachment; filename=\"   \"", "download"),
++        (b"attachment; filename=\"...\"", "download"),
++        (b"attachment; filename*=UTF-8''%00%0a%7f", "download"),
++        // Paths.
++        (
++            b"attachment; filename=\"../../etc/passwd\"",
++            "_.._etc_passwd",
++        ),
++        (b"attachment; filename=\"/etc/passwd\"", "_etc_passwd"),
++        (b"attachment; filename*=UTF-8''..%2F..%5Ca.txt", "_.._a.txt"),
++        (
++            b"attachment; filename=\"C:\\\\Windows\\\\a.txt\"",
++            "C__Windows_a.txt",
++        ),
++        (b"attachment; filename=\"a.txt:stream\"", "a.txt_stream"),
++        // Hidden files, and names that Windows changes.
++        (b"attachment; filename=.bashrc", "bashrc"),
++        (b"attachment; filename=\"a.exe. . \"", "a.exe"),
++        (b"attachment; filename=\"a<b>|?*.txt\"", "a_b____.txt"),
++        // Reserved names.
++        (b"attachment; filename=CON", "_CON"),
++        (b"attachment; filename=nul.txt", "_nul.txt"),
++        (b"attachment; filename=\"aux .tar.gz\"", "_aux .tar.gz"),
++        (b"attachment; filename=com1.txt", "_com1.txt"),
++        (b"attachment; filename*=UTF-8''LPT%C2%B9", "_LPT\u{b9}"),
++        (b"attachment; filename=com10.txt", "com10.txt"),
++        (b"attachment; filename=console.txt", "console.txt"),
++        // Files that a desktop acts on.
++        (b"attachment; filename=a.LNK", "a.LNK.download"),
++        (b"attachment; filename=a.desktop", "a.desktop.download"),
++        // Control characters, and text that makes an extension look different.
++        (b"attachment; filename*=UTF-8''a%00%0d%0a%1b.txt", "a.txt"),
++        (
++            b"attachment; filename*=UTF-8''a%E2%80%AEtxt.exe",
++            "atxt.exe",
++        ),
++        (b"attachment; filename*=UTF-8''%EF%BB%BF.a", "a"),
++    ];
++    for (header, filename) in cases {
++        let mut response =
++            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nContent-Disposition: "
++                .to_vec();
++        response.extend_from_slice(header);
++        response.extend_from_slice(b"\r\n\r\n");
++        let offer = offer_for(navigation_request(&serve_bytes(response)));
++        assert_eq!(
++            offer.suggested_filename,
++            *filename,
++            "for {}",
++            String::from_utf8_lossy(header)
++        );
++    }
++
++    for (name, extension) in [
++        (&long_name, ".tar"),
++        (&long_wide_name, ".txt"),
++        (&long_name, ""),
++        (&format!("a.{long_name}"), ""),
++    ] {
++        let encoded: String = format!("{name}{extension}")
++            .bytes()
++            .map(|byte| format!("%{byte:02x}"))
++            .collect();
++        let headers = format!("Content-Disposition: attachment; filename*=UTF-8''{encoded}\r\n");
++        let offer = offer_for(navigation_request(&serve_bytes(response_with_headers(
++            &headers,
++        ))));
++        let filename = offer.suggested_filename;
++        assert!(filename.len() <= 200 && filename.len() > 190, "{filename}");
++        assert!(filename.ends_with(extension));
++    }
++}
++
++#[test]
++fn test_filename_without_header() {
++    let other_origin = mock_origin();
++    let url = serve_bytes(response_with_headers("Content-Type: text/plain\r\n"));
++    let join = |path: &str| url.join(path).unwrap();
++    for (request, filename) in [
++        // The value of the download attribute, then the URL.
++        (hyperlink_request(&join("a.txt"), "b.txt"), "b.txt"),
++        (hyperlink_request(&join("a.txt"), ""), "a.txt"),
++        (hyperlink_request(&join("a.txt?b=c.txt#d.txt"), ""), "a.txt"),
++        (
++            hyperlink_request(&join("%2e%2e%2f%C2%A3.txt"), ""),
++            "_\u{a3}.txt",
++        ),
++        (hyperlink_request(&join("a/"), ""), "download.txt"),
++        (hyperlink_request(&join("a.txt"), "../b"), "_b.txt"),
++        // Another origin cannot choose the name of a file.
++        (
++            hyperlink_request(&join("a.txt"), "b.exe").origin(other_origin.clone()),
++            "download.txt",
++        ),
++        (
++            hyperlink_request(&join("a.txt"), "").origin(other_origin.clone()),
++            "download.txt",
++        ),
++    ] {
++        assert_eq!(offer_for(request).suggested_filename, filename);
++    }
++
++    let data_url = ServoUrl::parse("data:text/html,data").unwrap();
++    for (attribute, filename) in [("b.txt", "b.txt"), ("", "download.html")] {
++        let request = hyperlink_request(&data_url, attribute).origin(other_origin.clone());
++        let mut offer = offer_for(request);
++        assert_eq!(offer.suggested_filename, filename);
++        assert_eq!(offer.size, Some(4));
++        assert_eq!(read_offer(&mut offer), (b"data".to_vec(), Some(Ok(()))));
++    }
++
++    // An attachment without a name accepts the name of the link.
++    let url = serve_bytes(response_with_headers("Content-Disposition: attachment\r\n"));
++    let url = url.join("a.txt").unwrap();
++    for (attribute, filename) in [("b.txt", "b.txt"), ("", "a.txt")] {
++        let request = hyperlink_request(&url, attribute).origin(other_origin.clone());
++        assert_eq!(offer_for(request).suggested_filename, filename);
++    }
++
++    // The name in the header counts for any disposition type, if the origin is the same.
++    let url = serve_bytes(response_with_headers(
++        "Content-Disposition: inline; filename=c.txt\r\n",
++    ));
++    let request = hyperlink_request(&url, "b.txt");
++    assert_eq!(offer_for(request.clone()).suggested_filename, "c.txt");
++    let request = request.origin(other_origin);
++    assert_eq!(offer_for(request).suggested_filename, "download");
++}
++
++#[test]
++fn test_attachment_goes_to_embedder_only() {
++    let url = serve_bytes(response_with_headers(
++        "Content-Type: text/html\r\nContent-Disposition: attachment; filename=a.html\r\n\
++         Cache-Control: max-age=1000\r\n",
++    ));
++    // The second download does not find an empty body in the cache.
++    let fetch = Fetch::new();
++    for _ in 0..2 {
++        let response = fetch.start(navigation_request(&url));
++        let mut offer = fetch.receive_offer().unwrap();
++        assert_eq!(offer.url, url);
++        assert_eq!(offer.suggested_filename, "a.html");
++        assert_eq!(offer.mime_type.as_deref(), Some("text/html"));
++        assert_eq!(offer.size, Some(4));
++
++        // The page gets the end of the response before the embedder reads it.
++        let response = response.blocking_recv().unwrap();
++        assert!(!response.is_network_error());
++        assert_eq!(read_offer(&mut offer), (b"data".to_vec(), Some(Ok(()))));
++        assert!(!matches!(
++            *response.actual_response().body.lock(),
++            ResponseBody::Done(ref body) if !body.is_empty()
++        ));
++    }
++
++    // Script that fetches the same URL gets the data, and then a link gets it from the cache.
++    let response = fetch.receive_response(fetch.start(request(&url, DownloadMode::Never)));
++    assert_eq!(
++        *response.actual_response().body.lock(),
++        ResponseBody::Done(b"data".to_vec())
++    );
++    fetch.start(hyperlink_request(&url, ""));
++    let mut offer = fetch.receive_offer().unwrap();
++    assert_eq!(read_offer(&mut offer), (b"data".to_vec(), Some(Ok(()))));
++}
++
++#[test]
++fn test_navigation_that_is_not_a_download() {
++    for headers in [
++        "",
++        "Content-Disposition: inline; filename=a.txt\r\n",
++        "Content-Disposition: attachments\r\n",
++        "Content-Disposition: attachment\r\nContent-Security-Policy: sandbox allow-scripts\r\n",
++    ] {
++        let url = serve_bytes(response_with_headers(headers));
++        let fetch = Fetch::new();
++        let response = fetch.receive_response(fetch.start(navigation_request(&url)));
++        assert!(!response.is_network_error(), "{headers}");
++    }
++
++    let url = serve_bytes(response_with_headers(
++        "Content-Disposition: attachment\r\nContent-Security-Policy: sandbox allow-downloads\r\n",
++    ));
++    offer_for(navigation_request(&url));
++}
++
++#[test]
++fn test_download_that_fails() {
++    for status in [204, 206, 404, 500] {
++        let url = serve_bytes(format!(
++            "HTTP/1.1 {status} Status\r\nConnection: close\r\n\
++             Content-Disposition: attachment; filename=a.txt\r\n\r\n"
++        ));
++        for request in [navigation_request(&url), hyperlink_request(&url, "")] {
++            let mut offer = offer_for(request);
++            assert_eq!(offer.suggested_filename, "a.txt");
++            assert_eq!(
++                read_offer(&mut offer),
++                (vec![], Some(Err(DownloadError::HttpStatus(status))))
++            );
++        }
++    }
++
++    // Nothing listens on this port.
++    let address = TcpListener::bind("127.0.0.1:0")
++        .unwrap()
++        .local_addr()
++        .unwrap();
++    let url = ServoUrl::parse(&format!("http://{address}/a.txt")).unwrap();
++    let mut offer = offer_for(hyperlink_request(&url, "b.txt"));
++    assert_eq!(offer.suggested_filename, "b.txt");
++    let (data, result) = read_offer(&mut offer);
++    assert!(data.is_empty());
++    assert!(matches!(result, Some(Err(DownloadError::Network(_)))));
++
++    // The connection breaks off.
++    let url = serve_bytes(
++        "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nContent-Disposition: attachment\r\n\r\ndata",
++    );
++    let mut offer = offer_for(navigation_request(&url));
++    assert_eq!(offer.size, Some(1000));
++    let (data, result) = read_offer(&mut offer);
++    assert_eq!(data, b"data");
++    assert!(matches!(result, Some(Err(DownloadError::Network(_)))));
++}
++
++#[test]
++fn test_download_waits_for_embedder() {
++    const SIZE: u64 = 256 * 1024 * 1024;
++    let bytes_written = Arc::new(AtomicU64::new(0));
++    let counter = bytes_written.clone();
++    let url = serve(move |stream| {
++        let headers = format!(
++            "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nContent-Disposition: attachment\r\n\r\n"
++        );
++        stream.write_all(headers.as_bytes()).unwrap();
++        counter.store(0, Ordering::Relaxed);
++        let chunk = [7; 64 * 1024];
++        while counter.load(Ordering::Relaxed) < SIZE && stream.write_all(&chunk).is_ok() {
++            counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
++        }
++    });
++
++    // The kernel buffers a few megabytes.
++    let written_while_waiting = || {
++        thread::sleep(Duration::from_millis(500));
++        bytes_written.load(Ordering::Relaxed)
++    };
++    let mut offer = offer_for(navigation_request(&url));
++    assert!(written_while_waiting() < SIZE / 8);
++    let mut received = 0;
++    while received < SIZE / 2 {
++        let Some(DownloadEvent::Chunk(chunk)) = offer.events.blocking_recv() else {
++            panic!("The download should go on");
++        };
++        received += chunk.len() as u64;
++    }
++    assert!(written_while_waiting() < received + SIZE / 8);
++    let (rest, result) = read_offer(&mut offer);
++    assert_eq!(received + rest.len() as u64, SIZE);
++    assert_eq!(result, Some(Ok(())));
++
++    // The transfer stops when the embedder cancels, or drops the offer.
++    let offer = offer_for(navigation_request(&url));
++    drop(offer);
++    assert!(written_while_waiting() < SIZE / 8);
++    let written = bytes_written.load(Ordering::Relaxed);
++    assert_eq!(written_while_waiting(), written);
++
++    let mut offer = offer_for(navigation_request(&url));
++    offer.cancellation_listener.cancel();
++    let (data, result) = read_offer(&mut offer);
++    assert!((data.len() as u64) < SIZE / 8);
++    assert_eq!(result, None);
++}
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index d6da32f3cec39a4ece66e14cf971e8b29307fc86..dd534d10d0d003ff14a50ddd4b97ced6eb3acd6d 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -10,6 +10,7 @@ mod cookie_http_state;
+ mod data_loader;
+ mod decoder;
+ mod disk_cache;
++mod download;
+ mod fetch;
+ 
+ fn fetch(request: Request, dc: Option<Sender<DevtoolsControlMsg>>) -> Response {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 508647b73f8077ab7eee3612b2050cfe4b34016d..764b2d49b57a0efafe7ce4da2de58d871af50282 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -6454,6 +6454,13 @@ impl Document {
+         self.active_sandboxing_flag_set.get().contains(flag)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-download>
++    pub(crate) fn allows_downloading(&self) -> bool {
++        !self.has_active_sandboxing_flag(
++            SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG,
++        )
++    }
++
+     pub(crate) fn set_active_sandboxing_flag_set(&self, flags: SandboxingFlagSet) {
+         self.active_sandboxing_flag_set.set(flags)
+     }
+diff --git a/components/script/dom/html/form_controls/htmlformelement.rs b/components/script/dom/html/form_controls/htmlformelement.rs
+index 159a698da95fd65c48d6bf4636028b471da4afcb..24fc981781fdabdc3839e96bca68565ed1bfb9af 100644
+--- a/components/script/dom/html/form_controls/htmlformelement.rs
++++ b/components/script/dom/html/form_controls/htmlformelement.rs
+@@ -1027,6 +1027,7 @@ impl HTMLFormElement {
+             target_document.has_trustworthy_ancestor_origin(),
+             target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+         );
++        load_data.source_allows_downloading = doc.allows_downloading();
+ 
+         // Step 26. Select the appropriate row in the table below based on scheme as given by the first cell of each row.
+         // Then, select the appropriate cell on that row based on method as given in the first cell of each column.
+diff --git a/components/script/dom/html/links/relations.rs b/components/script/dom/html/links/relations.rs
+index e00d5864356d0576841c7366d8cb4583c60bfcca..6b977ed62f3957059d50232bdbb3ffea56bf616f 100644
+--- a/components/script/dom/html/links/relations.rs
++++ b/components/script/dom/html/links/relations.rs
+@@ -486,7 +486,7 @@ pub(crate) fn follow_hyperlink(
+             .as_global_scope()
+             .upgrade_insecure_navigations_set()
+             .clone();
+-        let load_data = LoadData::new(
++        let mut load_data = LoadData::new(
+             LoadOrigin::Script(document.origin().snapshot()),
+             url,
+             document.about_base_url(),
+@@ -499,6 +499,7 @@ pub(crate) fn follow_hyperlink(
+             document.has_trustworthy_ancestor_origin(),
+             document.creation_sandboxing_flag_set_considering_parent_iframe(),
+         );
++        load_data.source_allows_downloading = document.allows_downloading();
+         // <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
+         // The navigate event of a download carries the suggested filename. It fires at the
+         // element's own window.
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index d539bb4b8041645f26d5b19d1f328e6e786a4a1c..7f5f5cb15fe3423576c41cd83373dcd41978125b 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -189,7 +189,7 @@ impl Location {
+ 
+         // Initiate navigation
+         // TODO: rethrow exceptions, set exceptions enabled flag.
+-        let load_data = LoadData::new(
++        let mut load_data = LoadData::new(
+             LoadOrigin::Script(load_origin),
+             url,
+             source_document.about_base_url(),
+@@ -205,6 +205,7 @@ impl Location {
+             source_document.has_trustworthy_ancestor_origin(),
+             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+         );
++        load_data.source_allows_downloading = source_document.allows_downloading();
+         navigate(cx, window, history_handling, reload_triggered, load_data);
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index d36b5cc164f49ab972fc5842673e1e7f86fb6182..e41aec5a598efb59331684d00c8a52a7273b0698 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3785,7 +3785,7 @@ impl Window {
+             .upgrade_insecure_navigations_set()
+             .clone();
+ 
+-        LoadData::new(
++        let mut load_data = LoadData::new(
+             LoadOrigin::Script(self.origin().snapshot()),
+             url,
+             source_document.about_base_url(),
+@@ -3797,7 +3797,9 @@ impl Window {
+             upgrade_insecure_navigations_set,
+             source_document.has_trustworthy_ancestor_origin(),
+             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+-        )
++        );
++        load_data.source_allows_downloading = source_document.allows_downloading();
++        load_data
+     }
+ 
+     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index 8faf22eace47e225e3535c022f9ca8174635c64f..06122e8f26764dee08cdd23486412057fd325b08 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -661,6 +661,7 @@ impl WindowProxy {
+                 load_data.load_origin = LoadOrigin::Script(source_document.origin().snapshot());
+                 load_data.referrer = referrer;
+                 load_data.referrer_policy = referrer_policy;
++                load_data.source_allows_downloading = source_document.allows_downloading();
+                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
+ 
+                 navigate(
+@@ -682,6 +683,7 @@ impl WindowProxy {
+                 load_data.load_origin = LoadOrigin::Script(source_document.origin().snapshot());
+                 load_data.referrer = referrer;
+                 load_data.referrer_policy = referrer_policy;
++                load_data.source_allows_downloading = source_document.allows_downloading();
+                 navigate(
+                     cx,
+                     target_window,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 324949ce238b29f1ab21a4c702fecf58ac4aff82..6a9a69ab94b7af93c68195cb479c59d9c5796404 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3347,8 +3347,8 @@ impl ScriptThread {
+             {
+                 proxy.stop_delaying_load_events_mode();
+             }
+-            // No document will own this provisional load. Until downloads
+-            // are supported, stop the fetch rather than parsing an attachment.
++            // No document will own this provisional load. Stop the fetch, unless
++            // it is a download, which belongs to the embedder now.
+             load.controller.abort();
+             let _ = self.senders.pipeline_to_constellation_sender.send((
+                 webview_id,
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index a117a3cdf6d246a265ae5e9e10ccdd33a8c252c6..3c4f3e9e60a145f4947e098642825acc79c118f2 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -16,9 +16,10 @@ use http::header;
+ use js::context::JSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::fetch_controller::FetchController;
++use net_traits::fetch::headers::get_attachment;
+ use net_traits::request::{
+-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+-    RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode,
++    CredentialsMode, Destination, DownloadMode, InsecureRequestsPolicy, Origin, PreloadedResources,
++    RedirectMode, RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode,
+ };
+ use net_traits::response::ResponseInit;
+ use net_traits::{
+@@ -147,18 +148,7 @@ impl NavigationListener {
+         let Some(headers) = metadata.headers.as_deref() else {
+             return false;
+         };
+-        // The type is case-insensitive. Parameters, including non-ASCII
+-        // filename bytes, do not affect the disposition.
+-        headers
+-            .get_all(header::CONTENT_DISPOSITION)
+-            .iter()
+-            .any(|value| {
+-                value
+-                    .as_bytes()
+-                    .split(|&byte| byte == b';')
+-                    .next()
+-                    .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+-            })
++        get_attachment(headers).is_some()
+     }
+ 
+     pub(crate) fn http_redirect_metadata(message: &FetchResponseMsg) -> Option<&Metadata> {
+@@ -321,6 +311,21 @@ impl InProgressLoad {
+         request_builder.history_navigation = self.load_data.history_navigation;
+         request_builder.reserved_client_id = Some(self.reserved_client_id);
+ 
++        // <https://html.spec.whatwg.org/multipage/#navigation-as-a-download>
++        // Note: the sandboxing flags of the response's own policy are checked in `net`.
++        if self.load_data.source_allows_downloading &&
++            !self
++                .target_snapshot_params
++                .sandboxing_flags
++                .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG) &&
++            matches!(
++                self.load_data.destination,
++                Destination::Document | Destination::Frame | Destination::IFrame
++            )
++        {
++            request_builder.download_mode = DownloadMode::Attachment;
++        }
++
+         // The storage key of a document with an opaque origin does not match any registration.
+         if self
+             .load_data
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index 0ea8333011dca303d40262e42619526e3c185fe8..5508ee953e260b00b780a5d471219bd6ecce5292 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -142,6 +142,7 @@ webxr = [
+ [dependencies]
+ accesskit = { workspace = true }
+ bitflags = { workspace = true }
++bytes = { workspace = true }
+ cookie = { workspace = true }
+ crossbeam-channel = { workspace = true }
+ devtools = { workspace = true, optional = true }
+diff --git a/components/servo/download.rs b/components/servo/download.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffbd8d4c02e0eb6d99a998a87be6c2672cce9a25
+--- /dev/null
++++ b/components/servo/download.rs
+@@ -0,0 +1,186 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::io::{self, Read};
++use std::sync::Arc;
++
++use bytes::{Buf, Bytes};
++use log::error;
++use net::download::{DownloadError, DownloadEvent, DownloadOffer};
++use net::fetch::methods::CancellationListener;
++use tokio::sync::mpsc::Receiver;
++use url::Url;
++
++use crate::ServoError;
++use crate::responders::ServoErrorSender;
++
++/// A file that a page or a server offers, for the embedder to save.
++///
++/// The transfer waits after a small part of the file until the embedder calls
++/// [`DownloadRequest::accept`] and reads the [`Download`]. This can be done asynchronously. When
++/// this is dropped without an answer, the download is canceled and Servo reports
++/// [`ServoError::DownloadNotHandled`].
++pub struct DownloadRequest {
++    /// Always present, except when taken by an answer.
++    offer: Option<DownloadOffer>,
++    error_sender: ServoErrorSender,
++}
++
++impl DownloadRequest {
++    pub(crate) fn new(offer: DownloadOffer, error_sender: ServoErrorSender) -> Self {
++        Self {
++            offer: Some(offer),
++            error_sender,
++        }
++    }
++
++    fn offer(&self) -> &DownloadOffer {
++        self.offer.as_ref().expect("Only taken by an answer")
++    }
++
++    /// The URL of the file, after any redirects. This is not always the origin of the page that
++    /// offers the file, so show it to the user.
++    pub fn url(&self) -> &Url {
++        self.offer().url.as_url()
++    }
++
++    /// The name that the page or the server suggests. It is never empty, and has no path, control
++    /// characters, leading dots, or names that have a special meaning to a platform. The embedder
++    /// chooses the folder, and is responsible for not overwriting another file. The content may
++    /// not be what the extension suggests.
++    pub fn suggested_filename(&self) -> &str {
++        &self.offer().suggested_filename
++    }
++
++    /// The MIME type that the server claims, if any.
++    pub fn mime_type(&self) -> Option<&str> {
++        self.offer().mime_type.as_deref()
++    }
++
++    /// The size in bytes that the server claims, if any.
++    pub fn size(&self) -> Option<u64> {
++        self.offer().size
++    }
++
++    /// Start the transfer. Read the data on another thread, because reading waits for the network.
++    pub fn accept(mut self) -> Download {
++        let offer = self.offer.take().expect("Only taken by an answer");
++        Download {
++            events: offer.events,
++            canceller: DownloadCanceller(offer.cancellation_listener),
++            size: offer.size,
++            received_bytes: 0,
++            chunk: Bytes::new(),
++            result: None,
++        }
++    }
++
++    /// Refuse the download. The page is not told.
++    pub fn deny(mut self) {
++        if let Some(offer) = self.offer.take() {
++            offer.cancellation_listener.cancel();
++        }
++    }
++}
++
++impl Drop for DownloadRequest {
++    fn drop(&mut self) {
++        let Some(offer) = self.offer.take() else {
++            return;
++        };
++        offer.cancellation_listener.cancel();
++        // The URL can be a long `data:` URL.
++        error!(
++            "The embedder did not handle the download of {:?}, so it was not saved",
++            offer.suggested_filename
++        );
++        self.error_sender
++            .raise(ServoError::DownloadNotHandled(offer.url.into_url()));
++    }
++}
++
++/// The data of a download that the embedder accepted. The network is read only as fast as this is,
++/// so a file of any size can be written to disk without holding it in memory.
++///
++/// The download goes on when the page or its [`WebView`](crate::WebView) closes. It is canceled
++/// when this is dropped before the end.
++///
++/// This also implements [`Read`]. An [`io::Error`] from it holds the [`DownloadError`].
++pub struct Download {
++    events: Receiver<DownloadEvent>,
++    canceller: DownloadCanceller,
++    size: Option<u64>,
++    received_bytes: u64,
++    /// The part of a chunk that did not fit in the buffer of a reader.
++    chunk: Bytes,
++    result: Option<Result<(), DownloadError>>,
++}
++
++impl Download {
++    /// Wait for more data. This returns `None` once all of it has arrived. After any other end of
++    /// the transfer it returns an error, and the data so far is not a complete file.
++    ///
++    /// This blocks the thread, and panics on one that runs asynchronous tasks.
++    pub fn next_chunk(&mut self) -> Result<Option<Bytes>, DownloadError> {
++        if !self.chunk.is_empty() {
++            return Ok(Some(std::mem::take(&mut self.chunk)));
++        }
++        if self.result.is_none() {
++            let is_cancelled = || self.canceller.0.cancelled();
++            self.result = match self.events.blocking_recv() {
++                Some(DownloadEvent::Chunk(chunk)) if !is_cancelled() => {
++                    self.received_bytes += chunk.len() as u64;
++                    return Ok(Some(chunk));
++                },
++                Some(DownloadEvent::Finished(Err(error))) => Some(Err(error)),
++                _ if is_cancelled() => Some(Err(DownloadError::Cancelled)),
++                Some(_) => Some(Ok(())),
++                // Servo shut down.
++                None => Some(Err(DownloadError::Network("Servo shut down".into()))),
++            };
++        }
++        self.result.clone().expect("Set above").map(|_| None)
++    }
++
++    /// The size in bytes that the server claims, if any.
++    pub fn size(&self) -> Option<u64> {
++        self.size
++    }
++
++    /// The number of bytes that [`Download::next_chunk`] has returned so far.
++    pub fn received_bytes(&self) -> u64 {
++        self.received_bytes
++    }
++
++    /// A handle to cancel this download from another thread.
++    pub fn canceller(&self) -> DownloadCanceller {
++        self.canceller.clone()
++    }
++}
++
++impl Read for Download {
++    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        if buffer.is_empty() {
++            return Ok(0);
++        }
++        let Some(mut chunk) = self.next_chunk().map_err(io::Error::other)? else {
++            return Ok(0);
++        };
++        let length = chunk.len().min(buffer.len());
++        chunk.copy_to_slice(&mut buffer[..length]);
++        self.chunk = chunk;
++        Ok(length)
++    }
++}
++
++/// Cancels a [`Download`], also while another thread waits for its data.
++#[derive(Clone)]
++pub struct DownloadCanceller(Arc<CancellationListener>);
++
++impl DownloadCanceller {
++    /// Stop the transfer. This has no effect on a download that has ended.
++    pub fn cancel(&self) {
++        self.0.cancel();
++    }
++}
+diff --git a/components/servo/lib.rs b/components/servo/lib.rs
+index 547c311d3348f2a0ff6b8449d43b73ff20f9c0aa..c7548dfb0fbf5d095d4919fa93c8e739bb7a3cfd 100644
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -42,6 +42,7 @@
+ //! [`winit_minimal`]: https://github.com/servo/servo/blob/main/components/servo/examples/winit_minimal.rs
+ 
+ mod clipboard_delegate;
++mod download;
+ #[cfg(feature = "gamepad")]
+ mod gamepad_delegate;
+ #[cfg(all(feature = "geolocation", target_os = "linux", not(target_env = "ohos")))]
+@@ -73,6 +74,7 @@ pub use keyboard_types::{Code, Key, KeyState, Location, Modifiers, NamedKey};
+ pub use media::{
+     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
+ };
++pub use net::download::DownloadError;
+ pub use net::image_cache::should_panic_hook_suppress_termination;
+ pub use net_traits::CookieSource;
+ // This API should probably not be exposed in this way. Instead there should be a fully
+@@ -108,6 +110,7 @@ pub use webrender_api::units::{
+ };
+ 
+ pub use crate::clipboard_delegate::{ClipboardDelegate, StringRequest};
++pub use crate::download::{Download, DownloadCanceller, DownloadRequest};
+ #[cfg(feature = "gamepad")]
+ pub use crate::gamepad_delegate::{
+     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,
+diff --git a/components/servo/responders.rs b/components/servo/responders.rs
+index 3c80cb05a41d098709449183d0dcc7a3f8be3066..522889b85be61aa170d0e895b0b5856a45b6cc26 100644
+--- a/components/servo/responders.rs
++++ b/components/servo/responders.rs
+@@ -22,7 +22,11 @@ pub(crate) struct ServoErrorSender {
+ 
+ impl ServoErrorSender {
+     pub(crate) fn raise_response_send_error(&self, error: SendError) {
+-        if let Err(error) = self.sender.send(ServoError::ResponseFailedToSend(error)) {
++        self.raise(ServoError::ResponseFailedToSend(error));
++    }
++
++    pub(crate) fn raise(&self, error: ServoError) {
++        if let Err(error) = self.sender.send(error) {
+             warn!("Failed to send Servo error: {error:?}");
+         }
+     }
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index e39e0ba1b496053ad9af02d1b1d7188dad9e7304..a467764beda0f6c59f671adbd4a23633a2b553a8 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -106,6 +106,7 @@ use vedro_sqlite::SqliteProvider;
+ use webxr::WebXrRegistry;
+ 
+ use crate::clipboard_delegate::StringRequest;
++use crate::download::DownloadRequest;
+ #[cfg(feature = "gamepad")]
+ use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
+ use crate::geolocation_delegate::{PositionRequest, PositionWatch};
+@@ -553,6 +554,18 @@ impl ServoInner {
+                         .request_authentication(webview, authentication_request);
+                 }
+             },
++            NetToEmbedderMsg::RequestDownload(webview_id, offer) => {
++                let download_request = DownloadRequest::new(offer, self.servo_errors.sender());
++                if let Some(webview) =
++                    webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
++                {
++                    webview
++                        .delegate()
++                        .request_download(webview, download_request);
++                } else {
++                    self.delegate.borrow().request_download(download_request);
++                }
++            },
+             NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(operation_id, cookies) => {
+                 self.site_data_manager.handle_cookie_response(
+                     operation_id,
+diff --git a/components/servo/servo_delegate.rs b/components/servo/servo_delegate.rs
+index effe0eb3506e2f8515087a0874d2e6a0c546c3fd..ee0bef0c7ca8018592e5bf55f0bfb31d05aa481e 100644
+--- a/components/servo/servo_delegate.rs
++++ b/components/servo/servo_delegate.rs
+@@ -3,7 +3,9 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ use embedder_traits::{ConsoleLogLevel, Notification};
+ use servo_base::generic_channel;
++use url::Url;
+ 
++use crate::download::DownloadRequest;
+ use crate::webview_delegate::{AllowOrDenyRequest, WebResourceLoad};
+ 
+ #[derive(Debug)]
+@@ -16,6 +18,9 @@ pub enum ServoError {
+     DevtoolsFailedToStart,
+     /// Failed to send response to delegate request.
+     ResponseFailedToSend(generic_channel::SendError),
++    /// A page offered a download, and the embedder did not answer the
++    /// [`DownloadRequest`]. The file at this URL was not saved.
++    DownloadNotHandled(Url),
+ }
+ 
+ pub trait ServoDelegate {
+@@ -36,6 +41,12 @@ pub trait ServoDelegate {
+     /// Servo  will call [`crate::WebViewDelegate::load_web_resource`].
+     fn load_web_resource(&self, _load: WebResourceLoad) {}
+ 
++    /// Request to save a file. See [`crate::WebViewDelegate::request_download`].
++    ///
++    /// Note: This delegate method is only called for the downloads of a
++    /// [`WebView`](crate::WebView) that has closed since they started.
++    fn request_download(&self, _download_request: DownloadRequest) {}
++
+     /// Request to display a notification.
+     fn show_notification(&self, _notification: Notification) {}
+ 
+diff --git a/components/servo/tests/download.rs b/components/servo/tests/download.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e29c8be0cd1bdb4c4fdf904ee2d7dbc43a58550f
+--- /dev/null
++++ b/components/servo/tests/download.rs
+@@ -0,0 +1,157 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Tests for the API that offers downloads to the embedder.
++
++#[expect(dead_code)]
++mod common;
++
++use std::cell::{Cell, RefCell};
++use std::io::Read;
++use std::rc::Rc;
++
++use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
++use http_body_util::combinators::BoxBody;
++use hyper::body::{Bytes, Incoming};
++use hyper::{Request as HyperRequest, Response as HyperResponse};
++use net::test_util::{Server, make_body, make_server};
++use servo::{
++    DownloadError, DownloadRequest, ServoDelegate, ServoError, WebView, WebViewBuilder,
++    WebViewDelegate,
++};
++use url::Url;
++
++use crate::common::ServoTest;
++
++const DATA: &[u8] = b"<title>not a page</title>";
++
++fn serve_attachment() -> (Server, Url) {
++    let handler = |_: HyperRequest<Incoming>,
++                   response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++        let headers = response.headers_mut();
++        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
++        headers.insert(
++            CONTENT_DISPOSITION,
++            HeaderValue::from_static("attachment; filename=\"../page.html\""),
++        );
++        *response.body_mut() = make_body(DATA.to_vec());
++    };
++    let (server, url) = make_server(handler);
++    (server, url.as_url().clone())
++}
++
++#[derive(Default)]
++struct WebViewDownloads {
++    requests: RefCell<Vec<DownloadRequest>>,
++}
++
++impl WebViewDelegate for WebViewDownloads {
++    fn request_download(&self, _webview: WebView, download_request: DownloadRequest) {
++        self.requests.borrow_mut().push(download_request);
++    }
++}
++
++#[derive(Default)]
++struct ServoErrors {
++    unhandled_download: RefCell<Option<Url>>,
++    other_errors: Cell<usize>,
++}
++
++impl ServoDelegate for ServoErrors {
++    fn notify_error(&self, error: ServoError) {
++        match error {
++            ServoError::DownloadNotHandled(url) => {
++                self.unhandled_download.borrow_mut().replace(url);
++            },
++            _ => self.other_errors.set(self.other_errors.get() + 1),
++        }
++    }
++}
++
++fn receive_download_request(servo_test: &ServoTest, url: &Url) -> DownloadRequest {
++    let delegate = Rc::new(WebViewDownloads::default());
++    let _webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(delegate.clone())
++        .url(url.clone())
++        .build();
++    let requests = delegate.clone();
++    servo_test.spin(move || requests.requests.borrow().is_empty());
++    let request = delegate.requests.borrow_mut().pop();
++    request.expect("Received above")
++}
++
++#[test]
++fn test_accept_download() {
++    let servo_test = ServoTest::new();
++    let (_server, url) = serve_attachment();
++
++    // The `WebView` closes before the embedder answers.
++    let request = receive_download_request(&servo_test, &url);
++    assert_eq!(request.url(), &url);
++    assert_eq!(request.suggested_filename(), "_page.html");
++    assert_eq!(request.mime_type(), Some("text/html"));
++    assert_eq!(request.size(), Some(DATA.len() as u64));
++    let mut download = request.accept();
++    assert_eq!(download.size(), Some(DATA.len() as u64));
++    assert_eq!(download.received_bytes(), 0);
++    assert_eq!(
++        download.next_chunk().unwrap().as_deref(),
++        Some(DATA),
++        "The body is in one chunk"
++    );
++    assert_eq!(download.received_bytes(), DATA.len() as u64);
++    assert_eq!(download.next_chunk(), Ok(None));
++    assert_eq!(download.next_chunk(), Ok(None));
++
++    // Reading works with a buffer of any size.
++    let mut download = receive_download_request(&servo_test, &url).accept();
++    let mut start = [0; 7];
++    download.read_exact(&mut start).unwrap();
++    let mut rest = Vec::new();
++    download.read_to_end(&mut rest).unwrap();
++    assert_eq!([&start[..], &rest].concat(), DATA);
++}
++
++#[test]
++fn test_cancel_download() {
++    let servo_test = ServoTest::new();
++    let (_server, url) = serve_attachment();
++    let errors = Rc::new(ServoErrors::default());
++    servo_test.servo().set_delegate(errors.clone());
++
++    let mut download = receive_download_request(&servo_test, &url).accept();
++    let canceller = download.canceller();
++    canceller.cancel();
++    canceller.cancel();
++    assert_eq!(download.next_chunk(), Err(DownloadError::Cancelled));
++    assert_eq!(download.next_chunk(), Err(DownloadError::Cancelled));
++    let error = download.read(&mut [0]).unwrap_err();
++    assert!(error.get_ref().unwrap().is::<DownloadError>());
++
++    receive_download_request(&servo_test, &url).deny();
++    drop(receive_download_request(&servo_test, &url).accept());
++    servo_test.servo().spin_event_loop();
++    assert!(errors.unhandled_download.borrow().is_none());
++    assert_eq!(errors.other_errors.get(), 0);
++}
++
++#[test]
++fn test_download_that_is_not_handled() {
++    struct DefaultDelegate;
++    impl WebViewDelegate for DefaultDelegate {}
++
++    let servo_test = ServoTest::new();
++    let (_server, url) = serve_attachment();
++    let errors = Rc::new(ServoErrors::default());
++    servo_test.servo().set_delegate(errors.clone());
++
++    let _webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(Rc::new(DefaultDelegate))
++        .url(url.clone())
++        .build();
++    let unhandled = errors.clone();
++    servo_test.spin(move || unhandled.unhandled_download.borrow().is_none());
++    assert_eq!(errors.unhandled_download.borrow().as_ref(), Some(&url));
++    assert_eq!(errors.other_errors.get(), 0);
++}
+diff --git a/components/servo/webview_delegate.rs b/components/servo/webview_delegate.rs
+index fc903cd400800117adada8223dab748cb9a7cabd..3e537346e1359bb986eb5279ebcb2db9fdde08fb 100644
+--- a/components/servo/webview_delegate.rs
++++ b/components/servo/webview_delegate.rs
+@@ -23,6 +23,7 @@ use tokio::sync::oneshot::Sender;
+ use url::Url;
+ use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
+ 
++use crate::download::DownloadRequest;
+ use crate::proxies::ConstellationProxy;
+ use crate::responders::{AutomaticResponder, OneshotSender, ServoErrorSender};
+ use crate::webview::Cursor;
+@@ -1074,6 +1075,17 @@ pub trait WebViewDelegate {
+     /// After this point, any further responses to that request will be ignored.
+     fn hide_embedder_control(&self, _webview: WebView, _control_id: EmbedderControlId) {}
+ 
++    /// Request to save a file that content in this [`WebView`] offers as a download, either with
++    /// the `download` attribute of a link or with a `Content-Disposition: attachment` header.
++    ///
++    /// The page never sees the file, so a download that is not handled is lost. For that reason
++    /// Servo logs a [`DownloadRequest`] that is dropped without an answer, and reports it with
++    /// [`ServoError::DownloadNotHandled`](crate::ServoError::DownloadNotHandled).
++    ///
++    /// Note: For downloads of a [`WebView`] that has closed since they started, Servo will call
++    /// [`crate::ServoDelegate::request_download`].
++    fn request_download(&self, _webview: WebView, _download_request: DownloadRequest) {}
++
+     /// Triggered when this [`WebView`] will load a web (HTTP/HTTPS) resource. The load may be
+     /// intercepted and alternate contents can be loaded by the client by calling
+     /// [`WebResourceLoad::intercept`]. If not handled, the load will continue as normal.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 0fdb2f9b6125b546949c08f6b59d4099eff76e2c..0332576b498a2996364a27c359bef5ff6d4cc36b 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -187,6 +187,8 @@ pub struct LoadData {
+     pub is_initial_about_blank: bool,
+     /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
+     pub has_transient_activation: bool,
++    /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-download>
++    pub source_allows_downloading: bool,
+ }
+ 
+ impl LoadData {
+@@ -233,6 +235,7 @@ impl LoadData {
+             container_document_encoding: None,
+             is_initial_about_blank: false,
+             has_transient_activation: false,
++            source_allows_downloading: true,
+         }
+     }
+ 
+diff --git a/components/shared/net/fetch/headers.rs b/components/shared/net/fetch/headers.rs
+index fab6eaf8c1973eae27677f29489b13a007a9dc91..05cef339c29456067df288937903284430c17454 100644
+--- a/components/shared/net/fetch/headers.rs
++++ b/components/shared/net/fetch/headers.rs
+@@ -7,6 +7,9 @@ use std::str::{Chars, FromStr};
+ 
+ use data_url::mime::Mime as DataUrlMime;
+ use headers::HeaderMap;
++use http::HeaderValue;
++use http::header::CONTENT_DISPOSITION;
++use percent_encoding::percent_decode;
+ 
+ /// <https://fetch.spec.whatwg.org/#http-tab-or-space>
+ const HTTP_TAB_OR_SPACE: &[char] = &['\u{0009}', '\u{0020}'];
+@@ -272,3 +275,107 @@ pub fn determine_nosniff(headers: &HeaderMap) -> bool {
+ 
+     values.is_some_and(|values| !values.is_empty() && values[0].eq_ignore_ascii_case("nosniff"))
+ }
++
++/// The first `Content-Disposition` header with the `attachment` disposition type.
++///
++/// The type is case-insensitive. The parameters, which may have non-ASCII bytes, do not affect it.
++pub fn get_attachment(headers: &HeaderMap) -> Option<&HeaderValue> {
++    headers.get_all(CONTENT_DISPOSITION).iter().find(|value| {
++        value
++            .as_bytes()
++            .split(|&byte| byte == b';')
++            .next()
++            .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
++    })
++}
++
++/// The filename in a `Content-Disposition` header. It can be hostile, and is not safe to use as a
++/// path.
++///
++/// <https://www.rfc-editor.org/rfc/rfc6266#section-4.3>
++pub fn get_content_disposition_filename(value: &HeaderValue) -> Option<String> {
++    let mut rest = value.as_bytes();
++    let mut filename = None;
++    let mut extended_filename = None;
++
++    // The disposition type comes first, without a value.
++    rest = &rest[rest.iter().position(|&byte| byte == b';')?..];
++    while let Some(parameter) = rest.strip_prefix(b";") {
++        let end_of_name = parameter
++            .iter()
++            .position(|byte| matches!(byte, b'=' | b';'))
++            .unwrap_or(parameter.len());
++        let (name, after_name) = parameter.split_at(end_of_name);
++        let Some(after_equals) = after_name.strip_prefix(b"=") else {
++            rest = after_name;
++            continue;
++        };
++        let (value, after_value) = collect_parameter_value(after_equals.trim_ascii_start());
++        rest = after_value;
++
++        // The first of several parameters with the same name counts.
++        let name = name.trim_ascii();
++        if name.eq_ignore_ascii_case(b"filename") {
++            filename.get_or_insert_with(|| decode_header_text(value));
++        } else if name.eq_ignore_ascii_case(b"filename*") && extended_filename.is_none() {
++            extended_filename = decode_extended_value(&value);
++        }
++    }
++    extended_filename.or(filename)
++}
++
++/// Collect a token or a quoted string, and return it with the input from the next semicolon on.
++fn collect_parameter_value(input: &[u8]) -> (Vec<u8>, &[u8]) {
++    let next_semicolon = |input: &[u8]| {
++        input
++            .iter()
++            .position(|&byte| byte == b';')
++            .unwrap_or(input.len())
++    };
++    let Some(quoted) = input.strip_prefix(b"\"") else {
++        let (value, rest) = input.split_at(next_semicolon(input));
++        return (value.trim_ascii_end().to_vec(), rest);
++    };
++
++    let mut value = Vec::new();
++    let mut position = 0;
++    while let Some(&byte) = quoted.get(position) {
++        position += 1;
++        match byte {
++            b'"' => break,
++            b'\\' if position < quoted.len() => {
++                value.push(quoted[position]);
++                position += 1;
++            },
++            _ => value.push(byte),
++        }
++    }
++    let rest = &quoted[position..];
++    (value, &rest[next_semicolon(rest)..])
++}
++
++/// Servers send UTF-8 as well as the ISO-8859-1 of the specification.
++fn decode_header_text(value: Vec<u8>) -> String {
++    String::from_utf8(value).unwrap_or_else(|error| {
++        error
++            .as_bytes()
++            .iter()
++            .map(|&byte| char::from(byte))
++            .collect()
++    })
++}
++
++/// <https://www.rfc-editor.org/rfc/rfc8187#section-3.2>
++fn decode_extended_value(value: &[u8]) -> Option<String> {
++    let mut parts = value.splitn(3, |&byte| byte == b'\'');
++    let charset = parts.next()?;
++    let _language = parts.next()?;
++    let bytes: Vec<u8> = percent_decode(parts.next()?).collect();
++    if charset.eq_ignore_ascii_case(b"utf-8") {
++        String::from_utf8(bytes).ok()
++    } else if charset.eq_ignore_ascii_case(b"iso-8859-1") {
++        Some(bytes.into_iter().map(char::from).collect())
++    } else {
++        None
++    }
++}
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 1d07e15b8c95ac8088087a30e5b204bc63126cd7..70a6b459e7c0dd32e85bf05110bcbed94c77b55e 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -194,6 +194,20 @@ pub enum BackpressureMode {
+     Controlled { initial_bytes: u64 },
+ }
+ 
++/// Which responses go to the embedder as a download instead of to the fetch target.
++#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum DownloadMode {
++    #[default]
++    Never,
++    /// Only a response whose `Content-Disposition` is `attachment`.
++    /// <https://html.spec.whatwg.org/multipage/#navigation-as-a-download>
++    Attachment,
++    /// Every response, because the request comes from a hyperlink with a `download` attribute.
++    /// This holds the value of the attribute.
++    /// <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
++    Hyperlink(String),
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#preload-key>
+ #[derive(Clone, Debug, Eq, Hash, Deserialize, MallocSizeOf, Serialize, PartialEq)]
+ pub struct PreloadKey {
+@@ -619,6 +633,9 @@ pub struct RequestBuilder {
+ 
+     /// Servo internal: Whether the response body is potentially throttled
+     pub backpressure_mode: BackpressureMode,
++
++    /// Servo internal: Whether the response may be a download
++    pub download_mode: DownloadMode,
+ }
+ 
+ impl RequestBuilder {
+@@ -666,6 +683,7 @@ impl RequestBuilder {
+             is_internal_request: Default::default(),
+             crash: None,
+             backpressure_mode: BackpressureMode::Disabled,
++            download_mode: DownloadMode::Never,
+         }
+     }
+ 
+@@ -843,6 +861,11 @@ impl RequestBuilder {
+         self
+     }
+ 
++    pub fn download_mode(mut self, download_mode: DownloadMode) -> RequestBuilder {
++        self.download_mode = download_mode;
++        self
++    }
++
+     pub fn build(self) -> Request {
+         let mut request = Request::new(
+             self.id,
+@@ -889,6 +912,7 @@ impl RequestBuilder {
+         request.policy_container = self.policy_container;
+         request.is_internal_request = self.is_internal_request;
+         request.backpressure_mode = self.backpressure_mode;
++        request.download_mode = self.download_mode;
+         request
+     }
+ 
+@@ -984,6 +1008,8 @@ pub struct Request {
+     pub is_internal_request: InternalRequest,
+     /// Servo internal: Whether the response body is potentially throttled
+     pub backpressure_mode: BackpressureMode,
++    /// Servo internal: Whether the response may be a download
++    pub download_mode: DownloadMode,
+ }
+ 
+ impl Request {
+@@ -1036,6 +1062,7 @@ impl Request {
+             is_internal_request: Default::default(),
+             crash: None,
+             backpressure_mode: BackpressureMode::Disabled,
++            download_mode: DownloadMode::Never,
+         }
+     }
+ 
