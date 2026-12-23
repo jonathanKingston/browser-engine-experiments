@@ -121,7 +121,7 @@ Then the gaps that nobody has claimed, starting with those that break navigation
 5. **`popstate` after a reload.** Patched by `popstate`. `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
 6. **Stylesheets whose `media` changes while they load.** Patched by `linkmedia`. Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
 7. **`Range.getClientRects()` inside one text node.** Patched by `rangerects`. CodeMirror stops with an error. Page: `range-text-rect`.
-8. **`adoptedStyleSheets`.** The code exists behind a preference. Run the listed WPT pages with it on, then decide whether to add it to the experimental set. Page: `adopted-stylesheets`.
+8. **`adoptedStyleSheets`.** Claimed by `adoptedstylesheets` (#432) in `servo/pending`. Not yet checked with our page. Page: `adopted-stylesheets`.
 9. **Number and range inputs with the keyboard.** Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
 10. **Closed `<select>` with the keyboard.** Pages: `select-type-letters`, `select-arrow-key`. Needs a WPT page.
 11. **Positions and hit testing of shapes inside `<svg>`.** Probably the largest item here. Pages: `svg-shape-rect`, `svg-shape-hit`.
@@ -131,7 +131,7 @@ Then the gaps that one library or test suite showed:
 12. **`innerHTML` and `<noscript>`.** First of these because it can defeat a sanitizer. Page: `noscript-in-inner-html`. Needs a WPT page.
 13. **Nonces set with `script.nonce`.** Pages: `nonce-property`, `nonce-attribute`.
 14. **Computed width of `border-box` elements.** Fixes 9 jQuery tests. Page: `border-box-computed-width`.
-15. **A `<style>` added to a styled shadow tree.** Page: `style-added-to-styled-shadow`. Needs a WPT page.
+15. **A `<style>` added to a styled shadow tree.** `shadowstylechange` (#432) may cover it. Not yet checked with our page. Page: `style-added-to-styled-shadow`. Needs a WPT page.
 16. **Repeated headers in `getAllResponseHeaders()`.** Patched by `xhrheaders`. Page: `repeated-response-header`.
 17. **`parsererror` from `DOMParser`.** Page: `xml-parse-error`.
 18. **Width of `<col span>`.** Page: `col-span-width`. Needs a WPT page.
@@ -174,13 +174,13 @@ Five entries in `servo/pending` cover items 5, 6, 7, 16 and 19. They are one bat
 
 A step fails if it fails three times in a row. The reduced pages, the two Speedometer suites and jQuery’s `css`, `effects` and `traversing` modules gave the same result each time. The WPT pages ran once on each build. No library step or jQuery test that passed before fails now. Two WPT pages lost a pass:
 
-* `the-history-interface/001.html` has a race. In 37 further runs of each build it failed 7 times before and 12 times after, always with the same one or four assertions. That difference can be chance, and none of the patches adds an event to this page.
+* `the-history-interface/001.html` has a race. We ran it 348 times on each of two builds that differ only in `popstate`, in turn. It failed 112 times without the patch and 125 with it, always at the same one or four assertions. The difference is within chance (p about 0.3). A `hashchange` event from an earlier step can reach the listener of a later one.
 * `link-error-handler-triggers-abort-crash.html` timed out once, then passed three times.
 
 `xhr/getallresponseheaders.htm` still fails. Its requests for `.asis` files end in a network error on both builds, so it never reaches the headers.
 
-* **`popstate`:** the constellation only tells a document about a traversal that changes its entry, so the event now fires each time. We compared seven sequences of pushing, replacing, reloading and moving through history with Chromium. Only `history.state` right after a reload differs (item 20).
-* **`linkmedia`:** the sheet takes the current `media` attribute when it finishes loading. Twenty cases match Chromium. They change, remove or empty the attribute during and after the load, change `href` too, move the link to another document, or fail to load.
+* **`popstate`:** the constellation only tells a document about a traversal that changes its entry, so the event now fires each time. We compared 18 sequences of loading, pushing, replacing, reloading and moving through history with Chromium, three of them in a frame. A first load or a plain reload fires no event. Only `history.state` right after a reload differs (item 20).
+* **`linkmedia`:** the sheet takes the current `media` attribute when it finishes loading. Twenty-three cases match Chromium. They change, remove or empty the attribute during and after the load, change `href` too, move or remove the link, or fail to load. This gap and the `popstate` one are also in the unpatched pin.
 * **`rangerects`:** ranges now have rectangles for selected text, and for selected elements whose parent is not selected. Ranges over elements used to include everything after the range. Three differences from Chromium remain:
     * Text in `::first-letter` is left out.
     * A collapsed range in white space that is not rendered, or a range that holds only a line break, has no rectangle.
