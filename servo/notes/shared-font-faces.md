@@ -1,0 +1,49 @@
+# `@font-face` rules with the same file
+
+Two `@font-face` rules can use one file and still differ in their other descriptors. Servo cached fonts by file and requested style, not by rule, so such rules shared one font. The rule that was used first decided how all of them looked. `sharedfont` fixes this.
+
+## What was mixed up
+
+| Descriptor or rule | Effect |
+|---|---|
+| `font-feature-settings` | Features of the other rule |
+| `font-variation-settings` | Axis values of the other rule |
+| `font-style` | Slant limits of the other rule, and a missing or extra fake italic |
+| `font-weight` | A missing or extra fake bold |
+| `@font-feature-values` | Values for the other rule's family |
+
+Page text, canvas text, workers with an `OffscreenCanvas`, `url()` and `local()` were all affected. A `local()` rule could also get the look of the installed font itself. Fonts from an `ArrayBuffer` were not, because each has its own identifier.
+
+`unicode-range` and `@font-palette-values` were already right. Servo ignores `size-adjust`, the metric overrides and the `font-language-override` descriptor, so there was nothing to mix up.
+
+A second bug had the same cause. A family dropped a rule if an earlier one had the same file, weight, width, style and range. A rule added later from script then had no effect.
+
+## How it works
+
+The cache key now also has the weight and style ranges, whether the rule sets them, and the feature and variation settings. Rules that agree on these still share a font, even in different families, because text is not shaped across different fonts. That keeps Arabic joining right in `css/css-text/text-encoding/shaping-join-002.html`. The bytes of the file are shared in all cases.
+
+`@font-feature-values` depends only on the family, so it is not in the key. Layout looks for the first family in the style that has the font for the character. If one piece of text uses two such families that share a font, the first one decides.
+
+## Checks
+
+- [`shared-font-faces.html`](../bench/shared-font-faces.html) passes all 64 checks in Chromium and in the patched build, also in multiprocess mode. Unpatched Servo and the stage before fail the same 23.
+- 1,500 random changes to rules that share files all looked the same as a new document with the same rules. The stage before went wrong in 16 of 150.
+- For 200 rules with different features and one file, layout and restyling are not slower. Peak memory grew from 376 to 388 MB, for 200 fonts instead of one at each size. Pages without such rules did not change measurably.
+
+WPT ran twice on each build, over 5,538 pages for fonts, font loading, text, writing modes and canvas text:
+
+| Page | Before | After |
+|---|---|---|
+| `css/css-fonts/alternates-order.html` | Failed | Passes |
+| `css/css-fonts/font-feature-resolution-001.html` | Failed | Passes |
+| `css/css-fonts/font-feature-resolution-002.html` | Failed | Passes |
+| `css/css-fonts/font-feature-settings-descriptor-01.html` | Failed 1 of 2 | Passes |
+
+The last one is a race. Layout can run after the first rule is added and before the second, and then the wrong rule made the font.
+
+No page or assertion was lost, except in `css/css-fonts/variations/at-font-face-font-matching.html`, which changes on every run. It stops waiting as soon as any of its fonts has loaded. In 30 runs alone it passed 98.2 assertions on average before and 97.9 after, with a standard deviation of 1.3.
+
+## Limits
+
+- Faces that script makes with `new FontFace()` still ignore `featureSettings`, `variationSettings` and the slant limits. Servo does not pass those descriptors on.
+- macOS and Windows are not tested.
