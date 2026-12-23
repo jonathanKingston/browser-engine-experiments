@@ -35,7 +35,7 @@ No page passes on the first build and fails on the last. Three pages changed bet
 
 The rooting lint reports no errors, and no warnings in the files changed here.
 
-37 short drags through WebDriver also ran on the last build, with no panics. They cover read-only, disabled and password fields, `maxlength`, a 2 MB string, empty data, sources of 1 px and 1e9 px, Escape, and scripts that remove the source, the target or the whole page during the drag.
+38 short drags through WebDriver also ran on the last build, with no panics. They cover read-only, disabled and password fields, `maxlength`, a 2 MB string, empty data, sources of 1 px and 1e9 px, Escape, and scripts that remove the source, the target or the whole page during the drag.
 
 ## Still failing
 
