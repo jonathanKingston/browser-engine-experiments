@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_benchmarks import SAVED, ended, geomean, job, read, reduce, save, shared, summarize, table
+from servo_benchmarks import SAVED, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
 
 
 def result(status, *events):
@@ -76,6 +76,16 @@ class Benchmarks(unittest.TestCase):
         found = summarize(records)["servo"]
         self.assertEqual(found["runs"], [8])
         self.assertEqual(found["failures"], {"C": {"runs": 1, "error": "no memory"}})
+
+    def test_run_without_every_test_has_no_total(self):
+        found = summarize([sample("base", 0, {"A": 2}, score=2, skipped=["B"], report="a"),
+                           sample("base", 0, {"A": 2, "B": 8}, score=4, report="b")])["base"]
+        self.assertEqual((found["runs"], found["tests"]["A"]["runs"], found["failures"]), ([4], 2, {}))
+
+    def test_skips_apply_to_one_browser_or_all(self):
+        specs = ["A", "base=Canvas Arcs", "chrome=B"]
+        self.assertEqual(skipped(specs, "base"), {"A", "Canvas Arcs"})
+        self.assertEqual(skipped(specs, "servo"), {"A"})
 
     def test_browsers_compare_on_the_tests_all_finished(self):
         summary = summarize([sample("servo", 0, {"A": 2}, status="failed", stopped="B"),

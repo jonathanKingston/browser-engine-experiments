@@ -197,10 +197,11 @@ def geomean(values):
 
 
 def totals(samples):
-    """The score of each round that finished every test. A partial score would flatter a browser."""
+    """The score of each round that ran and finished every test. A partial score would flatter a browser."""
     rounds = defaultdict(list)
     for sample in samples:
-        rounds[sample["round"], sample["alone"]].append(sample.get("score"))
+        rounds[sample.get("report"), sample["round"], sample["alone"]].append(
+            None if sample.get("skipped") else sample.get("score"))
     return [geomean(scores) if len(scores) > 1 else scores[0] for scores in rounds.values() if all(scores)]
 
 
@@ -280,7 +281,7 @@ def read(paths):
             if entry["setup"].get(key) != setup.get(key):
                 raise ValueError(f"{path} has another {key}")
         entry["setup"] = {**entry["setup"], "browsers": {**entry["setup"]["browsers"], **setup["browsers"]}}
-        entry["records"] += [line for line in lines[1:]]
+        entry["records"] += [{**line, "report": str(path)} for line in lines[1:]]
     return suites
 
 
@@ -316,11 +317,11 @@ def run(args):
         names.append(name)
     server = perfrun.serve(0)
     port = server.server_address[1]
-    chosen = []
-    if args.alone or args.only or args.skip:
-        chosen = [test for test in test_names(args.suite, names[-1], port)
-                  if re.search(args.only or "", test) and test not in args.skip]
-    loads = [[test] for test in chosen] if args.alone else [chosen]
+    every = test_names(args.suite, names[-1], port)
+    picked = [test for test in every if re.search(args.only or "", test)]
+    skips = {name: skipped(args.skip, name) for name in names}
+    if unknown := set().union(*skips.values()) - set(every):
+        raise SystemExit(f"No test {', '.join(sorted(unknown))}")
     with args.out.open("x") as out:
         def write(record):
             out.write(json.dumps(record) + "\n")
@@ -333,18 +334,27 @@ def run(args):
             # Drift on the machine should not fall on the same browser every round.
             order = names[index % len(names):] + names[:index % len(names)]
             for name in order:
+                chosen = [test for test in picked if test not in skips[name]]
+                loads = [[test] for test in chosen] if args.alone else [chosen if chosen != every else []]
                 for tests in loads:
                     task = job(args.suite, tests, args.fps)
                     extra = args.servo_arg if name not in ("chrome", "firefox") else []
                     result = perfrun.run_one(name, task, port, index, extra)
                     sample = {"browser": name, "round": index, "test": tests[0] if args.alone else "all",
                               "alone": args.alone, **reduce(result)}
+                    if chosen != every:
+                        sample["skipped"] = [test for test in every if test not in chosen]
                     write(sample)
                     last = sample.get("score") or len(sample["scores"])
                     note = "; ".join(item["error"] for item in sample.get("errors", ()))[:120]
                     print(f"#{index} {name:10} {sample['test']:32} {sample['status']:9} {sample['seconds']:7.1f}s "
                           f"{last:9.3f} {sample.get('stopped') or ''} {note}", flush=True)
     server.shutdown()
+
+
+def skipped(specs, browser):
+    """The tests to leave out in this browser. A plain name leaves the test out in all of them."""
+    return {test for name, _, test in (spec.rpartition("=") for spec in specs) if name in ("", browser)}
 
 
 def test_names(suite, browser, port):
@@ -368,7 +378,8 @@ def main():
     parser.add_argument("--fps", type=int, default=60,
                         help="frame rate MotionMark aims for; 0 leaves it to the page (default: 60)")
     parser.add_argument("--only", help="regular expression for the names of tests to run")
-    parser.add_argument("--skip", action="append", default=[], help="test to leave out")
+    parser.add_argument("--skip", action="append", default=[], metavar="[NAME=]TEST",
+                        help="test to leave out, in one browser or in all")
     parser.add_argument("--alone", action="store_true", help="start a browser for every test")
     parser.add_argument("--servo-arg", action="append", default=[])
     parser.add_argument("--out", type=Path)
