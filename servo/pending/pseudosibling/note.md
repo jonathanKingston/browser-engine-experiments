@@ -1,1 +1,0 @@
-**Restyle element-backed pseudo-elements of moved siblings.** Record structural tests on the originating element separately, since rematching that element alone does not reach the pseudo-element’s node.
