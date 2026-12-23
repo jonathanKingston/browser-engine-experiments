@@ -1,15 +1,17 @@
 # Color fonts and palettes
 
-A layered color font describes each glyph as a stack of ordinary outlines, one color each. The `COLR` table lists the layers and `CPAL` holds the palettes. Before `colrlayers`, Servo painted only the plain outline of such a glyph on Linux, which is often empty.
+A layered color font describes each glyph as a stack of ordinary outlines, one color each. The `COLR` table lists the layers and `CPAL` holds the palettes. Before `colrlayers`, Servo painted only the plain outline of such a glyph on Linux, which is often empty. Version 1 of the table adds gradients, transforms and blend modes. Before `colrpaint`, those glyphs were plain outlines too.
 
 | Entry | What it does |
 |---|---|
 | `colrlayers` | Paints `COLR` version 0 glyphs with the font's first palette |
 | `fontpalette` | Adds `font-palette`, `@font-palette-values`, `CSSFontPaletteValuesRule` and repainting when a rule changes |
+| `colrpaint` | Paints `COLR` version 1 glyphs as images |
+| `fonttech` | Accepts `tech()` in `@font-face` and answers `@supports font-tech()` |
 
 ## How it works
 
-Layout pushes the layers as text, one run for each change of color, so neither entry changes WebRender. Opacity, transforms, clips, shadows and vertical text work as they do for other text. The color is not part of a glyph cache key, because every palette uses the same outlines.
+Layout pushes the layers of a version 0 glyph as text, one run for each change of color, so `colrlayers` and `fontpalette` do not change WebRender. Opacity, transforms, clips, shadows and vertical text work as they do for other text. The color is not part of a glyph cache key, because every palette uses the same outlines.
 
 A palette lookup needs the font family, not only the font. Servo shares one font between `@font-face` rules with the same URL, and each can have its own `@font-palette-values` rule. Layered fonts with different `unicode-range` descriptors therefore no longer share a font. Other fonts still do, because splitting them broke Arabic joining in `css/css-text/text-encoding/shaping-join-002.html`.
 
@@ -20,10 +22,117 @@ Palettes only affect painting. A changed rule rebuilds the display list without 
 | Kind of font | Page text on Linux | Canvas text |
 |---|---|---|
 | `COLR` version 0 | Yes, new | Yes, as before, but always with the first palette |
-| `COLR` version 1 | No. It paints the plain outline, as before | Yes, as before |
+| `COLR` version 1 | Yes, new | Yes, as before, but always with the first palette |
 | Bitmaps (`CBDT`, `sbix`) | Unchanged | Unchanged |
 
+A glyph with both versions uses version 1. `text-stroke` and `background-clip: text` do not work for any text in this build.
+
+`::selection` changes the background but not the color of text, color glyphs or not. That was so before.
+
 macOS and Windows are not tested. The new code is turned off there, because WebRender uses the system's text drawing, which should paint the layers itself. `font-palette` parses there but has no effect.
+
+## Version 1 glyphs
+
+### Why they are images
+
+| Option | Size | Cost and limits |
+|---|---|---|
+| Paint each glyph to an image and push that (chosen) | One new file in `fonts`, one in `layout`. No WebRender change | Painting once per glyph, size and color, then one textured rectangle per frame. Text under a rotation or a pinch zoom is resampled |
+| Build glyphs from display list items | Needs clips in the shape of a glyph, sweep and two-circle gradients, and `src-in` and similar modes, none of which WebRender has | Sharp at every scale, but each glyph would need several offscreen surfaces per frame |
+| Let WebRender's glyph rasterizer paint them | A patched WebRender crate, and a way to send it the palette | The palette would become part of the glyph cache key. Another crate to carry |
+
+`components/fonts/color_glyph_painter.rs` paints with `vello_cpu`, the rasterizer that canvas already uses. It does not use `glifo`, which canvas uses on top of that, because `glifo` ignores palettes and panics on a palette index out of range.
+
+`components/layout/display_list/color_glyph_images.rs` keeps the images. An image is found by font, glyph, size, orientation, palette and, if the glyph uses it, text color. The font includes its variation settings. An image goes away once two display lists in a row do not use it.
+
+The image has the resolution of the screen, including the scale of CSS transforms. Servo puts ordinary glyphs on whole device pixels on Linux, and WebRender does the same with images, so they need no versions for positions between pixels. Scales of transforms are rounded up to one of eight steps per doubling. That way an animated scale does not repaint every glyph in every frame.
+
+### Limits
+
+A display list can use up to 32 million pixels of images (128 MiB). All paint operations together can cover up to 268 million pixels, and one image can be 2,048 pixels wide and high. Beyond that, images get a lower resolution. A display list can also have about two million paint operations. Glyphs that do not fit use their version 0 layers or the plain outline. All 4,012 glyphs of Noto Color Emoji take about half of that.
+
+A glyph can have 16,384 paints, 64 levels, 131,072 gradient stops and 524,288 path elements.
+
+### Broken and hostile version 1 fonts
+
+`servo/bench/color-glyph-fonts.py` builds a font with 40 of these glyphs. The sanitizer rejects it as a web font, so it was tested as an installed font:
+
+| Problem | Result |
+|---|---|
+| Cycles, more than 64 levels, too many layers or stops | Plain outline. Chromium paints nothing |
+| Palette index out of range | Skips that layer. Chromium paints it magenta |
+| Transforms that are huge, singular or not finite, gradients between equal points, empty clips | Paints what is left of the glyph |
+| Fill without a clip or a clip box | Paints nothing, as Chromium does |
+| 3,000 nested blend modes, or 7,500 gradients in one place | Paints them, with a lower resolution where needed |
+
+Time to load the page and paint it once, without and with `colrpaint`:
+
+| Page | Before | After | Peak memory after |
+|---|---|---|---|
+| Every glyph at 80 pixels | 0.16 s | 0.45 s | 340 MB |
+| Every glyph at 400 pixels | 0.15 s | 0.86 s | 319 MB |
+| Every glyph in 100 sizes | 0.25 s | 0.83 s | 401 MB |
+| Nested blend modes in 250 sizes | 0.20 s | 0.93 s | 386 MB |
+
+An earlier build with the same limits also painted 100,000 spans that each have their own color. That took 8.3 seconds instead of 4.7, and 1,167 MB instead of 1,111.
+
+Random changes to the test fonts gave about 590,000 glyphs. None made the painter panic with debug assertions on, and the slowest took 0.5 seconds.
+
+### Compared with Chromium
+
+The same script builds a font with 86 glyphs that cover every kind of paint and all 28 blend modes, and a variable font with 7. The 86 glyphs were painted at 24 and 80 pixels, at two device pixels per CSS pixel, with a translucent text color, a shadow, two other palettes, and sideways. In every case, 84 or more of them stay within 64 of 255 of Chromium at every pixel. The exceptions are one hard edge in a repeating sweep gradient (34 pixels, by up to 204), and two pixels of a shadow (66). The variable glyphs match at four weights, by at most 28.
+
+These differences remain:
+
+* A gradient to a transparent color. Servo interpolates premultiplied colors, as the specification says and canvas text does. Chromium does not, so its middle colors are up to 52 of 255 away.
+* A radial gradient that starts with a negative radius. Chromium's colors are up to 22 of 255 away from the calculated ones.
+* Text in a scaled or rotated element has slightly softer edges, because the image is resampled.
+* Glyphs larger than 2,048 device pixels are blurry. So is text that is scaled by a pinch zoom, or by a transform outside of its frame.
+* Upright vertical text can be too high. Without a `VORG` table, `harfrust` works out the position from the box around the outline, and Noto's outlines are empty. Builds without these patches shape it the same way. Vertical writing modes are off by default.
+
+### Colors between gradient stops
+
+The specification asks for gradients in linear light with premultiplied alpha. Chromium uses the encoded sRGB values without premultiplying ([Skia's source](https://github.com/google/skia/blob/main/src/ports/SkFontHost_FreeType_common.cpp)). By default, Servo premultiplies but also uses the encoded values, so that fonts look like they do in Chromium. `compat_color_glyph_srgb_gradients_enabled=false` makes gradients in page text follow the specification in both. Canvas text uses encoded values too, and the preference does not change it.
+
+With the preference off, `vello_cpu` approximates the curve with straight pieces. In a gradient compared with calculated colors, almost all pixels are within 2 of 255, but one next to a stop with a dark channel is 21 away. The curves also cost more: the slowest hostile pages take 2.3 seconds instead of 1.1 and use up to 1,277 MB. 700,000 more glyphs from changed fonts did not make the painter panic.
+
+This is from the [working draft](https://github.com/googlefonts/colr-gradients-spec/blob/main/OFF_AMD2_WD.md) of the text for the standard, under “Interpolation of Colors”. The published [`CPAL` chapter](https://learn.microsoft.com/en-us/typography/opentype/spec/cpal) says the same according to search results, but it could not be opened from the build environment.
+
+### Shadows
+
+WebRender multiplies images with the color of the shadow, which would tint an emoji instead of painting its shape. Text with a shadow and version 1 glyphs therefore gets a second, white image for the shadow, painted before the text.
+
+### Speed
+
+An ordinary page with 500 paragraphs takes the same time as before: 1.27, 1.32 and 1.24 seconds for 60 frames, against 1.22, 1.32 and 1.25.
+
+A page with about 950 different emoji from Noto Color Emoji, for 60 frames including loading. Before, it painted nothing:
+
+| Change in every frame | Before | After | System bitmap emoji |
+|---|---|---|---|
+| Repaint | 0.79 s | 1.01 s | |
+| Scroll | 0.84 s | 0.95 s | 1.17 s |
+| Text color | 0.86 s | 0.91 s | |
+| Zoom with a transform | 0.86 s | 1.71 s | 3.44 s |
+| Font size | 0.89 s | 6.90 s | 6.53 s |
+
+A new font size in every frame has to paint every emoji again, as it does for bitmap emoji.
+
+## `tech()` in `@font-face`
+
+Stylo can parse `tech()`, but it was turned off for Servo, so a source with it was ignored even if the font would have worked. `fonttech` turns it on and answers for each technology:
+
+| Technology | Linux | macOS and Windows |
+|---|---|---|
+| `features-opentype` | Yes | Yes |
+| `variations` | With `layout_css_font_variations_enabled` | The same |
+| `color-COLRv0`, `color-COLRv1`, `palettes` | Yes | No, not tested |
+| `features-aat`, `features-graphite`, `color-SVG`, `color-sbix`, `color-CBDT` | No | No |
+| `incremental` | No | No |
+
+The sanitizer removes the tables for the technologies in the fourth row from web fonts. A test font with `sbix` bitmaps painted its outlines, and a web copy of the `CBDT` version of Noto Color Emoji did not load. Those bitmaps only work in installed fonts, which `tech()` is not about.
+
+`font-face-src-tech.html` expects a browser to accept `features-aat`, `color-sbix`, `color-CBDT` and `variations-avarv2`, so four of its 40 assertions still fail.
 
 ## Text color
 
@@ -35,7 +144,7 @@ With a partly transparent text color, or a partly transparent shadow, the color 
 
 ## Broken and hostile fonts
 
-The font sanitizer rejects web fonts with a broken `COLR` or `CPAL` table, so they fall back to another font. Installed fonts skip that check. These were tested as installed fonts:
+The font sanitizer rejects web fonts with a broken `COLR` or `CPAL` table, so they fall back to another font. Installed fonts skip that check. These version 0 fonts were tested as installed fonts:
 
 | Problem | Result |
 |---|---|
@@ -68,8 +177,18 @@ In 60 random sequences of 40 changes to rules, stylesheets and properties, each 
 
 Painting a page of 7,500 text fragments 200 times took a median of 14.0 seconds of CPU time before, 14.1 with `colrlayers` and 14.1 with `fontpalette`. Single runs varied between 13.5 and 15.6 seconds.
 
+### Version 1 and `tech()`
+
+WPT hardly covers version 1. Each pair runs the same 3,476 pages: the 3,364 above, and the `@supports` and `@import` pages.
+
+* `colrpaint` changes no page result.
+* `fonttech` fixes `at-supports-font-tech-001.html` and 10 more assertions: eight in `font-face-src-tech.html`, and one each in `CSS-supports-L5.html` and `import-conditions.html`.
+* `at-font-face-font-matching.html` changes on every run, as before.
+* `font-feature-settings-descriptor-01.html` is intermittent, also without these entries. In the saved runs it passes only with `fonttech`, but that is chance: other runs of the same pages gave other results, and run alone it passed four times out of four on the first and last build.
+
+The checks that matter for version 1 are outside of WPT. After 60 random sequences of 40 changes to text, size, color, palette and transform, 55 pages match a fresh one exactly. In the other five, some pixels are one color level away. A page with system bitmap emoji paints the same bytes as before. `servo_fuzz.py --relayout` gives the same results for 240 pages with and without the entries.
+
 ## Not done
 
 * `palette-mix()` and smooth interpolation of `font-palette`. Stylo does not parse the function.
-* `COLR` version 1 in page text. It needs gradients, transforms and blend modes.
 * Palettes in canvas text.
