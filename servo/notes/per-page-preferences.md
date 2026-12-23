@@ -112,9 +112,9 @@ For workers, a build with [`trace.patch`](per-page-preferences/trace.patch) logs
 
 `--pref` and the checkbox gave the same results on builds with and without the patches.
 
-On 692 WPT pages, mostly about Content Security Policy, windows and workers, both builds gave the same result for every page and subtest: 479 pages and 9,193 subtests pass. No override was set there.
+On 692 WPT pages, mostly about Content Security Policy, windows and workers, the baseline passes 479 pages and 9,193 subtests. The only difference is one subtest that the patched build passes, in `navigation-unload-same-origin-fragment.html`. That page changes between runs: in five more it passed three times before and once after. No override was set in these runs.
 
-The unit tests of the config crate and the 19 service worker tests of the network crate pass. The `crown` rooting lint has not finished yet.
+The unit tests of the config crate and the 19 service worker tests of the network crate pass. So does the `crown` rooting lint.
 
 ```sh
 python3 servo/notes/per-page-preferences/pages.py BINARY single
@@ -132,7 +132,7 @@ A change on `servo:preferences` stays in the content process of that page. After
 | Step | Size |
 |---|---|
 | Shared table | Done: 38 files, 284 lines added and 129 removed. 16 of the files are the descriptions |
-| Overrides and two switches | Done: 23 files, 227 lines added and 14 removed |
+| Overrides and two switches | Done: 25 files, 224 lines added and 10 removed |
 | Other script switches: 11, read in 12 places | One line each, and a new argument for the hyphen switch. The service worker one needs a decision: it runs in the worker, but the page sees the error |
 | Other network switches: 2 | One line each, plus an argument for `opaque_blob` |
 | Constellation: 1 | One line, using the pipeline of the parent |
