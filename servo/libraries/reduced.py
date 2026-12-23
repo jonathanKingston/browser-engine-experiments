@@ -39,6 +39,12 @@ def click_option(b):
     return b.js("return [x.value, log]")
 
 
+def state_after_reload(b):
+    b.js("history.pushState({n: 2}, '', '?2')")
+    b.call("POST", "/refresh")
+    return b.js("return [location.search, history.state]")
+
+
 def back_after_reload(b):
     b.js("history.pushState(null, '', '?2')")
     b.call("POST", "/refresh")
@@ -63,6 +69,9 @@ PAGES = {
     "svg-point-has-ctm": ("<svg id=x></svg>", "return !x.createSVGPoint || typeof x.getScreenCTM === 'function'", True),
     "range-text-rect": ("<div id=x>text</div>", "const r=document.createRange();r.selectNodeContents(x.firstChild);"
                         "return [r.getClientRects().length, r.getBoundingClientRect().width>0]", [1, True]),
+    "range-caret-rect": ("<div id=x>text</div>", "const r=document.createRange();r.setStart(x.firstChild,2);"
+                         "const b=r.getBoundingClientRect();return [r.getClientRects().length, b.x>8, b.width, b.height>0]", [1, True, 0, True]),
+    "history-state-after-reload": ("", state_after_reload, ["?2", {"n": 2}]),
     "popstate-after-reload": ("", back_after_reload, ["", ["popstate"]]),
     "media-changed-while-loading": ("<link id=l rel=stylesheet href=/slow.css media=print><div id=x>x</div><script>l.media='all'</script>",
                                     lambda b: (time.sleep(1), b.js("return x.offsetWidth"))[1], 100),
