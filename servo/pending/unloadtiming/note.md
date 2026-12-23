@@ -1,0 +1,1 @@
+**Report when the previous page unloaded.** `unloadEventStart` and `unloadEventEnd` were always 0. As in the specification, they stay 0 after a cross-origin page or redirect. They also stay 0 for the first page in a frame, as in browsers.

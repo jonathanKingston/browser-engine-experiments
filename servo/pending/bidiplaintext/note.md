@@ -1,0 +1,1 @@
+**Give each paragraph its own direction with `unicode-bidi: plaintext`.** Blocks used one direction for all their lines. This is the default for `dir=auto` on `<textarea>` and `<pre>`. A line without text still uses the block's direction.
