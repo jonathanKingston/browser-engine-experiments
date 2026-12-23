@@ -6,6 +6,9 @@ Nothing reaches the network. A request the recording doesn't hold gets the answe
 for the same path with another query, since many pages add the time or a random number.
 Anything else gets a 404. scripts/servo_sites.py starts this for each site it replays.
 
+A page can get two answers from one address, such as a redirect that sets a cookie and
+then the page. The proxy keeps no cookies, so it gives the last answer that succeeded.
+
 The tally is written once the recording is read, and again when the proxy stops. A caller
 can wait for the file before it sends a browser here.
 """
@@ -44,9 +47,9 @@ class Replay:
             # The recorded length counts the bytes sent. The recording holds the decoded body, or none for a redirect.
             if "content-length" in response.headers:
                 response.headers["content-length"] = str(len(response.raw_content))
-            # The first answer wins, as the page saw it first.
-            self.exact.setdefault((request.method, request.pretty_url), response)
-            self.near.setdefault((request.method, request.pretty_url.split("?")[0]), response)
+            for answers, address in ((self.exact, request.pretty_url), (self.near, request.pretty_url.split("?")[0])):
+                if (request.method, address) not in answers or 200 <= response.status_code < 300:
+                    answers[request.method, address] = response
         self.done()
 
     def request(self, flow):
