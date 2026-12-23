@@ -12,7 +12,7 @@ from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
     first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
     multiprocess_measure, release_measure, run_summary, screenreader_measure, site_measures, site_report_measure,
-    tls_measure, write,
+    tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -203,6 +203,21 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_webgl_suite_counts_pages_whose_runs_all_pass(self):
+        rows = [{"url": "/_webgl/conformance/a.html", "chromium": "OK 2/2", "base": "OK 2/2", "old": "OK 2/2", "new": "OK 2/2"},
+                # One failing run of several is not a pass, and neither is a page with no assertions.
+                {"url": "/_webgl/conformance/b.html", "chromium": "OK 1/1", "base": "OK 1/1", "old": "OK 1/1",
+                 "new": "OK 1/1;TIMEOUT 0/1"},
+                {"url": "/_webgl/conformance2/c.html", "chromium": "OK 3/3", "base": "ERROR 0/0", "old": "OK 3/3", "new": "OK 3/3"},
+                {"url": "/_webgl/deqp/d.html", "chromium": "TIMEOUT 0/4", "base": "OK 4/4", "old": "OK 4/4", "new": "OK 4/4"}]
+        about = {"date": "2026-12-23", "renderer": "Software."}
+        suite = webgl_suite(rows, about, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual(suite, {**about, "stage": "new", "number": 7, "parts": [
+            {"name": "Outside deqp", "pages": 3, "servo": 2, "base": 2, "chromium": 3},
+            {"name": "deqp", "pages": 1, "servo": 1, "base": 1, "chromium": 0}]})
+        # The readiness check leaves deqp out.
+        self.assertEqual(webgl_measure(suite), {"passed": 2, "urls": 3, "browsers": {"chrome": 3}, "best": "chrome"})
 
     def test_release_and_site_report_checks_read_the_saved_counts(self):
         self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})
