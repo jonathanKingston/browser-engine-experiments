@@ -57,7 +57,7 @@ CLOSE, SHARE = 0.05, 0.95
 SHELLS = {"sh", "dash", "bash", "perl", "env"}
 
 PAGE = '<!doctype html><html lang="en"><meta charset="utf-8"><title>{}</title>{}</html>\n'
-# performance.timeOrigin and the clock at launch are both the system clock.
+# Date.now() and the clock at launch are both the system clock. Servo's performance.timeOrigin is not.
 REPORT = """<script>
 let frame = null;
 requestAnimationFrame(() => requestAnimationFrame(() => { frame = performance.now(); }));
@@ -66,7 +66,7 @@ const wait = setInterval(() => {
   // Firefox never reports a first paint.
   if (frame === null || !paint && performance.now() < frame + 1000) return;
   clearInterval(wait);
-  __post("start", {origin: performance.timeOrigin, frame, paint: paint ? paint.startTime : null});
+  __post("start", {origin: Date.now() - performance.now(), frame, paint: paint ? paint.startTime : null});
 }, 20);
 </script>"""
 SCRIPT = """<body><script>
