@@ -29,10 +29,10 @@ Linux x86_64, Servo `875075355c`, WPT `c154e12b61`, GStreamer 1.24.2 with the go
 |---|---|---:|---:|
 | `trackselection` to `indexedsetter` | Dummy (saved) | 687 | 692 |
 | `trackselection` to `indexedsetter` | GStreamer | 774 | 783 |
-| `cueclass` to `mediaduration` | Dummy | 692 | 703 |
-| `cueclass` to `mediaduration` | GStreamer (saved) | 783 | 815 |
+| `cueclass` to `mediaduration` | Dummy (saved) | 692 | 703 |
+| `cueclass` to `mediaduration` | GStreamer | 783 | 815 |
 
-The second batch was saved with GStreamer because most of it needs real playback.
+Both saved comparisons use the dummy backend, because the dashboard adds them to an estimate of the scored run. The table is the only record of the GStreamer runs.
 
 No `webvtt/rendering` page changed to a pass. Eleven that crashed in layout now render and fail on the comparison, because of `cueclass`.
 
@@ -53,6 +53,8 @@ Three `permissions-policy-nested-header-policy-*` pages now time out instead of 
 - `pendingtexttracks`: resource selection first selects default tracks that were added in the same task. Otherwise the element would not wait for them.
 
 ## CPU cost of the position updates
+
+The interval stays at 20 ms, so that cues start and end on time.
 
 CPU use as a percentage of one core, with the interval set to 500 ms (before), 100 ms and 20 ms (this series). "Update threads" are the script, GstPlay and constellation threads, which handle the updates.
 
