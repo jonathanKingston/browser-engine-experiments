@@ -1531,7 +1531,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1448. **Show a modal dialog inside a hidden ancestor.** Add `visibility: visible` to `dialog:modal` in the user agent style sheet.
 1449. **Return focus from a dialog only if the dialog had it.** Look for the dialog among the ancestors of the focused element, across shadow trees.
 1450. **Keep command and toggle events inside the tree of their source.** Honour `composed` in the constructors, and stop the event path where the retargeted source is the parent.
-1451. **Stop mouse events at disabled form controls.** `mousedown`, `mouseup`, `click` and `dblclick` do not reach a disabled control or its ancestors. Pointer events still do.
+1451. **Stop mouse events at disabled form controls.** `mousedown`, `mouseup`, `click` and `dblclick` do not reach a disabled control or its ancestors. Pointer events still do. Eight assertions of `event-propagate-disabled.tentative.html` stop passing. The page does not wait for events, so they passed when none arrived.
 1452. **Put the children of an XHTML template in its content.** The XML parser appends to the template contents.
 1453. **Report a module error after the microtasks before it.** Use a rejection handler on the evaluation promise.
 1454. **Clear `currentSrc` when an image loses its sources.** The update happens at once and does not wait for a microtask.

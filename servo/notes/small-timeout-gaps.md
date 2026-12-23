@@ -46,4 +46,4 @@ The check takes about 3 ms for each frame with 1,000 such elements, and 41 ms wi
 
 ## Font palettes
 
-Four `palette-values-rule-*` pages timed out because Servo had no `@font-palette-values` rule. The pending entries `colrlayers` and `fontpalette` fix them. [How they work, results and limits](color-fonts.md).
+Four `palette-values-rule-*` pages timed out because Servo had no `@font-palette-values` rule. `colrlayers` and `fontpalette` fix them. [How they work, results and limits](color-fonts.md).

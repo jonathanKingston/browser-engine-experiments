@@ -72,7 +72,7 @@ Each cause has a page without a library in `servo/libraries/reduced.py`. Every p
 | Cause | Seen in | WPT | Fix |
 | --- | --- | --- | --- |
 | Hiding an element leaves its box behind if the page has a numbered list or a CSS counter. `offsetWidth` keeps the old size. The counter pass from stage `counters` stops at a hidden element before it marks the path to it. | jQuery `toggle()`, `:visible` and `:hidden` (4 tests) | None found | `counterhidden` in [#325](https://github.com/jonathanKingston/browser-engine-experiments/pull/325). It works. |
-| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `servo/pending/svgctm` on `main`. It works. |
+| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `svgctm`, stage 1301. It works. |
 
 ### Gaps that affect all or most libraries
 
@@ -112,7 +112,7 @@ All 20 causes are here. Each item is done when its pages in `reduced.py` pass, a
 First, land the four fixes that are waiting. They work, as [the check below](#check-of-the-waiting-fixes) shows:
 
 1. **Hidden elements beside a counter.** `counterhidden` in #325. Our regression. Pages: `hide-block-beside-counter`, `hide-block-without-counter`. Needs a WPT page.
-2. **`getScreenCTM`.** `servo/pending/svgctm` on `main`. Our regression. Page: `svg-point-has-ctm`.
+2. **`getScreenCTM`.** Fixed by `svgctm`. Our regression. Page: `svg-point-has-ctm`.
 3. **Radio buttons and arrow keys.** `radioarrows` in #311. Page: `radio-arrow-key`.
 4. **Documents in `<frame>`.** `framenavigable` in #311. Page: `frame-document`.
 
