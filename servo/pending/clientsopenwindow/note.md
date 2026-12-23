@@ -1,1 +1,0 @@
-**Add `Clients.openWindow()`, `WindowClient.focus()` and `navigate()` as rejections.** The first two need a user activation, which a service worker never gets here, and navigation is not supported yet.
