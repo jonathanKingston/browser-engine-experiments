@@ -84,6 +84,13 @@ window.finish = () => {
 };
 watch(window);
 """
+FRAME = r"""<body contenteditable>one two<script>
+for (const type of ["dragenter", "dragover"])
+  addEventListener(type, event => parent.postMessage([type, event.dataTransfer.getData(
+    "text/plain") + event.dataTransfer.getData("text/html")], "*"), {once: true});
+addEventListener("input", event =>
+  parent.postMessage([event.inputType, document.body.innerHTML.split("<script>")[0]], "*"));
+</script>"""
 
 # Each case has the content of <main>, script that prepares it, and the two points of the drag.
 # "during" runs between the first moves and the drop. "keys" holds a modifier for the drop.
@@ -258,6 +265,17 @@ CASES = {
         start="at(text('#s'), 1)",
         end="(([x, y], f) => [x + f.left + 2, y + f.top + 2])"
             "(at(text($('#f').contentDocument.body), 4), $('#f').getBoundingClientRect())"),
+    # The frame is from another origin, so it reports what it saw with messages.
+    "cross-origin-frame": dict(
+        html="<p id=s draggable=true>source</p><iframe id=f></iframe>",
+        setup="$('#f').src = `http://localhost:${location.port}/frame`; $('#s').ondragstart ="
+              " event => event.dataTransfer.setData('text/html', '<b>bold</b><script>parent."
+              "postMessage(\\'ran\\', \\'*\\')</' + 'script><img src=x onerror=\"parent.postMessage("
+              "\\'ran\\', \\'*\\')\"><a href=\"javascript:1\">link</a>');"
+              "onmessage = event => event.data === 'ran' ? ran = true : log.push(event.data);"
+              "result = () => ''",
+        start="at(text('#s'), 1)",
+        end="(f => [f.left + 60, f.top + 20])($('#f').getBoundingClientRect())"),
     "inert-host": dict(html="<p id=s>source</p><div id=a contenteditable inert>one two</div>",
                        setup="select(text('#s'), 0, text('#s'), 6)",
                        start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
@@ -284,6 +302,16 @@ CASES = {
     "draggable-blocks": dict(
         html="<p id=s draggable=true>source</p><div id=a contenteditable><p>one two</p></div>",
         setup="ondragstart = e => e.dataTransfer.setData('text/html', '<p>first<p>second')",
+        start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
+    "empty-data": dict(
+        html="<p id=s draggable=true>source</p><div id=a contenteditable>one two</div>",
+        setup="$('#s').ondragstart = event => event.dataTransfer.setData('text/plain', '')",
+        start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
+    "large-data": dict(
+        html="<p id=s draggable=true>source</p><div id=a contenteditable>one two</div>",
+        setup="$('#s').ondragstart = event => event.dataTransfer.setData('text/plain',"
+              "'word '.repeat(50000)); result = () => { log.length = 0; getSelection().empty();"
+              "return $('#a').textContent.length }",
         start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
     "unsafe-html": dict(
         html="<p id=s draggable=true>source</p><div id=a contenteditable>one two</div>",
@@ -429,13 +457,16 @@ return {
 class Handler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
                       ".xhtml": "application/xhtml+xml", ".svg": "image/svg+xml"}
-    page = b""
 
     def do_GET(self):
-        if self.path != "/case":
+        if self.path not in ("/case", "/frame"):
             return super().do_GET()
         body = (b"<!doctype html><meta charset=utf-8><style>body { font: 20px/30px monospace }"
-                b"</style><script>" + HELPERS.encode() + b"</script><main></main>")
+                b"</style>")
+        if self.path == "/case":
+            body += b"<script>" + HELPERS.encode() + b"</script><main></main>"
+        else:
+            body += FRAME.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -545,6 +576,8 @@ def run_case(browser, origin, name):
     if "iframe" in html:
         time.sleep(0.5)
     browser.script(case["setup"])
+    if "/frame" in case["setup"]:
+        time.sleep(0.5)
     start, end = browser.script(f"return [{case['start']}, {case['end']}]")
     browser.drag(start, end, case.get("during"), case.get("keys"))
     return browser.script("return finish()")
