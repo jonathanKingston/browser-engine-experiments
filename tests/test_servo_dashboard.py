@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, build, burndown, by_age, by_removal, estimate, first_added, isolation_measure,
     priority_changes, readiness,
-    multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, write,
+    multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, tls_measure, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -137,6 +137,12 @@ class DashboardTests(unittest.TestCase):
                  result("servo", "new", "multiprocess", False, False), result("servo", "nightly-1", "multiprocess", True, True)]
         self.assertEqual(isolation_measure(saved, ["old", "middle", "new"]),
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome"})
+
+    def test_tls_check_counts_the_cases_that_match_chrome(self):
+        rows = {name: {"matches": matches} for name, matches in (("servo", 27), ("base", 26), ("chrome", 43), ("firefox", 39))}
+        # Chrome matches itself in every case, so Firefox is the one to compare with.
+        self.assertEqual(tls_measure({"counts": {"cases": 43, "browsers": rows}}),
+                         {"passed": 27, "urls": 43, "browsers": {"chrome": 43, "firefox": 39}, "best": "firefox"})
 
     def test_release_and_site_report_checks_read_the_saved_counts(self):
         self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})

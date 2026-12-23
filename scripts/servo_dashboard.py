@@ -25,6 +25,7 @@ import servo_pageload
 import servo_releases
 import servo_site_reports
 import servo_sites
+import servo_tls
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -269,6 +270,13 @@ def isolation_measure(saved, stages):
     chromium = next(row for row in saved if row["browser"] == "chromium")
     return {"passed": held(mode), "urls": sum(len(mode[kind]) for kind in ("separation", "protection")),
             "browsers": {"chrome": held(chromium["modes"]["default"])}, "best": "chrome"}
+
+
+def tls_measure(saved):
+    """Count the TLS and certificate cases where Servo does what Chrome does, beside Firefox's."""
+    found = saved["counts"]
+    return {"passed": found["browsers"]["servo"]["matches"], "urls": found["cases"],
+            "browsers": {"chrome": found["cases"], "firefox": found["browsers"]["firefox"]["matches"]}, "best": "firefox"}
 
 
 def release_measure(saved):
@@ -575,6 +583,7 @@ def build():
                                        [patch["name"] for patch in PINS["patches"]]),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
+        "tls": tls_measure(servo_tls.load()),
     }
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
