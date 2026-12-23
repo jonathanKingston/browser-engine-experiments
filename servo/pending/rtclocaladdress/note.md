@@ -1,1 +1,0 @@
-**Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine. Only the `rtc` backend does this.
