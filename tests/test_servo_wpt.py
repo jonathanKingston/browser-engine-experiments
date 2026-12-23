@@ -42,7 +42,7 @@ def main():
         open(sys.argv[sys.argv.index("--log-raw") + 1], "w").close()
         time.sleep(1.5)
     print(json.dumps([wpttest.get_run_info("metadata", product="servo"),
-                      webtransport_h3_server._connect_to_server.__name__]))
+                      webtransport_h3_server._connect_to_server.__name__, sys.argv[1:]]))
 """
 
 
@@ -122,6 +122,16 @@ class RunInfoTest(unittest.TestCase):
     def test_the_http3_check_only_changes_without_ipv6(self):
         self.assertEqual(self.start()[1], "_connect_to_server")
         self.assertEqual(self.start(ipv6=False)[1], "connect_over_ipv4")
+
+    def test_the_raw_log_is_kept_only_on_request(self):
+        self.assertNotIn("--log-raw", self.start()[2])
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory).resolve() / "raw.log"
+            options = self.start("--raw-log", raw)[2]
+            self.assertEqual(options[options.index("--log-raw") + 1], str(raw))
+            # A multiprocess run keeps its own log as well.
+            both = self.start("--multiprocess", "--raw-log", raw.with_name("both.log"), running=2)[2]
+            self.assertEqual(both.count("--log-raw"), 2)
 
     def test_only_content_processes_of_the_build_count(self):
         shown = ("/out/base --multiprocess --webdriver=1\n"
