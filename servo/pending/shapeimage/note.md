@@ -1,1 +1,0 @@
-**Support images in `shape-outside`.** Find the edges of the float area from the alpha channel and `shape-image-threshold`. Layout runs again once the image arrives. Drop when upstream Servo has image shapes.

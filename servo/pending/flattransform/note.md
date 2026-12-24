@@ -1,1 +1,0 @@
-**Flatten transforms inside boxes that end a 3D rendering context.** WebRender flattens at reference frames, so a transform inside a plain table in a `preserve-3d` box still reached the outer scene. Drop when upstream Servo gives such boxes a frame.

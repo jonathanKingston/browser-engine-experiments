@@ -9,8 +9,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
-    first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, build, burndown, by_age, by_removal,
+    devtools_measure, estimate,
+    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
     multiprocess_measure, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
@@ -130,6 +131,20 @@ class DashboardTests(unittest.TestCase):
                  {"kind": "unmaintained", "builds": ["base", "patched"]}]
         self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
 
+    def test_benchmark_check_gives_the_series_score_beside_the_browsers_that_have_one(self):
+        def result(*runs):
+            return {"score": runs[len(runs) // 2] if runs else None, "runs": list(runs), "spread": 0.0858 if runs else None}
+
+        suite = {"date": "2026-12-23", "stage": "new", "machine": {"os": "Ubuntu 24.04"},
+                 "results": {"series": result(90.0, 93.5, 99.0), "base": result(), "chrome": result(170.0, 176.3, 180.0)}}
+        found = benchmark_measure({"jetstream": suite}, "jetstream", {"base": 0, "new": 7})
+        # Unpatched Servo stopped in a test, so it has no score to show.
+        self.assertEqual((found["score"], found["scores"]), (93.5, {"chrome": 176.3}))
+        self.assertEqual(found["note"], "Higher is better. The median of 3 complete runs at stage 7. The runs spread 8.6%. "
+                         "Ubuntu 24.04, 23 December 2026. Unpatched Servo has no score, because it does not finish every test.")
+        # A benchmark with no saved runs leaves its check without data.
+        self.assertEqual(benchmark_measure({"jetstream": suite}, "motionmark", {"new": 7}), {})
+
     def test_baseline_check_counts_the_widely_available_features_with_pages(self):
         features = {"grid": {"level": "high", "mapped": 2, "javascript": False, "tests": ["a", "b"]},
                     "flex": {"level": "high", "mapped": 1, "javascript": False, "tests": ["c"]},
@@ -203,6 +218,22 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_flaky_check_gives_the_share_of_pages_that_differ_between_two_runs(self):
+        def build(name, sample, runs, **pages):
+            return {"build": name, "sample": sample, "runs": runs, "pages": pages}
+
+        saved = [build("base", 10000, 2, a=["PASS", "FAIL"]),
+                 build("old", 10000, 2, a=["PASS", "FAIL"], b=["OK", "TIMEOUT"], c=["OK", "ERROR"], d=["OK", "ERROR"]),
+                 # Over three runs each of these pages differs in two of the three pairs, so two pages on average.
+                 build("new", 10000, 3, a=["PASS", "FAIL", "FAIL"], b=["OK", "TIMEOUT", "OK"], c=["OK", "ERROR", "ERROR"]),
+                 {**build("159", 100000, 2, e=["PASS", "FAIL"]), "browser": {"product": "chrome"}},
+                 {**build("nightly", 100000, 2, e=["PASS", "FAIL"], f=["OK", "ERROR"], g=["OK", "ERROR"]), "browser": {"product": "servo"}}]
+        found = flaky_measure(saved, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual(found["value"], "0.02% of pages")
+        self.assertIn("a random sample of 10,000 at stage 7. The 95% interval is 0.005% to 0.073%.", found["note"])
+        self.assertIn("Unpatched Servo: 0.010%, 0.002% to 0.057%. The two intervals overlap.", found["note"])
+        self.assertTrue(found["note"].endswith("Runs on wpt.fyi: Chrome 0.001%, upstream Servo 0.003%."))
 
     def test_sanitizer_check_gives_the_memory_errors_of_the_newest_stage(self):
         def build(reports, **pages):

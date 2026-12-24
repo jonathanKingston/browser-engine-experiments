@@ -1,1 +1,0 @@
-**Break content across columns without height.** A row with a height of zero kept everything in the first column. Use at least a pixel for each column, as other engines do. Drop when upstream Servo has a minimum.

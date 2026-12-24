@@ -1,1 +1,0 @@
-**Clip SVG content to `clip-path` shapes.** Basic shapes, `path()` and reference boxes on elements inside an inline SVG were lost when it became an image. Keep them in its style and turn them into paths in usvg. Drop when usvg reads basic shapes.

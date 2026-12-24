@@ -8,14 +8,13 @@ import json
 from parity import COVERAGE, area, blitz, same_urls, score
 from replay_interop import status_digest
 from servo_results import comparisons, load_pair
-from servo_score import PINS, RESULTS, focused_stages, local_runs, passing, reference, targets
+from servo_score import FULL, PINS, RESULTS, focused_stages, local_runs, passing, reference, targets
 from setup import DATA, PINS as BLITZ_PINS
 
 REPORT = DATA / "results/servo.md"
 OVERLAP = RESULTS / "blitz-overlap.csv"
 BASE = "tryorder"
 STAGE = "sanitizerdeclarative"
-REPORT_THROUGH = "scrollsettle"
 
 
 def select(report, nightly, browsers):
@@ -102,7 +101,12 @@ def progress(results, nightly, through=None):
     return current, history
 
 
-def render(gaps, before, results, browsers, nightly, through=REPORT_THROUGH):
+def report_through():
+    """Return the newest full run. The saved report ends there, so the next full run makes it stale."""
+    return json.loads((FULL / "runs.json").read_text())[-1]["stage"]
+
+
+def render(gaps, before, results, browsers, nightly, through=None):
     current, history = progress(results, nightly, through)
     old = passing(before)
     verified = passing(results)
@@ -184,7 +188,7 @@ def main():
     if args.latest:
         print(render(gaps, before, results, browsers, nightly, through=None), end="")
         return
-    contents = render(gaps, before, results, browsers, nightly)
+    contents = render(gaps, before, results, browsers, nightly, report_through())
     if args.check:
         if REPORT.read_text() != contents:
             raise ValueError(f"Stale {REPORT}")
