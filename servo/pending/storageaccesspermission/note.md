@@ -1,0 +1,1 @@
+**Add the `storage-access` permission.** WebDriver can set it and pages can query it. It belongs to a pair of a top-level and an embedded site, and pages see `prompt` instead of `denied`. Nothing uses it yet. See the [note](notes/third-party-cookies.md).

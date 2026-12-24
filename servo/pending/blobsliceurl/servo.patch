@@ -1,0 +1,173 @@
+Subject: [PATCH] servo: Keep the token for the URL of a sliced blob on the slice
+
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 94f08c999da7a66dab6b99f216e7b8714038cd93..f60a883b34319bbcc513192da2e45a1bd38f6496 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -378,7 +378,8 @@ impl FileManager {
+                     done_sender,
+                     cancellation_listener,
+                     &parent_id,
+-                    file_token,
++                    // The token belongs to the slice, which keeps its parent alive.
++                    &FileTokenCheck::NotRequired,
+                     origin_in,
+                     bounds,
+                     response,
+@@ -483,7 +484,15 @@ impl FileManagerStore {
+                 let do_remove = zero_refs && no_outstanding_tokens && !valid;
+ 
+                 if do_remove {
++                    let parent = match entry.file_impl {
++                        FileImpl::Sliced(parent_id, _) => Some((parent_id, entry.origin.clone())),
++                        _ => None,
++                    };
+                     entries.remove(file_id);
++                    drop(entries);
++                    if let Some((parent_id, origin)) = parent {
++                        let _ = self.dec_ref(&parent_id, &origin);
++                    }
+                 }
+             }
+         }
+@@ -491,18 +500,6 @@ impl FileManagerStore {
+ 
+     pub(crate) fn get_token_for_file(&self, file_id: &Uuid, allow_revoked: bool) -> FileTokenCheck {
+         let mut entries = self.entries.write();
+-        let parent_id = match entries.get(file_id) {
+-            Some(entry) => {
+-                if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
+-                    Some(*parent_id)
+-                } else {
+-                    None
+-                }
+-            },
+-            None => return FileTokenCheck::ShouldFail,
+-        };
+-        let file_id = parent_id.as_ref().unwrap_or(file_id);
+-
+         if let Some(entry) = entries.get_mut(file_id) {
+             if !allow_revoked && !entry.is_valid_url.load(Ordering::Acquire) {
+                 log::warn!("Refusing to grant token for revoked blob url: {file_id:?}");
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index 0c85c5fa651c0fcda2c721d86ff3252d01df5c23..81700f0897f4d696791f5a0a6f8e907facbf85ba 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -36,7 +36,7 @@ use net::hsts::HstsEntry;
+ use net::protocols::ProtocolRegistry;
+ use net::request_interceptor::RequestInterceptor;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
+-use net_traits::filemanager_thread::FileTokenCheck;
++use net_traits::filemanager_thread::{FileManagerThreadMsg, FileTokenCheck, RelativePos};
+ use net_traits::http_status::HttpStatus;
+ use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+@@ -47,6 +47,7 @@ use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
+ use net_traits::{
+     FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
+ };
++use servo_base::generic_channel;
+ use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::Mutex as TokioMutex;
+@@ -182,7 +183,7 @@ fn test_fetch_blob() {
+         fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
+     }
+ 
+-    let context = new_fetch_context(None, None, None);
++    let mut context = new_fetch_context(None, None, None);
+ 
+     let bytes = b"content";
+     let blob_buf = BlobBuf {
+@@ -192,18 +193,21 @@ fn test_fetch_blob() {
+         bytes: Bytes::from_owner(bytes),
+     };
+ 
++    let slice_source = blob_buf.clone();
++
+     let origin = ServoUrl::parse("http://www.example.org/").unwrap();
+ 
+     let id = Uuid::new_v4();
+     context
+         .filemanager
+         .promote_memory(id.clone(), blob_buf, true, origin.origin());
+-    let url = ServoUrl::parse(&format!("blob:{}{}", origin.as_str(), id.simple())).unwrap();
+ 
+-    let fetch_blob = |range: Option<&'static str>, expected: &[u8]| {
++    let blob_url =
++        |id: Uuid| ServoUrl::parse(&format!("blob:{}{}", origin.as_str(), id.simple())).unwrap();
++    let fetch_url = |context: &FetchContext, url, range: Option<&'static str>, expected: &[u8]| {
+         let mut request = RequestBuilder::new(
+             Some(TEST_WEBVIEW_ID),
+-            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
++            UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+             Referrer::NoReferrer,
+         )
+         .origin(origin.origin())
+@@ -224,10 +228,11 @@ fn test_fetch_blob() {
+             expected: expected.to_vec(),
+         };
+ 
+-        spawn_blocking_task(methods::fetch(request, &mut target, &context));
++        spawn_blocking_task(methods::fetch(request, &mut target, context));
+ 
+         receiver.recv().unwrap()
+     };
++    let fetch_blob = |range, expected: &[u8]| fetch_url(&context, blob_url(id), range, expected);
+ 
+     let fetch_response = fetch_blob(None, bytes);
+     assert!(!fetch_response.is_network_error());
+@@ -265,6 +270,53 @@ fn test_fetch_blob() {
+             "{invalid}"
+         );
+     }
++
++    // The URL of a slice works, also with a token taken before it was revoked.
++    let filemanager = context.filemanager.clone();
++    let parent = Uuid::new_v4();
++    filemanager.promote_memory(parent, slice_source, false, origin.origin());
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    filemanager.handle(FileManagerThreadMsg::AddSlicedURLEntry(
++        parent,
++        RelativePos::from_opts(Some(2), Some(5)),
++        sender,
++        origin.origin(),
++    ));
++    let slice = receiver.recv().unwrap().unwrap();
++    let token = |id| {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        filemanager.handle(FileManagerThreadMsg::GetTokenForFile(id, sender));
++        receiver.recv().unwrap().token
++    };
++    assert!(token(parent).is_none());
++    let slice_token = token(slice).unwrap();
++    context.file_token = FileTokenCheck::Required(slice_token);
++    assert!(!fetch_url(&context, blob_url(slice), None, b"nte").is_network_error());
++    let response = fetch_url(&context, blob_url(slice), Some("bytes=1-"), b"te");
++    assert_eq!(response.headers[header::CONTENT_RANGE], "bytes 1-2/3");
++    assert!(fetch_url(&context, blob_url(parent), None, b"").is_network_error());
++
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    filemanager.handle(FileManagerThreadMsg::RevokeBlobURL(
++        slice,
++        origin.origin(),
++        sender,
++    ));
++    receiver.recv().unwrap().unwrap();
++    for id in [parent, slice] {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        filemanager.handle(FileManagerThreadMsg::DecRef(id, origin.origin(), sender));
++        receiver.recv().unwrap().unwrap();
++    }
++    assert!(token(slice).is_none());
++    assert!(!fetch_url(&context, blob_url(slice), None, b"nte").is_network_error());
++
++    // The last token releases the slice, which releases its parent.
++    filemanager.handle(FileManagerThreadMsg::RevokeTokenForFile(slice_token, slice));
++    context.file_token = FileTokenCheck::NotRequired;
++    for id in [slice, parent] {
++        assert!(fetch_url(&context, blob_url(id), None, b"").is_network_error());
++    }
+ }
+ 
+ #[test]

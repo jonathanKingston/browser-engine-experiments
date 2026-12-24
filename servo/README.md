@@ -2073,6 +2073,121 @@ git merge origin/main
 
 A branch cut before the last Servo rebase needs rebasing first.
 
+## Find the stages behind a test or file
+
+```sh
+python3 scripts/servo_index.py --url css/css-sizing/contain-intrinsic-size/animation/contain-intrinsic-size-interpolation.html
+python3 scripts/servo_index.py --file components/layout/flow/columns.rs
+python3 scripts/servo_index.py --expected > .runs/expected.tsv
+```
+
+`--url` lists the saved comparisons that ran a URL, oldest first, with its status before and after each. The last line is the newest saved status. `--file` lists the stages that patch a source file, in series order. `--expected` prints every saved URL with its newest status and the comparisons that changed it. A comparison shared by a batch is named `first..last`.
+
+Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
+
+## Check drift from upstream
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift
+```
+
+This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It writes the tree after each pinned stage through a Git index, then carries each stage onto the new revisions with a three-way merge of those trees. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another full revision.
+
+Each stage applies unchanged, needs a three-way merge because the lines around its hunks moved, is already upstream, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
+
+The report also covers:
+
+* The Rust toolchain, and patched crates whose locked version changed. A stage that patches such a crate is left out.
+* Saved URLs whose Servo expectation file changed. Servo keeps one only for a test that does not fully pass. Where Servo removed it, upstream may have caught up with the stage that changed the URL.
+* Saved URLs whose WPT test file changed or was removed. Changes to references and shared resources are not traced to the tests that load them.
+
+`drift.json` keeps every row. `affected.txt` lists the URLs to run again on the new revisions. These are the URLs above, and those changed by a stage that patches a file upstream also changed.
+
+The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps the report files and the refreshed series for 30 days. A conflict does not fail the run.
+
+### Refresh the series
+
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+
+The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
+
+```sh
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build
+```
+
+For a conflict, `series/conflict` holds the stage as a patch that applies after the series and leaves Git's conflict markers in the files. The first side of each marker is upstream with the earlier stages. The second is the stage as pinned. Resolve them, save the result as a patch under the stage's own file names in a separate directory, and name the same revisions again:
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt REVISION --resolved DIR
+```
+
+A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+### Rebase in progress
+
+[rebase/target.json](rebase/target.json) names the Servo and WPT revisions that the series is being moved to, and [rebase/patches](rebase/patches) holds the stages resolved against them. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
+
+To resolve the stop, check out the refreshed series and apply the conflicting stage to the working trees. Use `-stylo.patch` in the Stylo checkout when the stage has one.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new
+git -C .runs/servo-new/servo apply "$PWD/.runs/servo-drift/series/conflict/patches/STAGE.patch"
+```
+
+Edit the files, then save the unstaged changes as the stage's resolved patches. This runs the check again and prints the next stop.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift --save .runs/servo-new
+```
+
+Restore both working trees with `git restore .` before replaying the longer series.
+
+* Read what upstream did to the lines first, with `git -C .runs/servo-drift/servo diff PIN TARGET -- FILE`. Both revisions are already fetched.
+* Resolve the stage and not only its markers. A hunk that merged can still call something upstream changed. Only a build finds those.
+* Where upstream now does part of the stage's job, take upstream's side and shrink the patch. A repository left without changes is saved as a patch with no diff, which drops that file from the stage.
+* Keep what later stages use. `servo_index.py --file` lists them. The count of stages that fail after a conflict should not grow.
+* Format the changed files with the settings in `scripts/check_patch_format.py`.
+* Add an entry to [rebase/notes.md](rebase/notes.md) with what upstream changed, what the resolution does and what to recheck.
+
+### Hand a stop to a model
+
+```sh
+python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
+
+`--model` and `--base-url` point Claude Code at another model, or at a local server that speaks its API. That needs no account. For a model in LM Studio, load it with a large context first, because the brief and the files it reads are long:
+
+```sh
+lms load zai-org/glm-4.7-flash --context-length 100000
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --model zai-org/glm-4.7-flash --base-url http://localhost:1234
+```
+
+The command's work is judged afterwards, whatever it reports:
+
+* No conflict marker is left, and something of the stage remains.
+* The saved patches apply after the refreshed series.
+* No more later stages fail than before.
+* `rustfmt` accepts the changed lines, with the check and settings of `scripts/check_patch_format.py`.
+* `./mach check` passes with the checked-out Stylo and prints no compiler warning. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency, which took under two minutes on an 18-core Mac. The command can run the same check as `./check`. The series is checked once before the stage is applied, and a failure there stops the run.
+
+`--no-check` skips the type check on a machine that cannot build Servo. Nothing then compiles the work before it is saved, so build it before trusting it. In one trial without the check, a local model's resolution of `orthogonal` passed every other gate while calling `ConstraintSpace::new` with an argument missing.
+
+A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
+
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+
+```
+17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
+
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+
 ## Look for memory errors and data races
 
 `replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
@@ -2140,6 +2255,8 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+
+The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
 
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 
