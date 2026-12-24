@@ -10,7 +10,7 @@ says where. Scores come from the benchmark's own code. Higher is better.
       --browser series=PATH/STAGE-optimized --browser nightly=PATH/servoshell \\
       --browser chrome=PATH/chrome --rounds 5
   servo_benchmarks.py --summary FILE...
-  servo_benchmarks.py --save FILE...
+  servo_benchmarks.py --save FILE... --stage STAGE
   servo_benchmarks.py --table
 
 --alone gives every test a browser of its own, which finds all the failures when the
@@ -285,7 +285,8 @@ def read(paths):
     return suites
 
 
-def save(paths, path=SAVED):
+def save(paths, stage, path=SAVED):
+    """Replace the saved results of each suite in these reports. The stage is the last patch in the Servo build."""
     data = json.loads(path.read_text()) if path.exists() else {}
     for suite, entry in read(paths).items():
         summary = summarize(entry["records"])
@@ -296,7 +297,7 @@ def save(paths, path=SAVED):
                 test["score"] = round(test["score"], 3)
                 test["spread"] = test["spread"] and round(test["spread"], 4)
         setup = {key: value for key, value in entry["setup"].items() if key != "suite"}
-        data[suite] = {**setup, "results": summary}
+        data[suite] = {"date": setup.pop("date"), "stage": stage, **setup, "results": summary}
     path.write_text(json.dumps(data, indent=1) + "\n")
 
 
@@ -385,13 +386,16 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--summary", nargs="+", type=Path, metavar="FILE")
     parser.add_argument("--save", nargs="+", type=Path, metavar="FILE")
+    parser.add_argument("--stage", help="last patch in the timed build of the series, needed with --save")
     parser.add_argument("--table", action="store_true", help="print the saved results")
     args = parser.parse_args()
     if args.summary:
         for suite, entry in read(args.summary).items():
             print(table(suite, summarize(entry["records"])))
     elif args.save:
-        save(args.save)
+        if not args.stage:
+            parser.error("--save needs --stage")
+        save(args.save, args.stage)
     elif args.table:
         for suite, entry in json.loads(SAVED.read_text()).items():
             print(table(suite, entry["results"]))
