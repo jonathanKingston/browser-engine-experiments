@@ -24,6 +24,14 @@ The patches were checked on 23 December 2026 against the [HTML standard](https:/
 
 WPT does not agree with itself about a response that has an opener policy and sandboxes itself with Content Security Policy. The standard makes it a network error. `coop-csp-sandbox.https.html` has that rule in its title, and `coop-navigate-same-origin-csp-sandbox.html` needs the response to load. The first page also passes when it loads, so both pass here. With `compat_opener_policy_enabled` off, only the first one does.
 
+## On stage 1756
+
+The entries were measured on older stages, and refitted on stage 1756, `topanchormode`. Their behavior is the same. The switches moved to `components/config/compat`, and the first `about:blank` document sends the new form of the `ActivateDocument` message.
+
+All nine were then compared with stage 1756 itself on 2,235 pages: the 2,143 of the saved comparisons, and others for reports and `Connection-Allowlist`. Passing pages go from 1,496 to 1,604. No page or test is lost. The two pages that the entries add to `tests/wpt/mozilla`, `opener-policy-agent-cluster.https.html` and `opener-policy-location.https.html`, pass in one process and with `--multiprocess`, and fail without the entries.
+
+`openerpolicyreports` and `openerpolicyreportonly` should land together with `openerpolicyreportallowlist`. Without it, a report can go to an endpoint that the page's [`Connection-Allowlist`](connection-allowlist.md#openerpolicyreportallowlist) blocks.
+
 ## Pages that still fail
 
 These are the pages in `html/cross-origin-opener-policy` that Chrome and Safari pass.
