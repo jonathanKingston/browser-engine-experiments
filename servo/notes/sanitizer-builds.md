@@ -1,6 +1,6 @@
 # Sanitizer builds
 
-This spike asked whether Servo with this series can run under AddressSanitizer and ThreadSanitizer, and what they report. Both work on Linux x86-64. Measured on 23 and 24 December 2026 at `svgcsstransform`, the last stage, on a virtual machine with four cores and 15 GB of memory.
+This spike asked whether Servo with this series can run under AddressSanitizer and ThreadSanitizer, and what they report. Both work on Linux x86-64. Measured on 23 and 24 December 2026 at `svgcsstransform`, the last stage at the time, on a virtual machine with four cores and 15 GB of memory.
 
 **AddressSanitizer reported no memory error**, with the series on 3,874 pages or without it on 3,531. A deliberate use after free was caught through both page runners, so the runs could have seen one.
 
@@ -95,7 +95,7 @@ Run the control first. Build [`sanitizer-control.c`](../bench/sanitizer-control.
 | 309 pages that time out, normal timeouts | 18 m 56 s |
 | 180 fuzz pages, ThreadSanitizer, three at a time | 2 m 35 s |
 
-A target directory takes 11 GB, and the browser 1.2 to 1.7 GB. A scheduled job that builds the series with AddressSanitizer and runs the fuzz pages, the crash tests and the sample would take about 50 minutes. The pages that time out add 19 minutes, nearly all of it waiting. ThreadSanitizer would add a build and three minutes.
+A target directory takes 11 to 13 GB, and the browser 1.2 to 1.7 GB. A scheduled job that builds the series with AddressSanitizer and runs the fuzz pages, the crash tests and the sample would take about 50 minutes. The pages that time out add 19 minutes, nearly all of it waiting. ThreadSanitizer would add a build and three minutes.
 
 Pages run close to normal speed, so the timeouts need little or no help. `servo_wpt.py` multiplies them by four with `--sanitizer`, as wptrunner does for some of Firefox's tests, and each page that hangs then costs 40 seconds or more. Pass `--timeout-multiplier` for lists that hold many.
 
