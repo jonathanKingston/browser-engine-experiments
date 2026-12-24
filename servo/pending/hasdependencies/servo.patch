@@ -1,0 +1,438 @@
+Subject: [PATCH] servo: Start :has() and of S invalidation only from changes those selectors mention
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index b7f1f3a245a789637bafe1f96cf8bab6394cb8e8..91bc9fb4175b5e111db169ecb128d3389eafa9a3 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -31,8 +31,8 @@ use layout_api::{
+     NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
+     ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+     ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent,
+-    ScrollSnapPreferences, ScrollTimelineGeometry, TextSegmentQuery, TrustedNodeAddress,
+-    with_layout_state,
++    ScrollSnapPreferences, ScrollTimelineGeometry, SelectorDependencies, TextSegmentQuery,
++    TrustedNodeAddress, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -52,6 +52,7 @@ use script::layout_dom::{
+     ServoLayoutElement, ServoLayoutNode,
+ };
+ use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
++use selectors::Element as _;
+ use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::Epoch;
+@@ -68,9 +69,12 @@ use style::context::{
+ use style::data::ElementStyles;
+ use style::device::Device;
+ use style::device::servo::{FontMetricsProvider, MediaData};
+-use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
++use style::dom::{
++    OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode, TShadowRoot,
++};
+ use style::font_metrics::FontMetrics;
+ use style::global_style_data::GLOBAL_STYLE_DATA;
++use style::invalidation::element::element_wrapper::ElementSnapshot;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::invalidation::stylesheets::StylesheetInvalidationSet;
+ use style::media_queries::{MediaList, MediaType};
+@@ -81,12 +85,12 @@ use style::properties::{
+ use style::queries::values::{
+     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+ };
+-use style::selector_parser::{PseudoElement, SnapshotMap};
++use style::selector_parser::{PseudoElement, Snapshot, SnapshotMap};
+ use style::servo::media_features::PointerCapabilities;
+ use style::shared_lock::{SharedRwLock, StylesheetGuards};
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+ use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
+-use style::stylist::Stylist;
++use style::stylist::{CascadeData, Stylist};
+ use style::traversal::DomTraversal;
+ use style::traversal_flags::TraversalFlags;
+ use style::values::computed::font::GenericFontFamily;
+@@ -1234,6 +1238,107 @@ impl Layout for LayoutThread {
+         self.accessibility_active.get()
+     }
+ 
++    fn selector_dependencies(
++        &self,
++        element: TrustedNodeAddress,
++        snapshot: Option<&Snapshot>,
++        text_changed: bool,
++    ) -> SelectorDependencies {
++        let element = unsafe { ServoLayoutNode::new(&element) }
++            .as_element()
++            .map(|element| unsafe { element.dangerous_style_element() });
++        let Some(element) = element else {
++            return SelectorDependencies::all();
++        };
++        // The table border state has no dependency map of its own.
++        if snapshot.is_some_and(|snapshot| snapshot.has_other_pseudo_class_state()) {
++            return SelectorDependencies::all();
++        }
++
++        let quirks_mode = self.stylist.quirks_mode();
++        let case = quirks_mode.classes_and_ids_case_sensitivity();
++        let mut classes = Vec::new();
++        let mut ids = Vec::new();
++        let mut attributes = &[][..];
++        let mut state = None;
++        if let Some(snapshot) = snapshot {
++            if snapshot.class_changed() {
++                snapshot.each_class(|class| {
++                    if !element.has_class(class, case) {
++                        classes.push(class.0.clone());
++                    }
++                });
++                element.each_class(|class| {
++                    if !snapshot.has_class(class, case) {
++                        classes.push(class.0.clone());
++                    }
++                });
++            }
++            if snapshot.id_changed() {
++                ids.extend(snapshot.id_attr().cloned());
++                ids.extend(element.id().map(|id| id.clone()));
++            }
++            attributes = &snapshot.changed_attrs[..];
++            state = snapshot
++                .state()
++                .map(|old| old ^ element.state())
++                .filter(|changed| !changed.is_empty());
++        }
++
++        let mut found = SelectorDependencies::empty();
++        let mut check = |data: &CascadeData| {
++            let relative = data.relative_invalidation_map_attributes();
++            if relative.used {
++                let map = data.relative_selector_invalidation_map();
++                if (text_changed && !relative.ts_state_to_selector.is_empty()) ||
++                    classes
++                        .iter()
++                        .any(|class| map.class_to_selector.get(class, quirks_mode).is_some()) ||
++                    ids.iter()
++                        .any(|id| map.id_to_selector.get(id, quirks_mode).is_some()) ||
++                    attributes.iter().any(|name| {
++                        map.other_attribute_affecting_selectors
++                            .contains_key(name)
++                    }) ||
++                    state.is_some_and(|state| {
++                        !map.state_affecting_selectors.is_empty() &&
++                            data.has_state_dependency(state)
++                    })
++                {
++                    found.insert(SelectorDependencies::RELATIVE);
++                }
++            }
++            // `of :empty` leaves no record, so text always counts.
++            if text_changed ||
++                classes
++                    .iter()
++                    .any(|class| data.might_have_nth_of_class_dependency(class)) ||
++                ids.iter()
++                    .any(|id| data.might_have_nth_of_id_dependency(id)) ||
++                attributes
++                    .iter()
++                    .any(|name| data.might_have_nth_of_attribute_dependency(name)) ||
++                state.is_some_and(|state| data.has_nth_of_state_dependency(state))
++            {
++                found.insert(SelectorDependencies::NTH_OF);
++            }
++            found.is_all()
++        };
++        let mut done = self
++            .stylist
++            .any_applicable_rule_data(element, |data| check(data));
++        // `:host(:has(…))` and `::slotted(:has(…))` look into the light tree
++        // from the shadow tree of an ancestor.
++        let mut ancestor = element.parent_element();
++        while let Some(host) = ancestor.filter(|_| !done) {
++            if let Some(data) = host.shadow_root().and_then(|shadow| shadow.style_data()) {
++                done = check(data);
++            }
++            ancestor = host.parent_element();
++        }
++        found
++    }
++
+     fn needs_accessibility_update(&self) -> bool {
+         if !self.accessibility_active() {
+             return false;
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index f978e65ab043d78e35ff19f050a509dc99df2af3..b665fbe5125178b76a4273e67f05fb539c893050 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -44,7 +44,7 @@ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
+     AccessibilityDamage, ContainerTimingRecord, LCPCandidate, PendingRestyle, QueryMsg, ReflowGoal,
+     ReflowPhasesRun, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollIntent,
+-    TrustedNodeAddress,
++    SelectorDependencies, TrustedNodeAddress,
+ };
+ use malloc_size_of::MallocSizeOfOps;
+ use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
+@@ -98,6 +98,7 @@ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+ use style::stylesheets::{Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
+ use stylo_atoms::Atom;
++use stylo_dom::ElementState;
+ use time::Duration as TimeDuration;
+ use url::Host;
+ use webrender_api::ExternalScrollId;
+@@ -637,6 +638,9 @@ pub(crate) struct Document {
+     /// Information on elements needing restyle to ship over to layout when the
+     /// time comes.
+     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
++    /// Whether the change being reported to style only adds, removes or edits
++    /// text directly inside an element.
++    only_text_changing: Cell<bool>,
+     /// A collection of reasons that the [`Document`] needs to be restyled at the next
+     /// opportunity for a reflow. If this is empty, then the [`Document`] does not need to
+     /// be restyled.
+@@ -5654,6 +5658,7 @@ impl Document {
+             internal_ancestor_origin_objects_list: Default::default(),
+             appropriate_template_contents_owner_document: Default::default(),
+             pending_restyles: DomRefCell::new(FxHashMap::default()),
++            only_text_changing: Cell::new(false),
+             needs_restyle: Cell::new(RestyleReason::DOMChanged),
+             origin: DomRefCell::new(origin),
+             inherited_cookie_url,
+@@ -6197,6 +6202,19 @@ impl Document {
+         self.id_map.get(no_gc, self.upcast(), id)
+     }
+ 
++    /// Mark elements dirty inside `change`. With `only_text` their selectors
++    /// match as before, apart from those that test for content.
++    pub(crate) fn with_text_change<R>(&self, only_text: bool, change: impl FnOnce() -> R) -> R {
++        let previous = self.only_text_changing.replace(only_text);
++        let result = change();
++        self.only_text_changing.set(previous);
++        result
++    }
++
++    pub(crate) fn only_text_changing(&self) -> bool {
++        self.only_text_changing.get()
++    }
++
+     pub(crate) fn ensure_pending_restyle(&self, el: &Element) -> RefMut<'_, PendingRestyle> {
+         let map = self.pending_restyles.borrow_mut();
+         RefMut::map(map, |m| {
+@@ -6534,6 +6552,7 @@ impl Document {
+ 
+     /// Follow the search paths marked by Stylo while matching :has() and
+     /// filtered child indices. Coalesce overlapping paths once per restyle.
++    /// A path starts only where the change is one that those selectors mention.
+     fn invalidate_dependent_selectors(&self, no_gc: &NoGC) {
+         use ElementSelectorFlags as Flags;
+ 
+@@ -6565,6 +6584,7 @@ impl Document {
+         let mut pending = self.pending_restyles.borrow_mut();
+         let mut visited = FxHashSet::default();
+         let mut paths = Vec::new();
++        let layout = self.window.layout();
+         for (element, restyle) in pending.iter() {
+             if !element.upcast::<Node>().is_connected() {
+                 continue;
+@@ -6578,15 +6598,50 @@ impl Document {
+             {
+                 continue;
+             }
+-            if element.get_selector_flags().intersects(search) {
++            let flags = element.get_selector_flags();
++            let parent = nth_of_parent(element);
++            if !flags.intersects(search) && parent.is_none() {
++                continue;
++            }
++            // Unless something else was reported, only what the snapshot
++            // records has changed, or the text inside the element.
++            // `:read-only` is recorded under a state that is never set: it
++            // matches when the read-write state is absent.
++            let read_write_changed = restyle.snapshot.as_ref().is_some_and(|snapshot| {
++                snapshot.state.is_some_and(|old| {
++                    (old ^ element.state()).contains(ElementState::READWRITE)
++                })
++            });
++            let text_changed = !restyle.damage.is_empty();
++            let unrecorded = restyle.snapshot.is_none() && !text_changed;
++            let dependencies = if restyle.selectors_may_differ || read_write_changed || unrecorded
++            {
++                SelectorDependencies::all()
++            } else {
++                // Text matters to `:empty` alone, which leaves a flag on
++                // each element it is tested against.
++                layout.selector_dependencies(
++                    element.upcast::<Node>().to_trusted_node_address(),
++                    restyle.snapshot.as_ref(),
++                    text_changed && flags.contains(Flags::HAS_EMPTY_SELECTOR),
++                )
++            };
++            if (dependencies.contains(SelectorDependencies::RELATIVE) &&
++                flags.intersects(search - Flags::HAS_SLOW_SELECTOR_NTH_OF)) ||
++                (dependencies.contains(SelectorDependencies::NTH_OF) &&
++                    flags.contains(Flags::HAS_SLOW_SELECTOR_NTH_OF))
++            {
+                 paths.push(UnrootedDom::from_ref(&**element, no_gc));
+             }
+             // A sibling can change the index inside :has() even if its search
+             // stopped before visiting that sibling.
+-            if let Some(parent) = nth_of_parent(element) {
++            if dependencies.contains(SelectorDependencies::NTH_OF) &&
++                let Some(parent) = parent
++            {
+                 paths.push(parent);
+             }
+         }
++        drop(layout);
+         let mut restyle = |element: &Element, hint: RestyleHint| {
+             pending
+                 .entry(Dom::from_ref(element))
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 75bcf8fc08ea329baa79a7a77f7178af45d2b7af..c96fac47313e2a0cb9819881a50c1f0573c40502 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -443,6 +443,11 @@ impl Element {
+         // FIXME(bholley): I think we should probably only do this for
+         // NodeStyleDamaged, but I'm preserving existing behavior.
+         restyle.hint.insert(RestyleHint::RESTYLE_SELF);
++        // Text inside the element changes which selectors match only through
++        // tests for content. Any other reason is not recorded.
++        if damage != NodeDamage::ContentOrHeritage || !doc.only_text_changing() {
++            restyle.selectors_may_differ = true;
++        }
+ 
+         match damage {
+             NodeDamage::Style => {},
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index d55561fa48297ad854779cbdb226e31fa4897a9e..6c05cb6ca5114cd54ffaec27986e9cb69852ea7f 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -1131,7 +1131,9 @@ impl Node {
+                 // [`NodeDamage::ContentOrHeritage`] to mark the parent node, thereby
+                 // reducing the scope of incremental box tree construction.
+                 if let Some(parent) = self.parent_node.get() {
+-                    parent.dirty(no_gc, NodeDamage::ContentOrHeritage);
++                    self.owner_doc_unrooted(no_gc).with_text_change(true, || {
++                        parent.dirty(no_gc, NodeDamage::ContentOrHeritage)
++                    });
+                 }
+ 
+                 if damage == NodeDamage::Other {
+@@ -3505,10 +3507,13 @@ impl Node {
+             // Step 9. Run the children changed steps for parent.
+             parent.directionality_children_changed(cx.no_gc(), Some(new_nodes));
+             // TODO(xiaochengh): If we follow the spec and move it out of the if block, some WPT fail. Investigate.
+-            vtable_for(parent).children_changed(
+-                cx,
+-                &ChildrenMutation::insert(previous_sibling.as_deref(), child),
+-            );
++            let only_text = new_nodes.iter().all(|node| node.is::<CharacterData>());
++            parent_document.with_text_change(only_text, || {
++                vtable_for(parent).children_changed(
++                    cx,
++                    &ChildrenMutation::insert(previous_sibling.as_deref(), child),
++                )
++            });
+ 
+             // Step 8. If suppress observers flag is unset, then queue a tree mutation record for parent
+             // with nodes, « », previousSibling, and child.
+@@ -3607,7 +3612,11 @@ impl Node {
+         }
+ 
+         parent.directionality_children_changed(cx.no_gc(), None);
+-        vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
++        let only_text = removed_nodes.iter().all(|node| node.is::<CharacterData>()) &&
++            added_nodes.iter().all(|node| node.is::<CharacterData>());
++        document.with_text_change(only_text, || {
++            vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll)
++        });
+ 
+         // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
+         // for parent with addedNodes, removedNodes, null, and null.
+@@ -3737,14 +3746,16 @@ impl Node {
+         // Step 16.
+         if let SuppressObserver::Unsuppressed = suppress_observers {
+             parent.directionality_children_changed(cx.no_gc(), None);
+-            vtable_for(parent).children_changed(
+-                cx,
+-                &ChildrenMutation::replace(
+-                    old_previous_sibling.as_deref(),
+-                    &Some(node),
+-                    old_next_sibling.as_deref(),
+-                ),
+-            );
++            document.with_text_change(node.is::<CharacterData>(), || {
++                vtable_for(parent).children_changed(
++                    cx,
++                    &ChildrenMutation::replace(
++                        old_previous_sibling.as_deref(),
++                        &Some(node),
++                        old_next_sibling.as_deref(),
++                    ),
++                )
++            });
+ 
+             let removed = [node];
+             let mutation = LazyCell::new(|| Mutation::ChildList {
+@@ -5186,8 +5197,12 @@ impl VirtualMethods for Node {
+             list.as_children_list().children_changed(mutation);
+         }
+ 
+-        self.owner_doc_unrooted(cx.no_gc())
+-            .content_and_heritage_changed(cx.no_gc(), self);
++        let document = self.owner_doc_unrooted(cx.no_gc());
++        let only_text =
++            document.only_text_changing() || matches!(mutation, ChildrenMutation::ChangeText);
++        document.with_text_change(only_text, || {
++            document.content_and_heritage_changed(cx.no_gc(), self)
++        });
+     }
+ 
+     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 6d84388b2f82e36b1d0672575d407544fab2ad32..0f5fa49085ffbc2f91b35e2a550eadfe7f8804f5 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -659,6 +659,17 @@ pub trait Layout {
+     /// Returns whether accessibility is active for this Layout.
+     fn accessibility_active(&self) -> bool;
+ 
++    /// Which of the selectors tested against other elements, in the rules that
++    /// were last matched against this element, mention what its snapshot records
++    /// as changed. `text_changed` also asks whether they depend on the text or
++    /// child list of an element.
++    fn selector_dependencies(
++        &self,
++        element: TrustedNodeAddress,
++        snapshot: Option<&Snapshot>,
++        text_changed: bool,
++    ) -> SelectorDependencies;
++
+     /// Whether the accessibility tree must be updated. This is true when accessibility is
+     /// activated, and at least one of the following conditions is met:
+     /// - the accessibility tree has not yet been built after activating accessibility;
+@@ -1130,6 +1141,23 @@ pub struct PendingRestyle {
+ 
+     /// Any explicit restyles damage that have been accumulated for this element.
+     pub damage: RestyleDamage,
++
++    /// Whether the element was marked for a reason that the snapshot does not
++    /// describe, other than text added to, removed from or edited directly inside
++    /// it. Any selector may then match it differently.
++    pub selectors_may_differ: bool,
++}
++
++bitflags! {
++    /// The selectors tested against other elements that a change to one element
++    /// can affect.
++    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++    pub struct SelectorDependencies: u8 {
++        /// The argument of a `:has()`.
++        const RELATIVE = 1 << 0;
++        /// The `of S` filter of a child index.
++        const NTH_OF = 1 << 1;
++    }
+ }
+ 
+ /// The type of fragment that a scroll root is created for.
