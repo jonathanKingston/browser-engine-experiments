@@ -2166,6 +2166,22 @@ python3 scripts/servo_resolve.py --out .runs/servo-resolve \
     --model zai-org/glm-4.7-flash --base-url http://localhost:1234
 ```
 
+`--chat` needs no coding agent. It asks a model for replacement code directly, through any server that speaks the OpenAI chat API:
+
+```sh
+~/muse-glimmer/venv/bin/muse-inference serve --port 8765 --concurrency 1
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --chat http://127.0.0.1:8765 --model glimmer_1_5
+```
+
+[`scripts/servo_resolve_chat.py`](../scripts/servo_resolve_chat.py) does the work. The model runs nothing and opens no file:
+
+1. It shows the model one conflict at a time, with the lines around it and what the stage and upstream each did to that file. The model's fenced answer replaces the conflict.
+2. It runs `./check`. On a failure it sends the compiler's output, the code at each place it names and the stage's diff. The model answers with `FILE`, `FIND` and `REPLACE` edits. An edit applies only to a file the stage changes, and only where its `FIND` text appears once.
+3. It repeats step 2 up to `--rounds` times, six by default, then writes `note.md` from the model's account of each step.
+
+Each stop adds a line to `trials.jsonl` in the output directory: the command, the model, the attempts, the minutes, what each attempt failed and whether the result was kept.
+
 The command's work is judged afterwards, whatever it reports:
 
 * No conflict marker is left, and something of the stage remains.
