@@ -1,1 +1,0 @@
-**Send boundary events when the page changes under a still mouse.** `:hover` and the `over`, `out`, `enter` and `leave` events waited for the mouse to move. Now they follow layout and scrolling, as in other browsers. Touch and pen still wait. Drop when upstream does this.

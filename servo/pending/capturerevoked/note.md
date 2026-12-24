@@ -1,1 +1,0 @@
-**End capture when its permission is revoked.** The camera or microphone stops, and its tracks and their clones get `ended`. A permission revoked during a request also fails that request. See [the notes](notes/media-capture.md).

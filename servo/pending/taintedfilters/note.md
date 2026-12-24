@@ -1,1 +1,0 @@
-**Don't displace pixels by a color that a script must not read.** `feDisplacementMap` now passes its input through if the map depends on `currentcolor`, as Filter Effects requires. Drop when upstream usvg tracks tainted primitives.

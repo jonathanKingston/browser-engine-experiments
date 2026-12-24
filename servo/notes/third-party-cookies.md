@@ -101,6 +101,8 @@ The other five losses come and go. Each page ran six more times on all four:
 - `h1-parsing` failed once, and passed all 24 repeats.
 - `srcdoc-lifecycle-crash` waits for a promise that [may never settle](storage-access.md#a-promise-that-may-never-settle). It timed out in all 24 repeats.
 
+Two pages outside these directories fail since then, `stateful-client-bounce` and `stateless-client-bounce` in `/nav-tracking-mitigations/`. They return early in a browser that allows cookies on other sites. Now they go on, and need bounce tracking mitigations, which Servo does not have.
+
 With the preference off, the gains in `/storage-access-api/` come from the permission, which WebDriver can now set. No loss there is due to the entries.
 
 Most of what still fails in `/storage-access-api/` needs access to other stores or the Storage Access Headers. Four assertions need `PermissionStatus.name`, which Servo does not have for any permission.

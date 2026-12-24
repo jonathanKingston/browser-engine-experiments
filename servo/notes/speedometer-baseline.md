@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes 5 to 6% less time than stage 1522, but two suites take 12 to 14% longer. Both are traced to one stage each. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -184,7 +184,7 @@ A trial build kept the serialising until the next rendering update. It cut 27 se
 
 Some of the last figure is the redrawing that unpatched Servo leaves out. The rest wasn't split up.
 
-[`svgserializelate`](../pending/svgserializelate/note.md) is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
+Stage 1875, `svgserializelate`, is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
 
 | Suite | Rounds × iterations | Suite time |
 |---|---|---|
@@ -214,6 +214,63 @@ No single stage explains it. In ten runs of eight iterations, the median time fr
 One profile of each build has the script thread busy for 182 ms while loading in unpatched Servo, and 269 ms in 1562 with the fixes. The difference is spread out: styling 17 ms, stacking contexts 16, serialising SVG about 14, layout 11, the box tree 8, display lists 6, parsing 5 and other work 10.
 
 Two layouts now run just before `load`, for web fonts (1022 `fontloadevent`) and for images (1532 `layoutimageload`). Skipping both gives 0.995 (0.979–1.012) of the whole run, so they only move work. Keeping SVG serialising until the next rendering update gives 0.991 (0.980–1.004).
+
+## Stage 1605 against stage 1522
+
+Stages 1523 to 1605 landed together overnight. Stage 1605, `timerclear`, was timed against stage 1522, `mediarecorder`, on 24 December 2026, with a second copy of 1522 for the noise. Both are on Servo `875075355c13`, the pin before `158dd1a988`. Nothing here was timed on the newer pin.
+
+| 1605 against 1522 | Suite time | Whole run | Noise, suite time | Rounds |
+|---|---|---|---|---:|
+| All 32, geometric mean | 0.949 (0.945–0.953) | 0.916 (0.910–0.923) | 1.006 (0.997–1.017) | 10 |
+| Without `Editor-CodeMirror` and `NewsSite-Nuxt` | 0.947 (0.943–0.950) | 0.906 (0.903–0.910) | 1.002 (0.995–1.011) | 12 |
+| `React-Stockcharts-SVG` | 1.127 (1.114–1.145) | 1.115 (1.104–1.128) | 0.987 (0.958–1.004) | 12 |
+| `Editor-TipTap` | 1.122 (1.113–1.130) | 1.038 (0.987–1.083) | 0.994 (0.985–1.003) | 12 |
+| `NewsSite-Next` | 1.009 (0.999–1.016) | 1.074 (1.055–1.099) | 1.005 (0.992–1.018) | 12 |
+| `TodoMVC-Backbone-Complex-DOM` | 0.445 (0.435–0.455) | 0.625 (0.603–0.650) | 1.017 (0.982–1.062) | 12 |
+| `TodoMVC-jQuery-Complex-DOM` | 0.864 (0.850–0.879) | 0.842 (0.829–0.857) | 0.992 (0.969–1.016) | 12 |
+
+* **Faster:** all twelve suites with a complex DOM, by 3% to 55% in suite time. [The four fixes](#four-fixes-together) are among these stages.
+* **Slower:** `React-Stockcharts-SVG` and `Editor-TipTap`, in all of their timed steps but the first render of the chart. `NewsSite-Next` takes longer only over the whole run.
+* **Timeouts:** seven of the 1,152 runs did not finish, all in `Editor-CodeMirror` and `NewsSite-Nuxt`. Five were on stage 1522 and two on 1605. In each, a module script failed to load from the local test server, with `client error (SendRequest)`. They are left out. The noise for all 32 suites has only the seven rounds in which both copies finished every suite.
+* **How:** each ratio is against the geometric mean of the two copies of 1522. The six browser orders ran twice each. The first round overlapped other work on the machine, so another in the same order replaced it.
+* **Machine:** an Apple M5 Max with macOS 27.0.1, so the times can't be compared with the ones above. The [build settings, Servo flags and Speedometer revision](#how-it-was-measured) are the same as before, except for the [release builds](#release-builds). [The rounds](../bench/compare/stage1605) are saved.
+
+### Release builds
+
+The table above has quick builds, like the rest of this note. The same stages were also built with `--optimized`, Servo's own release settings, and ran for eight rounds. The two slower suites ran for 16 more.
+
+| Release builds, 1605 against 1522 | Suite time | Whole run | Noise, suite time | Rounds |
+|---|---|---|---|---:|
+| All 32, geometric mean | 0.941 (0.937–0.945) | 0.976 (0.968–0.984) | 1.000 (0.992–1.008) | 6 |
+| Without `Editor-CodeMirror` and `NewsSite-Nuxt` | 0.935 (0.931–0.939) | 0.975 (0.968–0.981) | 0.999 (0.994–1.005) | 8 |
+| `React-Stockcharts-SVG` | 1.117 (1.111–1.123) | 1.088 (1.080–1.097) | 0.999 (0.995–1.003) | 16 |
+| `Editor-TipTap` | 1.140 (1.130–1.151) | 1.150 (1.117–1.193) | 1.001 (0.984–1.017) | 16 |
+| `NewsSite-Next` | 1.011 (1.004–1.018) | 1.058 (1.026–1.105) | 1.007 (0.997–1.017) | 8 |
+
+Six runs failed to load a module script and are left out, as above. Two each were on 1522 and 1605, and two on a trial build.
+
+### The two slower suites
+
+Quick builds of the stages in between, ten or twelve rounds each, show where the time changes. The ratios are of suite time.
+
+| Suite | Before | After |
+|---|---|---|
+| `React-Stockcharts-SVG`, against 1522 | 1524 `attachmentlocal`, 1.002 | 1525 `svgclipshapes`, 1.118 |
+| `Editor-TipTap`, against 1522 | 1554 `smallcapssize`, 1.015 | 1555 `fontvariantcaps`, 1.129 |
+
+* **`svgclipshapes`** looks for `clip-path` in the CSS of the whole chart. If any inline style has it, every element without a clip gets a new `style` attribute, each time the chart is serialised. This chart's library sets `clip-path` inline. An inline style only affects its own element, so the others don't need this.
+* **`fontvariantcaps`** checks for small capitals once or more for each character, and reads `font-variant-caps` from each font it tries. Before, it read the copy in the font group. Layout threads share the fonts, so they probably contend for that memory.
+
+A trial of both changes on stage 1605, in release builds and 16 rounds:
+
+| Suite | Trial against 1605 | Trial against 1522 |
+|---|---|---|
+| `React-Stockcharts-SVG` | 0.904 (0.899–0.909) | 1.012 (1.005–1.019) |
+| `Editor-TipTap` | 0.896 (0.888–0.906) | 1.026 (1.017–1.036) |
+
+* An earlier trial only left out the lookup of each character's script, which `fontvariantcaps` also added. It still read from the font, and TipTap was no faster (1.002).
+* [The trial](../bench/compare/stage1605/trial.patch) is not a stage. It hasn't run any WPT pages.
+* The longer whole run of `NewsSite-Next` wasn't traced.
 
 ## `svgdisplay` has no fix
 

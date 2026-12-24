@@ -62,7 +62,7 @@ Checked and kept:
 
 ## Outcomes
 
-The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
+The patches from `webkitgradientline` to `navigationconnection` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
 
 These numbers were measured on 24 December 2026 at stage 1756, `topanchormode`, and at the last entry of the batch, `navigationconnection`. Both builds use the same Linux setup. Some of the WebSocket pages over HTTP/2 vary between runs.
 
@@ -95,7 +95,7 @@ Every page that still fails, by cause:
 | Window size features | 0 | 2 | `window.open()` sizes are left to the embedder. |
 | Old event interfaces | 1 | 1 | Needs `CompositionEvent` and `DragEvent` from `createEvent()`. #356 covers the second. |
 | Bidi across inline boxes | 1 | 1 | A line break inside an isolated inline box. Belongs with the inline bidi patches in #325 and #311. |
-| Frame scripts can miss the load event | 1 | 1 | Varies on both builds at stage 1756. The `load` event of the page sometimes comes before the script that the page wrote into its frame has run. |
+| Frame scripts can miss the load event | 1 | 1 | Varies on both builds, and did at stages 1299 and 1504 too. The `load` event of the page sometimes comes before the script that the page wrote into its frame has run. |
 | Reflected attributes | 1 | 1 | #329 and #311. |
 | Discounted above | 1 | 1 | A handler for `unload`. |
 | Geolocation | 1 | 1 | Servo has no location provider. |
@@ -276,9 +276,9 @@ Every page that still fails, by cause:
 
 - `websockets/binary/002.html?wpt_flags=h2`
 - `websockets/binary/004.html?wpt_flags=h2`
-- `websockets/constructor/006.html?wpt_flags=h2`
+- `websockets/closing-handshake/003.html?wpt_flags=h2`
 - `websockets/interfaces/WebSocket/bufferedAmount/bufferedAmount-unicode.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/send/012.html?wpt_flags=h2`
+- `websockets/unload-a-document/005.html?wpt_flags=h2`
 - `websockets/extended-payload-length.html?wpt_flags=h2`
 
 **XML parser gaps**
@@ -393,12 +393,29 @@ Every page that still fails, by cause:
 
 ### Pages next to the changes
 
-The other lists cover the modules that the patches touch. Of their 13,159 pages, 10,280 pass on the clean build and 10,377 with the patches. These got worse:
+The other lists cover the modules that the patches touch. Of their 13,159 pages, 10,280 pass on the clean build and 10,376 with the patches. These got worse:
 
 | Page | What changed | Cause |
 | --- | --- | --- |
 | `svg/text/reftests/xml-lang-attribute.svg` | Stops passing | It only passed because the clean build draws nothing. SVG text still ignores the language. |
 | `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
 | `pointerevents/pointerlock/pointerevent_movementxy_with_pointerlock.html` | Fails later | It gets past its first check now, and then needs `requestPointerLock()`, which Servo doesn't have. |
+| `svg/linking/reftests/href-use-element.html` | Stops passing | It only passed because the page and its reference were both blank. The page draws now. The reference uses `xlink:href`, which Servo doesn't follow for `<use>` in inline SVG. |
 
-The other pages that got worse in one run gave the same results on both builds in five repeats, varied on both, or never lost the check again. `test-navigation-type-reload.html` only looks worse because its checks get other names now that connection times are no longer zero. The WebSocket pages over HTTP/2 hang at random on both builds. On an earlier version, 29 of 56 runs timed out without the patches and 31 with them.
+The other pages that got worse in one run gave the same results on both builds in at least five repeats, or varied on both. `html/browsers/browsing-the-web/history-traversal/pagereveal/order-in-new-document-navigation-iframe.html` depends on how busy the machine is, not on the patches. With every core busy it failed 50 of 60 runs with them and 53 of 60 without. On its own it failed 0 and 1 of 45. A frame sometimes renders before its `pageshow` event.
+
+`test-navigation-type-reload.html` and `domxpath/fn-lang.html` only look worse because their checks get other names now. The WebSocket pages over HTTP/2 hang at random on both builds. On an earlier version, 29 of 56 runs timed out without the patches and 31 with them.
+
+### What the page lists missed
+
+Two of the patches were merged with faults that these lists didn't show, because I chose the pages by folder:
+
+- `xmlserialization` stopped `<svg xmlns="http://www.w3.org/2000/svg">` from drawing in HTML pages. 538 files in WPT contain that markup, and only 30 of them were in the lists. 15 pages that passed on the clean build failed, and 2 others timed out. [inline-svg-paint.py](../bench/inline-svg-paint.py) now checks the pixels for ten ways to set the attribute.
+- `xmldeclaration` rejected a string with a byte order mark before the XML declaration. `xml/xml-bom.html` lost 2 checks.
+
+Both are fixed in their entries. These runs then chose pages by the markup or API that the patches touch:
+
+| Pages | Clean series | With the patches |
+| --- | ---: | ---: |
+| 611 with this markup in the page or its reference, or in `xml/` and `domparsing/` | 321 | 331 |
+| 12,221 others, 9,381 of them parsed as XML or compared with a page that is | 10,376 | 10,380 |

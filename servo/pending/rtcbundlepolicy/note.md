@@ -1,1 +1,0 @@
-**Follow `bundlePolicy`, on libwebrtc:** the backend gets the policy of the `RTCPeerConnection`, so `max-bundle` offers one transport and `max-compat` one for each media section. Only the `libwebrtc` feature uses it. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

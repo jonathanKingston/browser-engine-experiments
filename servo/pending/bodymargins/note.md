@@ -1,1 +1,0 @@
-**Map the body element's margin attributes.** `marginwidth`, `marginheight`, `leftmargin`, `topmargin`, `rightmargin` and `bottommargin` on `<body>` are presentational hints. The attributes of a containing `<iframe>` don't reach the child document yet.

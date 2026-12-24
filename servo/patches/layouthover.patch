@@ -1,0 +1,219 @@
+Subject: [PATCH] servo: Send boundary events when layout changes under a still mouse
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 83e1fb6daa8bf3605b662006bb4c778dbfe3bb8a..980c2d7908093d1867351c52794893ac8c11a8f8 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -4977,6 +4977,7 @@ impl Document {
+         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+         if reflow_phases.contains(ReflowPhasesRun::BuiltDisplayList) {
+             self.display_list_epoch.set(Some(current_rendering_epoch));
++            self.event_handler.note_layout_change();
+         }
+         let phases = phases.union(reflow_phases);
+ 
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 6c96dc2eb460e5e1d6d803391ca8639b17549747..1c724305527a8a98211984c49c6d9498c5b152e2 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -13,7 +13,7 @@ use embedder_traits::{
+     InputEventOutcome, InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton,
+     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
+     TouchEvent as EmbedderTouchEvent, TouchEventType, TouchId, TouchPointerType,
+-    UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
++    UntrustedNodeAddress, WebViewPoint, WheelEvent as EmbedderWheelEvent,
+ };
+ #[cfg(feature = "gamepad")]
+ use embedder_traits::{
+@@ -310,6 +310,9 @@ pub(crate) struct DocumentEventHandler {
+     /// Whether `current_hover_target` is an ancestor of a hovered element that was removed. The
+     /// cursor has entered it, but there was no `mouseover` or `pointerover` event there yet.
+     hover_target_needs_over_event: Cell<bool>,
++    /// Whether the last rendering update changed the layout, which can put another element under
++    /// the cursor.
++    layout_changed_under_cursor: Cell<bool>,
+     /// The element that was most recently activated during a mouse button press or touch
+     /// event.
+     current_active_element: MutNullableDom<Element>,
+@@ -322,6 +325,10 @@ pub(crate) struct DocumentEventHandler {
+     /// The most recent mouse movement point, used for processing `mouseleave` events.
+     #[no_trace]
+     most_recent_mousemove_point: Cell<Option<Point2D<f32, CSSPixel>>>,
++    /// The point of the last mouse move or button event. Compatibility events for a touch clear it,
++    /// because they don't leave a cursor behind.
++    #[no_trace]
++    cursor_point: Cell<Option<Point2D<f32, CSSPixel>>>,
+     /// The currently set [`Cursor`] or `None` if the `Document` isn't being hovered
+     /// by the cursor.
+     #[no_trace]
+@@ -377,11 +384,13 @@ impl DocumentEventHandler {
+             prevent_mouse_event: Cell::new(false),
+             current_hover_target: Default::default(),
+             hover_target_needs_over_event: Default::default(),
++            layout_changed_under_cursor: Default::default(),
+             current_active_element: Default::default(),
+             current_active_label: Default::default(),
+             active_while_space_is_pressed: Default::default(),
+             most_recently_clicked_element: Default::default(),
+             most_recent_mousemove_point: Default::default(),
++            cursor_point: Default::default(),
+             current_cursor: Default::default(),
+             custom_cursor_registry: Default::default(),
+             active_touch_points: Default::default(),
+@@ -998,6 +1007,7 @@ impl DocumentEventHandler {
+         self.current_hover_target.set(None);
+         self.hover_target_needs_over_event.set(false);
+         self.most_recent_mousemove_point.set(None);
++        self.cursor_point.set(None);
+     }
+ 
+     fn handle_mouse_enter_leave_event(
+@@ -1117,6 +1127,8 @@ impl DocumentEventHandler {
+         let old_mouse_move_point = self
+             .most_recent_mousemove_point
+             .replace(Some(hit_test_result.point_in_frame));
++        self.cursor_point
++            .set((!is_compatibility_event_for_touch).then_some(hit_test_result.point_in_frame));
+         // A new hit target at the same point still needs hover and boundary events.
+         // Always dispatch compatibility mouse moves for touch.
+         let is_duplicate_move = !is_compatibility_event_for_touch &&
+@@ -1443,19 +1455,81 @@ impl DocumentEventHandler {
+     }
+ 
+     pub(crate) fn handle_refresh_cursor(&self, cx: &mut JSContext) {
+-        let Some(most_recent_mousemove_point) = self.most_recent_mousemove_point.get() else {
++        let Some(cursor_point) = self.cursor_point.get() else {
+             return;
+         };
+ 
+-        let Some(hit_test_result) = self.window.hit_test_from_point_in_viewport(
+-            cx,
+-            HitTestFlags::empty(),
+-            most_recent_mousemove_point,
+-        ) else {
++        let Some(hit_test_result) =
++            self.window
++                .hit_test_from_point_in_viewport(cx, HitTestFlags::empty(), cursor_point)
++        else {
+             return;
+         };
+ 
+         self.set_cursor(Some(self.process_hit_test_cursor(&hit_test_result)));
++        self.update_hover_target_without_movement(cx, cursor_point, &hit_test_result);
++    }
++
++    /// Note that a rendering update changed the layout.
++    pub(crate) fn note_layout_change(&self) {
++        self.layout_changed_under_cursor.set(true);
++    }
++
++    /// Dispatch the boundary events for the last layout change before handling more input.
++    pub(crate) fn handle_layout_change_under_cursor(&self, cx: &mut JSContext) {
++        if !self.layout_changed_under_cursor.get() {
++            return;
++        }
++        let Some(point) = self.cursor_point.get() else {
++            return;
++        };
++        let Some(hit_test_result) =
++            self.window
++                .hit_test_from_point_in_viewport(cx, HitTestFlags::empty(), point)
++        else {
++            return;
++        };
++        self.update_hover_target_without_movement(cx, point, &hit_test_result);
++    }
++
++    /// <https://w3c.github.io/pointerevents/#dfn-events-from-layout-changes>
++    fn update_hover_target_without_movement(
++        &self,
++        cx: &mut JSContext,
++        point: Point2D<f32, CSSPixel>,
++        hit_test_result: &HitTestResult,
++    ) {
++        self.layout_changed_under_cursor.set(false);
++        if !self.window.Document().is_fully_active() ||
++            ScriptThread::drag_and_drop().is_dragging_in(&self.window)
++        {
++            return;
++        }
++
++        let mut realm = enter_auto_realm(cx, &*self.window);
++        let cx = &mut realm.current_realm();
++        self.release_disconnected_pointer_capture(cx, PointerId::Mouse as i32, "mouse", true);
++
++        // A `lostpointercapture` listener can remove the element that was hit.
++        let Some(new_target) = hit_test_result
++            .node
++            .inclusive_ancestors(ShadowIncluding::Yes)
++            .find_map(DomRoot::downcast::<Element>)
++            .filter(|target| target.is_connected())
++        else {
++            return;
++        };
++
++        let input_event = ConstellationInputEvent {
++            hit_test_result: None,
++            pressed_mouse_buttons: self.mouse_button_state.get(),
++            active_keyboard_modifiers: self.active_keyboard_modifiers.get(),
++            event: InputEvent::MouseMove(MouseMoveEvent::new(WebViewPoint::Page(
++                point.cast_unit(),
++            )))
++            .into(),
++        };
++        self.update_hover_target(cx, new_target, hit_test_result, &input_event);
+     }
+ 
+     fn set_active_element(&self, no_gc: &NoGC, original_target: &Element) {
+@@ -1585,7 +1659,12 @@ impl DocumentEventHandler {
+             return;
+         };
+ 
+-        // The element under the cursor can change without a mouse move.
++        // The element under the cursor can change without a mouse move. WebDriver can also press a
++        // button at another point without moving the mouse there first.
++        self.cursor_point.set(
++            (!input_event.is_compatibility_event_for_touch())
++                .then_some(hit_test_result.point_in_frame),
++        );
+         let element = self.update_hover_target(cx, element, &hit_test_result, input_event);
+ 
+         let node = element.upcast::<Node>();
+@@ -3792,6 +3871,7 @@ impl DocumentEventHandler {
+         input_event: &ConstellationInputEvent,
+     ) {
+         let point = self.most_recent_mousemove_point.take();
++        self.cursor_point.set(None);
+         let needs_over_event = self.hover_target_needs_over_event.take();
+         let Some(hover_target) = self.current_hover_target.take() else {
+             return;
+diff --git a/components/script/drag/drag_session.rs b/components/script/drag/drag_session.rs
+index bbd89ee37069722aebae6096d776a0a29e841078..37908c3d9afe5f8c78653bb54b2abf8f771f9d05 100644
+--- a/components/script/drag/drag_session.rs
++++ b/components/script/drag/drag_session.rs
+@@ -270,6 +270,11 @@ impl DragAndDrop {
+             .filter(|_| self.webview_id.get() == Some(window.webview_id()))
+     }
+ 
++    /// Whether a drag is in progress in the `WebView` of this [`Window`].
++    pub(crate) fn is_dragging_in(&self, window: &Window) -> bool {
++        self.source_for_window(window).is_some()
++    }
++
+     /// Run `callback` if a drag is in progress. Returns whether the drag consumed the input event.
+     ///
+     /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 9e83a766f4eb3895946aa7314c5749f6d7440928..91bf241b766c3b18113ca0defd9842283059ff8a 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1202,6 +1202,9 @@ impl ScriptThread {
+         if !document.event_handler().has_pending_input_events() {
+             return;
+         }
++        document
++            .event_handler()
++            .handle_layout_change_under_cursor(cx);
+ 
+         let _guard = ScriptUserInteractingGuard::new(self.is_user_interacting.clone());
+         document.event_handler().handle_pending_input_events(cx);
