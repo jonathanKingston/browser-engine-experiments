@@ -61,7 +61,7 @@ Only the two assertions about `onicecandidateerror` in `idlharness.https.window.
 * The first assertion of `RTCDataChannel-worker-GC.html` was lost with libwebrtc. In 40 repeats of each build, it failed once before and never with one or both entries.
 * `mediacapture-streams/enumerateDevices-with-navigation.https.html` was lost with `rtc`. It makes no peer connection. In 400 repeats of each build, taking turns, it failed 16 times before and 12 after. None of them failed with the message of the original run.
 
-`RTCPeerConnection-onicecandidateerror.https.html` needs `addTrack()`, which is behind `dom_webrtc_transceiver_enabled`. Its first case expects an address whenever the port is not 0, and both are null here. The second case lists four servers. A page with the same servers but a data channel got exactly the URLs that it expects.
+`RTCPeerConnection-onicecandidateerror.https.html` needs `addTrack()`, which is behind `dom_webrtc_transceiver_enabled`. [With that preference on](../results/controls/rtcicecandidateerror-libwebrtc-transceivers.json.gz), libwebrtc goes from 2,246 to 2,249 of 3,933 assertions with both entries, stays at 168 pages and loses none. The page no longer times out. Its case with four failing servers passes. Its other case fails, because it expects an address whenever the port is not 0, and both are null here.
 
 ## What `rtc` would need
 
