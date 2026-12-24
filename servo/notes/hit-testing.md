@@ -62,8 +62,59 @@ In those three rounds the other probes on the ECMA-262 page looked 4% to 9% slow
 
 Each box fragment grows by 24 bytes. Peak memory on the ECMA-262 page went from 906 MB to 913 MB (ratio 0.99, interval 0.97–1.00).
 
+## Searching the children: `hittestindex`
+
+After `hittestcull` a hit test still asked about every child of a box that it entered. `hittestindex` gives a box with 16 or more children two numbers per child, kept for one stacking context tree with the bounds: the lowest bottom edge among the child and the ones before it, and the highest top edge among the child and the ones after it. Both only grow along the list, whatever order the children are placed in, so two binary searches give the range of children that can reach the point. `PaintTraversalHandler` gains `children_to_visit` for this, and the traversal visits only that range.
+
+- Children that are placed out of order, as with `flex-direction: column-reverse` or negative margins, make the range wider and never wrong.
+- Only the vertical axis is searched. A box whose children follow each other sideways visits all of them, as before.
+- A table wrapper paints its grid before its captions, so it visits all of its children.
+- A child that a hit test cannot find, such as the placeholder of a positioned box, takes no room in the range.
+- The range has the same allowance for `f32` rounding as the bounds, and nothing is left out under an origin beyond half of the `Au` limit.
+
+It is stale in the same way as the bounds and guarded the same way: it carries the number of the stacking context tree and the number of children, and a hit test that finds another number visits everything.
+
+### Rebase
+
+Both entries were measured again on the series through `timerclear`, after the seven `sticky…` stages changed how sticky boxes get their spatial nodes. `hittestcull` needed no change beyond its context lines.
+
+### Checks
+
+- The double-run build on 540 fuzzer pages, on the series through `columnflexswitch`: 2,106,164 hit tests agree, none differ. The same with the search on for every box with 2 or more children: 2,106,164 agree, none differ.
+- The double-run build on the series through `timerclear`, 269 fuzzer pages: 1,061,247 agree, none differ. One page (`canvas`, seed 120) is killed for lack of memory with and without these entries, before any hit test.
+- [`hit-test-sticky.html`](../bench/hit-test-sticky.html) has sticky paragraphs, inline boxes, table rows, row groups and cells, flex and grid items, inside scroll containers, a transform and a fixed box, scrolled to six positions and changed from script: 11,858 agree, none differ. [`hit-test-edges.html`](../bench/hit-test-edges.html): 6,724 agree, none differ.
+- WPT, the same 1,054 pages as above: 657 pass on the series, with `hittestcull` and with `hittestindex`. One subtest of `pointerevent_pointercapture_in_frame.html?touch` passes in the run with `hittestcull` and fails in the run before; it does both on either build in 6 repeats.
+
+### Timings
+
+The series through `timerclear`, 8 paired rounds, ms per call on [`inv-hit.html`](../bench/compare/pages/inv-hit.html). The page's timer resolves 0.01 ms, which is where the last column ends up. The rounds are in [`hittestindex/inv.jsonl.gz`](../bench/compare/hittestindex/inv.jsonl.gz).
+
+| Page | Metric | Series | `hittestcull` | `hittestindex` | `hittestcull` / `hittestindex` (95% interval) |
+|---|---|---:|---:|---:|---:|
+| 1,000 `<p>` | `elementFromPoint` | 1.56 | 0.11 | 0.01 | 11 (11–12) |
+| 5,000 `<p>` | `elementFromPoint` | 7.89 | 0.56 | 0.01 | 56 (55–58) |
+| 20,000 `<p>` | `elementFromPoint` | 40.8 | 2.24 | 0.01 | 224 (220–227) |
+| 20,000 `<p>` | `elementsFromPoint` | | 2.22 | 0.01 | 222 (218–227) |
+| 20,000 `<p>`, scrolled | `elementFromPoint` | | 2.21 | 0.01 | 221 (219–222) |
+| 5,000 nested `<div>` | `elementFromPoint` | 10.2 | 0.56 | 0.01 | 56 (55–57) |
+
+One run each with a finer timer, 2,000 calls on 20,000 paragraphs, µs per call:
+
+| Page | `hittestcull` | `hittestindex` | `getBoundingClientRect` for scale |
+|---|---:|---:|---:|
+| plain paragraphs | 2,180 | 2.9 | 1.3 |
+| a `position: relative` `<span>` in each | 3,850 | 1,140 | 1.4 |
+| `position: relative` paragraphs with a `position: absolute` `<span>` in each | 5,530 | 3,210 | 2.1 |
+
+The 100 hit tests of the page probe, 4 paired rounds ([`hittestindex/pages.jsonl.gz`](../bench/compare/hittestindex/pages.jsonl.gz)):
+
+| Page | `hittestcull` | `hittestindex` | Ratio (95% interval) |
+|---|---:|---:|---:|
+| ECMA-262 | 0.725 | 0.595 | 1.20 (1.14–1.62) |
+| HTML Standard | 70.0 | 49.4 | 1.42 (1.40–1.44) |
+
 ## Still open in #133
 
-- A box with many children still asks each of them.
-- The walk is still back to front. For `elementFromPoint` it could stop at the first hit if it ran front to back.
-- Nothing caches the last result.
+- **Positioned boxes are asked one at a time.** The traversal finds them in the stacking context tree, not through their parents, so neither entry narrows them down. With 20,000 of them a hit test takes 1.1 to 3.2 ms, about 60 ns for each, and this is what is left on the HTML Standard (0.49 ms a hit test), where each heading and definition has a positioned link. A search like the one for children needs the positioned boxes of a stacking context grouped by spatial node first.
+- **The walk is still back to front.** With plain content a hit test now costs about 3 µs against 1.3 µs for any layout query, so stopping at the first hit could save under 2 µs. With many positioned boxes the cost is in asking each of them whether the point is inside, which a walk from the front still does until it finds a hit. Not done.
+- **Nothing caches the last result.** It would save the same 2 µs on plain content, and the 1 to 3 ms above only when the same point is asked again with no change in between. Not done.
