@@ -17,8 +17,29 @@ What a page can notice:
 
 * `iframe.contentWindow` is already null when a handler runs. In browsers that fire during removal it is not.
 * A removed document cannot see its own child frames, because they are destroyed with it. The children still get their own events.
-* A handler that calls `document.write()` on a parent that has finished parsing replaces the parent.
+* A handler that calls `document.write()` on a parent that has finished parsing replaces the parent. `parserunload`, pending, keeps this from happening [while the parent is still being parsed](#writing-to-a-page-that-is-still-being-parsed).
 * `message` events sent by a frame in another event loop have a null `source`.
+
+## Writing to a page that is still being parsed
+
+`document.write()` adds to the page while script runs from its parser. At any other time it replaces the page, which then loads forever unless something calls `document.close()`. The events used to fire in a later task, so a handler that writes to its parent replaced it, even if the parser or one of its scripts had removed the frame.
+
+This needs two stages. `frameunload` fires the events, and `blankpagehide` fires `pagehide` in a frame that is still at its initial `about:blank`. With either preference off, `adoption-agency-pagehide-reentrant-write.html` finishes loading. `visibilityhandler`, which the full run names, is only the last stage of that batch.
+
+`parserunload` keeps a list of the documents in frames that are removed while script can write to the parser. It unloads them, parents first, at the end of the `document.write()` or of the script, or when `document.close()` is called. The message from the constellation still comes, but the events have already fired. Documents in another event loop wait for that message as before. They cannot write to the parent, because their origin differs.
+
+This is still not during the removal, as in Chromium 159, but the text goes into the page there too:
+
+| Frame removed by | Chromium | Before | With `parserunload` |
+|---|---|---|---|
+| The parser, in `document.write()` | The text is added, before `document.write()` returns | Replaces the page, never loads | As in Chromium |
+| A script in the page | The text is added, during the removal | Replaces the page, never loads | The text is added when the script ends |
+| The parser, with no script running | Replaces the page, never loads | The same | The same |
+| A timer, while the page loads or after it | Replaces the page, never loads if it had not | The same | The same |
+
+The specification avoids the problem because it fires no events. Firing them during the removal would match Chromium in every row, but `insertion-removing-steps-iframe.window.html` forbids it.
+
+[removed-frame-write.html](../bench/removed-frame-write.html) covers the first two rows, nested frames, several frames, a handler that removes another frame, `document.open()` and `document.close()` in the handler, and a parser that script created. Chromium passes all of its checks.
 
 ## Turning the events off
 
@@ -27,7 +48,7 @@ Both preferences are on by default:
 * `compat_removed_frame_unload_enabled` controls the events for removed frames.
 * `compat_blank_document_pagehide_enabled` controls `pagehide` and `visibilitychange` in an initial `about:blank` document. The specification never marks that document as showing.
 
-The specification could not be opened from the test machine. What it says here comes from comments in WPT and from the steps copied into Servo's source.
+The specification could not be opened when the first five stages were written. It has been checked since: [destroying a child navigable](https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable) destroys its documents without unloading them, so no event fires.
 
 With both off, a local page that removes frames in several ways, moves one and closes a popup gave the same output as the build before the patches, also with `--multiprocess`. So did ten WPT pages, six times each. With only the first off, `close-method.window.html` and `self-et-al.window.html` still pass, and the lost crash test below passes again.
 
