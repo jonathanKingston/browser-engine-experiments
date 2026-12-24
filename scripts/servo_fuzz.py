@@ -511,8 +511,10 @@ def run(binary, html, timeout, prefs=()):
                 if code is not None:
                     outcome = f"EXIT {code}"
                     break
-                if servo_sanitizer.reports(text) and DONE not in text:
-                    continue  # AddressSanitizer ends the browser after its report. ThreadSanitizer lets it go on.
+                # AddressSanitizer ends the browser after its report, but other threads run on until then.
+                # ThreadSanitizer lets the page finish.
+                if "ERROR: AddressSanitizer" in text or servo_sanitizer.reports(text) and DONE not in text:
+                    continue
                 if signature(text):
                     outcome = "PANIC"
                     time.sleep(.5)
@@ -520,6 +522,8 @@ def run(binary, html, timeout, prefs=()):
                 if DONE in text:
                     outcome = "OK"
                     time.sleep(.2)  # Catch a panic in the last paint or a worker.
+                    if "ERROR: AddressSanitizer" in log.read_text(errors="replace"):
+                        continue
                     break
             try:
                 os.killpg(process.pid, signal.SIGKILL)

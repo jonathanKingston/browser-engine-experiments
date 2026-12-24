@@ -1,20 +1,26 @@
 """Count the distinct reports of a sanitizer build in the logs of fuzz and WPT runs.
 
 Build with `replay_servo.py --sanitizer asan`, then run `servo_fuzz.py` on the STAGE-asan binary
-and `servo_wpt.py --sanitizer asan`. The other sanitizer is `tsan`, for data races. This reads what they left behind:
+and `servo_wpt.py --sanitizer asan`. The other sanitizer is `tsan`, for data races. This reads what
+they left behind:
 
-    python3 scripts/servo_sanitizer.py --stage STAGE --fuzz .runs/fuzz-STAGE --wpt .runs/wpt-STAGE.raw
+    python3 scripts/servo_sanitizer.py --sanitizer asan --stage STAGE --fuzz .runs/fuzz-STAGE \
+        --wpt .runs/wpt-STAGE.raw
 
 Two reports are the same if they are of one kind and their first frames in browser code agree.
+
+`--list` prints pages for `servo_wpt.py --urls` from the latest full run: `crash` is WPT's own crash
+tests, and `timeout` is one page that crashed or timed out from each directory that has any.
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 
-from servo_score import DATA, PINS, RESULTS
+from servo_score import DATA, PINS, RESULTS, local_runs
 
 SAVED = RESULTS / "sanitizer.json"
 # These keep the build close to an ordinary one. A huge allocation returns null, which Servo handles
@@ -37,7 +43,7 @@ KINDS = {
     "leak": ("Direct leak", "Indirect leak"),
 }
 START = re.compile(r"(?:ERROR: AddressSanitizer: |WARNING: ThreadSanitizer: |^(?=(?:Direct|Indirect) leak of ))(.*)", re.M)
-FRAME = re.compile(r"^\s*#\d+ (?:0x[0-9a-f]+ in )?(.+)$")
+FRAME = re.compile(r"^\s*#(\d+) (?:0x[0-9a-f]+ in )?(.+)$")
 PLACE = re.compile(r"^(.*?) (\S+\.\w+)(?::\d+)*(?: \(\S+\))?$")
 # These say how memory was touched, not by whom: Rust's library, the sanitizer and the C library.
 SKIP = re.compile(r"/rustlib/src/|^/?rustc/|(?:^|/)(?:asan|sanitizer|tsan|lsan)_\w+\.|(?:^|/)(?:nptl|sysdeps)/")
@@ -59,7 +65,7 @@ def place(frame):
     found = PLACE.match(frame)
     if not found or SKIP.search(found[2]):
         return None
-    function = re.sub(r"::h[0-9a-f]{16}$", "", found[1])
+    function = re.sub(r"(?:::h[0-9a-f]{16})?(?: \(\.llvm\.\d+\))?$", "", found[1])
     function = re.sub(r"\{closure#\d+\}|\{\{closure\}\}|\{closure_env#\d+\}", "{closure}", function)
     if len(function) > 80:
         function = re.sub(r"^([\w:]+)<.*", r"\1<…>", function)[:80]
@@ -77,10 +83,10 @@ def reports(text):
         frames = []
         for line in body.splitlines()[1:]:
             frame = FRAME.match(line)
-            if frame:
-                frames.append(frame[1])
-            elif frames:
+            if frames and (not line.strip() or frame and frame[1] == "0"):
                 break  # The next stack says who allocated or freed the memory.
+            if frame:
+                frames.append(frame[2])  # Another thread can print between two frames.
         found.append({"kind": kind, "title": re.split(r" (?:on|of|\(pid)\b", title)[0], "frames": frames})
     return found
 
@@ -123,6 +129,18 @@ def wpt_logs(raw):
         yield page, "\n".join(data for _, data in sorted(output[page], key=lambda item: str(item[0])))
 
 
+def choose(rows):
+    """Return the pages of each `--list` from the rows of a full run."""
+    crash = {page for page in rows if re.search(r"crashtests/|-crash\.", page)}
+    directories = {}
+    for page, (status, *_) in rows.items():
+        if status in ("CRASH", "TIMEOUT"):
+            directories.setdefault(page.rsplit("/", 1)[0], []).append(page)
+    # The lowest hash picks a page without favoring a name, and picks it again next time.
+    one = {min(pages, key=lambda page: hashlib.sha256(page.encode()).hexdigest()) for pages in directories.values()}
+    return {"crash": sorted(crash), "timeout": sorted(one - crash)}
+
+
 def count(runs):
     """Count the pages of each run, and list every distinct report with the pages that show it."""
     pages, found = Counter(), {}
@@ -138,24 +156,32 @@ def count(runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--stage", required=True, choices=["base", *(p["name"] for p in PINS["patches"])])
+    parser.add_argument("--list", choices=["crash", "timeout"], help="print pages to run, and stop")
+    parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])])
+    parser.add_argument("--sanitizer", choices=["asan", "tsan"])
     parser.add_argument("--fuzz", type=Path, nargs="*", default=[], help="output directories of servo_fuzz.py")
     parser.add_argument("--wpt", type=Path, nargs="*", default=[], help="raw logs of servo_wpt.py --sanitizer")
     parser.add_argument("--save", action="store_true", help=f"write this build's counts to {SAVED.name}")
     args = parser.parse_args()
-    if not args.fuzz and not args.wpt:
-        parser.error("Name the logs to read")
+    if args.list:
+        *_, (_, _, rows) = local_runs()
+        print("".join(f"/{page}\n" for page in choose(rows)[args.list]), end="")
+        return
+    if not (args.stage and args.sanitizer and (args.fuzz or args.wpt)):
+        parser.error("Name the stage, the sanitizer and the logs to read")
     pages, found = count([*(("fuzz", fuzz_logs(path)) for path in args.fuzz),
                           *(("wpt", wpt_logs(path)) for path in args.wpt)])
     kinds = dict(Counter(report["kind"] for report in found.values()))
-    print(f"{args.stage}: {len(found)} distinct reports on {pages}", kinds or "")
+    print(f"{args.stage}-{args.sanitizer}: {len(found)} distinct reports on {pages}", kinds or "")
     for title, report in sorted(found.items(), key=lambda item: -len(item[1]["pages"])):
         print(len(report["pages"]), report["kind"], title, *report["pages"][:3], sep="\t")
     if args.save:
         saved = json.loads(SAVED.read_text()) if SAVED.exists() else {}
         if saved.get("servo") != PINS["servo"]:
             saved = {"servo": PINS["servo"], "wpt": PINS["wpt"], "builds": {}}
-        saved["builds"][args.stage] = {"pages": pages, "kinds": kinds, "reports": found}
+        saved["builds"][f"{args.stage}-{args.sanitizer}"] = {"pages": pages, "kinds": kinds, "reports": {
+            title: {"kind": report["kind"], "pages": len(report["pages"]), "examples": report["pages"][:3]}
+            for title, report in sorted(found.items())}}
         SAVED.write_text(json.dumps(saved, indent=1) + "\n")
 
 

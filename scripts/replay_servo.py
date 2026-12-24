@@ -239,7 +239,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
                                   "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
     if sanitizer:
         # Reports name inlined functions and lines only with line tables. An incremental cache
-        # would double the size of a build that already needs about 25 GB.
+        # would add to a build that already needs 11 GB.
         quick.update(CARGO_PROFILE_RELEASE_DEBUG="line-tables-only", CARGO_PROFILE_RELEASE_INCREMENTAL="false")
         triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
         quick.update(sanitizer_compilers(out, triple))

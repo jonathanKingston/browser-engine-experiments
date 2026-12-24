@@ -40,6 +40,11 @@ Indirect leak of 8 byte(s) in 1 object(s) allocated from:
 
 SUMMARY: AddressSanitizer: 32 byte(s) leaked in 2 allocation(s).
 """
+LOCKS = """WARNING: ThreadSanitizer: lock-order-inversion (potential deadlock) (pid=5)
+  Mutex M1 acquired here while holding mutex M0 in thread T1:
+    #0 pthread_mutex_lock /rustc/llvm/sanitizer_common_interceptors.inc:4481:3 (servoshell+0x1)
+    #1 <surfman::Context>::new::hfedcba9876543210 (.llvm.162636257186) /x/registry/src/index-1/surfman-0.14.0/src/context.rs:9:1 (servoshell+0x2)
+"""
 RACE = """WARNING: ThreadSanitizer: data race (pid=5)
   Write of size 8 at 0x7b by thread T1:
     #0 layout::flow::run /x/servo/components/layout/flow.rs:3:1 (servoshell+0x12)
@@ -51,9 +56,15 @@ class SanitizerTest(unittest.TestCase):
         [report] = sanitizer.reports(ASAN)
         self.assertEqual(report["kind"], "use after free")
         self.assertEqual(len(report["frames"]), 4)  # Without the stack that freed the memory.
-        self.assertEqual(sanitizer.name(report), 
+        self.assertEqual(sanitizer.name(report),
                          "heap-use-after-free: script::dom::node::Node::remove (components/script/dom/node.rs)"
                          " < script::dom::element::Element::clear (components/script/dom/element.rs)")
+
+    def test_a_lock_order_report_is_named_the_same_in_every_build(self):
+        [report] = sanitizer.reports(LOCKS)
+        self.assertEqual((report["kind"], sanitizer.name(report)),
+                         ("lock order", "lock-order-inversion (potential deadlock): "
+                                        "<surfman::Context>::new (surfman-0.14.0/src/context.rs)"))
 
     def test_each_kind_of_report_is_recognized(self):
         self.assertEqual([(r["kind"], sanitizer.name(r)) for r in sanitizer.reports(LEAK)],
@@ -85,9 +96,27 @@ class SanitizerTest(unittest.TestCase):
         # clang-21 has no C++ compiler beside it.
         self.assertEqual(shown, ["clang-20 -g a b\n", "clang-20 -g -fsanitize=address a b\n"])
 
+    def test_the_fuzzer_waits_for_the_whole_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first, rest = ASAN.split("    #2 ")
+            browser = Path(directory) / "browser"
+            # The page finishes on another thread before the sanitizer has printed its stack.
+            browser.write_text(f"#!/bin/bash\ncat <<'E'\n{first}{servo_fuzz.DONE}\nE\nsleep .5\ncat <<'E'\n    #2 {rest}E\nexit 1\n")
+            browser.chmod(0o755)
+            outcome, signature, _ = servo_fuzz.run(browser, "", 10)
+        self.assertEqual(outcome, "PANIC")
+        self.assertIn("script::dom::node::Node::remove", signature)
+
     def test_the_callers_options_win(self):
         options = sanitizer.environment({"ASAN_OPTIONS": "detect_leaks=1"})["ASAN_OPTIONS"].split(":")
         self.assertLess(options.index("detect_leaks=0"), options.index("detect_leaks=1"))
+
+    def test_the_page_lists_take_crash_tests_and_one_bad_page_of_each_directory(self):
+        rows = {"a/crashtests/x.html": ["PASS"], "a/y-crash.html": ["TIMEOUT"], "a/b/1.html": ["TIMEOUT"],
+                "a/b/2.html": ["CRASH"], "a/b/3.html": ["OK"], "c/4.html": ["TIMEOUT"]}
+        lists = sanitizer.choose(rows)
+        self.assertEqual(lists["crash"], ["a/crashtests/x.html", "a/y-crash.html"])
+        self.assertEqual([page[:4] for page in lists["timeout"]], ["a/b/", "c/4."])
 
     def test_pages_of_both_runs_count_once_for_each_report(self):
         with tempfile.TemporaryDirectory() as directory:
