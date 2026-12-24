@@ -27,6 +27,7 @@ saved = out / "pending.json"
 if not args.build and not args.pages:
     from land_servo import pending
     from setup import git
+    out.mkdir(parents=True)
     entries, stages = pending(out, NAMES)
     sources = {repo: rev for entry in entries for repo, rev in entry.get("sources", {}).items()}
     for repo, tree in stages[-1]["trees"].items():
