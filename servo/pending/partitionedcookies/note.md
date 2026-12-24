@@ -1,0 +1,1 @@
+**Keep partitioned cookies for each top-level site.** A cookie with `Partitioned` and `Secure` belongs to the top-level site it was set under, has its own limit and goes away when either site is cleared. `network_third_party_cookie_blocking_enabled` is on by default and turns this off. See the [note](notes/third-party-cookies.md).

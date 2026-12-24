@@ -1585,6 +1585,24 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1502. **Keep the `transform-box` of CSS inside an SVG when the preference is off.** Without `layout.css.transform-box.enabled`, the computed value is always `view-box`. Since `svgcomputedtransform`, that replaced a `fill-box` in the SVG's own CSS, which the renderer does support, so the shape was drawn in the wrong place. The computed value is now only used with the preference on.
 1503. **Draw percentages in the transform of an element inside an SVG.** A percentage needs the reference box, so `translate(50%)` or `translate: 20% 30%` was not drawn. The matrix now uses the same box as `getBBox`. A `clipPath`, gradient or pattern still drops a percentage of its own.
 1504. **Let the computed transform win over all CSS in an SVG.** An `!important` transform in a `<style>` inside the SVG replaced the computed matrix. A matrix in that CSS was also drawn when the page's style sheet said `transform: none`, and a rule that matched the root applied twice. `usvg` now lets an important `style` attribute win over the document's sheets. A `use` target in another SVG or inside `display: none` still keeps its own CSS. Drop when upstream Servo draws these transforms.
+1505. **Refuse to queue too much on a data channel.** `send()` throws an `OperationError` when more than 16 MiB would wait to be sent, as the specification asks. Chromium has the same limit. libwebrtc closes the channel instead. Drop this when upstream has a limit.
+1506. **Add libwebrtc as an optional WebRTC backend.** The Cargo feature `libwebrtc` replaces `rtc` with a prebuilt library, which tracks and media need. It is off by default. See [the results and how to build it](notes/webrtc-libwebrtc.md).
+1507. **Update `rtc` to 0.21.5.** Offers whose media sections have different ICE credentials work, and SCTP sends a whole window at once. Give up a failed DTLS handshake after about 8 seconds. Drop the pin once Servo depends on a newer release.
+1508. **Use peer-reflexive addresses at once.** `rtc` waits a second before it uses an address that it learned from an incoming check. That is how most peers first appear here, because the check usually arrives before their candidate.
+1509. **Release sent data from `bufferedAmount`.** `rtc` counted data until the peer acknowledged it. Patch `rtc-sctp` to release it when it is first sent, and report the amount before sending. Drop the patch when `rtc` does this.
+1510. **Use the current document of a shadow root.** A shadow root kept the document it was created in. After its host moved to another document, style changes inside it were never shown, and `adoptedStyleSheets` refused sheets made there. Ask the node for its document instead. The [adoption checks](bench/shadow-style-adoption.html) move a host and then change its styles. Drop when upstream Servo does the same.
+1511. **Restyle a shadow tree when its style elements change.** Adding, removing or refilling a `<style>` in a connected shadow root had no effect until something else invalidated its styles. Tell the shadow root, as already happens for linked sheets. See the [style changes](bench/shadow-style-changes.html). Drop when upstream Servo does this.
+1512. **Leave adopted stylesheets out of `styleSheets`.** `document.styleSheets` and `shadowRoot.styleSheets` list only the sheets of elements and headers. Developer tools and the check that delays the load event for fonts still count adopted ones. Drop when upstream Servo leaves them out.
+1513. **Add and remove adopted stylesheets one at a time.** Assigning a list calls back for each sheet, and every call rebuilt the whole set. Append a new sheet at the end, or remove one that appears once, without touching the others. Duplicates still rebuild the set, because the last copy decides the order. Drop when upstream Servo stops rebuilding.
+1514. **Clear adopted stylesheets when a shadow root changes document.** The adopting steps empty both the list used for style and the array that script sees. Drop when upstream Servo runs these steps.
+1515. **Resolve the base URL of a constructed stylesheet.** `new CSSStyleSheet({baseURL})` ignored a relative or invalid URL. Resolve it against the base URL of the document, and throw a `NotAllowedError` if that fails. The [URL checks](bench/constructed-base-url.html) cover both. Without the option, use the base URL of the document rather than its address. Chromium has not implemented the option. Drop when upstream Servo resolves it.
+1516. **Turn on adopted stylesheets.** Add `dom_adoptedstylesheet_enabled` to the experimental features of servoshell. It covers `adoptedStyleSheets` on documents and shadow roots. The [checks](bench/adopted-stylesheets.html) cover cascade order, sharing and errors. Drop when upstream Servo turns it on.
+1517. **Hide internal shadow trees from WebDriver.** Get Element Shadow Root returned the tree that Servo builds for a `select` with options, `input`, `textarea`, `details`, `meter`, `progress` and media controls, and find-from-shadow-root then searched it. Report "no such shadow root" instead. The saved pages don't change, because WPT only checks this on an empty `select` and a `video` without controls, which have no such tree here. `emptyselect` gives the first one a tree and fails `get_element_shadow_root/get.py`. With both patches the page passes.
+1518. **Share media device ids between content processes.** Keep the ids that pages see in the constellation. Each process had its own, so with `--multiprocess` two tabs of an origin saw different ids for one camera. No WPT page tests this. The gain in the comparison, `enumerateDevices-with-navigation.https.html`, times out now and then on both builds. See the [multiprocess notes](notes/multiprocess.md).
+1519. **Return the font box and the ink box of canvas text in the right fields.** `measureText()` passed the two pairs to `TextMetrics::new` in the wrong order, so `fontBoundingBoxAscent` and `fontBoundingBoxDescent` held the ink box and `actualBoundingBoxAscent` and `actualBoundingBoxDescent` the font’s height. See [the notes](notes/canvas-measure-text.md).
+1520. **Combine the bounds of every run in canvas text.** `fillText()` and `strokeText()` dropped the result of the union and kept the first run’s bounds. A pattern that repeats on one axis is clipped with them, so it cut off the later runs. `measureText()` has its own code, which was right. See [the notes](notes/canvas-measure-text.md).
+1521. **Always make a fieldset establish a formatting context.** A `<fieldset>` with `display: inline`, `list-item` or a table value now uses a flow root, as HTML asks. Before, an inline one was a plain inline box, and table values made table boxes. Modern flex and grid still apply, and `-webkit-box` still doesn't (stage 740). Drop when upstream lays out the anonymous fieldset content box. The pair leaves out three crash tests that time out in some runs of the same build.
+1522. **Add a `MediaRecorder` that refuses to record.** Nothing records yet. `start()` always throws `NotSupportedError`, `isTypeSupported()` is true only for the empty string, and no event ever fires. Sites that find the interface could offer recording and then fail, so `dom_media_recorder_enabled` is off by default and on only in the WPT preferences, not with the experimental features. `BlobEvent` comes with it. The [notes](notes/webrtc-gap-recorder.md) have the plan for real recording.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -2055,6 +2073,125 @@ git merge origin/main
 
 A branch cut before the last Servo rebase needs rebasing first.
 
+## Find the stages behind a test or file
+
+```sh
+python3 scripts/servo_index.py --url css/css-sizing/contain-intrinsic-size/animation/contain-intrinsic-size-interpolation.html
+python3 scripts/servo_index.py --file components/layout/flow/columns.rs
+python3 scripts/servo_index.py --expected > .runs/expected.tsv
+```
+
+`--url` lists the saved comparisons that ran a URL, oldest first, with its status before and after each. The last line is the newest saved status. `--file` lists the stages that patch a source file, in series order. `--expected` prints every saved URL with its newest status and the comparisons that changed it. A comparison shared by a batch is named `first..last`.
+
+Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
+
+## Check drift from upstream
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift
+```
+
+This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It writes the tree after each pinned stage through a Git index, then carries each stage onto the new revisions with a three-way merge of those trees. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another full revision.
+
+Each stage applies unchanged, needs a three-way merge because the lines around its hunks moved, is already upstream, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
+
+The report also covers:
+
+* The Rust toolchain, and patched crates whose locked version changed. A stage that patches such a crate is left out.
+* Saved URLs whose Servo expectation file changed. Servo keeps one only for a test that does not fully pass. Where Servo removed it, upstream may have caught up with the stage that changed the URL.
+* Saved URLs whose WPT test file changed or was removed. Changes to references and shared resources are not traced to the tests that load them.
+
+`drift.json` keeps every row. `affected.txt` lists the URLs to run again on the new revisions. These are the URLs above, and those changed by a stage that patches a file upstream also changed.
+
+The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps the report files and the refreshed series for 30 days. A conflict does not fail the run.
+
+### Refresh the series
+
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+
+The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
+
+```sh
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build
+```
+
+For a conflict, `series/conflict` holds the stage as a patch that applies after the series and leaves Git's conflict markers in the files. The first side of each marker is upstream with the earlier stages. The second is the stage as pinned. Resolve them, save the result as a patch under the stage's own file names in a separate directory, and name the same revisions again:
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt REVISION --resolved DIR
+```
+
+A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+### Rebase in progress
+
+[rebase/target.json](rebase/target.json) names the Servo and WPT revisions that the series is being moved to, and [rebase/patches](rebase/patches) holds the stages resolved against them. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
+
+To resolve the stop, check out the refreshed series and apply the conflicting stage to the working trees. Use `-stylo.patch` in the Stylo checkout when the stage has one.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new
+git -C .runs/servo-new/servo apply "$PWD/.runs/servo-drift/series/conflict/patches/STAGE.patch"
+```
+
+Edit the files, then save the unstaged changes as the stage's resolved patches. This runs the check again and prints the next stop.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift --save .runs/servo-new
+```
+
+Restore both working trees with `git restore .` before replaying the longer series.
+
+* Read what upstream did to the lines first, with `git -C .runs/servo-drift/servo diff PIN TARGET -- FILE`. Both revisions are already fetched.
+* Resolve the stage and not only its markers. A hunk that merged can still call something upstream changed. Only a build finds those.
+* Where upstream now does part of the stage's job, take upstream's side and shrink the patch. A repository left without changes is saved as a patch with no diff, which drops that file from the stage.
+* Keep what later stages use. `servo_index.py --file` lists them. The count of stages that fail after a conflict should not grow.
+* Format the changed files with the settings in `scripts/check_patch_format.py`.
+* Add an entry to [rebase/notes.md](rebase/notes.md) with what upstream changed, what the resolution does and what to recheck.
+
+### Hand a stop to a model
+
+```sh
+python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
+
+`--model` and `--base-url` point Claude Code at another model, or at a local server that speaks its API. That needs no account. For a model in LM Studio, load it with a large context first, because the brief and the files it reads are long:
+
+```sh
+lms load zai-org/glm-4.7-flash --context-length 100000
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --model zai-org/glm-4.7-flash --base-url http://localhost:1234
+```
+
+The command's work is judged afterwards, whatever it reports:
+
+* No conflict marker is left, and something of the stage remains.
+* The saved patches apply after the refreshed series.
+* No more later stages fail than before.
+* `rustfmt` accepts the changed lines, with the check and settings of `scripts/check_patch_format.py`.
+* `./mach check` passes with the checked-out Stylo and prints no compiler warning. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency, which took under two minutes on an 18-core Mac. The command can run the same check as `./check`. The series is checked once before the stage is applied, and a failure there stops the run.
+
+`--no-check` skips the type check on a machine that cannot build Servo. Nothing then compiles the work before it is saved, so build it before trusting it. In one trial without the check, a local model's resolution of `orthogonal` passed every other gate while calling `ConstraintSpace::new` with an argument missing.
+
+A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
+
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+
+```
+17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
+
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+
+## Look for memory errors and data races
+
+`replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
+
 ## Time page loads on recorded sites
 
 Live sites change between visits, so two loads of one cannot be compared. Firefox's performance tests load recorded copies instead. [`scripts/servo_pageload.py`](../scripts/servo_pageload.py) replays the same recordings to Servo, Chrome and Firefox and times each load. [The saved run](results/pageload/README.md) has the results. This is a separate test from the sample of popular sites, which counts the sites that load. This one times a fixed set of pages.
@@ -2101,7 +2238,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
@@ -2109,19 +2246,29 @@ The Speed section compares Speedometer 3 times with unpatched Servo. It reads `s
 
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
-A chart beside the other browsers follows each of them over a year, with our latest full run above the newest Servo nightly. It takes a public run of each browser about every thirty days, and counts only the URLs that all of those runs include, so a line rises when a browser passes more of the same tests and not when WPT gains tests. For now that leaves out the test262 suite, which the public runs gained between April and May 2026. The runs and the URLs are saved in `results/history.json.xz`. `python3 scripts/servo_latest.py --history` rewrites that file with the year up to today. Do that about once a month and after the reference results change.
+A chart beside the other browsers follows each of them over a year, with our latest full run above the newest Servo nightly. It takes a public run of each browser about every thirty days, and counts only the URLs that all of those runs include, so a line rises when a browser passes more of the same tests and not when WPT gains tests. It opens on the URLs among them that Chrome and Safari both pass, the measure of the first figure, and can show every shared URL. For now that leaves out the test262 suite, which the public runs gained between April and May 2026. The runs and the URLs are saved in `results/history.json.xz`. `python3 scripts/servo_latest.py --history` rewrites that file with the year up to today. Do that about once a month and after the reference results change.
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
 
-The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. The dashboard doesn't read them yet. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
+The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
+
+The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+
+The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+
+The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
+
+The dashboard's WebGL section counts the pages of the Khronos WebGL suite that pass, from [`results/extra/webgl.tsv.gz`](results/extra/webgl.tsv.gz). It has one line for the pages outside `deqp` and one for `deqp`. A page passes when every run of it passes. These pages are outside the WPT inventory, so no score includes them, and only the readiness check for WebGL reads them. [`results/extra/webgl.json`](results/extra/webgl.json) holds the date and the renderer of the run, so change it with each new run. [The note](notes/extra-suites.md) has the method.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
 The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows text on it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. A crash or a hang counts on those sites only, because a recording of a site that kept Chrome out can redirect to itself. A recording has no body for a first page that a script replaced at once, so the proxy redirects that address to the page that came next. A site with no text in Chrome has nothing to compare and doesn't count. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
+
+`python3 scripts/servo_devtools.py` tries 51 features of the developer tools through Servo's devtools server, with Firefox as the control, and keeps the answers in `results/devtools.json`. [The note](notes/developer-tools.md) has the figures and says what fails.
 
 ### First 22 patches
 
@@ -2350,6 +2497,8 @@ All 164 new errors repeated in both pairs, and none of those pages passed before
 
 ## Pending patches together
 
-A [macOS run of 63 patches](notes/pending-together-stage-1210.md) compared stage 1210 with the same stage plus every patch then pending. It passed 105,053 of 128,648 URLs, up from 104,767, and 88,956 of the 95,184 that Chrome and Safari both pass, up from 88,783. Two repeats reproduced 295 gains and five losses, none of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+
+The [run before it](notes/pending-together-stage-1210.md) did the same for 63 patches at stage 1210. It passed 105,053 URLs, up from 104,767.
 
 An earlier [Linux run of 115 patches](notes/pending-together.md) did the same for the series through `serviceworkers`. It passed 103,411 URLs, up from 102,894. Its totals are not comparable with the macOS runs.

@@ -116,7 +116,7 @@ Rejecting a transfer list that contains a channel would not reliably end the two
 | `foundation` of a peer-reflexive candidate | A CRC-32C of the address, which can be reversed by trying addresses | Replace it with a value that does not depend on the address |
 | `usernameFragment` in remote candidate statistics | The value from the check | Leave it out until the page has been given it |
 | `RTCIceCandidate` attributes | Not used | Parse only the string that the page already has |
-| `icecandidateerror` | Not raised | Null `address` and `port` unless a candidate already exposed them. It matters once STUN or TURN exists |
+| `icecandidateerror` | Not raised by `rtc`. [`rtcicecandidateerror`](webrtc-gap-stun-turn.md) raises it with libwebrtc | Null `address` and `port` unless a candidate already exposed them |
 
 Do the filtering in the backend, before anything reaches script. In 0.21.5, statistics already leave out the peer-reflexive address, but the selected pair does not.
 

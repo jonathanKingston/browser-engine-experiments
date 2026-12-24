@@ -57,6 +57,8 @@ CRATES = {
     "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
                    "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c",
                    "crates/resvg"),
+    "simplecss": Crate("https://github.com/linebender/simplecss.git", "simplecss", "0.2.2",
+                       "7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c"),
     "rtc-sctp": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-sctp", "0.21.5",
                       "5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7",
                       "rtc-sctp"),
@@ -68,6 +70,9 @@ CRATES = {
     "glifo": Crate("https://github.com/linebender/vello.git", "glifo", "0.5.0",
                    "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa",
                    "glifo"),
+    "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
+                       "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
+                       "webrender"),
 }
 STYLO = {
     "selectors": "selectors",
@@ -117,7 +122,7 @@ def patch_bytes(pins, file, fetch_history=False):
     return raw
 
 
-def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
+def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, data=None):
     """Resume only from known Git trees. Never reset a checkout."""
     stages = pins["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
@@ -154,7 +159,7 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
                 subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
                                cwd=out / name, input=historical[patch], check=True)
             else:
-                git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
+                git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
             git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
@@ -183,6 +188,30 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
+def sanitizer_compilers(out, triple):
+    """Write compilers that leave build scripts alone, and return the variables that name them.
+
+    mach passes the sanitizer to C code by target. Build scripts have the same one, but Cargo links
+    them without the sanitizer's runtime. Their files are outside the target's own directory.
+    A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
+    """
+    versions = (f"-{number}" for number in range(40, 18, -1))
+    suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+    # bindgen must read the headers of the libclang that it loads.
+    resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
+    found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
+    for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
+        path = out / f"sanitizer-{compiler}"
+        path.write_text(f"""#!/bin/bash
+[[ $OUT_DIR == */{triple}/* ]] && exec {compiler} "$@"
+for arg do shift; [[ $arg == -fsanitize=* ]] || set -- "$@" "$arg"; done
+exec {compiler} "$@"
+""")
+        path.chmod(0o755)
+        found[f"{variable}_{triple.replace('-', '_')}"] = str(path)
+    return found
+
+
 @contextmanager
 def local_sources(out, crates, pins=PINS):
     """Write a Cargo config for the patched sources, and leave their lock entries out for a while."""
@@ -206,13 +235,19 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False, sanitizer=None):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
     # A quick build is enough to run tests. Timings need Servo's own release settings.
     quick = {} if optimized else {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "1", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
                                   "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
+    if sanitizer:
+        # Reports name inlined functions and lines only with line tables. An incremental cache
+        # would add to a build that already needs 11 GB.
+        quick.update(CARGO_PROFILE_RELEASE_DEBUG="line-tables-only", CARGO_PROFILE_RELEASE_INCREMENTAL="false")
+        triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
+        quick.update(sanitizer_compilers(out, triple))
     env = dict(os.environ, **quick)
     if lint:
         # The series patches crown, so use the version from this stage.
@@ -226,11 +261,16 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
             subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
                             "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
             return
-        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
+        subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
+                        "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     target = engine / "target/release"
-    binary = target / (name + "-optimized" if optimized else name)
-    shutil.copy2(target / "servoshell", binary)
+    built = target
+    if sanitizer:
+        # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
+        built = engine / "target" / triple / "release"
+    binary = target / (name + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else ""))
+    shutil.copy2(built / "servoshell", binary)
     print(binary)
 
 
@@ -243,6 +283,8 @@ def main():
     revision.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
     revision.add_argument("--pin", choices=[PINS["servo"], *(r["from"] for r in REBASES)],
                           help="replay current or archived Servo pins and patch bytes")
+    revision.add_argument("--series", type=Path,
+                          help="replay a refreshed series written by servo_drift.py")
     parser.add_argument("--fetch-history", action="store_true",
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
@@ -250,21 +292,29 @@ def main():
                         help="check the stage with crown, Servo's rooting lint")
     parser.add_argument("--optimized", action="store_true",
                         help="build with Servo's release settings, for timings, and save STAGE-optimized")
+    parser.add_argument("--sanitizer", choices=["asan", "tsan"],
+                        help="build with AddressSanitizer or ThreadSanitizer, and save STAGE-asan or STAGE-tsan")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
     args = parser.parse_args()
+    if args.sanitizer and args.optimized:
+        parser.error("--sanitizer has its own build settings")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
+    data = args.series and args.series.resolve()
+    if data:
+        pins = json.loads((data / "pins.json").read_text())
+    else:
+        pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
     if args.through and args.through not in ["base", *(s["name"] for s in pins["patches"])]:
         parser.error(f"No stage {args.through} on the selected Servo pin")
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
-                    pins, args.fetch_history)
+                    pins, args.fetch_history, data)
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer)
 
 
 if __name__ == "__main__":

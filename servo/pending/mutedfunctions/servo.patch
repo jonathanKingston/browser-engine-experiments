@@ -1,0 +1,176 @@
+diff --git a/components/script/dom/bindings/error.rs b/components/script/dom/bindings/error.rs
+index b416b043f1183d766a7edeb8241e42843e868ea4..71a5f290d76e23ea0c7b5e025449c9253f101698 100644
+--- a/components/script/dom/bindings/error.rs
++++ b/components/script/dom/bindings/error.rs
+@@ -31,6 +31,7 @@ pub(crate) use script_bindings::error::*;
+ use script_bindings::js::{JS_GetProperty, JS_IsExceptionPending, JS_SetPendingException};
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
++use servo_url::ServoUrl;
+ 
+ use crate::dom::bindings::conversions::{
+     ConversionResult, FromJSValConvertible, root_from_handleobject,
+@@ -376,6 +377,20 @@ pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
+     }
+ }
+ 
++/// Report the pending exception of a classic script without muted errors at `url`, thereby
++/// clearing it. Its details are only hidden if it comes from another script that has them.
++pub(crate) fn report_pending_exception_of_script(cx: &mut CurrentRealm, url: &ServoUrl) {
++    rooted!(&in(cx) let mut value = UndefinedValue());
++    if let Some(error_info) = error_info_from_pending_exception(cx, value.handle_mut()) {
++        let global = GlobalScope::from_current_realm(cx);
++        if error_info.filename == url.as_str() {
++            global.report_an_unmuted_error(cx, error_info, value.handle());
++        } else {
++            global.report_an_error(cx, error_info, value.handle());
++        }
++    }
++}
++
+ fn error_info_from_pending_exception(
+     cx: &mut JSContext,
+     value: MutableHandleValue,
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 84db27e0bd47480c10aa6e70a53bffe470634f35..310463167b9e4e08ec5b5d2d5584893b5316e98f 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -266,6 +266,11 @@ pub(crate) struct GlobalScope {
+     /// <https://html.spec.whatwg.org/multipage/#in-error-reporting-mode>
+     in_error_reporting_mode: Cell<bool>,
+ 
++    /// The URLs of the classic scripts with [muted errors] that this global created.
++    ///
++    /// [muted errors]: https://html.spec.whatwg.org/multipage/#muted-errors
++    muted_script_urls: DomRefCell<FxHashSet<String>>,
++
+     /// Associated resource threads for use by DOM objects like XMLHttpRequest,
+     /// including resource_thread and filemanager_thread
+     #[no_trace]
+@@ -526,6 +531,7 @@ impl GlobalScope {
+             script_to_constellation_sender,
+             script_to_embedder_chan,
+             in_error_reporting_mode: Default::default(),
++            muted_script_urls: Default::default(),
+             resource_threads,
+             storage_threads,
+             web_locks: Default::default(),
+@@ -2801,7 +2807,7 @@ impl GlobalScope {
+         // Step 4. If script is a classic script and script's muted errors is true, then set
+         // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
+         // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
+-        // Note: This is handled in 'run_a_classic_script'.
++        // Note: This is handled in 'report_an_error' and 'run_a_classic_script'.
+ 
+         // Step 5. If omitError is true, then set errorInfo[error] to null.
+         //
+@@ -2811,8 +2817,47 @@ impl GlobalScope {
+         self.report_an_error(cx, error_info, error);
+     }
+ 
+-    /// Steps 6-7 of <https://html.spec.whatwg.org/multipage/#report-an-exception>
++    /// Remember that no details of errors in the script at `url` may reach the page.
++    pub(crate) fn mute_script(&self, url: &ServoUrl) {
++        self.muted_script_urls
++            .borrow_mut()
++            .insert(url.as_str().to_owned());
++    }
++
++    /// Whether `filename` is a script with muted errors, or code that one evaluated. SpiderMonkey
++    /// names such code after the script, as in `https://example.com/a.js line 2 > eval`.
++    fn is_muted_script(&self, filename: &str) -> bool {
++        let url = filename.split(' ').next().unwrap_or_default();
++        self.muted_script_urls.borrow().contains(url)
++    }
++
++    /// Steps 3-4 of <https://html.spec.whatwg.org/multipage/#report-an-exception>, and then
++    /// [`Self::report_an_unmuted_error`].
+     pub(crate) fn report_an_error(
++        &self,
++        cx: &mut JSContext,
++        mut error_info: ErrorInfo,
++        mut value: HandleValue,
++    ) {
++        // Step 3. Let script be a script found in an implementation-defined way, or null.
++        // Note: This is the script that the error comes from. SpiderMonkey only marks the errors
++        // that it throws itself as muted, so look for the URL.
++        // Step 4. If script is a classic script and script's muted errors is true, then set
++        // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
++        // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
++        if self.is_muted_script(&error_info.filename) {
++            error_info = ErrorInfo {
++                message: String::from("Script error."),
++                ..Default::default()
++            };
++            value = HandleValue::null();
++        }
++
++        self.report_an_unmuted_error(cx, error_info, value);
++    }
++
++    /// Steps 6-7 of <https://html.spec.whatwg.org/multipage/#report-an-exception>
++    pub(crate) fn report_an_unmuted_error(
+         &self,
+         cx: &mut JSContext,
+         error_info: ErrorInfo,
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index 4c7bd0ea3296c6c144cbf741db024a23702dc4a1..6d148d651ad3769e481940520fd57e85673a223b 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -32,7 +32,9 @@ use servo_url::ServoUrl;
+ 
+ use crate::DomTypeHolder;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+-use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, report_pending_exception};
++use crate::dom::bindings::error::{
++    Error, ErrorInfo, ErrorResult, report_pending_exception, report_pending_exception_of_script,
++};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::Promise;
+@@ -82,6 +84,9 @@ pub(crate) struct ClassicScript {
+     error_to_rethrow: Option<Heap<JSVal>>,
+     /// The options that were used when compiling this script.
+     options: ScriptOptions,
++    /// The URL that errors in this script are reported with.
++    #[no_trace]
++    url: ServoUrl,
+ }
+ 
+ impl ClassicScript {
+@@ -115,6 +120,7 @@ impl ClassicScript {
+             record: None,
+             error_to_rethrow: None,
+             options: script_options,
++            url: url.clone(),
+         });
+ 
+         let CompilationResult {
+@@ -201,12 +207,16 @@ impl GlobalScope {
+             record: None,
+             error_to_rethrow: None,
+             options,
++            url: url.clone(),
+         });
+ 
+         // TODO Step 4. Set script's settings object to settings.
+ 
+         // TODO Step 9. Record classic script creation time given script and sourceURLForWindowScripts.
+ 
++        if options.contains(ScriptOptions::MutedErrors) {
++            self.mute_script(&url);
++        }
+         let compilation_options =
+             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
+ 
+@@ -309,7 +319,9 @@ impl GlobalScope {
+                     // Report an exception given by evaluationStatus.[[Value]] for script's
+                     // settings object's global object.
+                     (RethrowErrors::No, false) => {
+-                        report_pending_exception(cx);
++                        // Note: A string that a script with muted errors gives to a timer has the
++                        // URL of that script, but its own errors are not muted.
++                        report_pending_exception_of_script(cx, &script.url);
+                         return Err(Error::JSFailed);
+                     },
+                     (RethrowErrors::No, true) => {

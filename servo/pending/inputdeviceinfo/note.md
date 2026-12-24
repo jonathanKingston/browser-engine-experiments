@@ -1,0 +1,1 @@
+**Give input devices their own interface.** `enumerateDevices` returns `InputDeviceInfo` for microphones and cameras. Its `getCapabilities()` is empty until the page has captured from that kind of device.

@@ -1,0 +1,1 @@
+**Parse the view transition pseudo-elements.** Accept `::view-transition` and its four named pseudo-elements in style sheets, with a name, `*` or classes. `getComputedStyle()` returns their styles even when no transition runs. The parser is adapted from Stylo's Gecko code.

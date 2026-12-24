@@ -1,0 +1,733 @@
+Subject: [PATCH] servo: Upload SVG images to WebGL textures
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 45af300e7f5d0d03330232e7e38b5882684e67dd..9ee3ee6a9ae1a13661c9dab45bc32e63b025dc6b 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -42,6 +42,7 @@ use servo_base::threadpool::ThreadPool;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use uuid::Uuid;
+ use webrender_api::ImageKey as WebRenderImageKey;
++use webrender_api::units::DeviceIntSize;
+ 
+ use crate::image_cache::KeyCacheState::PipelineClosed;
+ 
+@@ -75,6 +76,10 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
+ /// width/height of the pixmap allocated for rasterization.
+ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
+ 
++/// The most pixels to draw at once for [`ImageCache::draw_vector_image`]. The page chooses the
++/// size, and unlike above the result must have exactly that size.
++const MAX_SVG_DRAW_PIXELS: u64 = 8192 * 8192;
++
+ //
+ // TODO(gw): Remaining work on image cache:
+ //     * Make use of the prefetch support in various parts of the code.
+@@ -149,6 +154,70 @@ fn decode_bytes_sync(
+     DecoderMsg { key, image }
+ }
+ 
++/// Draw an SVG image into a pixmap of the given size. Without a transform, stretch it from
++/// its default size. Returns `None` if `resvg` panics.
++fn draw_svg(
++    vector_image: &VectorImageData,
++    size: tiny_skia::IntSize,
++    view_box_transform: Option<tiny_skia::Transform>,
++) -> Option<RasterImage> {
++    let natural_size = vector_image.svg_tree.size().to_int_size();
++    let transform = view_box_transform.unwrap_or_else(|| {
++        tiny_skia::Transform::from_scale(
++            size.width() as f32 / natural_size.width() as f32,
++            size.height() as f32 / natural_size.height() as f32,
++        )
++    });
++    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
++
++    if let Some([r, g, b, a]) = vector_image.svg_tree.viewport_background() {
++        pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, a));
++    }
++
++    // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
++    // assertions and panic. We catch any panics in `resvg::render` here so that we don't
++    // crash the whole engine for such cases.
++    //
++    // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
++    // because servoshell registers a custom hook that intercepts the panic and crashes
++    // the process when run in hard_fail mode.
++    //
++    // `AssertUnwindSafe` should be safe here since the callers remove the `vector_image`
++    // from `store.vector_images` and won't use it again. This assumes `resvg::render`
++    // doesn't use internal global state that could become invalid after the panic.
++    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
++    let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
++        resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
++
++        let bytes = pixmap.take();
++        let frame = ImageFrame {
++            delay: None,
++            byte_range: 0..bytes.len(),
++            width: size.width(),
++            height: size.height(),
++        };
++
++        RasterImage {
++            metadata: ImageMetadata {
++                width: size.width(),
++                height: size.height(),
++            },
++            format: PixelFormat::RGBA8,
++            frames: vec![frame],
++            bytes: Arc::new(bytes),
++            id: None,
++            cors_status: vector_image.cors_status,
++            load_time: None,
++            is_opaque: false,
++            loop_count: None,
++            exif_orientation: 1,
++        }
++    }));
++    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
++
++    resvg_result.ok()
++}
++
+ fn set_webrender_image_key(
+     paint_api: &CrossProcessPaintApi,
+     image: &mut RasterImage,
+@@ -1201,66 +1270,8 @@ impl ImageCache for ImageCacheImpl {
+                     pixmap_size.height() / viewport.height(),
+                 )
+             });
+-            let transform = view_box_transform.unwrap_or_else(|| {
+-                tiny_skia::Transform::from_scale(
+-                    pixmap_size.width() / natural_size.width() as f32,
+-                    pixmap_size.height() / natural_size.height() as f32,
+-                )
+-            });
+-            let mut pixmap = tiny_skia::Pixmap::new(
+-                tinyskia_requested_size.width(),
+-                tinyskia_requested_size.height(),
+-            )
+-            .unwrap();
+-
+-            if let Some([r, g, b, a]) = vector_image.svg_tree.viewport_background() {
+-                pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, a));
+-            }
+-
+-            // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
+-            // assertions and panic. We catch any panics in `resvg::render` here so that we don't
+-            // crash the whole engine for such cases. In case of a panic, the completion listeners
+-            // added for this request will never get called.
+-            //
+-            // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
+-            // because servoshell registers a custom hook that intercepts the panic and crashes
+-            // the process when run in hard_fail mode.
+-            //
+-            // `AssertUnwindSafe` should be safe here since we will remove the `vector_image`
+-            // from `store.vector_images` and won't use it again. This assumes `resvg::render`
+-            // doesn't use internal global state that could become invalid after the panic.
+-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+-            let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+-
+-                let bytes = pixmap.take();
+-                let frame = ImageFrame {
+-                    delay: None,
+-                    byte_range: 0..bytes.len(),
+-                    width: tinyskia_requested_size.width(),
+-                    height: tinyskia_requested_size.height(),
+-                };
+-
+-                RasterImage {
+-                    metadata: ImageMetadata {
+-                        width: tinyskia_requested_size.width(),
+-                        height: tinyskia_requested_size.height(),
+-                    },
+-                    format: PixelFormat::RGBA8,
+-                    frames: vec![frame],
+-                    bytes: Arc::new(bytes),
+-                    id: None,
+-                    cors_status: vector_image.cors_status,
+-                    load_time: None,
+-                    is_opaque: false,
+-                    loop_count: None,
+-                    exif_orientation: 1,
+-                }
+-            }));
+-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+-
+-            match resvg_result {
+-                Ok(rasterized_image) => {
++            match draw_svg(&vector_image, tinyskia_requested_size, view_box_transform) {
++                Some(rasterized_image) => {
+                     let mut store = store.lock();
+                     store.load_image_with_keycache(PendingKey::Svg((
+                         image_id,
+@@ -1268,7 +1279,8 @@ impl ImageCache for ImageCacheImpl {
+                         requested_size,
+                     )));
+                 },
+-                Err(_) => {
++                None => {
++                    // The completion listeners added for this request will never get called.
+                     warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
+                     let mut store = store.lock();
+                     // Clean up data for this rasterization request.
+@@ -1490,6 +1502,26 @@ impl ImageCache for ImageCacheImpl {
+         *self.svg_id_image_id_map.lock() = Default::default();
+     }
+ 
++    fn draw_vector_image(
++        &self,
++        image_id: PendingImageId,
++        size: DeviceIntSize,
++    ) -> Option<RasterImage> {
++        let size =
++            tiny_skia::IntSize::from_wh(size.width.try_into().ok()?, size.height.try_into().ok()?)?;
++        if u64::from(size.width()) * u64::from(size.height()) > MAX_SVG_DRAW_PIXELS {
++            return None;
++        }
++        // Don't hold the lock while drawing.
++        let vector_image = self.store.lock().vector_images.get(&image_id).cloned()?;
++        let drawn_image = draw_svg(&vector_image, size, None);
++        if drawn_image.is_none() {
++            // Don't try again, as in `rasterize_vector_image`.
++            self.store.lock().vector_images.remove(&image_id);
++        }
++        drawn_image
++    }
++
+     fn vector_image_source(&self, image_id: PendingImageId) -> Option<Arc<Vec<u8>>> {
+         self.store
+             .lock()
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 36a01382b6dcc72636a7292bb6d98f1a9d59df50..23bb422cabe811b4d85f9c79acab1798eb65c5c3 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -634,6 +634,21 @@ fn test_svg_rasterization() {
+ 
+     let size = webrender_api::units::DeviceIntSize::new(100, 100).into();
+     cache.rasterize_vector_image(vec_img.id, size, None);
++
++    let draw = |width, height| {
++        cache.draw_vector_image(
++            vec_img.id,
++            webrender_api::units::DeviceIntSize::new(width, height),
++        )
++    };
++    let image = draw(7, 3).expect("Expected a drawn image");
++    assert_eq!((image.metadata.width, image.metadata.height), (7, 3));
++    assert_eq!(image.bytes.len(), 7 * 3 * 4);
++    for (width, height) in [(0, 3), (7, 0), (-1, 3), (i32::MAX, i32::MAX)] {
++        assert!(draw(width, height).is_none());
++    }
++    // A size that cannot be drawn says nothing about the image.
++    assert!(draw(7, 3).is_some());
+ }
+ 
+ #[test]
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index 6d261ee4a6b76821fb201018e287c9398c1e2865..ba1ea290a5b55071ad23a4739e7d8dd2ca88ad4f 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -4080,7 +4080,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// two-dimensional array texture.
+     fn TexImage3D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4093,7 +4093,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         src_data: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+     ) -> Fallible<()> {
+         self.tex_image_3d_from_array(
+-            no_gc,
++            cx.no_gc(),
+             target,
+             level,
+             internal_format,
+@@ -4112,7 +4112,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexImage3D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4125,7 +4125,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         source: TexImageSource,
+     ) -> Fallible<()> {
+         // A source that is not origin-clean throws, whatever else is wrong with the call.
+-        let pixels = self.base.get_image_pixels(no_gc, source)?;
++        let pixels = self.base.get_image_pixels(cx, source)?;
+ 
+         if self.bound_pixel_unpack_buffer.get().is_some() {
+             self.base.webgl_error(InvalidOperation);
+@@ -4199,7 +4199,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexImage3D__(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4213,7 +4213,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         src_offset: u64,
+     ) -> Fallible<()> {
+         self.tex_image_3d_from_array(
+-            no_gc,
++            cx.no_gc(),
+             target,
+             level,
+             internal_format,
+@@ -4232,7 +4232,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexImage3D___(
+         &self,
+-        _no_gc: &NoGC,
++        _cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4307,7 +4307,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexSubImage3D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4371,7 +4371,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         }
+ 
+         let buff = match self.read_3d_pixels(
+-            no_gc, data, src_offset, width, height, depth, format, data_type,
++            cx.no_gc(),
++            data,
++            src_offset,
++            width,
++            height,
++            depth,
++            format,
++            data_type,
+         ) {
+             Ok(buff) => buff,
+             Err(error) => {
+@@ -4405,7 +4412,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexSubImage3D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4419,7 +4426,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         source: TexImageSource,
+     ) -> Fallible<()> {
+         // A source that is not origin-clean throws, whatever else is wrong with the call.
+-        let pixels = self.base.get_image_pixels(no_gc, source)?;
++        let pixels = self.base.get_image_pixels(cx, source)?;
+ 
+         if self.bound_pixel_unpack_buffer.get().is_some() {
+             self.base.webgl_error(InvalidOperation);
+@@ -4487,7 +4494,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6>
+     fn TexSubImage3D__(
+         &self,
+-        _no_gc: &NoGC,
++        _cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4551,7 +4558,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexImage2D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4563,7 +4570,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+     ) -> Fallible<()> {
+         self.base.TexImage2D(
+-            no_gc,
++            cx,
+             target,
+             level,
+             internal_format,
+@@ -4579,7 +4586,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexImage2D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -4588,7 +4595,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         source: TexImageSource,
+     ) -> ErrorResult {
+         self.base.TexImage2D_(
+-            no_gc,
++            cx,
+             target,
+             level,
+             internal_format,
+@@ -4601,7 +4608,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+     fn TexImage2D__(
+         &self,
+-        _no_gc: &NoGC,
++        _cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internalformat: i32,
+@@ -4689,7 +4696,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+     fn TexImage2D___(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internalformat: i32,
+@@ -4740,7 +4747,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             return Ok(());
+         }
+ 
+-        let pixels = match self.base.get_image_pixels(no_gc, source)? {
++        let pixels = match self.base.get_image_pixels(cx, source)? {
+             Some(pixels) => pixels,
+             None => return Ok(()),
+         };
+@@ -4772,7 +4779,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+     fn TexImage2D____(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internalformat: i32,
+@@ -4831,7 +4838,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             return Ok(());
+         }
+ 
+-        let src_data_slice = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
++        let src_data_slice = src_data.as_slice_safe(cx.no_gc()).unwrap_or(&[]);
+         let buff = match self.base.unpack_block(
+             &src_data_slice[src_byte_offset..],
+             width,
+@@ -4890,7 +4897,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexSubImage2D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4902,14 +4909,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+     ) -> Fallible<()> {
+         self.base.TexSubImage2D(
+-            no_gc, target, level, xoffset, yoffset, width, height, format, data_type, pixels,
++            cx, target, level, xoffset, yoffset, width, height, format, data_type, pixels,
+         )
+     }
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexSubImage2D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4919,14 +4926,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         source: TexImageSource,
+     ) -> ErrorResult {
+         self.base.TexSubImage2D_(
+-            no_gc, target, level, xoffset, yoffset, format, data_type, source,
++            cx, target, level, xoffset, yoffset, format, data_type, source,
+         )
+     }
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+     fn TexSubImage2D__(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -4942,7 +4949,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             return Ok(());
+         }
+ 
+-        let Some(pixels) = self.base.get_image_pixels(no_gc, source)? else {
++        let Some(pixels) = self.base.get_image_pixels(cx, source)? else {
+             return Ok(());
+         };
+         let validator = TexImage2DValidator::new_sub_image(
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 564b7bb0287d10447669d07554d3a8cc701fb272..420ce7e88c1b6d2218ef9e409a819da0656d04e8 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -18,7 +18,8 @@ use js::jsapi::{JSObject, Type};
+ use js::jsval::{BooleanValue, DoubleValue, Int32Value, NullValue, ObjectValue, UInt32Value};
+ use js::rust::{CustomAutoRooterGuard, MutableHandleObject, MutableHandleValue};
+ use js::typedarray::{ArrayBufferView, Float32, Int32, TypedArrayElementCreator, Uint32};
+-use pixels::{self, Alpha, PixelFormat, Snapshot, SnapshotPixelFormat};
++use net_traits::image_cache::Image;
++use pixels::{self, Alpha, CorsStatus, PixelFormat, Snapshot, SnapshotPixelFormat};
+ use script_bindings::cell::{DomRefCell, Ref, RefMut};
+ use script_bindings::reflector::{
+     AssociatedMemory, Reflector, reflect_weak_referenceable_dom_object,
+@@ -43,6 +44,7 @@ use crate::dom::RootedPromise;
+ use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_slice};
+ use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::ANGLEInstancedArraysConstants;
+ use crate::dom::bindings::codegen::Bindings::EXTBlendMinmaxBinding::EXTBlendMinmaxConstants;
++use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
+ use crate::dom::bindings::codegen::Bindings::OESVertexArrayObjectBinding::OESVertexArrayObjectConstants;
+ use crate::dom::bindings::codegen::Bindings::WEBGLDebugRendererInfoBinding::WEBGLDebugRendererInfoConstants;
+ use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants;
+@@ -63,6 +65,7 @@ use crate::dom::bindings::root::{DomOnceCell, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::node::NodeTraits;
+ #[cfg(feature = "webxr")]
+ use crate::dom::promise::Promise;
+ use crate::dom::webgl::extensions::WebGLExtensions;
+@@ -909,7 +912,7 @@ impl WebGLRenderingContext {
+ 
+     pub(crate) fn get_image_pixels(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         source: TexImageSource,
+     ) -> Fallible<Option<TexPixels>> {
+         Ok(Some(match source {
+@@ -948,7 +951,7 @@ impl WebGLRenderingContext {
+                     self.get_current_unpack_state(Alpha::NotPremultiplied);
+ 
+                 TexPixels::new(
+-                    image_data.to_shared_memory(no_gc),
++                    image_data.to_shared_memory(cx.no_gc()),
+                     image_data.get_size(),
+                     PixelFormat::RGBA8,
+                     alpha_treatment,
+@@ -965,11 +968,36 @@ impl WebGLRenderingContext {
+                     return Err(Error::Security(None));
+                 }
+ 
+-                // Vector images are not currently supported here and there are
+-                // some open questions in the specification about how to handle them:
+-                // See https://github.com/KhronosGroup/WebGL/issues/1503
+-                let Some(snapshot) = image.get_raster_image_data() else {
+-                    return Ok(None);
++                let snapshot = if let Some(Image::Vector(vector_image)) = image.image_data() {
++                    // <https://registry.khronos.org/webgl/specs/latest/1.0/#TEXTURE_UPLOAD_SIZE>
++                    // > If an SVG image is uploaded, the width and height of the texture are set
++                    // > to the current values of the width and height properties of the
++                    // > HTMLImageElement object.
++                    let size = Size2D::new(image.Width(cx), image.Height(cx));
++                    // No texture is this large, so don't draw the image to find that out.
++                    if size.width.max(size.height) > self.limits.max_tex_size {
++                        self.webgl_error(InvalidValue);
++                        return Ok(None);
++                    }
++                    let Some(drawn_image) = image
++                        .owner_window()
++                        .image_cache()
++                        .draw_vector_image(vector_image.id, size.cast().cast_unit())
++                    else {
++                        self.webgl_error(OutOfMemory);
++                        return Ok(None);
++                    };
++                    // Each document numbers its own images. After the element moves to another
++                    // document, the number can belong to an image that script must not read.
++                    if drawn_image.cors_status != CorsStatus::Safe {
++                        return Err(Error::Security(None));
++                    }
++                    drawn_image.as_snapshot()
++                } else {
++                    let Some(snapshot) = image.get_raster_image_data() else {
++                        return Ok(None);
++                    };
++                    snapshot
+                 };
+ 
+                 let snapshot = snapshot.into_shared();
+@@ -5097,7 +5125,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+     // https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8
+     fn TexImage2D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -5173,7 +5201,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             None => GenericSharedMemory::from_byte(0, expected_byte_length as usize),
+             Some(ref data) => {
+                 match self.unpack_block(
+-                    data.as_slice_safe(no_gc).unwrap_or_default(),
++                    data.as_slice_safe(cx.no_gc()).unwrap_or_default(),
+                     width,
+                     height,
+                     None,
+@@ -5243,7 +5271,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexImage2D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         internal_format: i32,
+@@ -5256,7 +5284,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             return Ok(());
+         }
+ 
+-        let pixels = match self.get_image_pixels(no_gc, source)? {
++        let pixels = match self.get_image_pixels(cx, source)? {
+             Some(pixels) => pixels,
+             None => return Ok(()),
+         };
+@@ -5335,7 +5363,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+     // https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8
+     fn TexSubImage2D(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -5379,7 +5407,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+ 
+         let Some(data) = pixels
+             .as_ref()
+-            .map(|p| p.as_slice_safe(no_gc).unwrap_or(&[]))
++            .map(|p| p.as_slice_safe(cx.no_gc()).unwrap_or(&[]))
+         else {
+             self.webgl_error(InvalidValue);
+             return Ok(());
+@@ -5434,7 +5462,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+     fn TexSubImage2D_(
+         &self,
+-        no_gc: &NoGC,
++        cx: &mut JSContext,
+         target: u32,
+         level: i32,
+         xoffset: i32,
+@@ -5443,7 +5471,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+         data_type: u32,
+         source: TexImageSource,
+     ) -> ErrorResult {
+-        let Some(pixels) = self.get_image_pixels(no_gc, source)? else {
++        let Some(pixels) = self.get_image_pixels(cx, source)? else {
+             return Ok(());
+         };
+         let validator = TexImage2DValidator::new_sub_image(
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 6388fdd792daec13f27a0a275d88ce54d087f543..8beb62c89ecaf4adcb5a4f34ebdb5f746a6fc55a 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2320,10 +2320,6 @@ DOMInterfaces = {
+         'CompressedTexImage2D',
+         'CompressedTexSubImage2D',
+         'ReadPixels',
+-        'TexImage2D',
+-        'TexImage2D_',
+-        'TexSubImage2D',
+-        'TexSubImage2D_',
+     ],
+     'cx': [
+         'GetExtension',
+@@ -2339,6 +2335,10 @@ DOMInterfaces = {
+         'CreateFramebuffer',
+         'CreateRenderbuffer',
+         'CreateTexture',
++        'TexImage2D',
++        'TexImage2D_',
++        'TexSubImage2D',
++        'TexSubImage2D_',
+         'CreateProgram',
+         'CreateShader',
+         'DeleteBuffer',
+@@ -2400,21 +2400,6 @@ DOMInterfaces = {
+         'ReadPixels',
+         'ReadPixels_',
+         'ReadPixels__',
+-        'TexImage2D',
+-        'TexImage2D_',
+-        'TexImage2D__',
+-        'TexImage2D___',
+-        'TexImage2D____',
+-        'TexSubImage2D',
+-        'TexSubImage2D_',
+-        'TexSubImage2D__',
+-        'TexImage3D',
+-        'TexImage3D_',
+-        'TexImage3D__',
+-        'TexImage3D___',
+-        'TexSubImage3D',
+-        'TexSubImage3D_',
+-        'TexSubImage3D__',
+     ],
+     'cx': [
+         'GetExtension',
+@@ -2448,6 +2433,21 @@ DOMInterfaces = {
+         'CreateFramebuffer',
+         'CreateRenderbuffer',
+         'CreateTexture',
++        'TexImage3D',
++        'TexImage3D_',
++        'TexImage3D__',
++        'TexImage3D___',
++        'TexSubImage3D',
++        'TexSubImage3D_',
++        'TexSubImage3D__',
++        'TexImage2D',
++        'TexImage2D_',
++        'TexImage2D__',
++        'TexImage2D___',
++        'TexImage2D____',
++        'TexSubImage2D',
++        'TexSubImage2D_',
++        'TexSubImage2D__',
+         'CreateProgram',
+         'CreateShader',
+         'CreateVertexArray',
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 259b064754028572648078acea19370f955a0da4..953653d44e64971df9dde09f7865ff89256b3e66 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -323,6 +323,16 @@ pub trait ImageCache: Sync + Send {
+         svg_id: Option<Uuid>,
+     ) -> RasterizationResult;
+ 
++    /// Draws a completely loaded vector image on the calling thread, stretched from its
++    /// default size to `size`. The result is not cached and has no [`ImageKey`]. Returns
++    /// `None` if the image is unknown or cannot be drawn, or if `size` is empty or too large.
++    /// Check the `cors_status` of the result before letting script read it.
++    fn draw_vector_image(
++        &self,
++        image_id: VectorImageId,
++        size: DeviceIntSize,
++    ) -> Option<RasterImage>;
++
+     /// The SVG document of a completely loaded vector image, unless it came from
+     /// a `data:` URL.
+     fn vector_image_source(&self, image_id: VectorImageId) -> Option<Arc<Vec<u8>>>;
