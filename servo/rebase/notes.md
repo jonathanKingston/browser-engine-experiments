@@ -34,6 +34,12 @@ Recheck a replaced box with size containment whose writing mode is orthogonal to
 
 Upstream had refactored containing-block stretch sizing, aspect-ratio and intrinsic-size handling, and the style-recalculation entry point, so the original orthogonal hunks no longer matched the current helpers and signatures. The resolution kept those upstream helpers, adapted the orthogonal logic to swap content and padding-border sizes into the parent axes and clear baselines, used the viewport size in the box's own writing mode as the fallback through the new stretch and content-size paths, excluded native widgets from orthogonal treatment, and threaded the device-change flag through style recalculation to invalidate affected orthogonal contributions. Please recheck floats, nested orthogonal blocks, and existing native widgets, especially shrink-to-fit and intrinsic sizing and viewport-change invalidation, before removing the viewport fallback.
 
+Upstream sizes a replaced box in the axes of its containing block. `is_orthogonal_to` leaves replaced boxes out, as it does native widgets, so the stage no longer swaps their sizes a second time. #593 found the same fault on its own.
+
+A box with a flow of its own is still sized in its own axes, so its preferred ratio has to use its own writing mode. Upstream passes the containing block's. `sizing_writing_mode` returns the one that matches the axes in use, and `orthogonal`, `absolute` and `logicalgrids` pass it on. The original stage didn't touch flex items. Upstream then read their ratio in the container's axes but their inline axis from the item, which mixed the two. The stage now uses the item's own axes for both, and the container's for a replaced item.
+
+Upstream also gave the controls of a sideways video the size of the video in the container's axes. The stage turns it into the video's own.
+
 Resolved by `glimmer_1_5` through `servo_resolve.py --chat` in one attempt and 5.4 minutes, with the type check on. Nothing has built it or run its saved comparison yet.
 
 Resolved by a model that was shown each conflict and each compiler message in turn. It reported:
@@ -45,7 +51,19 @@ Resolved by a model that was shown each conflict and each compiler message in tu
 
 ## absolute
 
-Upstream now passes the writing mode of the containing block to `preferred_aspect_ratio`, which swaps the axes itself. The stage no longer swaps them. Recheck an orthogonal positioned box with a ratio and uneven padding.
+Upstream passes the writing mode of the containing block to `preferred_aspect_ratio`. The stage keeps its swapped padding and borders, and passes the box's own writing mode when it is orthogonal. Recheck an orthogonal positioned box with a ratio and uneven padding.
+
+## logicalgrids
+
+The stage leaves a replaced item in the axes of the grid container, where upstream sizes it.
+
+## ratiowidth
+
+An image with inline size containment and no ratio used its own inline axis for the width. It now uses the axis that upstream sizes it in.
+
+## lookuptiming
+
+Upstream records when a connection starts, but still takes its end from before the request was sent. A new connection then ended before it started, which upstream expects several `resource-timing` pages to fail on. The connector now records the end too, and the request starts no earlier than that.
 
 ## skipping
 
@@ -107,7 +125,7 @@ Upstream replaced `WebDriverLoadStatus` with `LoadStatus` and rewrote the replie
 
 ## boxminimum
 
-Upstream names the main axis in the writing mode of the container. Overflow is read in the item's own writing mode, so the stage computes that axis. Recheck an orthogonal scroll container as a flex item.
+The main axis has a new name since `orthogonal`.
 
 ## radiogroups
 
