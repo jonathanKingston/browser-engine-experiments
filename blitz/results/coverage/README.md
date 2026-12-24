@@ -99,6 +99,8 @@ All five passed on every one of ten runs at 0020, then failed on every one of te
 
 The test and reference both changed for the two counter-style tests and the dynamic marker test. For the caption and forced-colors tests the reference was unchanged. These patches cover the cases above. Full caption sizing, forced-colors media queries and arbitrary chains of custom counter styles remain outside this replay.
 
+Two limits apply to every score in `forced-colors-mode/`. The runner turns the palette on by the directory name, for the test and its reference alike, as browsers configure this directory. `@media (forced-colors: active)` still does not match and `matchMedia` reports false, so a test and its reference can agree because both skip the rules in the query. Of the 31 URLs that pass after the [follow-ups](../parity/followups/README.md), four put rules in the query: `forced-colors-mode-09.html`, which also sets the colour outside it, `forced-colors-mode-58.html`, whose reference uses the same query, and `forced-colors-mode-57.html` and `59.html`, whose emoji look the same here without those rules. Frames did not inherit the palette until follow-up 33.
+
 All five are [default controls](../../controls.txt), bringing the default suite to 325 URLs. The [three saved runs](default/run.json) cover only these five on upstream, columns and borders at the original table revision. The complete experimental series stays separate from the default engine pins.
 
 Run the five URLs before the fixes and after each follow-up patch with

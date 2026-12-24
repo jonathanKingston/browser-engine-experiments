@@ -1,0 +1,1 @@
+**Flush styles before `getAnimations()` on a removed element.** Removing an element cancels its CSS animations and transitions, but their objects only hear of it at the next style flush. `el.remove(); el.getAnimations()` skipped that flush and returned them as still running.

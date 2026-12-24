@@ -1,0 +1,1 @@
+**Keep custom property names as written in `getKeyframes()`.** A keyframe for `--é` or `--a b` came back under a mangled name. The name was serialized as a CSS identifier, which escapes it, and then defined through a C string, which SpiderMonkey reads as Latin-1. Take the name from the declaration and define it as UTF-16.
