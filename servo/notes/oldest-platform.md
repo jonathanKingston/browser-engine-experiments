@@ -64,12 +64,12 @@ Checked and kept:
 
 The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
 
-These numbers were measured on 23 December 2026 on a provisional version of round three (#429), which ends at stage 1504. The entries in `servo/pending` are the same patches on main, which ends earlier, so they have no saved comparison yet. Both builds here use the same Linux setup.
+These numbers were measured on 23 December 2026 at stage 1504, `svgcsstransform`, and at the last entry of the batch, `navigationconnection`. Both builds use the same Linux setup. A second run with the patches passed 143 of the 350 instead of 145, because some of the WebSocket pages vary.
 
 | Pages | Clean series | With the patches | Still failing |
 | --- | ---: | ---: | ---: |
-| Oldest 200 | 32 | 88 | 112 |
-| Oldest 350 | 56 | 143 | 207 |
+| Oldest 200 | 32 | 90 | 110 |
+| Oldest 350 | 56 | 145 | 205 |
 
 Some pages already pass on the clean series because later stages fixed them after the scored run.
 
@@ -80,10 +80,10 @@ Every page that still fails, by cause:
 | Needs media playback | 63 | 100 | The scored build has no media backend. |
 | Header names and bytes | 3 | 15 | The `http` library rejects control characters and lowercases names. Needs a change there. |
 | Lone surrogates | 6 | 14 | Servo strings are UTF-8, so half a surrogate pair is lost. |
-| Navigation and history | 7 | 13 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
+| Navigation and history | 6 | 12 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
 | Needs cross-origin isolation | 1 | 10 | `SharedArrayBuffer` waits for opener policy, #335 and #319. |
 | Workers and service workers | 0 | 8 | Needs shared worker clients, preloads or cookie clearing. #331 covers part of it. |
-| WebSockets over HTTP/2 | 7 | 7 | These work since `websocketh2`, but WPT’s HTTP/2 server never lets a client send more than 65 KB on a connection. Pages that run after that hang, and which ones do changes between runs. See `websocket-http2.md`. |
+| WebSockets over HTTP/2 | 6 | 6 | These work since `websocketh2`, but WPT’s HTTP/2 server never lets a client send more than 65 KB on a connection. Pages that run after that hang, and which ones do changes between runs. See `websocket-http2.md`. |
 | XML parser gaps | 3 | 4 | Needs internal DTD subsets, stricter doctype system identifiers, or character decoding from entities. |
 | Reflected attributes | 4 | 4 | #329 and #311. |
 | WebRTC | 2 | 4 | Covered by the WebRTC pull requests. |
@@ -249,7 +249,6 @@ Every page that still fails, by cause:
 
 **Navigation and history**
 
-- `html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html`
 - `navigation-timing/test-navigation-type-backforward.html`
 - `xhr/abort-after-stop.window.html`
 - `html/browsers/browsing-the-web/navigating-across-documents/007.html`
@@ -293,8 +292,7 @@ Every page that still fails, by cause:
 - `websockets/binary/004.html?wpt_flags=h2`
 - `websockets/binary/005.html?wpt_flags=h2`
 - `websockets/closing-handshake/003.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/bufferedAmount/bufferedAmount-unicode.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/send/012.html?wpt_flags=h2`
+- `websockets/interfaces/WebSocket/events/018.html?wpt_flags=h2`
 - `websockets/extended-payload-length.html?wpt_flags=h2`
 
 **XML parser gaps**
@@ -404,7 +402,7 @@ Every page that still fails, by cause:
 
 ### Pages next to the changes
 
-The other lists cover the modules that the patches touch. Of their 13,319 pages, 10,107 pass on the clean build and 10,273 with the patches. These got worse:
+The other lists cover the modules that the patches touch. Of their 13,159 pages, 10,082 pass on the clean build and 10,180 with the patches. These got worse:
 
 | Page | What changed | Cause |
 | --- | --- | --- |
@@ -412,4 +410,4 @@ The other lists cover the modules that the patches touch. Of their 13,319 pages,
 | `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
 | `pointerevents/pointerlock/pointerevent_movementxy_with_pointerlock.html` | Fails later | It gets past its first check now, and then needs `requestPointerLock()`, which Servo doesn't have. |
 
-The other pages that got worse in one run gave the same results on both builds in five repeats, or varied on both. The WebSocket pages over HTTP/2 were repeated four times on each build. 29 of 56 runs timed out without the patches and 31 with them.
+The other pages that got worse in one run gave the same results on both builds in five repeats, or varied on both. `test-navigation-type-reload.html` only looks worse because its checks get other names now that connection times are no longer zero. The WebSocket pages over HTTP/2 were repeated four times on each build, on a slightly earlier version. 29 of 56 runs timed out without the patches and 31 with them.
