@@ -1,0 +1,584 @@
+Subject: [PATCH] servo: keep sticky boxes in inline boxes within their containing block
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 83549e44fc8e84bfa164a2110891b7aa29c7aed4..18da10dd818a6b38bd137f37422f53de86b708a5 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -100,6 +100,7 @@ mod paint_traversal;
+ mod painted_region;
+ mod scroll_snap;
+ mod stacking_context;
++mod sticky;
+ 
+ pub(crate) use color_glyph_images::ColorGlyphImages;
+ use color_glyph_images::{ColorGlyphImage, ColorGlyphRun};
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 739a3d88cd47fa70e67501a60633aaa83f75a7ba..28db15aaf7f81ad58ecb9f01ed55883567baa037 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -46,6 +46,7 @@ use super::ClipId;
+ use super::clip::StackingContextTreeClipStore;
+ use super::mask::{ContainingRect, ContainingRects};
+ use super::scroll_snap::ScrollSnapData;
++use super::sticky::StickyFrames;
+ use crate::display_list::conversions::ToWebRender;
+ use crate::display_list::{
+     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+@@ -55,17 +56,29 @@ use crate::fragment_tree::{
+     Fragment, FragmentFlags, FragmentTree, PositioningFragment, Tag,
+ };
+ use crate::geom::{
+-    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+-    PhysicalVec,
++    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalVec,
+ };
+ use crate::motion::ContainingBoxes;
+ use crate::style_ext::{ComputedValuesExt, TransformExt};
+ 
++/// The containing block of sticky boxes. Unlike other in-flow boxes, line boxes, inline boxes and
++/// anonymous boxes don't replace it.
++#[derive(Clone, Copy)]
++pub(super) struct StickyContainingBlock {
++    /// The rect that sticky boxes stay in. It covers the whole scrollable area of a scroll
++    /// container.
++    rect: PhysicalRect<Au>,
++
++    /// The spatial node of [`Self::rect`]. Any nodes between this one and the spatial node of a
++    /// sticky box belong to other boxes in the same containing block.
++    pub(super) scroll_node_id: ScrollTreeNodeId,
++}
++
+ #[derive(Clone)]
+ pub(crate) struct ContainingBlock {
+     /// The SpatialId of the spatial node that contains the children
+     /// of this containing block.
+-    scroll_node_id: ScrollTreeNodeId,
++    pub(super) scroll_node_id: ScrollTreeNodeId,
+ 
+     /// The size of the parent scroll frame of this containing block, used for resolving
+     /// sticky margins. If this is None, then this is a direct descendant of a reference
+@@ -85,8 +98,8 @@ pub(crate) struct ContainingBlock {
+     /// containing block.
+     accumulated_reference_frame_offset: PhysicalVec<Au>,
+ 
+-    /// Whether current containing block established a scroll frame.
+-    established_scroll_frame: bool,
++    /// The containing block for sticky boxes.
++    pub(super) sticky: StickyContainingBlock,
+ 
+     /// The boxes that an `offset-path` in this containing block can refer to.
+     boxes: ContainingBoxes,
+@@ -99,7 +112,6 @@ impl ContainingBlock {
+         scroll_frame_size: Option<LayoutSize>,
+         clip_id: ClipId,
+         accumulated_reference_frame_offset: PhysicalVec<Au>,
+-        established_scroll_frame: bool,
+     ) -> Self {
+         ContainingBlock {
+             scroll_node_id,
+@@ -107,7 +119,10 @@ impl ContainingBlock {
+             clip_id,
+             rect,
+             accumulated_reference_frame_offset,
+-            established_scroll_frame,
++            sticky: StickyContainingBlock {
++                rect,
++                scroll_node_id,
++            },
+             boxes: ContainingBoxes::from_size(rect.size),
+         }
+     }
+@@ -269,6 +284,9 @@ pub(crate) struct StackingContextTree {
+     /// order as we assign their spatial nodes. The original cached box has none.
+     pub column_fragments: FxHashMap<Tag, ColumnFragments>,
+ 
++    /// The frames of all sticky boxes.
++    sticky_frames: StickyFrames,
++
+     /// The snap positions of all scroll containers.
+     pub scroll_snap_data: ScrollSnapData,
+ 
+@@ -312,21 +330,21 @@ impl StackingContextTree {
+         );
+ 
+         let root_scroll_node_id = paint_info.root_scroll_node_id;
+-        let cb_for_non_fixed_descendants = ContainingBlock::new(
++        let mut cb_for_non_fixed_descendants = ContainingBlock::new(
+             fragment_tree.initial_containing_block,
+             root_scroll_node_id,
+             Some(viewport_size),
+             ClipId::INVALID,
+             PhysicalVec::zero(),
+-            true,
+         );
++        cb_for_non_fixed_descendants.sticky.rect =
++            scrollable_overflow.union(&fragment_tree.initial_containing_block);
+         let cb_for_fixed_descendants = ContainingBlock::new(
+             fragment_tree.initial_containing_block,
+             paint_info.root_reference_frame_id,
+             None,
+             ClipId::INVALID,
+             PhysicalVec::zero(),
+-            false,
+         );
+ 
+         // We need to specify all three containing blocks here, because absolute
+@@ -349,6 +367,7 @@ impl StackingContextTree {
+             clip_store: Default::default(),
+             svg_path_clips,
+             column_fragments: Default::default(),
++            sticky_frames: Default::default(),
+             scroll_snap_data: Default::default(),
+             anchor_viewport_offset,
+         };
+@@ -379,6 +398,10 @@ impl StackingContextTree {
+             &mut root_stacking_context,
+         );
+ 
++        stacking_context_tree
++            .sticky_frames
++            .finish(&mut stacking_context_tree.paint_info.scroll_tree);
++
+         stacking_context_tree
+             .scroll_snap_data
+             .finish(&stacking_context_tree.paint_info.scroll_tree);
+@@ -990,15 +1013,8 @@ impl BoxFragment {
+             .origin
+             .to_webrender();
+         // The box sticks to its scroll container, which its own transform doesn't affect.
+-        let sticky_node_id = self.build_sticky_frame_if_necessary(
+-            stacking_context_tree,
+-            containing_block.scroll_node_id,
+-            &containing_block.rect,
+-            &containing_block_info
+-                .for_non_absolute_descendants
+-                .scroll_frame_size,
+-            containing_block.established_scroll_frame,
+-        );
++        let sticky_node_id =
++            self.build_sticky_frame_if_necessary(stacking_context_tree, containing_block);
+         let new_spatial_id = stacking_context_tree.push_reference_frame(
+             reference_frame_data.origin.to_webrender(),
+             frame_origin_for_query,
+@@ -1022,14 +1038,17 @@ impl BoxFragment {
+         // properties will be replaced before recursing into children.
+         assert!(style.establishes_containing_block_for_all_descendants(self.base.flags));
+         let reference_frame_offset = reference_frame_data.origin.to_vector();
+-        let adjusted_containing_block = ContainingBlock::new(
++        let mut adjusted_containing_block = ContainingBlock::new(
+             containing_block.rect.translate(-reference_frame_offset),
+             new_spatial_id,
+             None,
+             ClipId::INVALID,
+             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
+-            false,
+         );
++        adjusted_containing_block.sticky.rect = containing_block
++            .sticky
++            .rect
++            .translate(-reference_frame_offset);
+         let new_containing_block_info =
+             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
+ 
+@@ -1070,20 +1089,11 @@ impl BoxFragment {
+             return;
+         };
+ 
+-        let new_scroll_frame_size = containing_block_info
+-            .for_non_absolute_descendants
+-            .scroll_frame_size;
+         // The sticky frame of a box with a reference frame is outside of that frame.
+         let spatial_id = if reference_frame_info.is_some() {
+             None
+         } else {
+-            self.build_sticky_frame_if_necessary(
+-                stacking_context_tree,
+-                containing_block.scroll_node_id,
+-                &containing_block.rect,
+-                &new_scroll_frame_size,
+-                containing_block.established_scroll_frame,
+-            )
++            self.build_sticky_frame_if_necessary(stacking_context_tree, containing_block)
+         };
+ 
+         let clip_id = with_style.build_clip_frame_if_necessary(
+@@ -1237,12 +1247,7 @@ impl BoxFragmentWithStyle<'_> {
+             .for_non_absolute_descendants
+             .scroll_frame_size;
+ 
+-        let mut established_scroll_frame = containing_block.established_scroll_frame;
+-        // We want to skip leaving scroll frame for anonymous fragments,
+-        // because anonymous fragment belong to same node as its closest non-anonymous child.
+-        if established_scroll_frame && !self.base.is_anonymous() {
+-            established_scroll_frame = false;
+-        }
++        let mut established_scroll_frame = false;
+         let mut new_clip_id = containing_block.clip_id;
+         if let Some(overflow_frame_data) = self.build_overflow_frame_if_necessary(
+             stacking_context_tree,
+@@ -1278,8 +1283,14 @@ impl BoxFragmentWithStyle<'_> {
+             new_scroll_frame_size,
+             new_clip_id,
+             containing_block.accumulated_reference_frame_offset,
+-            established_scroll_frame,
+         );
++        if established_scroll_frame {
++            containing_block_for_descendants.sticky.rect = self
++                .scrollable_overflow()
++                .translate(containing_block.rect.origin.to_vector());
++        } else if self.base.is_anonymous() || style.is_inline_box(self.base.flags) {
++            containing_block_for_descendants.sticky = containing_block.sticky;
++        }
+         containing_block_for_descendants.boxes = self.containing_boxes();
+ 
+         // Create a new `ContainingBlockInfo` for descendants depending on
+@@ -1539,17 +1550,14 @@ impl BoxFragment {
+     fn build_sticky_frame_if_necessary(
+         &self,
+         stacking_context_tree: &mut StackingContextTree,
+-        parent_scroll_node_id: ScrollTreeNodeId,
+-        containing_block_rect: &PhysicalRect<Au>,
+-        scroll_frame_size: &Option<LayoutSize>,
+-        established_scroll_frame: bool,
++        containing_block: &ContainingBlock,
+     ) -> Option<ScrollTreeNodeId> {
+         let style = self.style();
+         if style.get_box().position != ComputedPosition::Sticky {
+             return None;
+         }
+ 
+-        let scroll_frame_size_for_resolve = match scroll_frame_size {
++        let scroll_frame_size_for_resolve = match &containing_block.scroll_frame_size {
+             Some(size) => size,
+             None => {
+                 // This is a direct descendant of a reference frame.
+@@ -1574,9 +1582,7 @@ impl BoxFragment {
+         );
+         self.set_resolved_sticky_insets(offsets);
+ 
+-        if scroll_frame_size.is_none() {
+-            return None;
+-        }
++        let scroll_frame_size = containing_block.scroll_frame_size?;
+ 
+         if offsets.top.is_auto() &&
+             offsets.right.is_auto() &&
+@@ -1604,33 +1610,13 @@ impl BoxFragment {
+         //
+         // We implement this by enforcing a minimum negative offset and a maximum positive offset.
+         // The logic below is a simplified (but equivalent) version of the description above.
+-        let border_rect = self.border_rect();
++        let border_rect = self
++            .border_rect()
++            .translate(containing_block.rect.origin.to_vector());
+         let computed_margin = style.physical_margin();
+-        let parent_scroll_node = stacking_context_tree
+-            .paint_info
+-            .scroll_tree
+-            .get_node(parent_scroll_node_id);
+-        let sticky_offset_boundary = match parent_scroll_node.info {
+-            SpatialTreeNodeInfo::Scroll(ref scrollable_node_info) if established_scroll_frame => {
+-                let content_rect = &scrollable_node_info.content_rect;
+-                &PhysicalRect::new(
+-                    PhysicalPoint::new(
+-                        Au::from_f32_px(content_rect.min.x),
+-                        Au::from_f32_px(content_rect.min.y),
+-                    ),
+-                    PhysicalSize::new(
+-                        Au::from_f32_px(content_rect.max.x - content_rect.min.x),
+-                        Au::from_f32_px(content_rect.max.y - content_rect.min.y),
+-                    ),
+-                )
+-            },
+-            _ => containing_block_rect,
+-        };
+         // Signed distance between each side of the border box to the corresponding side of the
+         // boundary, which can start before the containing block when it's a scrollable area.
+-        // Note that |border_rect| is in the coordinate system of the containing block.
+-        let sticky_offset_boundary =
+-            sticky_offset_boundary.translate(-containing_block_rect.origin.to_vector());
++        let sticky_offset_boundary = &containing_block.sticky.rect;
+         let distance_from_border_box_to_cb = PhysicalSides::new(
+             border_rect.min_y() - sticky_offset_boundary.min_y(),
+             sticky_offset_boundary.max_x() - border_rect.max_x(),
+@@ -1676,10 +1662,6 @@ impl BoxFragment {
+             ),
+         );
+ 
+-        let frame_rect = border_rect
+-            .translate(containing_block_rect.origin.to_vector())
+-            .to_webrender();
+-
+         // These are the "margins" between the scrollport and |frame_rect|. They are not the same
+         // as CSS margins.
+         let margins = SideOffsets2D::new(
+@@ -1689,14 +1671,23 @@ impl BoxFragment {
+             offsets.left.non_auto().map(|v| v.to_f32_px()),
+         );
+ 
+-        let sticky_node_id = stacking_context_tree.define_sticky_frame(
+-            parent_scroll_node_id,
+-            frame_rect,
++        let inline_box_tag = self
++            .base
++            .tag
++            .filter(|_| style.is_inline_box(self.base.flags));
++        let info = StickyNodeInfo {
++            frame_rect: border_rect.to_webrender(),
+             margins,
+             vertical_offset_bounds,
+             horizontal_offset_bounds,
++        };
++        let sticky_node_id = stacking_context_tree.sticky_frames.define(
++            &mut stacking_context_tree.paint_info.scroll_tree,
++            containing_block,
++            scroll_frame_size,
++            inline_box_tag,
++            info,
+         );
+-
+         Some(sticky_node_id)
+     }
+ 
+diff --git a/components/layout/display_list/sticky.rs b/components/layout/display_list/sticky.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f7ad42bc71d3951d8d9763ed95574b2c4e19a0d
+--- /dev/null
++++ b/components/layout/display_list/sticky.rs
+@@ -0,0 +1,236 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The frames of sticky boxes.
++//! <https://drafts.csswg.org/css-position/#stickypos-insets>
++//!
++//! A sticky box can be inside of another one that has the same containing block, for instance a
++//! cell in a table header or two nested inline boxes. The outer box moves the inner box too, but
++//! both stay in the containing block. WebRender only knows fixed bounds for each frame, so frames
++//! for such boxes have to account for the ones around them.
++
++use euclid::SideOffsets2D;
++use malloc_size_of_derive::MallocSizeOf;
++use paint_api::display_list::{ScrollTree, SpatialTreeNodeInfo, StickyNodeInfo};
++use rustc_hash::FxHashMap;
++use servo_base::id::ScrollTreeNodeId;
++use webrender_api::StickyOffsetBounds;
++use webrender_api::units::LayoutSize;
++
++use super::stacking_context::ContainingBlock;
++use crate::fragment_tree::Tag;
++
++#[derive(Default, MallocSizeOf)]
++pub(super) struct StickyFrames {
++    /// All frames in the order of their nodes.
++    frames: Vec<StickyFrame>,
++
++    /// The parent node and the index of the frame of each inline box. An inline box can have
++    /// several fragments, which stick together.
++    inline_boxes: FxHashMap<Tag, (ScrollTreeNodeId, usize)>,
++}
++
++#[derive(MallocSizeOf)]
++struct StickyFrame {
++    node_id: ScrollTreeNodeId,
++
++    /// The node outside of all sticky boxes in the same containing block.
++    parent_node_id: ScrollTreeNodeId,
++
++    /// The sticky box around this one in the same containing block.
++    outer: Option<OuterStickyFrame>,
++
++    /// The size of the scroll frame.
++    scroll_frame_size: LayoutSize,
++
++    /// How the box sticks. When finished, this includes what the outer sticky boxes do.
++    info: StickyNodeInfo,
++}
++
++#[derive(MallocSizeOf)]
++struct OuterStickyFrame {
++    /// The index of the outer frame.
++    index: usize,
++
++    /// The parent of the node of the inner frame. It moves the inner frame like the outer frame at
++    /// the sides where the outer frame moves first.
++    node_id: ScrollTreeNodeId,
++}
++
++impl StickyFrames {
++    /// Add the frame of a sticky box, or extend it for another fragment of the same inline box.
++    pub(super) fn define(
++        &mut self,
++        scroll_tree: &mut ScrollTree,
++        containing_block: &ContainingBlock,
++        scroll_frame_size: LayoutSize,
++        inline_box_tag: Option<Tag>,
++        info: StickyNodeInfo,
++    ) -> ScrollTreeNodeId {
++        let mut parent_node_id = containing_block.scroll_node_id;
++        if let Some(tag) = inline_box_tag {
++            let (previous_parent_node_id, index) = *self
++                .inline_boxes
++                .entry(tag)
++                .or_insert((parent_node_id, self.frames.len()));
++            if previous_parent_node_id != parent_node_id {
++                self.inline_boxes
++                    .insert(tag, (parent_node_id, self.frames.len()));
++            } else if let Some(frame) = self.frames.get_mut(index) {
++                let intersect = |bounds: &mut StickyOffsetBounds, other: &StickyOffsetBounds| {
++                    bounds.min = bounds.min.max(other.min);
++                    bounds.max = bounds.max.min(other.max);
++                };
++                let previous = &mut frame.info;
++                previous.frame_rect = previous.frame_rect.union(&info.frame_rect);
++                intersect(
++                    &mut previous.vertical_offset_bounds,
++                    &info.vertical_offset_bounds,
++                );
++                intersect(
++                    &mut previous.horizontal_offset_bounds,
++                    &info.horizontal_offset_bounds,
++                );
++                return frame.node_id;
++            }
++        }
++
++        let outer_index = if parent_node_id != containing_block.sticky.scroll_node_id {
++            self.frames
++                .binary_search_by_key(&parent_node_id.index, |frame| frame.node_id.index)
++                .ok()
++        } else {
++            None
++        };
++        let node_info = SpatialTreeNodeInfo::Sticky(info.clone());
++        let outer = outer_index.map(|index| {
++            parent_node_id = self.frames[index].parent_node_id;
++            OuterStickyFrame {
++                index,
++                node_id: scroll_tree.add_scroll_tree_node(Some(parent_node_id), node_info.clone()),
++            }
++        });
++        let node_id = scroll_tree.add_scroll_tree_node(
++            Some(outer.as_ref().map_or(parent_node_id, |outer| outer.node_id)),
++            node_info,
++        );
++        self.frames.push(StickyFrame {
++            node_id,
++            parent_node_id,
++            outer,
++            scroll_frame_size,
++            info,
++        });
++        node_id
++    }
++
++    /// Finish the nodes of the frames, now that they contain all fragments.
++    pub(super) fn finish(&mut self, scroll_tree: &mut ScrollTree) {
++        for index in 0..self.frames.len() {
++            let (previous_frames, frames) = self.frames.split_at_mut(index);
++            let frame = &mut frames[0];
++            let outer_frame = frame
++                .outer
++                .as_ref()
++                .map(|outer| (&previous_frames[outer.index], outer.node_id));
++            let mut info = frame.info.clone();
++            if let Some((outer_frame, outer_node_id)) = outer_frame {
++                let mut sides = StickySide::all(&frame.info);
++                let mut inner_sides = sides;
++                let mut outer_sides = StickySide::all(&outer_frame.info);
++                let own_sides = sides;
++                for index in 0..4 {
++                    let side = &mut sides[index];
++                    let outer_side = &mut outer_sides[index];
++                    // The outer box doesn't move at sides without an inset or any space.
++                    let Some(outer_start) = outer_side.start.filter(|_| outer_side.bound > 0.)
++                    else {
++                        outer_side.start = None;
++                        continue;
++                    };
++                    let outer_bound = outer_side.bound;
++                    match side.start {
++                        // The outer box moves first, and this box moves on from there.
++                        Some(start) if start > outer_start => {
++                            inner_sides[index].bound = (side.bound - outer_bound).max(0.);
++                            side.start = Some(outer_start);
++                            side.bound = side.bound.max(outer_bound);
++                            continue;
++                        },
++                        // This box moves first, and stays ahead of the outer box.
++                        Some(_) => side.bound = side.bound.max(outer_bound),
++                        // Only the outer box moves, until this box touches the opposite side.
++                        None => {
++                            *side = *outer_side;
++                            let view_size = if index % 2 == 0 {
++                                frame.scroll_frame_size.height
++                            } else {
++                                frame.scroll_frame_size.width
++                            };
++                            if let Some(opposite_start) = own_sides[(index + 2) % 4].start {
++                                side.start = Some(outer_start.max(-view_size - opposite_start));
++                            }
++                        },
++                    }
++                    inner_sides[index] = *side;
++                    outer_side.start = None;
++                }
++                info = StickySide::apply(&inner_sides, &frame.info);
++                frame.info = StickySide::apply(&sides, &frame.info);
++                scroll_tree.get_node_mut(outer_node_id).info =
++                    SpatialTreeNodeInfo::Sticky(StickySide::apply(&outer_sides, &outer_frame.info));
++            }
++            scroll_tree.get_node_mut(frame.node_id).info = SpatialTreeNodeInfo::Sticky(info);
++        }
++    }
++}
++
++/// How a box sticks to one side of the scroll frame. The signs of the bottom and right sides are
++/// flipped, so that they work like the top and left sides.
++#[derive(Clone, Copy)]
++struct StickySide {
++    /// The scroll offset where the box starts to move, unless the inset is `auto`.
++    start: Option<f32>,
++
++    /// How far the box can move.
++    bound: f32,
++}
++
++impl StickySide {
++    /// The top, right, bottom and left edges of a frame.
++    fn edges(info: &StickyNodeInfo) -> [f32; 4] {
++        let rect = &info.frame_rect;
++        [rect.min.y, -rect.max.x, -rect.max.y, rect.min.x]
++    }
++
++    /// The top, right, bottom and left sides of a frame.
++    fn all(info: &StickyNodeInfo) -> [Self; 4] {
++        let [top, right, bottom, left] = Self::edges(info);
++        let side = |edge: f32, margin: Option<f32>, bound| Self {
++            start: margin.map(|margin| edge - margin),
++            bound,
++        };
++        let margins = &info.margins;
++        let (vertical, horizontal) = (&info.vertical_offset_bounds, &info.horizontal_offset_bounds);
++        [
++            side(top, margins.top, vertical.max),
++            side(right, margins.right, -horizontal.min),
++            side(bottom, margins.bottom, -vertical.min),
++            side(left, margins.left, horizontal.max),
++        ]
++    }
++
++    /// Replace the sides of a frame.
++    fn apply(sides: &[Self; 4], info: &StickyNodeInfo) -> StickyNodeInfo {
++        let edges = Self::edges(info);
++        let margin = |index: usize| sides[index].start.map(|start| edges[index] - start);
++        let [top, right, bottom, left] = sides.map(|side| side.bound);
++        StickyNodeInfo {
++            frame_rect: info.frame_rect,
++            margins: SideOffsets2D::new(margin(0), margin(1), margin(2), margin(3)),
++            vertical_offset_bounds: StickyOffsetBounds::new(-bottom, top),
++            horizontal_offset_bounds: StickyOffsetBounds::new(-right, left),
++        }
++    }
++}
