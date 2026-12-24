@@ -1,1 +1,0 @@
-**Implement `WindowClient.navigate()`.** The manager checks that the worker controls the client, and the client navigates itself. The promise settles once the new document is active. [Window clients](notes/service-worker-clients.md#windowclientnavigate).

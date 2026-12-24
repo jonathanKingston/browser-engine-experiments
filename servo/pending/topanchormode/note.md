@@ -1,1 +1,0 @@
-**Use one writing mode to anchor a box in the top layer.** `staticstart` gives such a box the writing mode of its containing block, because its parent does not affect its static position. The anchor positioning checks still used the mode of the parent. In a right-to-left parent, they could find no room for a popover that fits, and move it to its fallback position.
