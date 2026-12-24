@@ -19,12 +19,15 @@ The second fault was hidden by the first for these cells: the next text change r
 
 | Build | Heights that differ, of 450 | `rowspan=1` | `rowspan=200` | `rowspan=0` | `rowspan=201` | `rowspan=65534` |
 |---|---:|---:|---:|---:|---:|---:|
+| `base`, the pin without patches | 194 | 64 ms | 56 ms | 55 ms | 57 ms | 58 ms |
 | `mediarecorder` | 54 | 82 ms | 88 ms | 118 ms | 114 ms | 113 ms |
 | `rowspanattribute` | 0 | 81 ms | 81 ms | 81 ms | 82 ms | 83 ms |
 
 The times are the best of five on a Linux x86-64 build with the quick settings, so compare them only with each other. A rebuilt table costs about 40% more here, where each of the other 200 cells holds 150 inline boxes. `rowspan=200` fits the table exactly and was never slow.
 
 On `mediarecorder` all 54 wrong heights follow an added row.
+
+The pin never rebuilds a table for a change inside a cell, so it has no slow case. It also ignores a changed `rowspan` until something else rebuilds the table, which stage 327 fixed and which accounts for most of its 194. Its heights after an added row are wrong in the same way as on `mediarecorder`: with two rows and `rowspan=0`, a third row leaves the cell 40 px tall where a new table gives 60 px.
 
 ## WPT
 
