@@ -1,0 +1,630 @@
+Subject: [PATCH] servo: Draw SVG images in 2D canvases
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 9ee3ee6a9ae1a13661c9dab45bc32e63b025dc6b..8581d42f28b43d4cff32ecc780bafabd14a93c24 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -21,7 +21,7 @@ use net_traits::image_cache::{
+     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheRequest,
+     ImageCacheResponseCallback, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
+     ImageOrMetadataAvailable, ImageResponse, PendingImageId, RasterizationCompleteResponse,
+-    RasterizationResult, RasterizationSize, VectorImage, VectorImageMetadata,
++    RasterizationResult, RasterizationSize, VectorImage, VectorImageMetadata, VectorImageView,
+ };
+ use net_traits::request::CorsSettings;
+ use net_traits::{FetchResponseMsg, Metadata, NetworkError};
+@@ -80,6 +80,10 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
+ /// size, and unlike above the result must have exactly that size.
+ const MAX_SVG_DRAW_PIXELS: u64 = 8192 * 8192;
+ 
++/// The longest that one side of the whole image can become when drawing a part of it. Beyond
++/// this, `f32` coordinates are no longer exact to a fraction of a pixel, and `resvg` can panic.
++const MAX_SVG_SCALED_SIDE: f32 = (1 << 21) as f32;
++
+ //
+ // TODO(gw): Remaining work on image cache:
+ //     * Make use of the prefetch support in various parts of the code.
+@@ -154,6 +158,37 @@ fn decode_bytes_sync(
+     DecoderMsg { key, image }
+ }
+ 
++/// Lay the image out in the viewport of `view`, then map the source rectangle to `size`. Returns
++/// `None` if the scale is too large to draw at.
++fn view_transform(
++    svg_tree: &usvg::Tree,
++    view: VectorImageView,
++    size: tiny_skia::IntSize,
++) -> Option<tiny_skia::Transform> {
++    let viewport = tiny_skia::Size::from_wh(view.viewport.width, view.viewport.height)?;
++    let natural_size = svg_tree.size();
++    let fit = if viewport == natural_size {
++        tiny_skia::Transform::identity()
++    } else {
++        svg_tree.viewport_transform(viewport).unwrap_or_else(|| {
++            tiny_skia::Transform::from_scale(
++                viewport.width() / natural_size.width(),
++                viewport.height() / natural_size.height(),
++            )
++        })
++    };
++    let source = view.source;
++    let scale_x = size.width() as f32 / source.size.width;
++    let scale_y = size.height() as f32 / source.size.height;
++    if (viewport.width() * scale_x).max(viewport.height() * scale_y) > MAX_SVG_SCALED_SIDE {
++        return None;
++    }
++    let transform = fit
++        .post_translate(-source.origin.x, -source.origin.y)
++        .post_scale(scale_x, scale_y);
++    transform.is_valid().then_some(transform)
++}
++
+ /// Draw an SVG image into a pixmap of the given size. Without a transform, stretch it from
+ /// its default size. Returns `None` if `resvg` panics.
+ fn draw_svg(
+@@ -1505,6 +1540,7 @@ impl ImageCache for ImageCacheImpl {
+     fn draw_vector_image(
+         &self,
+         image_id: PendingImageId,
++        view: Option<VectorImageView>,
+         size: DeviceIntSize,
+     ) -> Option<RasterImage> {
+         let size =
+@@ -1514,8 +1550,13 @@ impl ImageCache for ImageCacheImpl {
+         }
+         // Don't hold the lock while drawing.
+         let vector_image = self.store.lock().vector_images.get(&image_id).cloned()?;
+-        let drawn_image = draw_svg(&vector_image, size, None);
+-        if drawn_image.is_none() {
++        let transform = match view {
++            Some(view) => Some(view_transform(&vector_image.svg_tree, view, size)?),
++            None => None,
++        };
++        let drawn_image = draw_svg(&vector_image, size, transform);
++        // A panic for one view says nothing about others.
++        if drawn_image.is_none() && view.is_none() {
+             // Don't try again, as in `rasterize_vector_image`.
+             self.store.lock().vector_images.remove(&image_id);
+         }
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 23bb422cabe811b4d85f9c79acab1798eb65c5c3..3752a866840ea77eb3adb4e98a92df6191a3028a 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -12,7 +12,7 @@ use net::image_cache::ImageCacheFactoryImpl;
+ use net_traits::image_cache::{
+     FontResolver, ImageCache, ImageCacheFactory, ImageCacheRequest, ImageCacheResponseMessage,
+     ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+-    PendingImageResponse, RasterizationResult,
++    PendingImageResponse, RasterizationResult, VectorImageView,
+ };
+ use net_traits::request::RequestId;
+ use net_traits::{
+@@ -27,6 +27,7 @@ use servo_base::id::{PipelineId, TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_url::ServoUrl;
+ use uuid::Uuid;
+ use webrender_api::ImageKey;
++use webrender_api::euclid::default::Rect;
+ 
+ use crate::mock_origin;
+ 
+@@ -638,6 +639,7 @@ fn test_svg_rasterization() {
+     let draw = |width, height| {
+         cache.draw_vector_image(
+             vec_img.id,
++            None,
+             webrender_api::units::DeviceIntSize::new(width, height),
+         )
+     };
+@@ -649,6 +651,29 @@ fn test_svg_rasterization() {
+     }
+     // A size that cannot be drawn says nothing about the image.
+     assert!(draw(7, 3).is_some());
++
++    let draw_view = |viewport: (f32, f32), source: (f32, f32)| {
++        cache.draw_vector_image(
++            vec_img.id,
++            Some(VectorImageView {
++                viewport: viewport.into(),
++                source: Rect::from_size(source.into()),
++            }),
++            webrender_api::units::DeviceIntSize::new(4, 4),
++        )
++    };
++    let image = draw_view((50.0, 20.0), (5.0, 5.0)).expect("Expected a drawn image");
++    assert_eq!((image.metadata.width, image.metadata.height), (4, 4));
++    for (viewport, source) in [
++        ((0.0, 20.0), (5.0, 5.0)),
++        ((f32::NAN, 20.0), (5.0, 5.0)),
++        ((f32::INFINITY, 20.0), (5.0, 5.0)),
++        ((50.0, 20.0), (0.0, 5.0)),
++        ((50.0, 20.0), (1e-6, 1e-6)),
++    ] {
++        assert!(draw_view(viewport, source).is_none());
++    }
++    assert!(draw(7, 3).is_some());
+ }
+ 
+ #[test]
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 1265b3ae99d8701570f387b17ac1f115ee842028..7c748070527004912422a2b22bb971e319ed2be5 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -17,7 +17,7 @@ use fonts::{
+ };
+ use icu_locale_core::LanguageIdentifier;
+ use js::context::{JSContext, NoGC};
+-use net_traits::image_cache::{ImageCache, ImageResponse};
++use net_traits::image_cache::{Image, ImageCache, ImageResponse, VectorImage};
+ use net_traits::request::CorsSettings;
+ use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+ use script_bindings::cell::DomRefCell;
+@@ -81,7 +81,7 @@ use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
+ use crate::dom::element::Element;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+-use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::html::htmlimageelement::{HTMLImageElement, vector_image_pixel_size};
+ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+ use crate::dom::imagebitmap::ImageBitmap;
+ use crate::dom::imagedata::ImageData;
+@@ -658,6 +658,23 @@ impl CanvasState {
+         dw: Option<f64>,
+         dh: Option<f64>,
+     ) {
++        if let Some(Image::Vector(vector_image)) = image.image_data() {
++            self.draw_html_vector_image(
++                image,
++                &vector_image,
++                canvas,
++                sx,
++                sy,
++                sw,
++                sh,
++                dx,
++                dy,
++                dw,
++                dh,
++            );
++            return;
++        }
++
+         let Some(snapshot) = image.get_raster_image_data() else {
+             return;
+         };
+@@ -692,6 +709,100 @@ impl CanvasState {
+         self.mark_as_dirty(canvas);
+     }
+ 
++    /// Draws an SVG image at the resolution of the canvas, so that it stays sharp at any scale.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage>
++    #[expect(clippy::too_many_arguments)]
++    fn draw_html_vector_image(
++        &self,
++        image: &HTMLImageElement,
++        vector_image: &VectorImage,
++        canvas: Option<&HTMLCanvasElement>,
++        sx: f64,
++        sy: f64,
++        sw: Option<f64>,
++        sh: Option<f64>,
++        dx: f64,
++        dy: f64,
++        dw: Option<f64>,
++        dh: Option<f64>,
++    ) {
++        /// The most pixels to draw along one side. A larger drawing is scaled up from this size.
++        const MAX_SIDE: f64 = 8192.0;
++
++        // Step 4. Establish the source and destination rectangles.
++        // > If the image has no natural dimensions, then the concrete object size must be used
++        // > instead, [...] the default object size being the size of the output bitmap.
++        let canvas_size = self.size.get().to_f64();
++        let viewport = vector_image.metadata.concrete_size(1.0, canvas_size);
++        let image_size = vector_image_pixel_size(viewport);
++        let dw = dw.unwrap_or(image_size.width as f64);
++        let dh = dh.unwrap_or(image_size.height as f64);
++        let sw = sw.unwrap_or(image_size.width as f64);
++        let sh = sh.unwrap_or(image_size.height as f64);
++
++        let (mut source_rect, mut dest_rect) =
++            self.adjust_source_dest_rects(image_size, sx, sy, sw, sh, dx, dy, dw, dh);
++
++        // Step 5. If one of the sw or sh arguments is zero, then return. Nothing is painted.
++        if !is_rect_valid(source_rect) || !is_rect_valid(dest_rect) {
++            return;
++        }
++
++        let transform = self.state.borrow().transform;
++        let shadow_options = self.state.borrow().shadow_options();
++
++        // Only draw the part that can be visible, with a pixel to spare for smooth edges. A shadow
++        // can be visible when the image is not.
++        let mut max_side = MAX_SIDE;
++        if !shadow_options.need_to_draw_shadow() &&
++            let Some(inverse) = transform.inverse()
++        {
++            let canvas_rect = Rect::from_size(canvas_size).inflate(1.0, 1.0);
++            let visible_rect = inverse.outer_transformed_rect(&canvas_rect);
++            if let Some(visible_dest) = dest_rect.intersection(&visible_rect) {
++                let scale_x = source_rect.size.width / dest_rect.size.width;
++                let scale_y = source_rect.size.height / dest_rect.size.height;
++                let offset = visible_dest.origin - dest_rect.origin;
++                source_rect = Rect::new(
++                    source_rect.origin + vec2(offset.x * scale_x, offset.y * scale_y),
++                    Size2D::new(
++                        visible_dest.size.width * scale_x,
++                        visible_dest.size.height * scale_y,
++                    ),
++                );
++                dest_rect = visible_dest;
++            } else {
++                // A composite operation can still clear the canvas.
++                max_side = 1.0;
++            }
++        }
++
++        let pixels = |length: f64| length.ceil().clamp(1.0, max_side) as u32;
++        let size = Size2D::new(
++            pixels(dest_rect.size.width * transform.m11.hypot(transform.m12)),
++            pixels(dest_rect.size.height * transform.m21.hypot(transform.m22)),
++        );
++        let Some(snapshot) = image.draw_vector_image(vector_image, viewport, source_rect, size)
++        else {
++            return;
++        };
++
++        let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
++
++        self.send_canvas_command(CanvasCommand::DrawImage(
++            snapshot.into_shared(),
++            dest_rect,
++            Rect::from_size(size.to_f64()),
++            smoothing_enabled,
++            shadow_options,
++            self.state.borrow().composition_options(),
++            transform,
++        ));
++
++        self.mark_as_dirty(canvas);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage>
+     #[expect(clippy::too_many_arguments)]
+     fn draw_html_video_element(
+@@ -1477,7 +1588,16 @@ impl CanvasState {
+                     return Ok(None);
+                 }
+ 
+-                image.get_raster_image_data().ok_or_else(|| {
++                let snapshot = match image.image_data() {
++                    Some(Image::Vector(vector_image)) => {
++                        let viewport = vector_image
++                            .metadata
++                            .concrete_size(1.0, self.size.get().to_f64());
++                        image.draw_whole_vector_image(&vector_image, viewport)
++                    },
++                    _ => image.get_raster_image_data(),
++                };
++                snapshot.ok_or_else(|| {
+                     Error::InvalidState(Some("Could not get image pixels".to_string()))
+                 })?
+             },
+diff --git a/components/script/dom/canvas/imagebitmap.rs b/components/script/dom/canvas/imagebitmap.rs
+index 088d0becd3ebfc5b777582d9ae602c2f5ffc07c0..2b3855b2f6f7823d281e389099ae1eebd963835f 100644
+--- a/components/script/dom/canvas/imagebitmap.rs
++++ b/components/script/dom/canvas/imagebitmap.rs
+@@ -8,6 +8,7 @@ use dom_struct::dom_struct;
+ use euclid::default::{Point2D, Rect, Size2D};
+ use js::context::{JSContext, NoGC};
+ use js::realm::CurrentRealm;
++use net_traits::image_cache::{Image, VectorImage};
+ use pixels::{DecodedRasterImage, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+@@ -26,6 +27,7 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::transferable::Transferable;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlimageelement::{HTMLImageElement, vector_image_pixel_size};
+ use crate::dom::promise::{Promise, RootedPromise};
+ 
+ #[dom_struct]
+@@ -79,6 +81,53 @@ impl ImageBitmap {
+         self.bitmap_data.borrow().is_none()
+     }
+ 
++    /// The size of the output for a source rectangle of the given size. These are steps 3 and 4 of
++    /// <https://html.spec.whatwg.org/multipage/#cropped-to-the-source-rectangle-with-formatting>
++    fn output_size(source_size: Size2D<u32>, options: &ImageBitmapOptions) -> Size2D<u32> {
++        match (options.resizeWidth, options.resizeHeight) {
++            (Some(width), Some(height)) => Size2D::new(width, height),
++            (Some(width), None) => {
++                let height = source_size.height as f64 * width as f64 / source_size.width as f64;
++                Size2D::new(width, height.round() as u32)
++            },
++            (None, Some(height)) => {
++                let width = source_size.width as f64 * height as f64 / source_size.height as f64;
++                Size2D::new(width.round() as u32, height)
++            },
++            (None, None) => source_size,
++        }
++    }
++
++    /// Draws an SVG image for
++    /// [`createImageBitmap()`](https://html.spec.whatwg.org/multipage/#dom-createimagebitmap).
++    /// Without a source rectangle, this draws at the output size, so that the result is sharp.
++    fn draw_vector_image(
++        image: &HTMLImageElement,
++        vector_image: &VectorImage,
++        has_source_rect: bool,
++        options: &ImageBitmapOptions,
++    ) -> Option<Snapshot> {
++        let viewport = match vector_image.metadata.natural_size(1.0) {
++            Some(size) => size,
++            // Step 6.1. If image's media data has no natural dimensions and either options's
++            // resizeWidth or options's resizeHeight is not present, then return a promise
++            // rejected with an "InvalidStateError" DOMException.
++            // Step 6.2. If image's media data has no natural dimensions, it should be rendered to
++            // a bitmap of the size specified by the resizeWidth and the resizeHeight options.
++            None => Size2D::new(options.resizeWidth?, options.resizeHeight?).to_f64(),
++        };
++        if has_source_rect {
++            return image.draw_whole_vector_image(vector_image, viewport);
++        }
++        let image_size = vector_image_pixel_size(viewport);
++        image.draw_vector_image(
++            vector_image,
++            viewport,
++            Rect::from_size(image_size.to_f64()),
++            Self::output_size(image_size, options),
++        )
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#cropped-to-the-source-rectangle-with-formatting>
+     pub(crate) fn crop_and_transform_bitmap_data(
+         input: Snapshot,
+@@ -131,20 +180,7 @@ impl ImageBitmap {
+ 
+         // Step 3. Let outputWidth be determined as follows:
+         // Step 4. Let outputHeight be determined as follows:
+-        let output_size = match (options.resizeWidth, options.resizeHeight) {
+-            (Some(width), Some(height)) => Size2D::new(width, height),
+-            (Some(width), None) => {
+-                let height =
+-                    source_rect.size.height as f64 * width as f64 / source_rect.size.width as f64;
+-                Size2D::new(width, height.round() as u32)
+-            },
+-            (None, Some(height)) => {
+-                let width =
+-                    source_rect.size.width as f64 * height as f64 / source_rect.size.height as f64;
+-                Size2D::new(width.round() as u32, height)
+-            },
+-            (None, None) => source_rect.size.to_u32(),
+-        };
++        let output_size = Self::output_size(source_rect.size.to_u32(), options);
+ 
+         // Whether the byte length of the output bitmap exceeds the supported range.
+         // In the case the output is too large, we should fail, and that is not defined.
+@@ -360,7 +396,14 @@ impl ImageBitmap {
+ 
+                 // If no ImageBitmap object can be constructed, then the promise
+                 // is rejected instead.
+-                let Some(snapshot) = image.get_raster_image_data() else {
++                let snapshot = match image.image_data() {
++                    Some(Image::Vector(vector_image)) => {
++                        let has_source_rect = sx != 0 || sy != 0 || sw.is_some() || sh.is_some();
++                        Self::draw_vector_image(image, &vector_image, has_source_rect, options)
++                    },
++                    _ => image.get_raster_image_data(),
++                };
++                let Some(snapshot) = snapshot else {
+                     p.reject_error(realm, Error::InvalidState(None));
+                     return p;
+                 };
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index be0f449df38a719c8ce43163984d92f5411d8250..ce7e9f0c39cc5ae9d807428d58fbc1f8293c15e7 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -11,6 +11,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
+ use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use euclid::Point2D;
++use euclid::default::{Rect, Size2D};
+ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+@@ -18,6 +19,7 @@ use layout_api::BoxAreaType;
+ use mime::{self, Mime};
+ use net_traits::image_cache::{
+     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
++    VectorImage, VectorImageView,
+ };
+ use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
+ use net_traits::{
+@@ -33,6 +35,7 @@ use servo_url::origin::MutableOrigin;
+ use style::Atom;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
+ use style_traits::CSSPixel;
++use webrender_api::units::DeviceIntSize;
+ 
+ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+ use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
+@@ -191,6 +194,46 @@ impl HTMLImageElement {
+         };
+         Some(raster_image.as_snapshot())
+     }
++
++    /// Draws an SVG image of this element, laid out in `viewport`. The `source` rectangle
++    /// of the viewport is stretched to `size`.
++    pub(crate) fn draw_vector_image(
++        &self,
++        vector_image: &VectorImage,
++        viewport: Size2D<f64>,
++        source: Rect<f64>,
++        size: Size2D<u32>,
++    ) -> Option<Snapshot> {
++        let view = VectorImageView {
++            viewport: viewport.to_f32(),
++            source: source.to_f32(),
++        };
++        let size = DeviceIntSize::new(size.width.try_into().ok()?, size.height.try_into().ok()?);
++        let drawn_image = self.owner_window().image_cache().draw_vector_image(
++            vector_image.id,
++            Some(view),
++            size,
++        )?;
++        // Each document numbers its own images. After this element moves to another document,
++        // the number can belong to an image from another origin.
++        (drawn_image.cors_status == vector_image.cors_status).then(|| drawn_image.as_snapshot())
++    }
++
++    /// Draws an SVG image of this element at the size of the viewport.
++    pub(crate) fn draw_whole_vector_image(
++        &self,
++        vector_image: &VectorImage,
++        viewport: Size2D<f64>,
++    ) -> Option<Snapshot> {
++        let size = vector_image_pixel_size(viewport);
++        let source = Rect::from_size(size.to_f64());
++        self.draw_vector_image(vector_image, viewport, source, size)
++    }
++}
++
++/// The number of whole pixels that an SVG image of the given size covers.
++pub(crate) fn vector_image_pixel_size(size: Size2D<f64>) -> Size2D<u32> {
++    Size2D::new(size.width.ceil() as u32, size.height.ceil() as u32)
+ }
+ 
+ /// The context required for asynchronously loading an external image.
+@@ -1765,20 +1808,10 @@ impl HTMLImageElement {
+         // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
+         // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
+         if let Some(Image::Vector(image)) = &current_request.image {
+-            let metadata = &image.metadata;
+-            let width = metadata.natural_width.map(|w| f64::from(w) / density);
+-            let height = metadata.natural_height.map(|h| f64::from(h) / density);
+-            let ratio = metadata.natural_ratio.map(f64::from);
+-            let (width, height) = match (width, height, ratio) {
+-                (Some(w), None, Some(ratio)) => (w, w / ratio),
+-                (None, Some(h), Some(ratio)) => (h * ratio, h),
+-                // A ratio alone is contained in the default object size.
+-                (None, None, Some(ratio)) => {
+-                    ((150.0 * ratio).min(300.0), (300.0 / ratio).min(150.0))
+-                },
+-                _ => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
+-            };
+-            return (width as u32, height as u32);
++            let size = image
++                .metadata
++                .concrete_size(density, Size2D::new(300.0, 150.0));
++            return (size.width as u32, size.height as u32);
+         }
+ 
+         let intrinsic_width = current_request
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 420ce7e88c1b6d2218ef9e409a819da0656d04e8..3aad6745f780538264011487371b36b287067492 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -979,11 +979,11 @@ impl WebGLRenderingContext {
+                         self.webgl_error(InvalidValue);
+                         return Ok(None);
+                     }
+-                    let Some(drawn_image) = image
+-                        .owner_window()
+-                        .image_cache()
+-                        .draw_vector_image(vector_image.id, size.cast().cast_unit())
+-                    else {
++                    let Some(drawn_image) = image.owner_window().image_cache().draw_vector_image(
++                        vector_image.id,
++                        None,
++                        size.cast().cast_unit(),
++                    ) else {
+                         self.webgl_error(OutOfMemory);
+                         return Ok(None);
+                     };
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 953653d44e64971df9dde09f7865ff89256b3e66..591de95a36d28d4e303736d8190ffedabad95c97 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -18,6 +18,7 @@ use servo_base::id::{PipelineId, WebViewId};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use uuid::Uuid;
+ use webrender_api::ImageKey;
++use webrender_api::euclid::default::{Rect, Size2D};
+ use webrender_api::units::DeviceIntSize;
+ 
+ use crate::request::CorsSettings;
+@@ -78,6 +79,55 @@ pub struct VectorImageMetadata {
+     pub natural_ratio: Option<f32>,
+ }
+ 
++impl VectorImageMetadata {
++    /// The natural size at the given pixel density. A missing dimension comes from the ratio.
++    /// Returns `None` if the image does not have a natural size.
++    pub fn natural_size(&self, density: f64) -> Option<Size2D<f64>> {
++        let width = self.natural_width.map(|width| f64::from(width) / density);
++        let height = self
++            .natural_height
++            .map(|height| f64::from(height) / density);
++        let ratio = self.natural_ratio.map(f64::from);
++        match (width, height, ratio) {
++            (Some(width), Some(height), _) => Some(Size2D::new(width, height)),
++            (Some(width), None, Some(ratio)) => Some(Size2D::new(width, width / ratio)),
++            (None, Some(height), Some(ratio)) => Some(Size2D::new(height * ratio, height)),
++            _ => None,
++        }
++    }
++
++    /// The concrete object size without a specified size.
++    /// <https://drafts.csswg.org/css-images-3/#default-sizing-algorithm>
++    pub fn concrete_size(&self, density: f64, default_size: Size2D<f64>) -> Size2D<f64> {
++        if let Some(size) = self.natural_size(density) {
++            return size;
++        }
++        match (self.natural_width, self.natural_height, self.natural_ratio) {
++            // A ratio alone is contained in the default object size.
++            (None, None, Some(ratio)) => {
++                let ratio = f64::from(ratio);
++                Size2D::new(
++                    (default_size.height * ratio).min(default_size.width),
++                    (default_size.width / ratio).min(default_size.height),
++                )
++            },
++            (width, height, _) => Size2D::new(
++                width.map_or(default_size.width, |width| f64::from(width) / density),
++                height.map_or(default_size.height, |height| f64::from(height) / density),
++            ),
++        }
++    }
++}
++
++/// The part of a vector image to draw with [`ImageCache::draw_vector_image`].
++#[derive(Clone, Copy, Debug)]
++pub struct VectorImageView {
++    /// The size to lay the image out in, in CSS pixels.
++    pub viewport: Size2D<f32>,
++    /// The part of the viewport to draw, stretched to the size of the drawing.
++    pub source: Rect<f32>,
++}
++
+ impl Image {
+     pub fn metadata(&self) -> ImageMetadata {
+         match self {
+@@ -323,13 +373,14 @@ pub trait ImageCache: Sync + Send {
+         svg_id: Option<Uuid>,
+     ) -> RasterizationResult;
+ 
+-    /// Draws a completely loaded vector image on the calling thread, stretched from its
+-    /// default size to `size`. The result is not cached and has no [`ImageKey`]. Returns
++    /// Draws a completely loaded vector image on the calling thread, at `size`. Without a
++    /// `view`, the whole image is stretched from its default size. The result is not cached and has no [`ImageKey`]. Returns
+     /// `None` if the image is unknown or cannot be drawn, or if `size` is empty or too large.
+     /// Check the `cors_status` of the result before letting script read it.
+     fn draw_vector_image(
+         &self,
+         image_id: VectorImageId,
++        view: Option<VectorImageView>,
+         size: DeviceIntSize,
+     ) -> Option<RasterImage>;
+ 

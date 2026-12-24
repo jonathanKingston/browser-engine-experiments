@@ -1,0 +1,1 @@
+**Align ruby bases and annotations with `ruby-align`.** Support all four values, and use `center` for Chinese like the default styles of Firefox. Space goes between words, not between ideographs. Changing it lays out the ruby again. Drop with `rubylayout`.
