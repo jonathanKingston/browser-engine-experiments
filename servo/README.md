@@ -2421,7 +2421,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. The Acid2 picture passes from stage 1741 on. Acid3 fails for [a cause outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
