@@ -1,0 +1,1 @@
+**Start a `path()` in `offset-path` at the box itself.** Chrome, Safari and WPT do this. The specification starts it at the corner of the containing block. `compat_offset_path_origin_enabled` turns this off. Drop if upstream does the same.
