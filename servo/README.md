@@ -12,7 +12,7 @@ A passing URL requires a standalone `PASS`, or `OK` with at least one subtest an
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [current replay revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) has a separate focused comparison below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
-The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Current replay uses the formatted trees. Formatting does not add WPT passes.
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Each pair is declared, not verified: no test or workflow rebuilds the recorded tree and compares it with the formatted one, so check that with rustfmt when adding a pair. Current replay uses the formatted trees, and a workflow job replays the original pin's trees. Formatting does not add WPT passes.
 
 ## Reproduce the comparison
 
@@ -1642,6 +1642,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1559. **Cache fonts per `@font-face` rule.** Rules that share a URL also shared a font, so each could get the `font-feature-settings`, family name or metrics of the other, depending on which loaded first. Drop when upstream Servo keeps them apart.
 1560. **Place static positions from the start side of their parent.** An absolutely positioned box in `vertical-rl` text started at the right edge and grew out of its parent, because only the inline direction was compared with the containing block. Compare the physical sides of both axes. Drop when upstream Servo does.
 1561. **Let a scrollable `<body>` report its own scrolling area in quirks mode.** `scrollWidth` and `scrollHeight` gave the viewport even when the body was potentially scrollable. Drop when upstream Servo checks it.
+1562. **Add a preference that turns off `columnflexsize`.** With `compat_flex_column_size_enabled` off, the automatic height of a column flex container follows the CSS Flexbox algorithm again. It is on by default. Drop together with `columnflexsize`.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -2322,7 +2323,7 @@ The known security advisories for the crates in Servo's `Cargo.lock` are in `res
 
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
 
-The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+The JetStream and MotionMark scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' JetStream score beside Chrome's. The MotionMark scores come from a machine without a GPU, so they only compare Servo builds with each other. The dashboard's MotionMark check counts the tests that run to the end instead. `scripts/servo_benchmarks.py` runs both, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
 
 The pages whose result changes between runs of one build are in `results/flaky/`, for the newest stage measured, unpatched Servo and four browsers' runs on wpt.fyi. A readiness check on the dashboard shows the share for the series. `scripts/servo_flaky.py` picks the sample and saves the runs, and [the note](notes/flaky-results.md) has the method.
 
