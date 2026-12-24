@@ -300,6 +300,22 @@ def benchmark_measure(saved, name, index):
             "scores": {browser: results[browser]["score"] for browser in MAJOR if results.get(browser, {}).get("score")}}
 
 
+def benchmark_tests_measure(saved, name):
+    """Count the tests of one benchmark that run to the end, for the series and for the other browsers.
+
+    This stands in for a score that says little, as MotionMark's does on a machine with no graphics card.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    tests = set().union(*(set(result["tests"]) | set(result["failures"]) for result in results.values()))
+    ran = {browser: sum(test not in result["failures"] for test in result["tests"]) for browser, result in results.items()}
+    found = {"passed": ran["series"], "urls": len(tests)}
+    if others := {browser: ran[browser] for browser in MAJOR if browser in ran}:
+        found.update(browsers=others, best=max(others, key=others.get))
+    return found
+
+
 def devtools_measure(saved, stages):
     """Count the developer tools features that work at the newest saved stage, beside Firefox's."""
     rows = {name: servo_devtools.counts(result)["All"] for name, result in saved["browsers"].items()}
@@ -760,6 +776,7 @@ def build():
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
         "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
+        "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
         "flaky": flaky_measure(servo_flaky.load(), index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
         "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),

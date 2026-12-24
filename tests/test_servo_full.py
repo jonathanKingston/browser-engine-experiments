@@ -64,6 +64,22 @@ class FullRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parent"):
             list(local_runs(self.folder))
 
+    def test_an_archive_must_name_the_pinned_sources(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors", count=1), self.folder)
+        path = self.folder / "selectors.json.xz"
+        data = json.loads(lzma.decompress(path.read_bytes()))
+        # Another tree with a matching digest: only the comparison with the pins can tell.
+        data["sources"] = {**data["sources"], "servo": "1" * 40}
+        raw = encode(data)
+        path.write_bytes(lzma.compress(raw))
+        index = self.folder / "runs.json"
+        records = json.loads(index.read_text())
+        records[-1]["sha256"] = hashlib.sha256(raw).hexdigest()
+        index.write_text(json.dumps(records))
+        with self.assertRaisesRegex(ValueError, "sources"):
+            list(local_runs(self.folder))
+
     def test_reject_wrong_shards_or_stage(self):
         parts = self.reports("base")
         with self.assertRaisesRegex(ValueError, "base"):
