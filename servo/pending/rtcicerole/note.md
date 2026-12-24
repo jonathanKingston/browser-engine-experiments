@@ -1,0 +1,1 @@
+**Keep the ICE role unknown until there is an answer:** `RTCIceTransport.role` is `unknown` before an answer or a provisional answer is set, as in the specification. This changes the default build too. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

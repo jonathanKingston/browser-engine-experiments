@@ -1,0 +1,1 @@
+**Pass exact capture settings to GStreamer.** An exact frame rate went to a field called `name`, and exact sizes had a type that no device matches. WPT runs use the dummy backend. See [the notes](notes/media-capture.md).

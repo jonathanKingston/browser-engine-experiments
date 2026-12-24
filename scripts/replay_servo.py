@@ -13,6 +13,7 @@ from servo_score import DATA, PINS, REBASES, pins_for_revision, previous_pins, s
 from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
+WEBRTC = ("rtc", "libwebrtc")
 HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
 
 
@@ -235,7 +236,16 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def lint(out, sources, jobs, pins=PINS, media_stack="dummy"):
+def binary_name(stage, webrtc="rtc"):
+    return stage if webrtc == "rtc" else f"{stage}-{webrtc}"
+
+
+def webrtc_features(webrtc):
+    # Servo uses rtc unless this feature is on.
+    return ["--features", webrtc] if webrtc != "rtc" else []
+
+
+def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
     """Check the current trees with crown, Servo's rooting lint."""
     engine = out / "servo"
     # The series patches crown, so use the version from these trees.
@@ -246,10 +256,10 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy"):
                PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
     with local_sources(out, [key for key in CRATES if key in sources], pins) as config:
         subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
-                        "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
+                        *webrtc_features(webrtc), "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc="rtc"):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
@@ -265,14 +275,15 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
     env = dict(os.environ, **quick)
     with local_sources(out, crates, pins) as config:
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
-                        "--media-stack", media_stack, "-j", str(jobs),
+                        "--media-stack", media_stack, *webrtc_features(webrtc), "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     target = engine / "target/release"
     built = target
     if sanitizer:
         # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
         built = engine / "target" / triple / "release"
-    binary = target / (name + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else ""))
+    binary = target / (binary_name(name, webrtc)
+                       + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else ""))
     shutil.copy2(built / "servoshell", binary)
     print(binary)
 
@@ -300,6 +311,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
+    parser.add_argument("--webrtc", choices=WEBRTC, default="rtc",
+                        help="WebRTC backend to build. libwebrtc saves STAGE-libwebrtc")
     args = parser.parse_args()
     if args.sanitizer and args.optimized:
         parser.error("--sanitizer has its own build settings")
@@ -315,9 +328,10 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history, data)
     if args.lint:
-        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack)
+        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack, args.webrtc)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer,
+              webrtc=args.webrtc)
 
 
 if __name__ == "__main__":
