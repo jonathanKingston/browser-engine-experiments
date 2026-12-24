@@ -1,0 +1,230 @@
+Subject: [PATCH] servo: Compress combined text with the narrow glyphs of its font
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 1534acbcd2f4603882976c9ec35fa98b4a766f47..72a7e5383e1be488ea4acf58b20452c38022bf68 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -1524,6 +1524,8 @@ pub struct ShapingOptions {
+     pub position: FontVariantPosition,
+     /// The value of the `font-variant-alternates` property.
+     pub alternates: ResolvedFontVariantAlternates,
++    /// The feature that selects narrow glyphs for the `text-combine-upright` property.
++    pub width_variant: Option<Tag>,
+     /// Various flags.
+     pub flags: ShapingFlags,
+ }
+diff --git a/components/fonts/shapers/mod.rs b/components/fonts/shapers/mod.rs
+index 62c205a1e6146611e0696db9531385f5399d7ced..96c12b561690139500378590a1a85d4baa0f6c41 100644
+--- a/components/fonts/shapers/mod.rs
++++ b/components/fonts/shapers/mod.rs
+@@ -296,6 +296,10 @@ pub(crate) fn compute_used_font_features(
+         add_feature(NALT, annotation.0);
+     }
+ 
++    if let Some(width_variant) = options.width_variant {
++        add_feature(width_variant, 1);
++    }
++
+     if options
+         .flags
+         .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index d3db826121bec23d7158285b97a38388e72731c4..a5018ea9a4f9873c5a42fd35d1c5b69e87feb369 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -2530,7 +2530,7 @@ impl InlineFormattingContext {
+ 
+         shaping_queue.flush();
+         drop(shaping_queue);
+-        text_combine::place_combined_text(inline_items, layout_context, bidi_levels);
++        text_combine::place_combined_text(inline_items, text_content, layout_context, bidi_levels);
+         spacing_font.unwrap_or_else(get_default_font)
+     }
+ 
+diff --git a/components/layout/flow/inline/text_combine.rs b/components/layout/flow/inline/text_combine.rs
+index 264f9787df87b8e5fb6f3f09e2fefb47f3c4c23c..fddb53d7957914943af030cfd0886d168379f5e4 100644
+--- a/components/layout/flow/inline/text_combine.rs
++++ b/components/layout/flow/inline/text_combine.rs
+@@ -8,14 +8,18 @@
+ use std::sync::Arc;
+ 
+ use app_units::Au;
+-use fonts::TypographicMode;
++use fonts::{ShapedTextSlicer, ShapingOptions, TypographicMode};
++use fonts_traits::tag::{HWID, QWID, TWID};
++use icu_segmenter::GraphemeClusterSegmenter;
+ use malloc_size_of_derive::MallocSizeOf;
++use servo_base::text::Utf8CodeUnits;
+ use style::Zero;
+ use style::computed_values::direction::T as Direction;
+ use style::properties::ComputedValues;
+ use style::values::computed::{TextCombineUpright, UnicodeBidi};
+ use unicode_bidi::{BidiInfo, Level};
+ 
++use super::shaping_queue::trailing_white_space_of;
+ use super::text_run::{TextRun, TextRunItem, TextRunSegment, get_font_for_first_font_for_style};
+ use super::{BidiLevels, InlineItem};
+ use crate::cell::ArcRefCell;
+@@ -79,6 +83,7 @@ pub(super) fn bidi_control_chars(style: &ComputedValues) -> (&'static str, &'sta
+ /// goes into the same one, as there is no box boundary between them.
+ pub(super) fn place_combined_text(
+     inline_items: &[InlineItem],
++    text: &str,
+     layout_context: &LayoutContext,
+     bidi_levels: &BidiLevels,
+ ) {
+@@ -90,14 +95,15 @@ pub(super) fn place_combined_text(
+             composition.push(text_run);
+             continue;
+         }
+-        place_composition(&composition, layout_context, bidi_levels);
++        place_composition(&composition, text, layout_context, bidi_levels);
+         composition.clear();
+     }
+-    place_composition(&composition, layout_context, bidi_levels);
++    place_composition(&composition, text, layout_context, bidi_levels);
+ }
+ 
+ fn place_composition(
+     text_runs: &[&ArcRefCell<TextRun>],
++    text: &str,
+     layout_context: &LayoutContext,
+     bidi_levels: &BidiLevels,
+ ) {
+@@ -134,7 +140,10 @@ fn place_composition(
+         })
+         .collect();
+ 
+-    let advances = trim_and_measure(&mut segments);
++    let mut advances = trim_and_measure(&mut segments);
++    if advances.iter().sum::<Au>() > size && use_narrow_glyphs(&mut segments, text, &style) {
++        advances = trim_and_measure(&mut segments);
++    }
+     let width: Au = advances.iter().sum();
+ 
+     let levels: Vec<_> = segments
+@@ -178,6 +187,63 @@ fn trim_and_measure(segments: &mut [&mut TextRunSegment]) -> Vec<Au> {
+     advances
+ }
+ 
++/// Compress the composition with the narrow glyphs of its fonts, if they have them for all of its
++/// characters. See <https://drafts.csswg.org/css-writing-modes-4/#text-combine-compression>.
++fn use_narrow_glyphs(
++    segments: &mut [&mut TextRunSegment],
++    text: &str,
++    style: &ComputedValues,
++) -> bool {
++    let segment_text =
++        |segment: &TextRunSegment| &text[Utf8CodeUnits::to_usize_range(&segment.byte_range)];
++    let composition: String = segments
++        .iter()
++        .map(|segment| segment_text(segment))
++        .collect();
++    let width_variant = match GraphemeClusterSegmenter::new()
++        .segment_str(composition.trim_end())
++        .skip(1)
++        .count()
++    {
++        2 => HWID,
++        3 => TWID,
++        4 => QWID,
++        _ => return false,
++    };
++
++    let mut narrow_runs = Vec::with_capacity(segments.len());
++    for segment in segments.iter() {
++        let text = segment_text(segment);
++        let font = &segment.info.font_info.font;
++        let mut options: ShapingOptions = (&segment.info).into();
++        let normal = font.shape_text(text, &options);
++        options.width_variant = Some(width_variant);
++        let narrow = font.shape_text(text, &options);
++        if narrow.glyph_count() != normal.glyph_count() ||
++            !narrow
++                .glyphs()
++                .zip(normal.glyphs())
++                .all(|(narrow, normal)| {
++                    narrow.id() != normal.id() || narrow.char_is_word_separator()
++                })
++        {
++            return false;
++        }
++
++        let character_count = narrow.character_count();
++        let (trailing_white_space, all_white_space) = trailing_white_space_of(text, style);
++        narrow_runs.push(ShapedTextSlicer::new(narrow).slice_until_character_offset(
++            character_count,
++            trailing_white_space,
++            all_white_space,
++        ));
++    }
++    for (segment, run) in segments.iter_mut().zip(narrow_runs) {
++        segment.runs = run.into_iter().collect();
++    }
++    true
++}
++
+ /// Whether the text continues the composition at the end of the inline items.
+ pub(super) fn continues_composition(inline_items: &[InlineItem]) -> bool {
+     matches!(
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index ceeb549c5684b1e89ad1e8752c5459c3c957e896..e515c3d6c2c2b0987c02a4d7e930b0fae5f33de4 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -192,6 +192,7 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
+             position: info.font_info.position,
+             flags,
+             alternates: info.font_info.alternates.clone(),
++            width_variant: None,
+         }
+     }
+ }
+@@ -224,7 +225,7 @@ pub(crate) struct TextRunSegment {
+     pub runs: Vec<Arc<ShapedTextSlice>>,
+ 
+     /// The shaped text that was used to produce this segment. [`Self::runs`] are slices
+-    /// of this shaped text.
++    /// of this shaped text, unless combined text uses narrow glyphs instead.
+     #[conditional_malloc_size_of]
+     pub shaped_text: Option<Arc<ShapedText>>,
+ }
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 8aa426c7717fd4733ff15420149e4f6d1561b92b..41e07455695a20a111dd66d9e6968f758c12da8e 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -2865,6 +2865,7 @@ impl UnshapedTextRun<'_> {
+             feature_settings: FontFeatureSettings::normal(),
+             position: FontVariantPosition::Normal,
+             alternates: Default::default(),
++            width_variant: None,
+         };
+ 
+         let glyphs = font.shape_text(self.string, &options);
+diff --git a/components/shared/fonts/tag.rs b/components/shared/fonts/tag.rs
+index 702dd96f957e79d076dfef1edd43dd299bf0ea0f..b39b5921c9bf21504b9aebaf3289c8f06555bfdd 100644
+--- a/components/shared/fonts/tag.rs
++++ b/components/shared/fonts/tag.rs
+@@ -22,6 +22,7 @@ pub const GPOS: Tag = Tag::new(b"GPOS");
+ pub const GSUB: Tag = Tag::new(b"GSUB");
+ pub const HIST: Tag = Tag::new(b"hist");
+ pub const HLIG: Tag = Tag::new(b"hlig");
++pub const HWID: Tag = Tag::new(b"hwid");
+ pub const ITAL: Tag = Tag::new(b"ital");
+ pub const JP04: Tag = Tag::new(b"jp04");
+ pub const JP78: Tag = Tag::new(b"jp78");
+@@ -37,6 +38,7 @@ pub const ORNM: Tag = Tag::new(b"ornm");
+ pub const PCAP: Tag = Tag::new(b"pcap");
+ pub const PNUM: Tag = Tag::new(b"pnum");
+ pub const PWID: Tag = Tag::new(b"pwid");
++pub const QWID: Tag = Tag::new(b"qwid");
+ pub const RUBY: Tag = Tag::new(b"ruby");
+ pub const SALT: Tag = Tag::new(b"salt");
+ pub const SBIX: Tag = Tag::new(b"sbix");
+@@ -49,6 +51,7 @@ pub const SWSH: Tag = Tag::new(b"swsh");
+ pub const TITL: Tag = Tag::new(b"titl");
+ pub const TNUM: Tag = Tag::new(b"tnum");
+ pub const TRAD: Tag = Tag::new(b"trad");
++pub const TWID: Tag = Tag::new(b"twid");
+ pub const UNIC: Tag = Tag::new(b"unic");
+ pub const VKRN: Tag = Tag::new(b"vkrn");
+ pub const WDTH: Tag = Tag::new(b"wdth");
