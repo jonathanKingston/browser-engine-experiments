@@ -1,0 +1,156 @@
+Subject: [PATCH] layout: join adjacent text runs of a line into one fragment
+
+diff --git a/components/fonts/glyph.rs b/components/fonts/glyph.rs
+index fe34610d228a1442d84943755ea7113ed23fb0c5..84f3d15244d2e7e926b8e4a5df67b03a13c2f4e5 100644
+--- a/components/fonts/glyph.rs
++++ b/components/fonts/glyph.rs
+@@ -846,6 +846,55 @@ impl ShapedTextSlice {
+         Some((Arc::new(content), Arc::new(spaces)))
+     }
+ 
++    /// Produce a [`ShapedTextSlice`] that covers this one and `following`, the slice that
++    /// comes right after it in logical order in the same [`ShapedText`]. Returns `None`
++    /// when the two are not adjacent, or when their trailing white space cannot be
++    /// described as one hangable part before one removable part.
++    pub fn joined_with_following(&self, following: &Self) -> Option<Self> {
++        if !Arc::ptr_eq(&self.shaped_text, &following.shaped_text) {
++            return None;
++        }
++        // Right-to-left glyphs are stored in visual order, so later text comes first.
++        let (first, second) = if self.shaped_text.is_rtl {
++            (&following.glyph_range, &self.glyph_range)
++        } else {
++            (&self.glyph_range, &following.glyph_range)
++        };
++        if first.end != second.start {
++            return None;
++        }
++
++        let trailing_white_space = if following.has_non_hangable_non_removable_content() {
++            following.trailing_white_space.clone()
++        } else {
++            let earlier = &self.trailing_white_space;
++            let later = &following.trailing_white_space;
++            if earlier.removable.count != 0 && later.hangable.count != 0 {
++                return None;
++            }
++            TrailingWhiteSpace {
++                hangable: GlyphCountAndAdvance::new(
++                    earlier.hangable.count + later.hangable.count,
++                    earlier.hangable.advance + later.hangable.advance,
++                ),
++                removable: GlyphCountAndAdvance::new(
++                    earlier.removable.count + later.removable.count,
++                    earlier.removable.advance + later.removable.advance,
++                ),
++            }
++        };
++
++        Some(Self {
++            shaped_text: self.shaped_text.clone(),
++            glyph_range: first.start..second.end,
++            total_advance: self.total_advance + following.total_advance,
++            character_count: self.character_count + following.character_count,
++            total_word_separators: self.total_word_separators + following.total_word_separators,
++            trailing_white_space,
++            all_white_space: self.all_white_space && following.all_white_space,
++        })
++    }
++
+     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
+     /// does except for the removable portion of the slice.
+     pub fn without_removable_white_space(&self) -> Arc<Self> {
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index 96df5421f3220eb84d6c750e11355b3330c04c34..93497b9e741f8961db7cd1d30119d0b78006f896 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -599,8 +599,23 @@ impl LineItemLayout<'_, '_> {
+     }
+ 
+     pub(super) fn layout(&mut self, line_items: Vec<LineItem>) -> Vec<FragmentAndLogicalRect> {
+-        let line_item_iterator = self.reorder_line_items_for_bidi(line_items);
+-        for item in line_item_iterator.into_iter().by_ref() {
++        let mut line_item_iterator = self.reorder_line_items_for_bidi(line_items).peekable();
++        // `text-overflow` decides what to hide for each item of the line.
++        let merge_text_runs = self.text_overflow.is_none();
++        let line_is_ltr = self.containing_block().style.writing_mode.is_bidi_ltr();
++        while let Some(mut item) = line_item_iterator.next() {
++            if merge_text_runs && let LineItem::TextRun(parent, text_run) = &mut item {
++                while line_item_iterator
++                    .next_if(|next| match next {
++                        LineItem::TextRun(next_parent, next_text_run) => {
++                            next_parent == parent && text_run.merge(next_text_run, line_is_ltr)
++                        },
++                        _ => false,
++                    })
++                    .is_some()
++                {}
++            }
++
+             // When preparing to lay out a new line item, start and end inline boxes, so that the current
+             // inline box state reflects the item's parent. Items in the line are not necessarily in tree
+             // order due to BiDi and other reordering so the inline box of the item could potentially be
+@@ -1342,6 +1357,63 @@ pub(super) struct TextRunLineItem {
+ }
+ 
+ impl TextRunLineItem {
++    /// Take `next`, the item after this one on the line, into this item if one
++    /// [`TextFragment`] can stand for both. Text breaks into an item for each word, each
++    /// space and sometimes each character, but those are slices of one shaped run. A
++    /// fragment for each costs time in every later pass over the fragment tree.
++    fn merge(&mut self, next: &Self, line_is_ltr: bool) -> bool {
++        if self.is_empty_for_text_cursor ||
++            next.is_empty_for_text_cursor ||
++            self.skip_justification != next.skip_justification ||
++            self.emphasis_mark.is_some() ||
++            next.emphasis_mark.is_some() ||
++            self.base_fragment_info.tag != next.base_fragment_info.tag ||
++            self.base_fragment_info.flags.bits() != next.base_fragment_info.flags.bits() ||
++            !Arc::ptr_eq(&self.text_fragment_run_data, &next.text_fragment_run_data) ||
++            !Arc::ptr_eq(&self.info.font_info, &next.info.font_info) ||
++            self.info.orientation != next.info.orientation ||
++            self.info.script != next.info.script
++        {
++            return false;
++        }
++        let (Some(slice), Some(next_slice)) =
++            (&mut self.shaped_text_slice, &next.shaped_text_slice)
++        else {
++            return false;
++        };
++
++        // The line is in order from its start to its end. Text that runs the other way
++        // has its later characters first.
++        let characters = &self.character_range_in_dom_node;
++        let next_characters = &next.character_range_in_dom_node;
++        let (joined, characters) = if slice.is_rtl() != line_is_ltr {
++            if characters.end != next_characters.start {
++                return false;
++            }
++            (
++                slice.joined_with_following(next_slice),
++                characters.start..next_characters.end,
++            )
++        } else {
++            if next_characters.end != characters.start {
++                return false;
++            }
++            (
++                next_slice.joined_with_following(slice),
++                next_characters.start..characters.end,
++            )
++        };
++        let Some(joined) = joined else {
++            return false;
++        };
++        match Arc::get_mut(slice) {
++            Some(slice) => *slice = joined,
++            None => *slice = Arc::new(joined),
++        }
++        self.character_range_in_dom_node = characters;
++        true
++    }
++
+     pub(super) fn advance(&self) -> Au {
+         self.shaped_text_slice
+             .as_ref()
