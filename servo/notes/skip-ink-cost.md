@@ -53,19 +53,19 @@ The WPT comparison and `servo_fuzz.py --relayout` are still running.
 
 ## Timings
 
-Release builds with Servo's own settings, headless at 1024×768, on a 4-core Linux x86-64 container that renders in software. "Off" is the `skipink` build with `layout_css_text_decoration_skip_ink_enabled=false`, "on" is the same build with the default that `skipink` gives it, and "cached" adds this entry. Each round runs the three one after the other. Ratios are the median of the per-round ratios with a 95% bootstrap interval. [`paired.py`](../bench/compare/paired.py) prints these from the [saved rounds](../bench/compare/skipinkcache) with [`jobs-skipink.json`](../bench/compare/jobs-skipink.json).
+Release builds with Servo's own settings, headless at 1024×768, on a 4-core Linux x86-64 container that renders in software. Both builds are the series through `hyphensproperty` with `skipink` after it. "Off" is that build with `layout_css_text_decoration_skip_ink_enabled=false`, "on" is the same build with the default that `skipink` gives it, and "cached" adds this entry. Each round runs the three one after the other. Ratios are the median of the per-round ratios with a 95% bootstrap interval. [`paired.py`](../bench/compare/paired.py) prints these from the [saved rounds](../bench/compare/skipinkcache) of [`jobs-skipink.json`](../bench/compare/jobs-skipink.json) and [`jobs-skipink-width.json`](../bench/compare/jobs-skipink-width.json).
 
 One frame that changes the colour of every link, in ms, over 10 rounds:
 
 | Page | Off | On | Cached | On / off | Cached / off | Cached / on |
 |---|---:|---:|---:|---:|---:|---:|
-| 4,000 links | 30.2 | 38.0 | 30.6 | 1.25 (1.20–1.30) | 1.01 (1.00–1.03) | 0.82 (0.78–0.84) |
-| 4,000 links, no descenders | 30.2 | 32.7 | 30.2 | 1.08 (1.06–1.10) | 1.00 (1.00–1.00) | 0.93 (0.91–0.94) |
-| 8,000 links | 51.7 | 70.7 | 57.1 | 1.40 (1.36–1.46) | 1.12 (1.03–1.15) | 0.78 (0.76–0.81) |
-| 8,000 links, no descenders | 50.5 | 60.5 | 52.5 | 1.20 (1.13–1.25) | 1.01 (0.98–1.08) | 0.84 (0.81–0.90) |
+| 4,000 links | 32.3 | 43.9 | 33.3 | 1.37 (1.27–1.40) | 1.02 (1.00–1.07) | 0.77 (0.74–0.79) |
+| 4,000 links, no descenders | 34.5 | 39.9 | 33.6 | 1.16 (1.15–1.19) | 0.99 (0.96–1.00) | 0.84 (0.83–0.85) |
+| 8,000 links | 60.6 | 83.7 | 65.1 | 1.40 (1.35–1.44) | 1.10 (1.04–1.15) | 0.77 (0.74–0.83) |
+| 8,000 links, no descenders | 57.1 | 67.1 | 57.1 | 1.18 (1.14–1.24) | 1.01 (0.97–1.03) | 0.83 (0.80–0.88) |
 
-Frames cannot be shorter than about 30.2 ms on this machine, and the 4,000-link page with the preference off is at that floor. The 8,000-link rows show the whole cost: of the 19 ms that the preference added to a frame of mixed letters, 5.4 ms are left, and of the 10 ms it added without descenders, 2 ms are left, which is inside the interval.
+Frames cannot be shorter than about 30 ms on this machine, and the 4,000-link page with the preference off is close to that floor, so the 8,000-link rows show the cost better. Of the 23 ms that the preference added to a frame of mixed letters, 4.5 ms are left. Without descenders nothing measurable is left.
 
-One frame that changes the width of the page, so that every line is broken again, cached against on: 0.92 (0.74–1.47) and 1.03 (0.66–1.50) at 4,000 links, 0.97 (0.81–1.05) and 0.92 (0.81–1.00) at 8,000. Those frames find nothing in the cache, and they are not slower for looking.
+One frame that changes the width of the page, so that every line is broken again and nothing is found in the cache, cached against on, median of 200 frames over 8 rounds at 4,000 links: 1.04 (0.97–1.08) with mixed letters and 1.00 (0.82–1.03) without descenders. The 30 such frames at the end of each run above are noisier: 1.08 (1.02–1.31) and 1.14 (1.03–1.26) at 4,000 links, 0.98 (0.84–1.06) and 0.91 (0.63–1.09) at 8,000.
 
-Peak memory of the process is 12 to 35 MB above "on" (455 against 420 MB at 4,000 links). The buffers hold about 3 MB there. A copy of the page that waits 9 ms in each frame, which is what the cache saves, peaks where "on" does, so the difference is display lists in flight between threads when frames follow each other faster.
+Peak memory of the process is up to 30 MB above "on" (460 against 430 MB at 4,000 links). The buffers hold about 3 MB there. On the builds before round five, a copy of the page that waits 9 ms in each frame, which is what the cache saved there, peaked where "on" did, so the difference is display lists in flight between threads when frames follow each other faster.
