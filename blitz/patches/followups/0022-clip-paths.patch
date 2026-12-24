@@ -1,0 +1,386 @@
+Subject: Keep clip paths in canvas state, not a mask for each save
+Reference: https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-clip
+Each state shares a list of clipping paths. Only the eight most recent levels keep a rasterized mask, so memory no longer grows by a canvas-sized mask for each save() and clip() pair. Restoring past those levels rasterizes the paths again.
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index d49f1e0..9bc36ae 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -1,6 +1,7 @@
+ //! Resolve the drawing target after Web IDL conversions. Conversion can run
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
+ pub(super) mod bitmap;
++mod clip;
+ mod filter;
+ pub(super) mod gradient;
+ mod image;
+@@ -45,7 +46,7 @@ struct State {
+     #[unsafe_ignore_trace]
+     filter: Option<Rc<filter::FilterList>>,
+     #[unsafe_ignore_trace]
+-    clip: Option<Rc<Mask>>,
++    clip: Option<Rc<clip::Clip>>,
+     smoothing: bool,
+     #[unsafe_ignore_trace]
+     quality: &'static str,
+@@ -500,7 +501,11 @@ fn composite_source(
+     mut draw: impl FnMut(&mut PixmapMut<'_>, BlendMode, Option<&Mask>, Transform),
+ ) {
+     let mode = state.composite.1;
+-    let clip = state.clip.as_deref();
++    let coverage = state
++        .clip
++        .as_ref()
++        .and_then(|clip| clip.mask(target.width(), target.height()));
++    let clip = coverage.as_deref();
+     if mode == BlendMode::Clear {
+         let color = if alpha {
+             tiny_skia::Color::TRANSPARENT
+@@ -607,12 +612,11 @@ fn paint_shape(
+             ..Paint::default()
+         };
+         paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
+-        draw(
+-            &mut pixmap,
+-            &paint,
+-            state.clip.as_deref(),
+-            Transform::identity(),
+-        );
++        let clip = state
++            .clip
++            .as_ref()
++            .and_then(|clip| clip.mask(width, height));
++        draw(&mut pixmap, &paint, clip.as_deref(), Transform::identity());
+         return;
+     }
+     style.with_paint(state, op, (width, height), |paint, tile| {
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/clip.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/clip.rs
+new file mode 100644
+index 0000000..5c26114
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/clip.rs
+@@ -0,0 +1,216 @@
++//! The clipping region of a drawing state.
++
++use std::cell::{Ref, RefCell};
++use std::rc::Rc;
++
++use tiny_skia::{FillRule, Mask, Path, Transform};
++
++/// How many states at the top of the stack keep rasterized coverage. Each
++/// is one byte per canvas pixel, so together they take twice the bitmap.
++const MASKS: usize = 8;
++
++/// One `clip()` call. A region is the intersection of a path with the
++/// regions before it, so saved states share the earlier paths.
++///
++/// Coverage is rasterized for the state that draws and kept by the nearest
++/// [`MASKS`] regions. A state restored from further back draws its coverage
++/// again from the paths, so a context keeps a fixed number of canvas-sized
++/// masks however many states it saves.
++///
++/// <https://html.spec.whatwg.org/multipage/canvas.html#clipping-region>
++pub(super) struct Clip {
++    /// `None` clips everything.
++    path: Option<Path>,
++    rule: FillRule,
++    parent: Option<Rc<Clip>>,
++    mask: RefCell<Option<Mask>>,
++}
++
++impl Clip {
++    /// Intersect the region of `parent` with `path`.
++    pub(super) fn intersect(
++        parent: Option<Rc<Clip>>,
++        path: Option<Path>,
++        rule: FillRule,
++    ) -> Rc<Self> {
++        // No saved state can return to a region that only the current one uses.
++        let mask = parent
++            .as_ref()
++            .and_then(|clip| match Rc::strong_count(clip) {
++                1 => clip.mask.take(),
++                _ => clip.mask.borrow().clone(),
++            });
++        // The new region pushes one earlier region out of reach.
++        let mut far = parent.as_deref();
++        for _ in 1..MASKS {
++            far = far.and_then(|clip| clip.parent.as_deref());
++        }
++        if let Some(clip) = far {
++            clip.mask.take();
++        }
++        let clip = Self {
++            path,
++            rule,
++            parent,
++            mask: RefCell::new(None),
++        };
++        let mask = mask.and_then(|mask| clip.apply(Some(mask)));
++        *clip.mask.borrow_mut() = mask;
++        Rc::new(clip)
++    }
++
++    /// Narrow `mask` to this region's path, or start from the path alone.
++    fn apply(&self, mask: Option<Mask>) -> Option<Mask> {
++        let mut mask = mask?;
++        match &self.path {
++            Some(path) => mask.intersect_path(path, self.rule, true, Transform::identity()),
++            None => mask.clear(),
++        }
++        Some(mask)
++    }
++
++    fn sized(&self, width: u32, height: u32) -> Option<Ref<'_, Mask>> {
++        Ref::filter_map(self.mask.borrow(), |mask| {
++            mask.as_ref()
++                .filter(|mask| (mask.width(), mask.height()) == (width, height))
++        })
++        .ok()
++    }
++
++    /// Coverage of this region on a canvas of the given size.
++    pub(super) fn mask(&self, width: u32, height: u32) -> Option<Ref<'_, Mask>> {
++        if self.sized(width, height).is_none() {
++            // Start from the nearest region that has coverage, or from an
++            // unclipped canvas above the first one.
++            let mut clips = vec![self];
++            let mut mask = None;
++            while mask.is_none()
++                && let Some(parent) = clips[clips.len() - 1].parent.as_deref()
++            {
++                mask = parent.sized(width, height).map(|mask| mask.clone());
++                if mask.is_none() {
++                    clips.push(parent);
++                }
++            }
++            let mut mask = match mask {
++                Some(mask) => mask,
++                None => {
++                    let mut mask = Mask::new(width, height)?;
++                    mask.data_mut().fill(255);
++                    mask
++                }
++            };
++            for (distance, clip) in clips.iter().enumerate().rev() {
++                mask = clip.apply(Some(mask))?;
++                if distance < MASKS {
++                    *clip.mask.borrow_mut() = Some(mask.clone());
++                }
++            }
++        }
++        self.sized(width, height)
++    }
++}
++
++impl Drop for Clip {
++    fn drop(&mut self) {
++        // Each clip() call adds a region. Don't recurse once for each.
++        let mut next = self.parent.take();
++        while let Some(clip) = next {
++            next = Rc::try_unwrap(clip)
++                .ok()
++                .and_then(|mut clip| clip.parent.take());
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use tiny_skia::{PathBuilder, Rect};
++
++    use super::*;
++
++    fn rect(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
++        Some(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?))
++    }
++
++    fn masks(mut clip: Option<&Clip>) -> usize {
++        let mut count = 0;
++        while let Some(current) = clip {
++            count += usize::from(current.mask.borrow().is_some());
++            clip = current.parent.as_deref();
++        }
++        count
++    }
++
++    fn covered(clip: &Clip) -> usize {
++        let mask = clip.mask(64, 64).unwrap();
++        mask.data().iter().filter(|&&alpha| alpha == 255).count()
++    }
++
++    #[test]
++    fn saved_states_keep_paths_and_few_masks() {
++        let mut saved = Vec::new();
++        let mut current = Clip::intersect(None, rect(0., 0., 64., 64.), FillRule::Winding);
++        assert_eq!(covered(&current), 64 * 64);
++        for depth in 1..=30 {
++            // save(); rect(); clip(); fillRect();
++            saved.push(current.clone());
++            let inset = depth as f32;
++            let side = 64. - 2. * inset;
++            current = Clip::intersect(
++                Some(current),
++                rect(inset, inset, side, side),
++                FillRule::Winding,
++            );
++            // Some states don't draw before the next clip.
++            if depth % 5 != 0 {
++                assert_eq!(covered(&current), (side * side) as usize);
++            }
++            assert!(masks(Some(&current)) <= MASKS);
++        }
++        // restore(); fillRect();
++        while let Some(previous) = saved.pop() {
++            current = previous;
++            let side = 64 - 2 * saved.len();
++            assert_eq!(covered(&current), side * side);
++            assert!(masks(Some(&current)) <= MASKS);
++        }
++    }
++
++    #[test]
++    fn clips_without_a_saved_state_move_one_mask() {
++        let mut current = Clip::intersect(None, rect(0., 0., 64., 64.), FillRule::Winding);
++        assert_eq!(covered(&current), 64 * 64);
++        for inset in 1..=20 {
++            let side = 64 - 2 * inset;
++            let path = rect(inset as f32, inset as f32, side as f32, side as f32);
++            current = Clip::intersect(Some(current), path, FillRule::Winding);
++            assert_eq!(covered(&current), side * side);
++            assert_eq!(masks(Some(&current)), 1);
++        }
++    }
++
++    #[test]
++    fn empty_paths_and_new_sizes() {
++        let outer = Clip::intersect(None, rect(0., 0., 8., 8.), FillRule::Winding);
++        assert_eq!(covered(&outer), 64);
++        // A canvas that changed size gets coverage of the new size.
++        assert_eq!(outer.mask(4, 4).unwrap().data().len(), 16);
++        let empty = Clip::intersect(Some(outer.clone()), None, FillRule::Winding);
++        let inner = Clip::intersect(Some(empty.clone()), rect(0., 0., 8., 8.), FillRule::Winding);
++        assert_eq!(covered(&empty), 0);
++        assert_eq!(covered(&inner), 0);
++        assert_eq!(covered(&outer), 64);
++        let first = Clip::intersect(None, None, FillRule::EvenOdd);
++        assert_eq!(covered(&first), 0);
++    }
++
++    #[test]
++    fn long_chains_drop_without_recursion() {
++        let mut current = Clip::intersect(None, None, FillRule::Winding);
++        for _ in 0..1_000_000 {
++            current = Clip::intersect(Some(current), None, FillRule::Winding);
++        }
++        drop(current);
++    }
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+index bafe43e..b937510 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+@@ -6,7 +6,8 @@ mod object;
+ mod round_rect;
+ mod svg;
+ 
+-use super::{CanvasBitmap, Mask, Rc};
++use super::clip::Clip;
++use super::{CanvasBitmap, Rc};
+ use super::{
+     Operation, define_method, numbers, paint_shape, raster_transform, to_rust_string, type_error,
+     with_surface,
+@@ -14,7 +15,7 @@ use super::{
+ use boa_engine::{Context, JsObject, JsResult, JsValue};
+ use object::Path2d;
+ use peniko::kurbo::{Affine, BezPath, PathEl, Point};
+-use tiny_skia::{FillRule, Path, PathBuilder, Transform};
++use tiny_skia::{FillRule, Path, PathBuilder};
+ 
+ #[derive(Clone, Default)]
+ pub(super) struct CanvasPath {
+@@ -211,22 +212,8 @@ fn clip(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
+         if CanvasBitmap::byte_len(width, height).is_none() {
+             return;
+         }
+-        // Unclipped drawing has no mask. Saved states share the current
+-        // coverage until the next intersection.
+         let path = object::fill_path(&source, d);
+-        if let Some(mask) = &mut d.current.clip {
+-            let mask = Rc::make_mut(mask);
+-            if let Some(path) = path {
+-                mask.intersect_path(&path, rule, true, Transform::identity());
+-            } else {
+-                mask.clear();
+-            }
+-        } else if let Some(mut mask) = Mask::new(width, height) {
+-            if let Some(path) = path {
+-                mask.fill_path(&path, rule, true, Transform::identity());
+-            }
+-            d.current.clip = Some(Rc::new(mask));
+-        }
++        d.current.clip = Some(Clip::intersect(d.current.clip.take(), path, rule));
+     })?;
+     Ok(JsValue::undefined())
+ }
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 814d90e..4750286 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -2103,3 +2103,56 @@ fn invoker_buttons_fire_a_cancelable_beforetoggle() {
+         "open,true,true,false,open,true,true,true"
+     );
+ }
++
++#[test]
++fn canvas_clips_survive_save_and_restore() {
++    let doc = doc_from_html(
++        r#"
++        <div id="result"></div>
++        <script>
++            const ctx = new OffscreenCanvas(40, 40).getContext("2d");
++            // Each fill has its own shade, so a pixel shows whether the last one reached it.
++            let shade = 0;
++            const paint = () => {
++                ctx.fillStyle = `rgb(${++shade}, 0, 0)`;
++                ctx.fillRect(0, 0, 40, 40);
++            };
++            const painted = (x, y) => ctx.getImageData(x, y, 1, 1).data[0] === shade;
++            const out = [];
++            // Each level clips one more pixel off every side.
++            for (let i = 1; i <= 12; i++) {
++                ctx.save();
++                ctx.beginPath();
++                ctx.rect(i, i, 40 - 2 * i, 40 - 2 * i);
++                ctx.clip();
++            }
++            paint();
++            out.push(painted(11, 20), painted(12, 20));
++            for (let i = 11; i >= 1; i--) {
++                ctx.restore();
++                paint();
++                if (painted(i - 1, 20) || !painted(i, 20)) out.push("level " + i);
++            }
++            // An empty path clips everything, until the state is restored.
++            ctx.save();
++            ctx.beginPath();
++            ctx.clip();
++            ctx.rect(0, 0, 40, 40);
++            ctx.clip("evenodd");
++            paint();
++            out.push(painted(20, 20));
++            ctx.restore();
++            paint();
++            out.push(painted(20, 20), painted(0, 20));
++            ctx.restore();
++            paint();
++            out.push(painted(0, 20));
++            document.getElementById("result").textContent = out.join(",");
++        </script>
++        "#,
++    );
++    assert_eq!(
++        text_of_selector(&doc, "#result"),
++        "false,true,false,true,false,true"
++    );
++}

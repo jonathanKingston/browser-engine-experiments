@@ -1,0 +1,217 @@
+Subject: Close a dialog from any click that submits its form
+Reference: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+click() on a descendant of the submit button closes the dialog at once. A real click or an implicit submission queues the submit event, and script closes the dialog after its listeners instead of letting the document navigate. The dialog’s closing steps and return value live in the script crate, so the document’s own submit action can’t run them. A button in a disabled fieldset submits nothing.
+
+diff --git a/packages/blitz-dom/src/form.rs b/packages/blitz-dom/src/form.rs
+index 9161923..aa19b7c 100644
+--- a/packages/blitz-dom/src/form.rs
++++ b/packages/blitz-dom/src/form.rs
+@@ -142,7 +142,7 @@ impl BaseDocument {
+         let control = node.element_data()?;
+         if !node.flags.is_in_document()
+             || !control.is_submit_button()
+-            || control.has_attr(local_name!("disabled"))
++            || self.is_disabled_control(submitter)
+         {
+             return None;
+         }
+@@ -164,6 +164,29 @@ impl BaseDocument {
+         Some((form, dialog, result))
+     }
+ 
++    /// The button or input that a click on `target` activates. A link, label
++    /// or summary between the two takes the click instead.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/interaction.html#activation-behavior>
++    pub fn activated_control(&self, target: NodeId) -> Option<NodeId> {
++        let mut next = Some(target);
++        while let Some(id) = next {
++            let node = self.get_node(id)?;
++            if let Some(el) = node.element_data() {
++                match el.name.local {
++                    local_name!("button") | local_name!("input") => return Some(id),
++                    local_name!("a")
++                    | local_name!("area")
++                    | local_name!("label")
++                    | local_name!("summary") => return None,
++                    _ => {}
++                }
++            }
++            next = node.parent;
++        }
++        None
++    }
++
+     /// Whether a form control is disabled, by itself or by a fieldset around it.
+     ///
+     /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled>
+diff --git a/packages/blitz-vibey-script/src/dom/element.rs b/packages/blitz-vibey-script/src/dom/element.rs
+index fe60572..95c2431 100644
+--- a/packages/blitz-vibey-script/src/dom/element.rs
++++ b/packages/blitz-vibey-script/src/dom/element.rs
+@@ -9,7 +9,7 @@ use super::{define_accessor, define_method, dom_ctx, js_str, node_wrapper, this_
+ mod attributes;
+ mod dialog;
+ pub(super) use dialog::init_dialog_proto;
+-mod form_controls;
++pub(crate) mod form_controls;
+ mod geometry;
+ mod image;
+ 
+diff --git a/packages/blitz-vibey-script/src/dom/element/form_controls.rs b/packages/blitz-vibey-script/src/dom/element/form_controls.rs
+index 6e8dc4d..c6212a3 100644
+--- a/packages/blitz-vibey-script/src/dom/element/form_controls.rs
++++ b/packages/blitz-vibey-script/src/dom/element/form_controls.rs
+@@ -327,7 +327,10 @@ pub(super) fn click(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsR
+         &mut state,
+     );
+     // A dialog form submits here, so the queued submission must not run too.
+-    let handled = state.is_cancelled() || submit_dialog(&ctx, id, context);
++    // The click may have landed on a descendant of the submit button.
++    let control = ctx.doc.borrow().activated_control(id);
++    let handled = state.is_cancelled()
++        || control.is_some_and(|control| submit_dialog(&ctx, control, context));
+     {
+         let mut doc = ctx.doc.borrow_mut();
+         if doc.get_node(id).is_some() {
+@@ -367,20 +370,34 @@ fn submit_dialog(ctx: &crate::state::DomCtx, id: NodeId, context: &mut Context)
+         &mut state,
+     );
+     ctx.doc.borrow_mut().end_submission(form);
+-    if state.is_cancelled() {
+-        return true;
++    if !state.is_cancelled() {
++        close_submitted_dialog(ctx, form, id, context);
+     }
++    true
++}
++
++/// Close the dialog around a `method=dialog` form whose submit event wasn't
++/// cancelled. Returns whether the submission was one for a dialog.
++///
++/// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm>
++pub(crate) fn close_submitted_dialog(
++    ctx: &crate::state::DomCtx,
++    form: NodeId,
++    submitter: NodeId,
++    context: &mut Context,
++) -> bool {
+     // Listeners can remove the form, reparent the submitter, change its
+     // value, or switch to a method that would require navigation.
+     let submission = ctx
+         .doc
+         .borrow()
+-        .dialog_submission(id)
++        .dialog_submission(submitter)
+         .filter(|(owner, _, _)| *owner == form)
+         .map(|(_, dialog, value)| (dialog, value.map(boa_engine::JsString::from)));
+-    if let Some((dialog, value)) = submission {
+-        super::dialog::close_dialog(ctx, dialog, value, context);
+-    }
++    let Some((dialog, value)) = submission else {
++        return false;
++    };
++    super::dialog::close_dialog(ctx, dialog, value, context);
+     true
+ }
+ 
+diff --git a/packages/blitz-vibey-script/src/runtime/events.rs b/packages/blitz-vibey-script/src/runtime/events.rs
+index fb627ea..c2d3360 100644
+--- a/packages/blitz-vibey-script/src/runtime/events.rs
++++ b/packages/blitz-vibey-script/src/runtime/events.rs
+@@ -6,6 +6,7 @@ use boa_engine::object::JsObject;
+ use boa_engine::{Context, JsError, JsResult, JsString, JsValue, js_string};
+ 
+ use super::ScriptRuntime;
++use crate::dom::element::form_controls::close_submitted_dialog;
+ use crate::dom::event::{EventRef, create_event, create_event_for_dom_event};
+ use crate::dom::{dom_ctx, js_str, node_wrapper};
+ use crate::state::{DomCtx, Listener};
+@@ -180,6 +181,17 @@ impl ScriptRuntime {
+             self.run_jobs("event microtasks");
+         }
+ 
++        // A real click or an implicit submission queues the submit event, so
++        // a dialog form closes its dialog here instead of navigating.
++        if let DomEventData::Submit(data) = &event.data
++            && !event_state.is_cancelled()
++            && let Some(submitter) = data.submitter
++            && close_submitted_dialog(&self.ctx, event.target, submitter, &mut self.context)
++        {
++            event_state.prevent_default();
++            self.run_jobs("dialog close microtasks");
++        }
++
+         any_called
+     }
+ }
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 67f0eed..a87a896 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1997,3 +1997,65 @@ fn clones_leave_the_top_layer_state_behind() {
+         "true,false,true,false,true,false,true"
+     );
+ }
++
++fn user_click(doc: &mut ScriptDocument, selector: &str) {
++    let event = {
++        let base = doc.inner();
++        let target = base.query_selector(selector).unwrap().unwrap();
++        let click = base
++            .get_node(target)
++            .unwrap()
++            .synthetic_click_event(Modifiers::empty());
++        DomEvent::new(
++            target,
++            click,
++            EventDispatchSource::UserAgent,
++            base.frame_time(),
++        )
++    };
++    doc.dispatch_dom_event(event);
++    doc.poll(None);
++}
++
++#[test]
++fn dialog_forms_close_from_a_click_inside_the_button() {
++    let mut doc = doc_from_html(
++        r#"
++        <dialog><form method="dialog"><fieldset>
++            <button value="ok"><span>OK</span></button>
++        </fieldset></form></dialog>
++        <div id="result"></div>
++        <script>
++            const dialog = document.querySelector("dialog");
++            const fieldset = document.querySelector("fieldset");
++            const span = document.querySelector("span");
++            const states = [];
++            dialog.showModal();
++            fieldset.disabled = true;
++            span.click();
++            states.push(dialog.open);
++            fieldset.disabled = false;
++            span.click();
++            states.push(dialog.open, dialog.returnValue);
++            dialog.returnValue = "";
++            dialog.showModal();
++            document.querySelector("form").addEventListener(
++                "submit", e => e.preventDefault(), {once: true});
++            globalThis.report = () => {
++                document.getElementById("result").textContent =
++                    [dialog.open, dialog.returnValue].join(",");
++            };
++            document.getElementById("result").textContent = states.join(",");
++        </script>
++        "#,
++    );
++    assert_eq!(text_of_selector(&doc, "#result"), "true,false,ok");
++    // A real click queues the submit event.
++    user_click(&mut doc, "span");
++    doc.eval("report()");
++    assert_eq!(text_of_selector(&doc, "#result"), "true,");
++    user_click(&mut doc, "span");
++    doc.eval("report()");
++    assert_eq!(doc.take_js_errors(), Vec::<String>::new());
++    assert_eq!(text_of_selector(&doc, "#result"), "false,ok");
++}

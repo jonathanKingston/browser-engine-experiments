@@ -1,1 +1,0 @@
-**Ignore the `display` of `<br>`.** Other engines always break the line, whether it is a block or an inline block. An author value for `content` still makes it an ordinary element. Drop when upstream Servo does the same.
