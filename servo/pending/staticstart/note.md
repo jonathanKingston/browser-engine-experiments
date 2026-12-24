@@ -1,1 +1,0 @@
-**Place static positions from the start side of their parent.** An absolutely positioned box in `vertical-rl` text started at the right edge and grew out of its parent, because only the inline direction was compared with the containing block. Compare the physical sides of both axes. Drop when upstream Servo does.
