@@ -2139,7 +2139,7 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 
 The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
-The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows the count. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
 
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 
