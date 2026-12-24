@@ -1,0 +1,1 @@
+**Silence disabled capture tracks.** `enabled = false` replaces a microphone’s sound with silence and a camera’s picture with black. With GStreamer, clones share a source, which stays on while any of them is enabled. See [the notes](notes/media-capture.md).

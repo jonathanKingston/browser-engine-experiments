@@ -1,0 +1,1 @@
+**Keep the view transition name of a table on its wrapper.** `viewtransitionname` makes a named element a stacking context. The internal grid box inherited the name too, so it was painted over the caption. View transitions name the root element, so this affected every page whose root is a table. Drop when upstream Servo resets the property.

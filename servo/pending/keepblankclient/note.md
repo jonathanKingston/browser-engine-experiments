@@ -1,0 +1,1 @@
+**Keep the client when a page replaces an initial `about:blank` document.** Its id, message queue and message channel move to the new document along with the window. Messages that arrive early wait for the new document. [Window clients](notes/service-worker-clients.md#window-clients).

@@ -1,0 +1,1 @@
+**Check `WindowClient.navigate()` against the `Connection-Allowlist` of the service worker.** The navigation only used the list of the page that navigates, so a service worker could get past its own. [Causes and measurements](notes/connection-allowlist.md).

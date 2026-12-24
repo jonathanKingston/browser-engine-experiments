@@ -1,0 +1,1 @@
+**Take screenshots while a page animates.** A screenshot waited until no frame was pending. A running animation always has one pending, so tests that capture the middle of an animation timed out. Wait for the first frame that has the current content instead.

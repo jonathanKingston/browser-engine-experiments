@@ -1,0 +1,1 @@
+**Keep the compatibility switches in one table.** Each `compat_*` preference had a field, a default and a checkbox entry in the same places, so any two patches that added one conflicted. Give each switch its own description file and generate the table from the file names. Names, defaults and results stay the same. Drop when no `compat_*` preference is left.
