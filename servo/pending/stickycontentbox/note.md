@@ -1,1 +1,0 @@
-**Keep sticky boxes out of the padding at the end of a scroll container.** A box that sticks could move over the padding after the last content. Its containing block is the content box, extended to the scrollable area. Drop when upstream does the same.

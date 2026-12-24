@@ -1,1 +1,0 @@
-**Add WebRTC transceivers and their session descriptions, on libwebrtc.** `addTransceiver()`, receivers, `track` events, stopping and rollback, without media. They stay behind `dom_webrtc_transceiver_enabled`, which is off, and need the `libwebrtc` feature. See [the results](notes/webrtc-gap-tracks.md#step-1-transceivers).

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
-from servo_score import FULL, PINS, check_inventory, full_sources, local_runs, reference, targets
+from servo_score import FULL, PINS, check_inventory, full_sources, local_runs, machine, reference, targets
 
 
 def record(stage, paths, directory=FULL):
@@ -31,7 +31,7 @@ def record(stage, paths, directory=FULL):
     current, host = read(paths, stage)
     check_inventory(current)
     if history:
-        if platform != host:
+        if machine(platform) != machine(host):
             raise ValueError("Different platforms in full runs")
         same_urls(previous, current)
     delta = {test: row for test, row in current.items() if previous.get(test) != row}

@@ -44,7 +44,7 @@ Storage, broadcast channels, shared and service workers, locks, cookies, the cli
 
 The script lists these failures in `KNOWN`, each with its reason, except `device-ids`. It prints them but only exits with an error for anything else that fails, or for a known failure that passes.
 
-Three checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, `popup.close()` leaves a popup on another site open, and `open("", name)` does not find a named frame on another site.
+Two checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, and `popup.close()` leaves a popup on another site open. A third, `open("", name)`, did not find a named frame on another site at stage 1504. At stage 1756, `topanchormode`, it does.
 
 The pin has no locks, media devices or data channels to compare. Its service worker case fails in both modes.
 

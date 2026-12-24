@@ -1,0 +1,1 @@
+**Use font fallback for a block ellipsis string.** A `line-clamp` ellipsis string was shaped whole with the first font of the block, so `line-clamp: 1 '漢字'` drew missing-glyph boxes where the same text in the block did not. Split the string where fallback changes font and place one run for each part.

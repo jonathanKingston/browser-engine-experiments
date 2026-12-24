@@ -7,7 +7,7 @@ Servo ignored `iceServers`, so only peers that can reach each other directly con
 | `rtciceservers` | Passes the servers and later changes to libwebrtc. Gathers server-reflexive and relayed candidates, also with `iceTransportPolicy: "relay"` |
 | `rtcicecandidateerror` | Fires `icecandidateerror` when a server fails |
 
-They follow `streamencoder` and land after `rtclocaltracks`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
+They follow `rtcparameters` and land after `streamencoder`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
 
 ## How it works
 
@@ -31,9 +31,9 @@ libwebrtc already uses `.local` names for host candidates and blanks the related
 
 | Tests of `components/webrtc` | Passed | Failed | Ignored |
 | --- | ---: | ---: | ---: |
-| libwebrtc before | 60 | 0 | 6 |
-| libwebrtc after both entries | 70 | 0 | 6 |
-| `rtc`, before and after | 57 | 0 | 0 |
+| libwebrtc before | 67 | 0 | 6 |
+| libwebrtc after both entries | 77 | 0 | 6 |
+| `rtc`, before and after | 58 | 0 | 0 |
 
 The same checks ran in pages of a full build, headless on Linux x86_64:
 
@@ -45,23 +45,25 @@ The same checks ran in pages of a full build, headless on Linux x86_64:
 | Four servers whose names do not exist | No event | Four events, with null `address` and `port` |
 | `webrtc 'block'`, with servers, `setConfiguration()`, relay only and `restartIce()` | No packet to the server | No packet to the server |
 
-The 430 WebRTC pages of WPT ran before and after. Before is `streamencoder` with `rtctransceivers`, `rtclocaltracks` and `rtclibplatforms`. No build crashed.
+The 430 WebRTC pages of WPT ran before and after. Before is `rtcparameters` with `streamencoder` and `rtclibplatforms`. No build crashed, and nothing was lost.
 
 | Build | Pages | Assertions of 3,577 | Timeouts |
 | --- | ---: | ---: | ---: |
-| libwebrtc before | 104 | 1,593 | 11 |
+| libwebrtc before | 105 | 1,594 | 11 |
 | [libwebrtc with `rtciceservers`](../results/controls/rtciceservers-libwebrtc.json.gz) | 105 | 1,594 | 11 |
-| [libwebrtc with both](../results/controls/rtcicecandidateerror-libwebrtc.json.gz) | 105 | 1,595 | 11 |
-| `rtc` before | 103 | 1,584 | 14 |
-| `rtc` with both | 102 | 1,585 | 14 |
+| [libwebrtc with both](../results/controls/rtcicecandidateerror-libwebrtc.json.gz) | 105 | 1,596 | 11 |
+| `rtc` before | 102 | 1,583 | 15 |
+| `rtc` with both | 102 | 1,586 | 15 |
 
-Only the two assertions about `onicecandidateerror` in `idlharness.https.window.html` are a real gain. Most pages have no servers or only check the configuration. The other differences are intermittent:
+Only the two assertions about `onicecandidateerror` in `idlharness.https.window.html` are a real gain. Most pages have no servers or only check the configuration. The third assertion with `rtc` is the first one of `RTCDataChannel-worker-GC.html`, which is intermittent.
 
-* `protocol/candidate-exchange.https.html?interop-2026` failed before and passed after. The state sometimes reaches `completed` before the page looks. On an earlier base, 40 repeats of each build failed 8 times before, 3 with `rtciceservers` and never with both.
-* The first assertion of `RTCDataChannel-worker-GC.html` was lost with libwebrtc. In 40 repeats of each build, it failed once before and never with one or both entries.
-* `mediacapture-streams/enumerateDevices-with-navigation.https.html` was lost with `rtc`. It makes no peer connection. In 400 repeats of each build, taking turns, it failed 16 times before and 12 after. None of them failed with the message of the original run.
+Earlier bases had losses on three pages, all intermittent:
 
-`RTCPeerConnection-onicecandidateerror.https.html` needs `addTrack()`, which is behind `dom_webrtc_transceiver_enabled`. [With that preference on](../results/controls/rtcicecandidateerror-libwebrtc-transceivers.json.gz), libwebrtc goes from 2,246 to 2,249 of 3,933 assertions with both entries, stays at 168 pages and loses none. The page no longer times out. Its case with four failing servers passes. Its other case fails, because it expects an address whenever the port is not 0, and both are null here.
+* `protocol/candidate-exchange.https.html?interop-2026`: the state sometimes reaches `completed` before the page looks. 40 repeats of each build failed 8 times before, 3 with `rtciceservers` and never with both.
+* `RTCDataChannel-worker-GC.html` with libwebrtc: 40 repeats failed once before and never with one or both entries.
+* `mediacapture-streams/enumerateDevices-with-navigation.https.html` with `rtc`: it makes no peer connection. In 400 repeats of each build, taking turns, it failed 16 times before and 12 after. None of them failed with the message of the original run.
+
+`RTCPeerConnection-onicecandidateerror.https.html` needs `addTrack()`, which is behind `dom_webrtc_transceiver_enabled`. [With that preference on](../results/controls/rtcicecandidateerror-libwebrtc-transceivers.json.gz), libwebrtc goes from 2,445 to 2,448 of 3,933 assertions with both entries, stays at 190 pages and loses none. The page no longer times out. Its case with four failing servers passes. Its other case fails, because it expects an address whenever the port is not 0, and both are null here.
 
 ## What `rtc` would need
 

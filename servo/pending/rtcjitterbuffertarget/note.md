@@ -1,0 +1,1 @@
+**Add `RTCRtpReceiver.jitterBufferTarget`, on libwebrtc:** a target of up to 4,000 ms for the buffer of received media. libwebrtc uses it once tracks are received. It needs `dom_webrtc_transceiver_enabled`, which is off, and the `libwebrtc` feature. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

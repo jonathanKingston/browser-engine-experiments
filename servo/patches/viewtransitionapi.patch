@@ -1,0 +1,1050 @@
+Subject: [PATCH] servo: Implement document.startViewTransition()
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index ff0f81117dd58e8a865b16d176a6dc9c9e2af41f..aa1ad644a3a8d4adbf32ac82095eea19677af553 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -201,7 +201,7 @@ pub fn set(preferences: Preferences) {
+     );
+     stylo_static_prefs::set_pref!(
+         "layout.css.view-transitions.enabled",
+-        preferences.layout_css_view_transitions_enabled
++        preferences.layout_css_view_transitions_enabled || preferences.dom_view_transitions_enabled
+     );
+     stylo_static_prefs::set_pref!(
+         "layout.css.word-break.break-word.enabled",
+@@ -405,6 +405,10 @@ pub struct Preferences {
+     pub dom_touch_events_legacy_apis_enabled: bool,
+     /// <https://html.spec.whatwg.org/multipage/#transient-activation-duration>
+     pub dom_transient_activation_duration_ms: i64,
++    /// Enable `document.startViewTransition()` and the CSS features that depend on it:
++    /// <https://drafts.csswg.org/css-view-transitions-1/>
++    // feature: View Transitions | #0 | Web/API/View_Transition_API
++    pub dom_view_transitions_enabled: bool,
+     // feature: Web Animations | #36950 | Web/API/Web_Animations_API
+     pub dom_web_animations_enabled: bool,
+     /// Enable the WebCodecs API: <https://www.w3.org/TR/webcodecs/>
+@@ -548,7 +552,7 @@ pub struct Preferences {
+     pub layout_css_tree_counting_functions_enabled: bool,
+     /// Enable the `view-transition-class` property independently of `view-transition-name`.
+     pub layout_css_view_transition_class_enabled: bool,
+-    /// Enable the `view-transition-name` property. View transitions cannot start yet.
++    /// Enable the `view-transition-name` property without view transitions.
+     pub layout_css_view_transitions_enabled: bool,
+     pub layout_css_webkit_text_fill_color_enabled: bool,
+     pub layout_css_word_break_break_word_enabled: bool,
+@@ -744,6 +748,7 @@ impl Preferences {
+             dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android") |
+                 cfg!(target_env = "ohos"),
+             dom_transient_activation_duration_ms: 5000,
++            dom_view_transitions_enabled: false,
+             dom_web_animations_enabled: false,
+             dom_webcodecs_enabled: false,
+             dom_webcodecs_h264_enabled: true,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fc3490aede3c49012d813d343b5178202d0ec9e9..fa76ba27a65414b73236fd1d79077f8788fd4409 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -97,7 +97,9 @@ use style::stylesheet_set::DocumentStylesheetSet;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+ use style::stylesheets::{Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
++use style::values::CustomIdent;
+ use stylo_atoms::Atom;
++use stylo_dom::ElementState;
+ use time::Duration as TimeDuration;
+ use url::Host;
+ use webrender_api::ExternalScrollId;
+@@ -135,7 +137,7 @@ use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSReso
+ use crate::dom::bindings::codegen::UnionTypes::{
+     BooleanOrImportNodeOptions, HTMLScriptElementOrSVGScriptElement, NodeOrString,
+     ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions, StringOrElementCreationOptions,
+-    TrustedHTMLOrString,
++    TrustedHTMLOrString, ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+ };
+ use crate::dom::bindings::domname::{
+     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
+@@ -250,6 +252,8 @@ use crate::dom::touchlist::TouchList;
+ use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+ use crate::dom::types::{Animation, HTMLCanvasElement, VisibilityStateEntry};
+ use crate::dom::uievent::UIEvent;
++use crate::dom::viewtransition::ViewTransition;
++use crate::dom::viewtransition::viewtransitiontypeset::ViewTransitionTypeSet;
+ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBox};
+ use crate::dom::window::{PerformReflow, Window};
+ use crate::dom::windowproxy::WindowProxy;
+@@ -500,6 +504,8 @@ bitflags! {
+         /// Scrolling made skipped contents relevant to the user, which only lasts until the next
+         /// rendering update.
+         const ContentRelevancyChanged = 1 << 3;
++        /// A view transition has to capture the page or check whether it has finished.
++        const PendingViewTransitionOperation = 1 << 4;
+     }
+ }
+ 
+@@ -849,6 +855,12 @@ pub(crate) struct Document {
+     viewport_scroll_generation: Cell<u64>,
+     /// Other reasons that a rendering update might be required for this [`Document`].
+     rendering_update_reasons: Cell<RenderingUpdateReason>,
++    /// <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
++    active_view_transition: MutNullableDom<ViewTransition>,
++    /// <https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions>
++    rendering_suppressed_for_view_transition: Cell<bool>,
++    /// <https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue>
++    view_transition_update_callbacks: DomRefCell<Vec<Dom<ViewTransition>>>,
+     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
+     /// waiting it will not do any new layout until the canvas images are up-to-date in
+     /// the renderer.
+@@ -2787,6 +2799,100 @@ impl Document {
+         self.is_html_document && self.GetBody().is_none()
+     }
+ 
++    pub(crate) fn active_view_transition(&self) -> Option<DomRoot<ViewTransition>> {
++        self.active_view_transition.get()
++    }
++
++    pub(crate) fn rendering_suppressed_for_view_transition(&self) -> bool {
++        self.rendering_suppressed_for_view_transition.get()
++    }
++
++    pub(crate) fn set_rendering_suppressed_for_view_transition(&self, suppressed: bool) {
++        self.rendering_suppressed_for_view_transition
++            .set(suppressed);
++    }
++
++    /// Request a rendering update that performs the pending operations of the active transition.
++    pub(crate) fn schedule_view_transition_frame(&self) {
++        self.add_rendering_update_reason(RenderingUpdateReason::PendingViewTransitionOperation);
++    }
++
++    /// The part of <https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations>
++    /// for a transition that already animates.
++    pub(crate) fn handle_view_transition_frame(&self, cx: &mut JSContext) {
++        if let Some(transition) = self.active_view_transition() {
++            transition.handle_frame_if_animating(cx);
++        }
++    }
++
++    /// The part of <https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations>
++    /// for a transition that has not captured the old state yet.
++    pub(crate) fn setup_pending_view_transition(&self, cx: &mut JSContext) {
++        if let Some(transition) = self.active_view_transition() {
++            transition.setup_if_pending(cx);
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#schedule-the-update-callback>
++    pub(crate) fn schedule_view_transition_update_callback(&self, transition: &ViewTransition) {
++        // Step 1. Append transition to transition's relevant settings object's update callback queue.
++        self.view_transition_update_callbacks
++            .borrow_mut()
++            .push(Dom::from_ref(transition));
++        // Step 2. Queue a global task on the DOM manipulation task source to flush the queue.
++        let document = Trusted::new(self);
++        self.owner_global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(flush_view_transition_update_callbacks: move |cx| {
++                document.root().flush_view_transition_update_callbacks(cx);
++            }));
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#flush-the-update-callback-queue>
++    pub(crate) fn flush_view_transition_update_callbacks(&self, cx: &mut JSContext) {
++        // A callback can start another transition, which adds to the queue.
++        rooted_vec!(let transitions <- self.view_transition_update_callbacks.take().into_iter());
++        for transition in transitions.iter() {
++            transition.call_update_callback(cx);
++        }
++    }
++
++    /// Update the root element's state for `:active-view-transition` and
++    /// `:active-view-transition-type()`.
++    fn set_active_view_transition(&self, no_gc: &NoGC, transition: Option<&ViewTransition>) {
++        if let Some(root) = self
++            .active_view_transition()
++            .and_then(|old| old.transition_root())
++        {
++            root.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, false);
++        }
++        self.active_view_transition.set(transition);
++        if let Some(root) = transition.and_then(|transition| transition.transition_root()) {
++            root.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, true);
++        }
++    }
++
++    /// The element state cannot tell one set of types from another, so restyle the page.
++    pub(crate) fn active_view_transition_types_changed(&self, types: &ViewTransitionTypeSet) {
++        if let Some(transition) = self.active_view_transition() &&
++            transition.type_set() == types &&
++            let Some(root) = transition.transition_root()
++        {
++            self.ensure_pending_restyle(&root)
++                .hint
++                .insert(RestyleHint::restyle_subtree());
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
++    pub(crate) fn clear_view_transition(&self, no_gc: &NoGC, transition: &ViewTransition) {
++        if self.active_view_transition == Some(transition) {
++            self.set_active_view_transition(no_gc, None);
++            self.schedule_view_transition_frame();
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#render-blocked>
+     pub(crate) fn is_render_blocked(&self) -> bool {
+         // > A Document document is render-blocked if both of the following are true:
+@@ -4482,7 +4588,7 @@ impl Document {
+     /// contents or pending events. This is used to decide whether or not to schedule
+     /// a call to the "update the rendering" algorithm.
+     pub(crate) fn needs_rendering_update(&self, no_gc: &NoGC) -> bool {
+-        if !self.is_fully_active() {
++        if !self.is_fully_active() || self.rendering_suppressed_for_view_transition() {
+             return false;
+         }
+         if !self.window().layout_blocked() &&
+@@ -5468,6 +5574,20 @@ impl<'dom> LayoutDom<'dom, Document> {
+         self.unsafe_get().is_svg_object.get()
+     }
+ 
++    #[inline]
++    #[expect(unsafe_code)]
++    pub(crate) fn active_view_transition_for_layout(
++        self,
++    ) -> Option<LayoutDom<'dom, ViewTransition>> {
++        unsafe { self.unsafe_get().active_view_transition.to_layout() }
++    }
++
++    #[inline]
++    pub(crate) fn active_view_transition_has_type_for_layout(self, types: &[CustomIdent]) -> bool {
++        self.active_view_transition_for_layout()
++            .is_some_and(|transition| transition.has_type_for_layout(types))
++    }
++
+     #[inline]
+     pub(crate) fn encoding_for_layout(&self) -> &'static Encoding {
+         self.unsafe_get().encoding.get()
+@@ -5776,6 +5896,9 @@ impl Document {
+             user_scrolls: Default::default(),
+             viewport_scroll_generation: Cell::new(0),
+             rendering_update_reasons: Default::default(),
++            active_view_transition: Default::default(),
++            rendering_suppressed_for_view_transition: Cell::new(false),
++            view_transition_update_callbacks: Default::default(),
+             waiting_on_canvas_image_updates: Cell::new(false),
+             root_removal_noted: Cell::new(true),
+             current_rendering_epoch: Default::default(),
+@@ -6973,7 +7096,24 @@ impl Document {
+         // TODO ScreenOrientation hasn't implemented yet
+ 
+         // Step 5 Run the view transition page visibility change steps with document.
+-        // TODO ViewTransition hasn't implemented yet
++        // <https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps>
++        if visibility_state == DocumentVisibilityState::Hidden {
++            let document = Trusted::new(self);
++            self.owner_global()
++                .task_manager()
++                .dom_manipulation_task_source()
++                .queue(task!(skip_view_transition_in_hidden_page: move |cx| {
++                    let document = document.root();
++                    if document.Hidden() &&
++                        let Some(transition) = document.active_view_transition()
++                    {
++                        transition.skip_with_error(
++                            cx,
++                            Error::InvalidState(Some("The document is hidden".into())),
++                        );
++                    }
++                }));
++        }
+ 
+         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
+         // state and document. Any other specs' visibility steps will go here.
+@@ -9352,6 +9492,64 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         self.fragment_directive_object
+             .or_init(|| FragmentDirective::new(cx, &self.window))
+     }
++
++    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-document-activeviewtransition>
++    fn GetActiveViewTransition(&self) -> Option<DomRoot<ViewTransition>> {
++        self.active_view_transition()
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-document-startviewtransition>
++    fn StartViewTransition(
++        &self,
++        cx: &mut JSContext,
++        callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
++    ) -> DomRoot<ViewTransition> {
++        let (update_callback, types) = match callback_options {
++            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::ViewTransitionUpdateCallback(
++                callback,
++            ) => (Some(callback), None),
++            ViewTransitionUpdateCallbackOrStartViewTransitionOptions::StartViewTransitionOptions(
++                options,
++            ) => (
++                options.update.as_ref().map(|update| update.root(cx)),
++                options.types.clone(),
++            ),
++        };
++
++        // Step 1. Let transition be a new ViewTransition object.
++        let transition = ViewTransition::new(
++            cx,
++            self,
++            self.GetDocumentElement().as_deref(),
++            update_callback,
++            types.unwrap_or_default(),
++        );
++
++        // Step 4. If document's visibility state is "hidden", then skip transition.
++        // A document without a root element or a window has nothing to capture either.
++        if self.Hidden() || !self.is_fully_active() || self.GetDocumentElement().is_none() {
++            transition.skip_with_error(
++                cx,
++                Error::InvalidState(Some("The document cannot be captured".into())),
++            );
++            return transition;
++        }
++
++        // Step 5. If document's active view transition is not null, then skip it.
++        if let Some(active) = self.active_view_transition() {
++            active.skip_with_error(
++                cx,
++                Error::Abort(Some("Another view transition started".into())),
++            );
++        }
++
++        // Step 6. Set document's active view transition to transition.
++        self.set_active_view_transition(cx.no_gc(), Some(&transition));
++        self.schedule_view_transition_frame();
++
++        // Step 7. Return transition.
++        transition
++    }
+ }
+ 
+ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
+diff --git a/components/script/dom/mod.rs b/components/script/dom/mod.rs
+index 46a8a2b48f336c56e8fd397870313a3de8117fa5..4cb45e97e7c4fb2c09a90d6786121d115ae62599 100644
+--- a/components/script/dom/mod.rs
++++ b/components/script/dom/mod.rs
+@@ -339,6 +339,8 @@ pub(crate) mod url;
+ pub(crate) use self::url::*;
+ pub(crate) mod userscripts;
+ pub(crate) mod values;
++pub(crate) mod viewtransition;
++pub(crate) use self::viewtransition::*;
+ pub(crate) mod visualviewport;
+ pub(crate) mod wakelock;
+ pub(crate) use self::wakelock::*;
+diff --git a/components/script/dom/viewtransition/mod.rs b/components/script/dom/viewtransition/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd93629b67c0e7235eada3f39b66e887de72fb1f
+--- /dev/null
++++ b/components/script/dom/viewtransition/mod.rs
+@@ -0,0 +1,11 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#[allow(
++    clippy::module_inception,
++    reason = "The interface name is ViewTransition"
++)]
++pub(crate) mod viewtransition;
++pub(crate) use self::viewtransition::*;
++pub(crate) mod viewtransitiontypeset;
+diff --git a/components/script/dom/viewtransition/viewtransition.rs b/components/script/dom/viewtransition/viewtransition.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..da5e36f1f15202f43d18a567287e9cf506a9cefc
+--- /dev/null
++++ b/components/script/dom/viewtransition/viewtransition.rs
+@@ -0,0 +1,379 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::time::Duration;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
++use js::rust::HandleValue;
++use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use style::values::CustomIdent;
++use stylo_atoms::atom;
++
++use crate::dom::bindings::codegen::Bindings::ViewTransitionBinding::{
++    ViewTransitionMethods, ViewTransitionUpdateCallback,
++};
++use crate::dom::bindings::error::{Error, ErrorToJsval};
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, ToLayout};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::document::Document;
++use crate::dom::element::Element;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::dom::viewtransition::viewtransitiontypeset::ViewTransitionTypeSet;
++use crate::event_loop::timers::OneshotTimerCallback;
++use crate::realms::enter_auto_realm;
++
++/// The specification leaves this timeout to the implementation. Other engines
++/// also give the update callback four seconds.
++const UPDATE_CALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
++
++/// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-phase>
++#[derive(Clone, Copy, Debug, Eq, JSTraceable, MallocSizeOf, Ord, PartialEq, PartialOrd)]
++pub(crate) enum ViewTransitionPhase {
++    PendingCapture,
++    UpdateCallbackCalled,
++    Animating,
++    Done,
++}
++
++/// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition>
++#[dom_struct]
++pub(crate) struct ViewTransition {
++    reflector_: Reflector,
++    document: Dom<Document>,
++    phase: Cell<ViewTransitionPhase>,
++    update_callback: Option<TracedCallback<ViewTransitionUpdateCallback>>,
++    update_callback_done: TracedPromise,
++    ready: TracedPromise,
++    finished: TracedPromise,
++    types: Dom<ViewTransitionTypeSet>,
++    /// This is null only when the document has no root element.
++    transition_root: Option<Dom<Element>>,
++}
++
++impl ViewTransition {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        document: &Document,
++        transition_root: Option<&Element>,
++        update_callback: Option<RootedCallback<ViewTransitionUpdateCallback>>,
++        types: Vec<DOMString>,
++    ) -> DomRoot<Self> {
++        let window = document.window();
++        let global = window.as_global_scope();
++        let update_callback_done = Promise::new(cx, global);
++        let ready = Promise::new(cx, global);
++        let finished = Promise::new(cx, global);
++        let types = ViewTransitionTypeSet::new(cx, window, types);
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                document: Dom::from_ref(document),
++                phase: Cell::new(ViewTransitionPhase::PendingCapture),
++                update_callback: update_callback.map(|callback| callback.to_traced()),
++                update_callback_done: update_callback_done.to_traced(),
++                ready: ready.to_traced(),
++                finished: finished.to_traced(),
++                types: Dom::from_ref(&*types),
++                transition_root: transition_root.map(Dom::from_ref),
++            }),
++            window,
++        )
++    }
++
++    pub(crate) fn transition_root(&self) -> Option<DomRoot<Element>> {
++        self.transition_root.as_deref().map(DomRoot::from_ref)
++    }
++
++    pub(crate) fn type_set(&self) -> &ViewTransitionTypeSet {
++        &self.types
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#perform-pending-transition-operations>
++    pub(crate) fn handle_frame_if_animating(&self, cx: &mut JSContext) {
++        if self.phase.get() == ViewTransitionPhase::Animating {
++            self.handle_transition_frame(cx);
++        }
++    }
++
++    pub(crate) fn setup_if_pending(&self, cx: &mut JSContext) {
++        if self.phase.get() == ViewTransitionPhase::PendingCapture {
++            self.setup(cx);
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#setup-view-transition>
++    fn setup(&self, cx: &mut JSContext) {
++        // Step 3. Flush the update callback queue, so that a skipped transition's
++        // callback runs before this transition captures the old state.
++        self.document.flush_view_transition_update_callbacks(cx);
++        if self.phase.get() != ViewTransitionPhase::PendingCapture {
++            return;
++        }
++
++        // Step 5. Set document's rendering suppression for view transitions to true.
++        self.document
++            .set_rendering_suppressed_for_view_transition(true);
++
++        // Step 6. Queue a global task on the DOM manipulation task source.
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(view_transition_update_callback: move |cx| {
++                let this = this.root();
++                // Step 6.1. If transition's phase is "done", then abort these steps.
++                if this.phase.get() == ViewTransitionPhase::Done {
++                    return;
++                }
++                // Step 6.2 and 6.3. Schedule the update callback and flush the queue.
++                this.document.schedule_view_transition_update_callback(&this);
++                this.document.flush_view_transition_update_callbacks(cx);
++            }));
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#activate-view-transition>
++    fn activate(&self, cx: &mut JSContext) {
++        // Step 1. If transition's phase is "done", then return.
++        if self.phase.get() == ViewTransitionPhase::Done {
++            return;
++        }
++        // Step 2. Set rendering suppression for view transitions to false.
++        self.document
++            .set_rendering_suppressed_for_view_transition(false);
++        // Step 8. Set transition's phase to "animating".
++        self.phase.set(ViewTransitionPhase::Animating);
++        self.document.schedule_view_transition_frame();
++        // Step 9. Resolve transition's ready promise.
++        self.ready.root(cx).resolve_native(cx, &());
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame>
++    fn handle_transition_frame(&self, cx: &mut JSContext) {
++        // Nothing is captured yet, so there are no animations to wait for.
++        self.phase.set(ViewTransitionPhase::Done);
++        self.document.clear_view_transition(cx.no_gc(), self);
++        self.settle_finished(cx);
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
++    pub(crate) fn call_update_callback(&self, cx: &mut JSContext) {
++        // Step 2. If transition's phase is not "done", then set it to "update-callback-called".
++        if self.phase.get() != ViewTransitionPhase::Done {
++            debug_assert!(self.phase.get() < ViewTransitionPhase::UpdateCallbackCalled);
++            self.phase.set(ViewTransitionPhase::UpdateCallbackCalled);
++        }
++
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++
++        // Steps 3 to 5. Get the promise for the callback.
++        let callback_promise = match &self.update_callback {
++            None => Promise::new_resolved(cx, &global, &()),
++            Some(callback) => callback
++                .Call__(cx, ExceptionHandling::Rethrow)
++                .unwrap_or_else(|error| {
++                    rooted!(&in(cx) let mut reason = UndefinedValue());
++                    error.to_jsval(cx, &global, reason.handle_mut());
++                    Promise::new_rejected(cx, &global, reason.handle())
++                }),
++        };
++
++        // Steps 6 to 8. React to the promise.
++        let handler = PromiseNativeHandler::new(
++            cx,
++            &global,
++            Some(Box::new(UpdateCallbackFulfilled(Dom::from_ref(self)))),
++            Some(Box::new(UpdateCallbackRejected(Dom::from_ref(self)))),
++        );
++        callback_promise.append_native_handler(cx, &handler);
++
++        // Step 9. Skip the transition if the callback takes too long.
++        if self.phase.get() != ViewTransitionPhase::Done {
++            global.schedule_callback(
++                OneshotTimerCallback::ViewTransitionTimeout(ViewTransitionTimeoutCallback {
++                    transition: Trusted::new(self),
++                }),
++                UPDATE_CALLBACK_TIMEOUT,
++            );
++        }
++    }
++
++    pub(crate) fn skip_with_error(&self, cx: &mut JSContext, error: Error) {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        rooted!(&in(cx) let mut reason = UndefinedValue());
++        error.to_jsval(cx, &global, reason.handle_mut());
++        self.skip(cx, reason.handle());
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition>
++    pub(crate) fn skip(&self, cx: &mut JSContext, reason: HandleValue) {
++        // Step 2. Assert: transition's phase is not "done".
++        if self.phase.get() == ViewTransitionPhase::Done {
++            return;
++        }
++        // Step 3. If the callback has not run, then schedule it.
++        if self.phase.get() < ViewTransitionPhase::UpdateCallbackCalled {
++            self.document.schedule_view_transition_update_callback(self);
++        }
++        // Step 4. Set rendering suppression for view transitions to false.
++        self.document
++            .set_rendering_suppressed_for_view_transition(false);
++        // Step 6. Set transition's phase to "done". Clearing the transition reads the phase.
++        self.phase.set(ViewTransitionPhase::Done);
++        // Step 5. If document's active view transition is transition, clear it.
++        self.document.clear_view_transition(cx.no_gc(), self);
++        // Step 7. Reject transition's ready promise with reason.
++        self.ready.root(cx).reject(cx, reason);
++        // Step 8. Resolve the finished promise with the result of reacting to the update callback.
++        self.settle_finished(cx);
++    }
++
++    /// Settle the finished promise in the same way as the update callback's promise.
++    fn settle_finished(&self, cx: &mut JSContext) {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        let handler = PromiseNativeHandler::new(
++            cx,
++            &global,
++            Some(Box::new(FulfillFinished(Dom::from_ref(self)))),
++            Some(Box::new(RejectFinished(Dom::from_ref(self)))),
++        );
++        self.update_callback_done
++            .root(cx)
++            .append_native_handler(cx, &handler);
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) struct ViewTransitionTimeoutCallback {
++    #[ignore_malloc_size_of = "Because it is non-owning"]
++    transition: Trusted<ViewTransition>,
++}
++
++impl ViewTransitionTimeoutCallback {
++    pub(crate) fn invoke(self, cx: &mut JSContext) {
++        let transition = self.transition.root();
++        if transition.phase.get() == ViewTransitionPhase::UpdateCallbackCalled {
++            transition.skip_with_error(
++                cx,
++                Error::Timeout(Some("The update callback took too long".into())),
++            );
++        }
++    }
++}
++
++/// The fulfillment steps in <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct UpdateCallbackFulfilled(Dom<ViewTransition>);
++
++impl Callback for UpdateCallbackFulfilled {
++    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
++        let transition = self.0.as_rooted();
++        transition
++            .update_callback_done
++            .root(cx)
++            .resolve_native(cx, &());
++        transition.activate(cx);
++    }
++}
++
++/// The rejection steps in <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct UpdateCallbackRejected(Dom<ViewTransition>);
++
++impl Callback for UpdateCallbackRejected {
++    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
++        let transition = self.0.as_rooted();
++        transition.update_callback_done.root(cx).reject(cx, reason);
++        if transition.phase.get() == ViewTransitionPhase::Done {
++            return;
++        }
++        // The update callback's promise already reports the unhandled rejection.
++        transition.ready.root(cx).set_promise_is_handled(cx);
++        transition.skip(cx, reason);
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct FulfillFinished(Dom<ViewTransition>);
++
++impl Callback for FulfillFinished {
++    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
++        self.0.finished.root(cx).resolve_native(cx, &());
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct RejectFinished(Dom<ViewTransition>);
++
++impl Callback for RejectFinished {
++    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
++        self.0.finished.root(cx).reject(cx, reason);
++    }
++}
++
++impl<'dom> LayoutDom<'dom, ViewTransition> {
++    /// Whether one of `types` is an active type, for `:active-view-transition-type()`.
++    #[expect(unsafe_code)]
++    pub(crate) fn has_type_for_layout(self, types: &[CustomIdent]) -> bool {
++        let active_types = unsafe { self.unsafe_get().types.to_layout() };
++        let active_types = active_types.unsafe_get().set_for_layout();
++        types.iter().any(|ty| {
++            // Pages can add reserved types, but they never match.
++            let is_reserved = ty.0.eq_ignore_ascii_case(&atom!("none")) ||
++                ty.0.get(..4)
++                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("-ua-"));
++            !is_reserved && active_types.iter().any(|active| *active == *ty.0)
++        })
++    }
++}
++
++impl ViewTransitionMethods<crate::DomTypeHolder> for ViewTransition {
++    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-updatecallbackdone>
++    fn UpdateCallbackDone(&self, cx: &JSContext) -> RootedPromise {
++        self.update_callback_done.root(cx)
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-ready>
++    fn Ready(&self, cx: &JSContext) -> RootedPromise {
++        self.ready.root(cx)
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-finished>
++    fn Finished(&self, cx: &JSContext) -> RootedPromise {
++        self.finished.root(cx)
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#dom-viewtransition-skiptransition>
++    fn SkipTransition(&self, cx: &mut JSContext) {
++        self.skip_with_error(cx, Error::Abort(Some("The transition was skipped".into())));
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-viewtransition-types>
++    fn Types(&self) -> DomRoot<ViewTransitionTypeSet> {
++        self.types.as_rooted()
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-2/#dom-viewtransition-transitionroot>
++    fn GetTransitionRoot(&self) -> Option<DomRoot<Element>> {
++        self.transition_root()
++    }
++}
+diff --git a/components/script/dom/viewtransition/viewtransitiontypeset.rs b/components/script/dom/viewtransition/viewtransitiontypeset.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e37767d4eda121347886d143a22980b89ce23b19
+--- /dev/null
++++ b/components/script/dom/viewtransition/viewtransitiontypeset.rs
+@@ -0,0 +1,96 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use atomic_refcell::{AtomicRef, AtomicRefCell};
++use dom_struct::dom_struct;
++use indexmap::IndexSet;
++use js::context::JSContext;
++use script_bindings::codegen::GenericBindings::ViewTransitionBinding::ViewTransitionTypeSetMethods;
++use script_bindings::like::Setlike;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::root::{Dom, DomRoot};
++use script_bindings::str::DOMString;
++
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::document::Document;
++use crate::dom::window::Window;
++
++/// <https://drafts.csswg.org/css-view-transitions-2/#viewtransitiontypeset>
++#[dom_struct]
++pub(crate) struct ViewTransitionTypeSet {
++    reflector: Reflector,
++    #[no_trace]
++    internal: AtomicRefCell<IndexSet<DOMString>>,
++    document: Dom<Document>,
++}
++
++impl ViewTransitionTypeSet {
++    pub(crate) fn new(cx: &mut JSContext, window: &Window, types: Vec<DOMString>) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector: Reflector::new(),
++                internal: AtomicRefCell::new(types.into_iter().collect()),
++                document: Dom::from_ref(&*window.Document()),
++            }),
++            window,
++        )
++    }
++
++    pub(crate) fn set_for_layout(&self) -> AtomicRef<'_, IndexSet<DOMString>> {
++        self.internal.borrow()
++    }
++
++    /// `:active-view-transition-type()` depends on the types of the active transition.
++    fn types_did_change(&self) {
++        self.document.active_view_transition_types_changed(self);
++    }
++}
++
++impl Setlike for ViewTransitionTypeSet {
++    type Key = DOMString;
++
++    #[inline(always)]
++    fn get_index(&self, cx: &mut JSContext, index: u32) -> Option<Self::Key> {
++        self.internal.get_index(cx, index)
++    }
++
++    #[inline(always)]
++    fn size(&self, cx: &mut JSContext) -> u32 {
++        self.internal.size(cx)
++    }
++
++    #[inline(always)]
++    fn add(&self, cx: &mut JSContext, key: Self::Key) {
++        self.internal.add(cx, key);
++        self.types_did_change();
++    }
++
++    #[inline(always)]
++    fn has(&self, cx: &mut JSContext, key: Self::Key) -> bool {
++        self.internal.has(cx, key)
++    }
++
++    #[inline(always)]
++    fn clear(&self, cx: &mut JSContext) {
++        self.internal.clear(cx);
++        self.types_did_change();
++    }
++
++    #[inline(always)]
++    fn delete(&self, cx: &mut JSContext, key: Self::Key) -> bool {
++        let deleted = self.internal.delete(cx, key);
++        if deleted {
++            self.types_did_change();
++        }
++        deleted
++    }
++}
++
++impl ViewTransitionTypeSetMethods<crate::DomTypeHolder> for ViewTransitionTypeSet {
++    /// <https://drafts.csswg.org/css-view-transitions-2/#viewtransitiontypeset>
++    fn Size(&self) -> u32 {
++        self.internal.borrow().len() as u32
++    }
++}
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 08fd56bbdcf5a9c5646e996954fad6502c4ba7ad..3b7d0e04dbecd149b2138c3c5868479f539f9b35 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1293,14 +1293,13 @@ impl ScriptThread {
+             // Remove from docs any Document object doc for which any of the following are true:
+             if
+             // doc is render-blocked;
+-            document.is_render_blocked()
++            document.is_render_blocked() ||
+             // doc's visibility state is "hidden";
+             // TODO: Currently, this would mean that the script thread does nothing, since
+             // documents aren't currently correctly set to the visible state when navigating
+ 
+             // doc's rendering is suppressed for view transitions; or
+-            // TODO
+-
++            document.rendering_suppressed_for_view_transition()
+             // doc's node navigable doesn't currently have a rendering opportunity.
+             //
+             // This is implicitly the case when we call this method
+@@ -1397,8 +1396,9 @@ impl ScriptThread {
+             // > focus changed during ongoing navigation to false.
+             document.focus_handler().perform_focus_fixup_rule(cx);
+ 
+-            // TODO: Perform pending transition operations from
++            // > 18. For each doc of docs, perform pending transition operations for doc.
+             // https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations.
++            document.handle_view_transition_frame(cx);
+ 
+             // > 19. For each doc of docs, run the update intersection observations steps for doc,
+             // > passing in the relative high resolution time given now and
+@@ -1440,6 +1440,17 @@ impl ScriptThread {
+                 .flush(cx, window, CrossProcessInstant::now());
+         }
+ 
++        // A page captures its iframes too, so wait until they all have been painted.
++        for pipeline_id in documents_in_order {
++            let document = self.documents.borrow().find_document(pipeline_id);
++            if let Some(document) = document &&
++                document.is_fully_active() &&
++                !document.is_render_blocked()
++            {
++                document.setup_pending_view_transition(cx);
++            }
++        }
++
+         let should_generate_frame = !painters_generating_frames.is_empty();
+         if should_generate_frame {
+             self.paint_api
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index df0bc869608742857cc1574b9d5669ffdf772dc3..3f3c01156fa7a1ce84514bf03e5c299be89d5e6b 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -43,6 +43,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::testbinding::TestBindingCallback;
+ use crate::dom::trustedtypes::trustedscript::TrustedScript;
+ use crate::dom::types::Window;
++use crate::dom::viewtransition::ViewTransitionTimeoutCallback;
+ use crate::dom::xmlhttprequest::XHRTimeoutCallback;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::runtime::script_runtime::IntroductionType;
+@@ -215,6 +216,8 @@ pub(crate) enum OneshotTimerCallback {
+     #[cfg(feature = "testbinding")]
+     TestBindingCallback(TestBindingCallback),
+     RefreshRedirectDue(RefreshRedirectDue),
++    /// Step 9 of <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
++    ViewTransitionTimeout(ViewTransitionTimeoutCallback),
+     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+     RunStepsAfterTimeout {
+         /// Step 1. timerKey
+@@ -239,6 +242,7 @@ impl OneshotTimerCallback {
+             #[cfg(feature = "testbinding")]
+             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
++            OneshotTimerCallback::ViewTransitionTimeout(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
+                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+                 // Step 4.4 Perform completionSteps.
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index fbaf36546a2efb5a505d5050390fa80a7485a419..fe79c25656a825d82ad29242efcb3240c61572fc 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -893,6 +893,15 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+             NonTSPseudoClass::Link | NonTSPseudoClass::AnyLink => self.is_link(),
+             NonTSPseudoClass::Visited => false,
+ 
++            NonTSPseudoClass::ActiveViewTransitionType(ref types) => {
++                self.element
++                    .get_state_for_layout()
++                    .contains(ElementState::ACTIVE_VIEW_TRANSITION) &&
++                    self.as_node()
++                        .node
++                        .owner_doc_for_layout()
++                        .active_view_transition_has_type_for_layout(types)
++            },
+             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
+             NonTSPseudoClass::Dir(ref direction) => self
+                 .element
+@@ -910,6 +919,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+                 .contains(NonTSPseudoClass::ReadWrite.state_flag()),
+ 
+             NonTSPseudoClass::Active |
++            NonTSPseudoClass::ActiveViewTransition |
+             NonTSPseudoClass::Autofill |
+             NonTSPseudoClass::Checked |
+             NonTSPseudoClass::Default |
+diff --git a/components/script_bindings/callback.rs b/components/script_bindings/callback.rs
+index a2c16135dbea497fa8e7de06b06dfdb82593a5b4..147686661b9a6bc5a04918652350dd7d2b838b68 100644
+--- a/components/script_bindings/callback.rs
++++ b/components/script_bindings/callback.rs
+@@ -116,6 +116,14 @@ pub struct TracedCallback<T>(#[conditional_malloc_size_of] Rc<T>);
+ 
+ impl<T: crate::JSTraceable> js::gc::Rootable for TracedCallback<T> {}
+ 
++impl<T: js::conversions::ToJSValConvertible> js::conversions::ToJSValConvertible
++    for TracedCallback<T>
++{
++    fn to_jsval(&self, cx: &mut JSContext, rval: MutableHandleValue<'_>) {
++        self.0.to_jsval(cx, rval)
++    }
++}
++
+ impl<T> Clone for TracedCallback<T> {
+     fn clone(&self) -> Self {
+         Self(self.0.clone())
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 838f033e2da4d0db6ce756580129b390791ab972..7fcb950198d8dd2653e6b767dfb4e32190953c02 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -478,6 +478,7 @@ DOMInterfaces = {
+         'SetLinkColor',
+         'SetTitle',
+         'SetVlinkColor',
++        'StartViewTransition',
+         'StyleSheets',
+         'Write',
+         'Writeln',
+@@ -2313,6 +2314,11 @@ DOMInterfaces = {
+     'cx': ['Parse', 'SearchParams'],
+ },
+ 
++'ViewTransition': {
++    'cx': ['SkipTransition'],
++    'cx_no_gc': ['Finished', 'Ready', 'UpdateCallbackDone'],
++},
++
+ 'VTTCue': {
+     'cx': ['GetCueAsHTML'],
+ },
+diff --git a/components/script_bindings/webidls/ViewTransition.webidl b/components/script_bindings/webidls/ViewTransition.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..72a963e4ddbb04860fb34865af955fe32a564ef5
+--- /dev/null
++++ b/components/script_bindings/webidls/ViewTransition.webidl
+@@ -0,0 +1,36 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-view-transitions-2/#viewtransition
++
++callback ViewTransitionUpdateCallback = Promise<any> ();
++
++dictionary StartViewTransitionOptions {
++  ViewTransitionUpdateCallback? update = null;
++  sequence<DOMString>? types = null;
++};
++
++[Exposed=Window, Pref="dom_view_transitions_enabled"]
++interface ViewTransition {
++  readonly attribute Promise<undefined> updateCallbackDone;
++  readonly attribute Promise<undefined> ready;
++  readonly attribute Promise<undefined> finished;
++  undefined skipTransition();
++  [SameObject] readonly attribute ViewTransitionTypeSet types;
++  readonly attribute Element? transitionRoot;
++};
++
++[Exposed=Window, Pref="dom_view_transitions_enabled"]
++interface ViewTransitionTypeSet {
++  setlike<DOMString>;
++};
++
++partial interface Document {
++  [Pref="dom_view_transitions_enabled"]
++  ViewTransition startViewTransition(
++    optional (ViewTransitionUpdateCallback or StartViewTransitionOptions) callbackOptions = {}
++  );
++  [Pref="dom_view_transitions_enabled"]
++  readonly attribute ViewTransition? activeViewTransition;
++};
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index cfc7b206dba5df5bf0cef772f80ae2bb2e527227..57545a128dda41f2c4d801b381c53f4b20b77d9a 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -56,6 +56,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_serviceworker_enabled",
+     "dom_storage_access_enabled",
+     "dom_storage_manager_api_enabled",
++    "dom_view_transitions_enabled",
+     "dom_visual_viewport_enabled",
+     "dom_web_animations_enabled",
+     "dom_web_locks_enabled",

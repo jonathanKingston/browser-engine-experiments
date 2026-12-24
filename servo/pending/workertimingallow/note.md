@@ -1,1 +1,0 @@
-**Keep the result of the timing allow check in a service worker.** A page could read the `Server-Timing` header of a cross-origin response that does not allow it, once a worker had passed the response on.

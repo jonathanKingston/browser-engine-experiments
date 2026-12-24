@@ -1,0 +1,1 @@
+**Look up `@keyframes` from the tree of the `animation-name`.** A name set by an outer style sheet, as with `::part()` or `::slotted()`, could find the keyframes of a shadow tree, and a name set by `:host` could find those of the document first.
