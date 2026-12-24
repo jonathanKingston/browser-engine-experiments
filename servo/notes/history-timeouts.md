@@ -96,6 +96,16 @@ Earlier drafts did lose passes, and each loss led to a fix in the patches:
 
 The state lives in the constellation, in memory only, and goes away with its history entry or when the embedder clears the history. With `--multiprocess` it is sent to the process that starts to load the entry's URL. If that load is then redirected to another origin in the same process, script never sees the state, but the process has received it. A process can only save state for its own documents.
 
+## Pages that need the old document
+
+The full run of stage 1756, `topanchormode`, lost three pages that passed at stage 1504. They fail in all four repeats too, and pass in all four at stage 1504:
+
+- `websockets/unload-a-document/002.html?default`
+- `websockets/unload-a-document/004.html?default`
+- `html/user-activation/traverse-after-crossorigin-redirect.https.html?store`
+
+They expect a frame, or a popup with an opener, to come back without loading again, which `reloadedframes` stops. Chrome 162 and Firefox 164 fail all three on wpt.fyi. The HTML specification lets a browser discard any document in the history.
+
 ## Patches that landed first
 
 - `noopenergroup` and `frameunload` landed with the `noopener` field and an argument to `unload_document` that `reloadedframes` also needed. It now uses them.

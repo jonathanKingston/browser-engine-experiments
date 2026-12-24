@@ -44,7 +44,7 @@ Storage, broadcast channels, shared and service workers, locks, cookies, the cli
 
 The script lists these failures in `KNOWN`, each with its reason, except `device-ids`. It prints them but only exits with an error for anything else that fails, or for a known failure that passes.
 
-Three checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, `popup.close()` leaves a popup on another site open, and `open("", name)` does not find a named frame on another site.
+Two checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, and `popup.close()` leaves a popup on another site open. A third, `open("", name)`, did not find a named frame on another site at stage 1504. At stage 1756, `topanchormode`, it does.
 
 The pin has no locks, media devices or data channels to compare. Its service worker case fails in both modes.
 
@@ -94,6 +94,10 @@ The mode gives sites separate processes, including frames and sandboxed frames, 
 * Processes are grouped by domain without the scheme, so `http` and `https` pages of a domain share one.
 * Processes that run shared or service workers do not install the logger that forwards messages to the constellation.
 
+## macOS
+
+The batch check ran on macOS at stage 1561, `quirksbodyscroll`. The 404 pages agreed in both modes. The `clipboard` case of the tab test fails there in both modes, and also at stage 1522. The script presses Ctrl to copy and paste, where macOS uses Command, which is the likely cause.
+
 ## Not tested
 
-macOS and Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.
+Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.

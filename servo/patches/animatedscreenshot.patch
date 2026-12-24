@@ -1,0 +1,146 @@
+Subject: [PATCH] servo: Take screenshots while animations run
+
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index e455107562f05f26d3ee26c67b8fbf275c805b1f..709f3d9e6f03fb94ca87986674e2aa1270083069 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -93,6 +93,9 @@ pub(crate) struct Painter {
+     /// The number of frames pending to receive from WebRender.
+     pub(crate) pending_frames: Cell<usize>,
+ 
++    /// The number of frames that have ever been requested from WebRender.
++    requested_frames: Cell<usize>,
++
+     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
+     refresh_driver: Rc<BaseRefreshDriver>,
+ 
+@@ -285,6 +288,7 @@ impl Painter {
+             rendering_context,
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
++            requested_frames: Default::default(),
+             screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
+             refresh_driver,
+             animation_refresh_driver_observer,
+@@ -409,6 +413,19 @@ impl Painter {
+         self.pending_frames.get() != 0 || self.frame_delayer.pending_frame
+     }
+ 
++    /// The first frame that is certain to include everything sent to WebRender so far.
++    pub(crate) fn next_frame(&self) -> usize {
++        self.requested_frames.get() + 1
++    }
++
++    /// Whether [`Self::next_frame`] is ready, or nothing newer is on its way. A page that
++    /// animates can always have a newer frame pending.
++    pub(crate) fn is_frame_ready(&self, frame: usize) -> bool {
++        !self.has_pending_frames() ||
++            (!self.frame_delayer.pending_frame &&
++                self.requested_frames.get() - self.pending_frames.get() >= frame)
++    }
++
+     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
+         let mut needs_repaint = self.needs_repaint.get();
+         needs_repaint.insert(reason);
+@@ -651,7 +668,12 @@ impl Painter {
+     /// Queue a new frame in the transaction and increase the pending frames count.
+     pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
+         transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
++        self.increment_pending_frames();
++    }
++
++    fn increment_pending_frames(&self) {
+         self.pending_frames.set(self.pending_frames.get() + 1);
++        self.requested_frames.set(self.requested_frames.get() + 1);
+     }
+ 
+     pub(crate) fn hit_test_at_point_with_api_and_document(
+diff --git a/components/paint/screenshot.rs b/components/paint/screenshot.rs
+index 54b7201877fb65fcfb5fbd71cc7bdc2a22950494..a75ef59d5e80dbd2a763806c9d3ebd3ef85c180c 100644
+--- a/components/paint/screenshot.rs
++++ b/components/paint/screenshot.rs
+@@ -24,6 +24,13 @@ pub(crate) struct ScreenshotRequest {
+     phase: ScreenshotRequestPhase,
+ }
+ 
++impl ScreenshotRequest {
++    /// Whether the last frame from WebRender has the content that this request waits for.
++    fn is_ready(&self, renderer: &Painter) -> bool {
++        matches!(self.phase, ScreenshotRequestPhase::WaitingOnFrame(frame) if renderer.is_frame_ready(frame))
++    }
++}
++
+ /// Screenshots requests happen in three phases:
+ #[derive(PartialEq)]
+ pub(crate) enum ScreenshotRequestPhase {
+@@ -48,11 +55,11 @@ pub(crate) enum ScreenshotRequestPhase {
+     WaitingOnPipelineDisplayLists(Rc<FxHashMap<PipelineId, Epoch>>),
+     /// Once the renderer has received all of the Pipeline display lists necessary to take
+     /// the screenshot and uploaded them to WebRender, it waits for an appropriate frame to
+-    /// be ready. Currently this just waits for the [`FrameDelayer`] to stop delaying frames
+-    /// and for there to be no pending WebRender frames (ones sent to WebRender that are not
+-    /// ready yet). Once that happens, and a potential extra repaint is triggered, the renderer
+-    /// will take the screenshot and fufill the request.
+-    WaitingOnFrame,
++    /// be ready. This waits for the [`FrameDelayer`] to stop delaying frames, and then until
++    /// either the given frame is ready or there are no pending WebRender frames (ones sent to
++    /// WebRender that are not ready yet). Once that happens, and a potential extra repaint is
++    /// triggered, the renderer will take the screenshot and fufill the request.
++    WaitingOnFrame(usize),
+ }
+ 
+ pub(crate) struct ScreenshotTaker {
+@@ -147,7 +154,8 @@ impl ScreenshotTaker {
+                     .and_then(|pipeline| pipeline.display_list_epoch)
+                     .is_some_and(|epoch| epoch >= *expected_epoch)
+             }) {
+-                screenshot_request.phase = ScreenshotRequestPhase::WaitingOnFrame;
++                screenshot_request.phase =
++                    ScreenshotRequestPhase::WaitingOnFrame(renderer.next_frame());
+                 any_became_ready = true;
+             }
+         }
+@@ -161,25 +169,17 @@ impl ScreenshotTaker {
+     }
+ 
+     pub(crate) fn maybe_trigger_paint_for_screenshot(&self, renderer: &Painter) {
+-        if renderer.has_pending_frames() {
+-            return;
+-        }
+-
+-        if self.requests.borrow().iter().any(|screenshot_request| {
+-            matches!(
+-                screenshot_request.phase,
+-                ScreenshotRequestPhase::WaitingOnFrame
+-            )
+-        }) {
++        if self
++            .requests
++            .borrow()
++            .iter()
++            .any(|screenshot_request| screenshot_request.is_ready(renderer))
++        {
+             renderer.set_needs_repaint(RepaintReason::ReadyForScreenshot);
+         }
+     }
+ 
+     pub(crate) fn maybe_take_screenshots(&self, renderer: &Painter) {
+-        if renderer.has_pending_frames() {
+-            return;
+-        }
+-
+         let mut requests = self.requests.borrow_mut();
+         if requests.is_empty() {
+             return;
+@@ -190,10 +190,7 @@ impl ScreenshotTaker {
+         let screenshots = requests.drain(..);
+         *requests = screenshots
+             .filter_map(|screenshot_request| {
+-                if !matches!(
+-                    screenshot_request.phase,
+-                    ScreenshotRequestPhase::WaitingOnFrame
+-                ) {
++                if !screenshot_request.is_ready(renderer) {
+                     return Some(screenshot_request);
+                 }
+ 

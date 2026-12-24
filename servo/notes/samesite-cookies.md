@@ -1,6 +1,6 @@
 # SameSite cookies
 
-Servo parsed the `SameSite` attribute and ignored it. Every request carried every cookie, whichever site made it. Two pending entries change that. They need `cookiecontext`, which tells the cookie store who asks, and work with or without the [blocking of third-party cookies](third-party-cookies.md).
+Servo parsed the `SameSite` attribute and ignored it. Every request carried every cookie, whichever site made it. Two patches change that. They need `cookiecontext`, which tells the cookie store who asks, and work with or without the [blocking of third-party cookies](third-party-cookies.md).
 
 | Entry | What it does | Preference |
 |---|---|---|

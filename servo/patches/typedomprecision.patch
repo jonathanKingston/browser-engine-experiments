@@ -1,0 +1,230 @@
+diff --git a/components/script/dom/css/cssnumericvalue.rs b/components/script/dom/css/cssnumericvalue.rs
+index cc2b007c20b5d659bd4002fd4e768db3ce17e8ba..db2af5c50a7c3cb9853592becd72b9c57ebc3558 100644
+--- a/components/script/dom/css/cssnumericvalue.rs
++++ b/components/script/dom/css/cssnumericvalue.rs
+@@ -71,7 +71,7 @@ impl CSSNumericValue {
+     ) -> Option<DomRoot<Self>> {
+         let math = match value {
+             NumericValue::Unit(unit) => {
+-                let value = Finite::new(f64::from(unit.value))?;
++                let value = Finite::new(Self::widen(unit.value))?;
+                 let unit = Unit::parse(unit.unit_str())?;
+                 return Some(DomRoot::upcast(CSSUnitValue::new(
+                     cx, global, None, value, unit,
+@@ -323,26 +323,69 @@ impl CSSNumericValue {
+         Error::Type(c"Incompatible CSS units".to_owned())
+     }
+ 
+-    /// A sum of directly compatible units has one canonical term. Reduce it
+-    /// in source order, retaining WebIDL precision and avoiding distribution.
++    /// Stylo holds a single-precision value. The double nearest to it shows digits that
++    /// nobody wrote, such as `1.100000023841858` for `1.1`. Its shortest decimal form does not.
++    fn widen(value: f32) -> f64 {
++        value.to_string().parse().unwrap_or(f64::from(value))
++    }
++
++    /// An expression over directly compatible units has one canonical term. Reduce it
++    /// in source order, retaining WebIDL precision and avoiding distribution. The answer
++    /// then does not depend on how the expression was built. Stylo's sum value handles
++    /// the other shapes, in single precision.
+     fn single_term(&self) -> Option<(Unit, Finite<f64>)> {
+         if let Some(value) = self.downcast::<CSSUnitValue>() {
+             return Some((value.unit(), value.Value()));
+         }
+ 
+         let math = self.as_math_value();
+-        if math.Operator() != CSSMathOperator::Sum {
+-            return None;
+-        }
+-        let (head, tail) = math.operands().split_first()?;
+-        let first = head.downcast::<CSSUnitValue>()?;
+-        let unit = first.unit().canonical_unit();
+-        let mut sum = *first.unit().convert(first.Value(), unit)?;
+-        for term in tail {
+-            let value = term.downcast::<CSSUnitValue>()?;
+-            sum += *value.unit().convert(value.Value(), unit)?;
+-        }
+-        Some((unit, Finite::new(sum)?))
++        let operator = math.Operator();
++        let mut terms = math.operands().iter().map(|term| term.single_term());
++        let (unit, value) = match operator {
++            CSSMathOperator::Sum | CSSMathOperator::Min | CSSMathOperator::Max => {
++                let (first_unit, first) = terms.next()??;
++                let unit = first_unit.canonical_unit();
++                let mut result = *first_unit.convert(first, unit)?;
++                for term in terms {
++                    let (term_unit, term) = term?;
++                    let term = *term_unit.convert(term, unit)?;
++                    result = match operator {
++                        CSSMathOperator::Sum => result + term,
++                        CSSMathOperator::Min => result.min(term),
++                        _ => result.max(term),
++                    };
++                }
++                (unit, result)
++            },
++            CSSMathOperator::Negate => {
++                let (unit, value) = terms.next()??;
++                (unit, -*value)
++            },
++            // One factor can have a unit. Two of them make a unit that is not in this type.
++            CSSMathOperator::Product => {
++                let mut unit = Unit::Number;
++                let mut product = 1.0;
++                for term in terms {
++                    let (term_unit, term) = term?;
++                    if term_unit != Unit::Number {
++                        if unit != Unit::Number {
++                            return None;
++                        }
++                        unit = term_unit;
++                    }
++                    product *= *term;
++                }
++                (unit, product)
++            },
++            CSSMathOperator::Invert => {
++                let (Unit::Number, value) = terms.next()?? else {
++                    return None;
++                };
++                (Unit::Number, 1.0 / *value)
++            },
++            _ => return None,
++        };
++        Some((unit, Finite::new(value)?))
+     }
+ 
+     /// On a time-based animation timeline, bare numbers represent milliseconds.
+@@ -367,7 +410,7 @@ impl CSSNumericValue {
+ 
+         NumericType::try_from_unit(target.name()).ok()?;
+         let converted = self.sum_value()?.to_unit(target.name()).ok()?;
+-        Finite::new(f64::from(converted.value))
++        Finite::new(Self::widen(converted.value))
+     }
+ }
+ 
+diff --git a/components/script/dom/css/cssunitvalue.rs b/components/script/dom/css/cssunitvalue.rs
+index 785e726f17eb4c36dfff86cab61e48dc239867b5..8fdd0a359f61b4d9e8d8900a6f608cfcd9634bf7 100644
+--- a/components/script/dom/css/cssunitvalue.rs
++++ b/components/script/dom/css/cssunitvalue.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::f64::consts::PI;
+ 
+ use cssparser::{ToCss, match_ignore_ascii_case};
+ use dom_struct::dom_struct;
+@@ -11,10 +12,10 @@ use js::rust::HandleObject;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use style::typed_om::NumericType;
+ use style::values::generics::grid::FlexUnit;
+-use style::values::specified::angle::{AngleUnit, NoCalcAngle};
++use style::values::specified::angle::AngleUnit;
+ use style::values::specified::frequency::FrequencyUnit;
+-use style::values::specified::length::{LengthUnit, NoCalcLength};
+-use style::values::specified::resolution::{NoCalcResolution, ResolutionUnit};
++use style::values::specified::length::LengthUnit;
++use style::values::specified::resolution::ResolutionUnit;
+ use style::values::specified::time::TimeUnit;
+ 
+ use super::cssnumericvalue::CSSNumericValue;
+@@ -99,29 +100,56 @@ impl Unit {
+         }
+     }
+ 
++    /// The canonical unit, and how many of it make one of this unit, as a fraction. Stylo's
++    /// factors are single precision, and widening one of those shows its rounding. A fraction
++    /// of whole numbers also lets `72pt` come to exactly `1in`.
+     /// <https://drafts.csswg.org/css-values/#compatible-units>
+-    fn canonical(self) -> Option<(Self, f64)> {
++    fn canonical(self) -> Option<(Self, f64, f64)> {
+         Some(match self {
+-            Self::Length(unit) => (
+-                Self::Length(LengthUnit::Px),
+-                f64::from(NoCalcLength::new(unit, 1.0).to_px_if_absolute()?),
+-            ),
+-            Self::Angle(unit) => (
+-                Self::Angle(AngleUnit::Deg),
+-                f64::from(NoCalcAngle::new(unit, 1.0).degrees()),
+-            ),
+-            Self::Time(TimeUnit::Millisecond) => (Self::Time(TimeUnit::Second), 0.001),
+-            Self::Frequency(FrequencyUnit::Khz) => (Self::Frequency(FrequencyUnit::Hz), 1000.0),
+-            Self::Resolution(unit) => (
+-                Self::Resolution(ResolutionUnit::Dppx),
+-                f64::from(NoCalcResolution::new(unit, 1.0).dppx()),
+-            ),
+-            _ => (self, 1.0),
++            Self::Length(unit) => {
++                let (numerator, denominator) = match unit {
++                    LengthUnit::Px => (1.0, 1.0),
++                    LengthUnit::In => (96.0, 1.0),
++                    LengthUnit::Cm => (4800.0, 127.0),
++                    LengthUnit::Mm => (480.0, 127.0),
++                    LengthUnit::Q => (120.0, 127.0),
++                    LengthUnit::Pt => (4.0, 3.0),
++                    LengthUnit::Pc => (16.0, 1.0),
++                    _ => return None,
++                };
++                (Self::Length(LengthUnit::Px), numerator, denominator)
++            },
++            Self::Angle(unit) => {
++                let (numerator, denominator) = match unit {
++                    AngleUnit::Deg => (1.0, 1.0),
++                    AngleUnit::Grad => (9.0, 10.0),
++                    AngleUnit::Rad => (180.0, PI),
++                    AngleUnit::Turn => (360.0, 1.0),
++                };
++                (Self::Angle(AngleUnit::Deg), numerator, denominator)
++            },
++            Self::Time(TimeUnit::Millisecond) => (Self::Time(TimeUnit::Second), 1.0, 1000.0),
++            Self::Frequency(FrequencyUnit::Khz) => {
++                (Self::Frequency(FrequencyUnit::Hz), 1000.0, 1.0)
++            },
++            Self::Resolution(unit) => {
++                let (numerator, denominator) = match unit {
++                    ResolutionUnit::Dppx | ResolutionUnit::X => (1.0, 1.0),
++                    ResolutionUnit::Dpi => (1.0, 96.0),
++                    ResolutionUnit::Dpcm => (127.0, 4800.0),
++                };
++                (
++                    Self::Resolution(ResolutionUnit::Dppx),
++                    numerator,
++                    denominator,
++                )
++            },
++            _ => (self, 1.0, 1.0),
+         })
+     }
+ 
+     pub(super) fn canonical_unit(self) -> Self {
+-        self.canonical().map_or(self, |(unit, _)| unit)
++        self.canonical().map_or(self, |(unit, ..)| unit)
+     }
+ 
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#convert-a-cssunitvalue>
+@@ -129,12 +157,20 @@ impl Unit {
+         if self == target {
+             return Some(value);
+         }
+-        let (from, multiplier) = self.canonical()?;
+-        let (to, divisor) = target.canonical()?;
++        let (from, numerator, denominator) = self.canonical()?;
++        let (to, target_numerator, target_denominator) = target.canonical()?;
+         if from != to {
+             return None;
+         }
+-        Finite::new(*value * (multiplier / divisor))
++        let numerator = numerator * target_denominator;
++        let denominator = denominator * target_numerator;
++        // Multiplying first is exact for whole fractions, but a huge value can overflow there.
++        let converted = *value * numerator / denominator;
++        Finite::new(if converted.is_finite() {
++            converted
++        } else {
++            *value * (numerator / denominator)
++        })
+     }
+ }
+ 

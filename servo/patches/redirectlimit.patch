@@ -1,0 +1,163 @@
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 0492ef3d9a6b89ce2e0bc0b02596995d7cf772a3..92853f8cdc8aab8b5828bbea3bdc31b8dfba15b5 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -990,6 +990,7 @@ impl CoreResourceManager {
+                     let mut fetch_params = FetchParams::new(request, timing);
+                     let mut request_body_stream_closer =
+                         AutoRequestBodyStreamCloser::new(fetch_params.request.body.as_ref());
++                    let url_count = fetch_params.request.url_list.len();
+                     let response = http_redirect_fetch(
+                         &mut fetch_params,
+                         response,
+@@ -999,6 +1000,16 @@ impl CoreResourceManager {
+                         &context,
+                     )
+                     .await;
++                    // HTTP-redirect fetch appends the location to the URL list once nothing
++                    // stops it from following the redirect, and then runs main fetch, which
++                    // hands its response to the target. When it returns before that, with a
++                    // network error after 20 redirects for one, nothing has told the target
++                    // and the navigation would wait for a response for ever.
++                    // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
++                    if fetch_params.request.url_list.len() == url_count {
++                        sender.process_response(&fetch_params.request, &response);
++                        sender.process_response_eof(&fetch_params.request, &response);
++                    }
+                     if transfers_request_body_stream_to_later_manual_redirect(
+                         &fetch_params.request,
+                         &response,
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+index 869f1e2b4fd45acdee9e84818bde1a018340bc71..e4b022dcbc4c402223e5b3e14c9220f8256d0f93 100644
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -9,7 +9,8 @@ use std::time::Duration;
+ 
+ use bytes::Bytes;
+ use content_security_policy::Destination;
+-use http::Method;
++use http::header::LOCATION;
++use http::{HeaderMap, HeaderValue, Method};
+ use net::async_runtime::spawn_task;
+ use net::connector::CACertificates;
+ use net::protocols::ProtocolRegistry;
+@@ -17,8 +18,10 @@ use net::resource_thread::new_core_resource_thread;
+ use net::test::parse_hostsfile;
+ use net::test_util::{make_frame_body, make_server};
+ use net_traits::CoreResourceMsg::{self, Fetch};
+-use net_traits::request::{BackpressureMode, Referrer, RequestBuilder};
+-use net_traits::{FetchChannels, FetchResponseMsg};
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{BackpressureMode, RedirectMode, Referrer, RequestBuilder, RequestMode};
++use net_traits::response::ResponseInit;
++use net_traits::{FetchChannels, FetchResponseMsg, NetworkError};
+ use profile_traits::mem::ProfilerChan as MemProfilerChan;
+ use profile_traits::time::ProfilerChan;
+ use servo_base::generic_channel::{self, GenericCallback};
+@@ -270,3 +273,106 @@ fn test_backpressure_end_to_end() {
+         }
+     }
+ }
++
++/// Ask for the next request of a navigation that was redirected, as the script thread does
++/// once for each redirect. `url_list` holds the URLs requested so far. Returns what the
++/// fetch tells the navigation.
++fn follow_navigation_redirect(
++    url_list: Vec<UrlWithBlobClaim>,
++    location: &UrlWithBlobClaim,
++) -> Vec<FetchResponseMsg> {
++    let (tx, _rx) = generic_channel::channel().unwrap();
++    let (mtx, _mrx) = generic_channel::channel().unwrap();
++    let temporary_directory = TempDir::new().unwrap();
++    let (resource_thread, _private_resource_thread, _, _) = new_core_resource_thread(
++        None,
++        ProfilerChan(Some(tx)),
++        MemProfilerChan(mtx),
++        create_generic_embedder_proxy(),
++        temporary_directory.path().to_owned(),
++        temporary_directory.path().to_owned(),
++        CACertificates::Default,
++        false, /* ignore_certificate_errors */
++        std::sync::Arc::new(ProtocolRegistry::default()),
++    );
++
++    let url = url_list.last().unwrap().clone();
++    let request = RequestBuilder::new(None, url_list[0].clone(), Referrer::NoReferrer)
++        .method(Method::GET)
++        .destination(Destination::Document)
++        .mode(RequestMode::Navigate)
++        .redirect_mode(RedirectMode::Manual)
++        .origin(url.origin())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .policy_container(Default::default())
++        .url_list(url_list);
++    let mut headers = HeaderMap::new();
++    headers.insert(LOCATION, HeaderValue::from_str(location.as_str()).unwrap());
++    let redirect = ResponseInit {
++        url: (*url).clone(),
++        headers,
++        status_code: 302,
++        referrer: None,
++        location_url: Some(Ok((**location).clone())),
++    };
++
++    let (callback, receiver) = GenericCallback::new_blocking().unwrap();
++    resource_thread
++        .send(CoreResourceMsg::FetchRedirect(request, redirect, callback))
++        .unwrap();
++
++    let mut messages = vec![];
++    let mut finished = false;
++    // Give a fetch that has finished a moment to say more than it should.
++    while let Ok(message) =
++        receiver.try_recv_timeout(Duration::from_secs(if finished { 1 } else { 10 }))
++    {
++        finished |= matches!(message, FetchResponseMsg::ProcessResponseEOF(..));
++        messages.push(message);
++    }
++    messages
++}
++
++#[test]
++fn test_navigation_redirect_past_the_limit_is_a_network_error() {
++    let (_server, url) = make_server(|_, _| panic!("Nothing should be requested"));
++    // The 21 URLs are the first request and its 20 redirects.
++    let messages = follow_navigation_redirect(vec![url.clone(); 21], &url);
++
++    assert_eq!(messages.len(), 2);
++    assert!(matches!(
++        messages[0],
++        FetchResponseMsg::ProcessResponse(_, Err(NetworkError::TooManyRedirects))
++    ));
++    assert!(matches!(
++        messages[1],
++        FetchResponseMsg::ProcessResponseEOF(_, Err(NetworkError::TooManyRedirects), _)
++    ));
++}
++
++#[test]
++fn test_navigation_redirect_at_the_limit_answers_once() {
++    let (_server, url) =
++        make_server(|_, response| *response.body_mut() = make_frame_body(vec!["done".into()]));
++    // The 20 URLs are the first request and its 19 redirects, so this is the last one
++    // that may be followed.
++    let messages = follow_navigation_redirect(vec![url.clone(); 20], &url);
++
++    let responses = messages
++        .iter()
++        .filter(|message| matches!(message, FetchResponseMsg::ProcessResponse(..)))
++        .count();
++    let ends = messages
++        .iter()
++        .filter(|message| matches!(message, FetchResponseMsg::ProcessResponseEOF(..)))
++        .count();
++    assert_eq!((responses, ends), (1, 1));
++    assert!(matches!(
++        messages[0],
++        FetchResponseMsg::ProcessResponse(_, Ok(_))
++    ));
++    assert!(matches!(
++        messages.last(),
++        Some(FetchResponseMsg::ProcessResponseEOF(_, Ok(()), _))
++    ));
++}

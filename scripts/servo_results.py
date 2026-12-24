@@ -16,8 +16,8 @@ from servo_score import (
 FOCUS = RESULTS / "focused"
 HEADER = (
     "| Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | "
-    "Subtests + | Subtests − | Left CRASH | New CRASH |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "Subtests + | Subtests − | Left CRASH | New CRASH | New TIMEOUT | New ERROR |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
 )
 
 
@@ -32,8 +32,8 @@ def read(paths, stage):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
-        # So can running pages in content processes or in a sanitizer build.
-        for key in ("harness", "multiprocess", "sanitizer"):
+        # So can running pages in content processes, in a sanitizer build or with another WebRTC backend.
+        for key in ("harness", "multiprocess", "sanitizer", "webrtc"):
             if key in info:
                 host[key] = info[key]
         if platform and host != platform:
@@ -113,8 +113,8 @@ def transitions(before, after, priority):
     delta = Counter()
     for test, _, occurrence, left, right in changes(before, after):
         for status, direction in ((left, "-"), (right, "+")):
-            if not occurrence and status == "CRASH":
-                delta["crash" + direction] += 1
+            if not occurrence and status in ("CRASH", "TIMEOUT", "ERROR"):
+                delta[status.lower() + direction] += 1
             if status == "PASS":
                 delta[("sub" if occurrence else "url") + direction] += 1
                 if not occurrence and test in priority:
@@ -132,7 +132,8 @@ def summary(name, before, after, priority):
             f"{delta['url+']:,} | {delta['url-']:,} | "
             f"{delta['priority+']:,} | {delta['priority-']:,} | "
             f"{delta['sub+']:,} | {delta['sub-']:,} | "
-            f"{delta['crash-']:,} | {delta['crash+']:,} |")
+            f"{delta['crash-']:,} | {delta['crash+']:,} | "
+            f"{delta['timeout+']:,} | {delta['error+']:,} |")
 
 
 def comparisons(stages):
@@ -166,7 +167,9 @@ def render():
         "The runs overlap and vary in scope. "
         "Use the [full support table](progress.md) for the browser comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
-        "A page leaving CRASH can still fail or time out.", "",
+        "A page leaving CRASH can still fail or time out. "
+        "New TIMEOUT and New ERROR count pages that end that way after and did not before, "
+        "which the URL columns show only when the page passed before.", "",
         f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. " +
         " ".join(f"Later pairs through `{r['through']}` use `{r['from'][:10]}`."
                  for r in REBASES) + " " +

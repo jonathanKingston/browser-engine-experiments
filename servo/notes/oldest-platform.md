@@ -62,14 +62,14 @@ Checked and kept:
 
 ## Outcomes
 
-The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
+The patches from `webkitgradientline` to `navigationconnection` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
 
-These numbers were measured on 23 December 2026 at stage 1504, `svgcsstransform`, and at the last entry of the batch, `navigationconnection`. Both builds use the same Linux setup. A second run with the patches passed 143 of the 350 instead of 145, because some of the WebSocket pages vary.
+These numbers were measured on 24 December 2026 at stage 1756, `topanchormode`, and at the last entry of the batch, `navigationconnection`. Both builds use the same Linux setup. Some of the WebSocket pages over HTTP/2 vary between runs.
 
 | Pages | Clean series | With the patches | Still failing |
 | --- | ---: | ---: | ---: |
-| Oldest 200 | 32 | 90 | 110 |
-| Oldest 350 | 56 | 145 | 205 |
+| Oldest 200 | 35 | 93 | 107 |
+| Oldest 350 | 69 | 158 | 192 |
 
 Some pages already pass on the clean series because later stages fixed them after the scored run.
 
@@ -80,12 +80,10 @@ Every page that still fails, by cause:
 | Needs media playback | 63 | 100 | The scored build has no media backend. |
 | Header names and bytes | 3 | 15 | The `http` library rejects control characters and lowercases names. Needs a change there. |
 | Lone surrogates | 6 | 14 | Servo strings are UTF-8, so half a surrogate pair is lost. |
-| Navigation and history | 6 | 12 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
 | Needs cross-origin isolation | 1 | 10 | `SharedArrayBuffer` waits for opener policy, #335 and #319. |
-| Workers and service workers | 0 | 8 | Needs shared worker clients, preloads or cookie clearing. #331 covers part of it. |
+| Navigation and history | 5 | 8 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
 | WebSockets over HTTP/2 | 6 | 6 | These work since `websocketh2`, but WPT’s HTTP/2 server never lets a client send more than 65 KB on a connection. Pages that run after that hang, and which ones do changes between runs. See `websocket-http2.md`. |
 | XML parser gaps | 3 | 4 | Needs internal DTD subsets, stricter doctype system identifiers, or character decoding from entities. |
-| Reflected attributes | 4 | 4 | #329 and #311. |
 | WebRTC | 2 | 4 | Covered by the WebRTC pull requests. |
 | Selection inside text fields | 3 | 3 | Expects the page selection to follow a text field. No specification says so. |
 | MathML | 0 | 3 | Axis height scaling, and HTML inside `annotation-xml`. |
@@ -97,12 +95,15 @@ Every page that still fails, by cause:
 | Window size features | 0 | 2 | `window.open()` sizes are left to the embedder. |
 | Old event interfaces | 1 | 1 | Needs `CompositionEvent` and `DragEvent` from `createEvent()`. #356 covers the second. |
 | Bidi across inline boxes | 1 | 1 | A line break inside an isolated inline box. Belongs with the inline bidi patches in #325 and #311. |
+| Frame scripts can miss the load event | 1 | 1 | Varies on both builds, and did at stages 1299 and 1504 too. The `load` event of the page sometimes comes before the script that the page wrote into its frame has run. |
+| Reflected attributes | 1 | 1 | #329 and #311. |
 | Discounted above | 1 | 1 | A handler for `unload`. |
 | Geolocation | 1 | 1 | Servo has no location provider. |
 | Quirks mode table cells | 1 | 1 | Small. A `nowrap` cell with a set width should not get narrower. |
 | `:read-write` for editable content | 1 | 1 | Servo does not set the state for `contenteditable`. #311 has the part for inputs. |
 | Editing commands | 0 | 1 | `execCommand` in a frame does not remove the element. #362. |
 | Policy reports for inline code | 0 | 1 | Needs the column of the script. #350. |
+| Workers and service workers | 0 | 1 | Needs shared worker clients, preloads or cookie clearing. #331 covers part of it. |
 | Contradicts the MIME specification | 0 | 1 | Expects parameters in an order the specification does not give. |
 | Browsers differ from the specification | 0 | 1 | Browsers round and offset in a way the specification does not describe. |
 
@@ -247,21 +248,6 @@ Every page that still fails, by cause:
 - `IndexedDB/idbobjectstore-rename-store.any.sharedworker.html`
 - `IndexedDB/idbobjectstore-rename-store.any.worker.html`
 
-**Navigation and history**
-
-- `navigation-timing/test-navigation-type-backforward.html`
-- `xhr/abort-after-stop.window.html`
-- `html/browsers/browsing-the-web/navigating-across-documents/007.html`
-- `html/browsers/browsing-the-web/unloading-documents/beforeunload-on-history-back.html`
-- `html/browsers/browsing-the-web/unloading-documents/beforeunload-on-navigation-of-parent.html`
-- `html/browsers/windows/targeting-cross-origin-nested-browsing-contexts.html`
-- `html/browsers/browsing-the-web/history-traversal/persisted-user-state-restoration/scroll-restoration-fragment-scrolling-cross-origin.html`
-- `html/browsers/browsing-the-web/history-traversal/persisted-user-state-restoration/scroll-restoration-navigation-cross-origin.html`
-- `html/semantics/links/links-created-by-a-and-area-elements/htmlanchorelement_noopener.html`
-- `navigation-timing/nav2-test-navigation-type-backforward.html`
-- `html/browsers/browsing-the-web/navigating-across-documents/source/navigate-child-src-about-blank.html`
-- `navigation-timing/nav2-test-document-replaced.html`
-
 **Needs cross-origin isolation**
 
 - `workers/semantics/structured-clone/dedicated.html`
@@ -275,24 +261,24 @@ Every page that still fails, by cause:
 - `html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/window-messagechannel-success.https.html`
 - `html/infrastructure/safe-passing-of-structured-data/shared-array-buffers/window-simple-success.https.html`
 
-**Workers and service workers**
+**Navigation and history**
 
-- `service-workers/service-worker/clients-matchall-client-types.https.html`
-- `service-workers/service-worker/clients-matchall-include-uncontrolled.https.html`
-- `service-workers/service-worker/fetch-request-css-images.https.html`
-- `performance-timeline/case-sensitivity.any.worker.html`
-- `clear-site-data/navigation.https.html`
-- `service-workers/service-worker/fetch-csp.https.html`
-- `service-workers/service-worker/clients-get-client-types.https.html`
-- `service-workers/service-worker/navigation-preload/redirect.https.html`
+- `xhr/abort-after-stop.window.html`
+- `html/browsers/browsing-the-web/navigating-across-documents/007.html`
+- `html/browsers/browsing-the-web/unloading-documents/beforeunload-on-history-back.html`
+- `html/browsers/browsing-the-web/unloading-documents/beforeunload-on-navigation-of-parent.html`
+- `html/browsers/windows/targeting-cross-origin-nested-browsing-contexts.html`
+- `html/browsers/browsing-the-web/history-traversal/persisted-user-state-restoration/scroll-restoration-fragment-scrolling-cross-origin.html`
+- `html/semantics/links/links-created-by-a-and-area-elements/htmlanchorelement_noopener.html`
+- `html/browsers/browsing-the-web/navigating-across-documents/source/navigate-child-src-about-blank.html`
 
 **WebSockets over HTTP/2**
 
 - `websockets/binary/002.html?wpt_flags=h2`
 - `websockets/binary/004.html?wpt_flags=h2`
-- `websockets/binary/005.html?wpt_flags=h2`
 - `websockets/closing-handshake/003.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/events/018.html?wpt_flags=h2`
+- `websockets/interfaces/WebSocket/bufferedAmount/bufferedAmount-unicode.html?wpt_flags=h2`
+- `websockets/unload-a-document/005.html?wpt_flags=h2`
 - `websockets/extended-payload-length.html?wpt_flags=h2`
 
 **XML parser gaps**
@@ -301,13 +287,6 @@ Every page that still fails, by cause:
 - `dom/nodes/Element-firstElementChild-entity-xhtml.xhtml`
 - `dom/nodes/Element-firstElementChild-entity.svg`
 - `domparsing/DOMParser-parseFromString-xml-doctype.html`
-
-**Reflected attributes**
-
-- `html/dom/reflection-grouping.html`
-- `html/dom/reflection-obsolete.html`
-- `html/dom/reflection-tabular.html`
-- `html/obsolete/requirements-for-implementations/the-marquee-element-0/marquee-loop.html`
 
 **WebRTC**
 
@@ -366,6 +345,14 @@ Every page that still fails, by cause:
 
 - `html/semantics/text-level-semantics/the-br-element/br-bidi-in-inline-ancestors.html`
 
+**Frame scripts can miss the load event**
+
+- `html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html`
+
+**Reflected attributes**
+
+- `html/obsolete/requirements-for-implementations/the-marquee-element-0/marquee-loop.html`
+
 **Discounted above**
 
 - `html/browsers/browsing-the-web/unloading-documents/unload/003.html`
@@ -390,6 +377,10 @@ Every page that still fails, by cause:
 
 - `content-security-policy/securitypolicyviolation/blockeduri-inline.html`
 
+**Workers and service workers**
+
+- `clear-site-data/navigation.https.html`
+
 **Contradicts the MIME specification**
 
 - `fetch/api/response/response-consume.html`
@@ -402,12 +393,29 @@ Every page that still fails, by cause:
 
 ### Pages next to the changes
 
-The other lists cover the modules that the patches touch. Of their 13,159 pages, 10,082 pass on the clean build and 10,180 with the patches. These got worse:
+The other lists cover the modules that the patches touch. Of their 13,159 pages, 10,280 pass on the clean build and 10,376 with the patches. These got worse:
 
 | Page | What changed | Cause |
 | --- | --- | --- |
 | `svg/text/reftests/xml-lang-attribute.svg` | Stops passing | It only passed because the clean build draws nothing. SVG text still ignores the language. |
 | `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
 | `pointerevents/pointerlock/pointerevent_movementxy_with_pointerlock.html` | Fails later | It gets past its first check now, and then needs `requestPointerLock()`, which Servo doesn't have. |
+| `svg/linking/reftests/href-use-element.html` | Stops passing | It only passed because the page and its reference were both blank. The page draws now. The reference uses `xlink:href`, which Servo doesn't follow for `<use>` in inline SVG. |
 
-The other pages that got worse in one run gave the same results on both builds in five repeats, or varied on both. `test-navigation-type-reload.html` only looks worse because its checks get other names now that connection times are no longer zero. The WebSocket pages over HTTP/2 were repeated four times on each build, on a slightly earlier version. 29 of 56 runs timed out without the patches and 31 with them.
+The other pages that got worse in one run gave the same results on both builds in at least five repeats, or varied on both. `html/browsers/browsing-the-web/history-traversal/pagereveal/order-in-new-document-navigation-iframe.html` depends on how busy the machine is, not on the patches. With every core busy it failed 50 of 60 runs with them and 53 of 60 without. On its own it failed 0 and 1 of 45. A frame sometimes renders before its `pageshow` event.
+
+`test-navigation-type-reload.html` and `domxpath/fn-lang.html` only look worse because their checks get other names now. The WebSocket pages over HTTP/2 hang at random on both builds. On an earlier version, 29 of 56 runs timed out without the patches and 31 with them.
+
+### What the page lists missed
+
+Two of the patches were merged with faults that these lists didn't show, because I chose the pages by folder:
+
+- `xmlserialization` stopped `<svg xmlns="http://www.w3.org/2000/svg">` from drawing in HTML pages. 538 files in WPT contain that markup, and only 30 of them were in the lists. 15 pages that passed on the clean build failed, and 2 others timed out. [inline-svg-paint.py](../bench/inline-svg-paint.py) now checks the pixels for ten ways to set the attribute.
+- `xmldeclaration` rejected a string with a byte order mark before the XML declaration. `xml/xml-bom.html` lost 2 checks.
+
+Both are fixed in their entries. These runs then chose pages by the markup or API that the patches touch:
+
+| Pages | Clean series | With the patches |
+| --- | ---: | ---: |
+| 611 with this markup in the page or its reference, or in `xml/` and `domparsing/` | 321 | 331 |
+| 12,221 others, 9,381 of them parsed as XML or compared with a page that is | 10,376 | 10,380 |

@@ -1,1 +1,0 @@
-**Upload SVG images to WebGL textures.** Draw the image at the current `width` and `height` of the `<img>`, during the call. A cross-origin image still throws. Results are in [the SVG texture note](notes/svg-textures.md). Drop when upstream Servo implements it.

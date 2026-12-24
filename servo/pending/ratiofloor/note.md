@@ -1,1 +1,0 @@
-**Do not transfer a negative content size through an aspect ratio.** With `box-sizing: border-box`, padding that is larger than the transferred border box gave a negative content size. It is now zero. Drop when upstream floors `AspectRatio::compute_dependent_size`. The pair leaves out six pages that change between runs of one build.

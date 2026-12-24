@@ -258,6 +258,11 @@ def focused_stages():
     return stages
 
 
+def machine(platform):
+    """Leave out the WebRTC backend, the one part of a platform that can change between full runs."""
+    return {key: value for key, value in platform.items() if key != "webrtc"}
+
+
 def local_runs(directory=FULL):
     """Rebuild full runs in patch order. Only changed rows are stored after base."""
     sources = full_sources()
@@ -283,7 +288,7 @@ def local_runs(directory=FULL):
         if (data["wpt"], data["stage"], data["sources"], data["parent"]) != (
                 PINS["wpt"], name, expected, parent):
             raise ValueError(f"Unexpected revision, sources or parent for {name}")
-        if parent and data["platform"] != platform:
+        if parent and machine(data["platform"]) != machine(platform):
             raise ValueError("Different platforms in full runs")
         platform = data["platform"]
         rows = data["rows"]
@@ -386,8 +391,9 @@ def rebase_table(rebase=None):
         comparison, filename = rebase["comparison"], rebase["report"]
         heading = f"Focused rebase comparison: {old[:10]} → {new[:10]}"
         suites = rebase["suites"]
-        note = ("All four builds use macOS arm64, the same release settings, dummy media and "
-                "experimental WPT options. Selections overlap and are not a full-suite score.")
+        note = (f"All four builds use {rebase.get('platform', 'macOS arm64')}, the same release "
+                "settings, dummy media and experimental WPT options. "
+                "Selections overlap and are not a full-suite score.")
     lines = [
         f"## {heading}", "",
         f"Both patched builds stop at `{comparison}`. "

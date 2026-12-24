@@ -1,0 +1,696 @@
+Subject: [PATCH] servo: Draw SVG use elements that refer to other files
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 7b77d471fde71c3355d20af9859d2b5d377d955b..59b214f39426425043f07a4e1c4701d80bf68dfd 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -248,6 +248,7 @@ use crate::dom::selection::Selection;
+ use crate::dom::servoparser::ServoParser;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::storageevent::StorageEvent;
++use crate::dom::svg::resourcedocument::SVGResourceDocument;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::text::Text;
+@@ -830,6 +831,9 @@ pub(crate) struct Document {
+     /// Container Timing updates awaiting a paint time, keyed by their [ContainerTimingID].
+     container_timing_records:
+         DomRefCell<HashMapTracedValues<ContainerTimingID, ContainerTimingRecordAndElements>>,
++    /// The files that `use` elements in this document refer to, by URL without a fragment.
++    /// <https://svgwg.org/svg2-draft/linking.html#processingURL>
++    svg_resource_documents: DomRefCell<HashMapTracedValues<ServoUrl, SVGResourceDocument>>,
+     /// Queryable content-box axes from the last completed layout. Style
+     /// matching, including lazy pseudo-elements, must not borrow live boxes
+     /// while a formatting context is being rebuilt.
+@@ -6156,6 +6160,7 @@ impl Document {
+             lcp_candidates: DomRefCell::new(Default::default()),
+             paint_timing_info: Cell::new(PaintTimingInfo::now()),
+             container_timing_records: DomRefCell::new(Default::default()),
++            svg_resource_documents: Default::default(),
+             query_container_sizes: Default::default(),
+             content_relevancy: Default::default(),
+             container_first_render_times: DomRefCell::new(Default::default()),
+@@ -7147,6 +7152,12 @@ impl Document {
+             .current_time_in_seconds()
+     }
+ 
++    pub(crate) fn svg_resource_documents(
++        &self,
++    ) -> &DomRefCell<HashMapTracedValues<ServoUrl, SVGResourceDocument>> {
++        &self.svg_resource_documents
++    }
++
+     pub(crate) fn animation_manager(&self) -> &AnimationManager {
+         &self.animation_manager
+     }
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index 1231c5e1118622911963e3c20e7e6eea75d8fbcf..9db26a72de6dd603643f7b5f6ce5497a57165f56 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -8,6 +8,7 @@ mod filter;
+ mod geometry;
+ mod numeric;
+ mod objectlist;
++pub(crate) mod resourcedocument;
+ pub(crate) mod svgaelement;
+ pub(crate) mod svgangle;
+ pub(crate) mod svganimatedangle;
+diff --git a/components/script/dom/svg/resourcedocument.rs b/components/script/dom/svg/resourcedocument.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d5eb9e717aeb1ce7790064364f9dba218e4ba50
+--- /dev/null
++++ b/components/script/dom/svg/resourcedocument.rs
+@@ -0,0 +1,545 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Other files that SVG `use` elements refer to.
++//!
++//! <https://svgwg.org/svg2-draft/linking.html#processingURL>
++
++use bytes::Bytes;
++use data_url::mime::Mime;
++use encoding_rs::{Encoding, UTF_8};
++use html5ever::{LocalName, local_name, ns};
++use indexmap::IndexSet;
++use js::context::{JSContext, NoGC};
++use net_traits::request::{Destination, RequestBuilder, RequestId, RequestMode};
++use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
++use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
++use pixels::CorsStatus;
++use script_traits::DocumentActivity;
++use servo_url::ServoUrl;
++use style::attr::AttrValue;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::weakref::WeakRef;
++use crate::dom::csp::{GlobalCspReporting, Violation};
++use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
++use crate::dom::element::Element;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{CloneChildrenFlag, Node, NodeTraits};
++use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::dom::servoparser::ServoParser;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
++use crate::event_loop::document_loader::{DocumentLoader, LoadType};
++use crate::fetch::fetch::RequestWithGlobalScope;
++use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
++use crate::mime::{APPLICATION, HTML, MimeExt, TEXT, XML};
++use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
++
++/// A file that one or more `use` elements refer to. The document that has the elements
++/// keeps one for each URL.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct SVGResourceDocument {
++    /// Keeps the IDs in this file apart from those in other files.
++    index: usize,
++    /// This never changes, and stays empty while the file loads or if that fails.
++    document: Option<Dom<Document>>,
++    /// The fragments that were asked for. An empty one is the root element.
++    #[no_trace]
++    fragments: IndexSet<String>,
++    /// The SVG fragments to draw again when the file has loaded.
++    #[no_trace]
++    waiting: IndexSet<WeakRef<SVGSVGElement>>,
++}
++
++struct ResourceDocumentContext {
++    document: Trusted<Document>,
++    /// The URL without its fragment.
++    url: ServoUrl,
++    metadata: Option<Metadata>,
++    data: Vec<u8>,
++}
++
++impl FetchResponseListener for ResourceDocumentContext {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        metadata: Result<FetchMetadata, NetworkError>,
++    ) {
++        self.metadata = metadata
++            .ok()
++            .filter(|metadata| metadata.cors_status() == CorsStatus::Safe)
++            .map(|metadata| metadata.metadata().clone())
++            .filter(|metadata| metadata.status.is_success());
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        payload: Bytes,
++    ) {
++        if self.metadata.is_some() {
++            self.data.extend_from_slice(&payload);
++        }
++    }
++
++    fn process_response_eof(
++        mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        response: Result<(), NetworkError>,
++        timing: ResourceFetchTiming,
++    ) {
++        network_listener::submit_timing(cx, global, &self, &response, &timing);
++        let document = self.document.root();
++        if response.is_ok() &&
++            let Some(metadata) = self.metadata.take() &&
++            let Some(resource) = parse_resource_document(cx, &document, metadata, &self.data)
++        {
++            document.svg_resource_document_loaded(cx, &self.url, &resource);
++        }
++        document.finish_load(LoadType::Image(self.url), cx);
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        violations: Vec<Violation>,
++    ) {
++        global.report_csp_violations(cx, violations, None, None);
++    }
++}
++
++impl ResourceTimingListener for ResourceDocumentContext {
++    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
++        (
++            InitiatorType::LocalName(local_name!("use")),
++            self.url.clone(),
++        )
++    }
++}
++
++/// <https://svgwg.org/svg2-draft/linking.html#processingURL-parse>
++fn parse_resource_document(
++    cx: &mut JSContext,
++    document: &Document,
++    metadata: Metadata,
++    data: &[u8],
++) -> Option<DomRoot<Document>> {
++    let content_type = Mime::from_ct(metadata.content_type?.into_inner());
++    let is_html = content_type.type_ == TEXT && content_type.subtype == HTML;
++    let is_xml = content_type.has_suffix(XML) ||
++        (content_type.subtype == XML && [TEXT, APPLICATION].contains(&&*content_type.type_));
++    if !is_html && !is_xml {
++        return None;
++    }
++    let encoding = metadata
++        .charset
++        .and_then(|charset| Encoding::for_label(charset.as_bytes()))
++        .unwrap_or(UTF_8);
++    let (text, _, _) = encoding.decode(data);
++    let text = DOMString::from(text);
++
++    // Nothing runs, loads or plays without a browsing context.
++    let url = metadata.final_url;
++    let loader = DocumentLoader::new(&document.loader());
++    let resource = Document::new(
++        cx,
++        document.window(),
++        HasBrowsingContext::No,
++        Some(url.clone()),
++        None,
++        document.origin().clone(),
++        None,
++        if is_html {
++            IsHTMLDocument::HTMLDocument
++        } else {
++            IsHTMLDocument::NonHTMLDocument
++        },
++        Some(content_type),
++        None,
++        DocumentActivity::Inactive,
++        loader,
++        None,
++        None,
++        false,
++        false,
++        Some(document.insecure_requests_policy()),
++        document.has_trustworthy_ancestor_or_current_origin(),
++        document.custom_element_reaction_stack(),
++        document.creation_sandboxing_flag_set(),
++        document.pipeline_id(),
++        document.image_cache(),
++    );
++    if is_html {
++        ServoParser::parse_html_document(cx, &resource, Some(text), url, None, None, None);
++        return Some(resource);
++    }
++    ServoParser::parse_xml_document(cx, &resource, Some(text), url, None).then_some(resource)
++}
++
++/// Split a URL into the URL of a file and a fragment.
++fn split_fragment(mut url: ServoUrl) -> (ServoUrl, String) {
++    let fragment = url.fragment().unwrap_or_default().to_owned();
++    url.set_fragment(None);
++    (url, fragment)
++}
++
++/// <https://svgwg.org/svg2-draft/linking.html#processingURL-target>
++fn target_element(no_gc: &NoGC, document: &Document, fragment: &str) -> Option<DomRoot<Element>> {
++    let target = if fragment.is_empty() {
++        document.GetDocumentElement()
++    } else {
++        document
++            .get_element_by_id(no_gc, &Atom::from(fragment))
++            .or_else(|| {
++                let id = percent_decode_str(fragment).decode_utf8_lossy();
++                document.get_element_by_id(no_gc, &Atom::from(&*id))
++            })
++    };
++    target.filter(|target| target.is_svg_element())
++}
++
++/// The value of the `href` or `xlink:href` attribute that applies.
++fn href_value(element: &Element) -> Option<String> {
++    element
++        .href_attribute()
++        .map(|href| href.value().trim_matches(char::is_whitespace).to_owned())
++}
++
++/// Give an element in the image one `href` attribute.
++fn set_reference(cx: &mut JSContext, element: &Element, href: String) {
++    element.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
++    element.set_attribute(cx, &local_name!("href"), href.into());
++}
++
++/// The fragment of a URL that refers to this document.
++fn same_document_fragment(document: &Document, url: &ServoUrl) -> Option<String> {
++    let (url, fragment) = split_fragment(url.clone());
++    (url == split_fragment(document.url()).0).then_some(fragment)
++}
++
++/// The absolute URLs of the `use` elements in the subtree of a target.
++fn nested_references(no_gc: &NoGC, resource: &Document, fragment: &str) -> Vec<ServoUrl> {
++    let Some(target) = target_element(no_gc, resource, fragment) else {
++        return Vec::new();
++    };
++    target
++        .upcast::<Node>()
++        .traverse_preorder(ShadowIncluding::No)
++        .filter_map(DomRoot::downcast::<Element>)
++        .filter(|element| element.is_svg_element() && element.local_name() == &local_name!("use"))
++        .filter_map(|element| href_value(&element))
++        .filter_map(|href| resource.base_url().join(&href).ok())
++        .collect()
++}
++
++impl Document {
++    /// Load the file that this `use` element refers to, if it is not in this document.
++    pub(super) fn load_use_element_reference(&self, cx: &mut JSContext, use_element: &Element) {
++        if let Some(href) = href_value(use_element) &&
++            !href.starts_with('#') &&
++            let Ok(url) = self.base_url().join(&href)
++        {
++            self.load_svg_resource_document(cx, url);
++        }
++    }
++
++    /// Load the file that a `use` element refers to, and those that its target refers to.
++    fn load_svg_resource_document(&self, cx: &mut JSContext, url: ServoUrl) {
++        if !self.has_browsing_context() {
++            return;
++        }
++        let mut urls = vec![url];
++        while let Some(url) = urls.pop() {
++            // <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
++            // > this specification does not allow cross-origin and data URL resource
++            // > requests in ‘use’
++            if url.scheme() == "data" || same_document_fragment(self, &url).is_some() {
++                continue;
++            }
++            let (url, fragment) = split_fragment(url);
++            let resource = {
++                let mut resources = self.svg_resource_documents().safe_borrow_mut(cx.no_gc());
++                if let Some(resource) = resources.0.get_mut(&url) {
++                    if !resource.fragments.insert(fragment.clone()) {
++                        continue;
++                    }
++                    Some(resource.document.as_deref().map(DomRoot::from_ref))
++                } else {
++                    let index = resources.0.len();
++                    resources.insert(
++                        url.clone(),
++                        SVGResourceDocument {
++                            index,
++                            document: None,
++                            fragments: IndexSet::from([fragment.clone()]),
++                            waiting: Default::default(),
++                        },
++                    );
++                    None
++                }
++            };
++            match resource {
++                Some(Some(resource)) => {
++                    urls.extend(nested_references(cx.no_gc(), &resource, &fragment));
++                },
++                Some(None) => {},
++                None => self.fetch_svg_resource_document(url),
++            }
++        }
++    }
++
++    /// <https://svgwg.org/svg2-draft/linking.html#processingURL-fetch>
++    fn fetch_svg_resource_document(&self, url: ServoUrl) {
++        let global = self.owner_global();
++        let request = RequestBuilder::new(
++            Some(self.webview_id()),
++            ensure_blob_referenced_by_url_is_kept_alive(&global, url.clone()),
++            global.get_referrer(),
++        )
++        .destination(Destination::Image)
++        .mode(RequestMode::SameOrigin)
++        .with_global_scope(&global);
++        let context = ResourceDocumentContext {
++            document: Trusted::new(self),
++            url: url.clone(),
++            metadata: None,
++            data: Vec::new(),
++        };
++        // > Unresolved references in the non-presentation attributes of structurally
++        // > external elements prevent the load event from firing.
++        self.fetch_blocking(LoadType::Image(url), request, context);
++    }
++
++    fn svg_resource_document_loaded(
++        &self,
++        cx: &mut JSContext,
++        url: &ServoUrl,
++        document: &Document,
++    ) {
++        let (fragments, waiting) = {
++            let mut resources = self.svg_resource_documents().safe_borrow_mut(cx.no_gc());
++            let Some(resource) = resources.0.get_mut(url) else {
++                return;
++            };
++            resource.document = Some(Dom::from_ref(document));
++            (
++                resource.fragments.clone(),
++                std::mem::take(&mut resource.waiting),
++            )
++        };
++        for fragment in fragments {
++            for url in nested_references(cx.no_gc(), document, &fragment) {
++                self.load_svg_resource_document(cx, url);
++            }
++        }
++        for root in waiting.iter().filter_map(WeakRef::root) {
++            root.invalidate_serialized_subtree(cx.no_gc());
++        }
++    }
++
++    /// The document at this URL and its index. Without one, draw `root` again when it loads.
++    fn svg_resource_document(
++        &self,
++        no_gc: &NoGC,
++        url: &ServoUrl,
++        root: &SVGSVGElement,
++    ) -> Option<(usize, DomRoot<Document>)> {
++        let mut resources = self.svg_resource_documents().safe_borrow_mut(no_gc);
++        let resource = resources.0.get_mut(url)?;
++        if let Some(document) = resource.document.as_deref() {
++            return Some((resource.index, DomRoot::from_ref(document)));
++        }
++        // A file that failed keeps this list, so forget the fragments that are gone.
++        if resource.waiting.len().is_power_of_two() {
++            resource.waiting.retain(WeakRef::is_alive);
++        }
++        resource.waiting.insert(WeakRef::new(root));
++        None
++    }
++}
++
++/// Copies the targets of `use` elements in other files, and what those refer to, to the
++/// image of an SVG fragment.
++struct ResourceCopier {
++    /// Starts each ID that comes from this file.
++    prefix: String,
++    base_url: ServoUrl,
++    /// The IDs that the copies refer to, as they are in the file.
++    references: Vec<String>,
++}
++
++impl ResourceCopier {
++    /// The image has one tree, so give the IDs of each file their own names. The decoder
++    /// does not read a reference to an ID with a space or a bracket.
++    fn renamed(&self, id: &str) -> String {
++        format!(
++            "{}{}",
++            self.prefix,
++            utf8_percent_encode(id, NON_ALPHANUMERIC)
++        )
++    }
++
++    /// The new name of an ID that a copy refers to.
++    fn rename_reference(&mut self, id: &str) -> String {
++        self.references.push(id.to_owned());
++        self.renamed(id)
++    }
++
++    /// Rename each `url(#id)` in a CSS value.
++    fn rename_urls(&mut self, value: &str) -> Option<String> {
++        let mut result = String::new();
++        let mut rest = value;
++        while let Some(start) = rest.find("url(") {
++            let (before, url) = rest.split_at(start + "url(".len());
++            let end = url.find(')')?;
++            result.push_str(before);
++            let id = url[..end].trim().trim_matches(['"', '\'']).trim();
++            match id.strip_prefix('#') {
++                Some(id) => {
++                    result.push('#');
++                    result.push_str(&self.rename_reference(id));
++                },
++                None => result.push_str(&url[..end]),
++            }
++            rest = &url[end..];
++        }
++        if result.is_empty() {
++            return None;
++        }
++        result.push_str(rest);
++        Some(result)
++    }
++
++    fn rename_references(&mut self, cx: &mut JSContext, element: &Element) {
++        if let Some(id) = element.get_id() {
++            let id = Atom::from(self.renamed(&id));
++            element.set_attribute(cx, &local_name!("id"), AttrValue::Atom(id));
++        }
++        if let Some(href) = href_value(element) {
++            let href = match href.strip_prefix('#') {
++                Some(id) => Some(format!("#{}", self.rename_reference(id))),
++                None => self.base_url.join(&href).ok().map(ServoUrl::into_string),
++            };
++            set_reference(cx, element, href.unwrap_or_default());
++        }
++        let values: Vec<_> = element
++            .attrs()
++            .borrow()
++            .iter()
++            .filter(|attr| attr.namespace() == &ns!() && can_refer_to_elements(attr.local_name()))
++            .filter_map(|attr| {
++                let value = self.rename_urls(&attr.value())?;
++                Some((attr.local_name().clone(), value))
++            })
++            .collect();
++        for (name, value) in values {
++            element.set_attribute(cx, &name, value.into());
++        }
++    }
++}
++
++fn can_refer_to_elements(name: &LocalName) -> bool {
++    matches!(
++        *name,
++        local_name!("clip-path") |
++            local_name!("fill") |
++            local_name!("filter") |
++            local_name!("marker-end") |
++            local_name!("marker-mid") |
++            local_name!("marker-start") |
++            local_name!("mask") |
++            local_name!("stroke") |
++            local_name!("style")
++    )
++}
++
++impl SVGSVGElement {
++    /// The copies to draw for a `use` element that refers to another file, or nothing if
++    /// it refers to its own document. Either way this points the element to its target in
++    /// the image.
++    pub(super) fn process_external_use_element(
++        &self,
++        cx: &mut JSContext,
++        use_element: &Element,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Option<Vec<DomRoot<Node>>> {
++        let href = href_value(use_element).filter(|href| !href.starts_with('#'))?;
++        let document = self.owner_document();
++        let url = document.base_url().join(&href).ok()?;
++        if let Some(fragment) = same_document_fragment(&document, &url) {
++            set_reference(cx, use_element, format!("#{fragment}"));
++            return None;
++        }
++        document.load_svg_resource_document(cx, url.clone());
++        let (url, fragment) = split_fragment(url);
++        let (index, resource) = document.svg_resource_document(cx.no_gc(), &url, self)?;
++        let target = target_element(cx.no_gc(), &resource, &fragment)?;
++
++        let mut copier = ResourceCopier {
++            prefix: format!("{}-{index}-", self.uuid()),
++            base_url: resource.base_url(),
++            references: Vec::new(),
++        };
++        // The root element can be a target without an ID.
++        let id = copier.renamed(target.get_id().as_deref().unwrap_or_default());
++        set_reference(cx, use_element, format!("#{id}"));
++
++        let mut copies = Vec::new();
++        let mut targets = vec![target];
++        while let Some(target) = targets.pop() {
++            let node = target.upcast::<Node>();
++            if node
++                .inclusive_ancestors(ShadowIncluding::No)
++                .filter_map(DomRoot::downcast::<Element>)
++                .any(|ancestor| referenced.contains(&ancestor))
++            {
++                continue;
++            }
++            let copy = Node::clone(
++                cx,
++                node,
++                Some(&use_element.owner_document()),
++                CloneChildrenFlag::CloneChildren,
++                None,
++            );
++            for node in copy.traverse_preorder(ShadowIncluding::No) {
++                if let Some(element) = node.downcast::<Element>() {
++                    copier.rename_references(cx, element);
++                }
++            }
++            if copies.is_empty() &&
++                let Some(element) = copy.downcast::<Element>()
++            {
++                element.set_attribute(cx, &local_name!("id"), AttrValue::Atom(Atom::from(&*id)));
++            }
++            referenced.push(target);
++            copies.push(copy);
++            targets.extend(
++                copier
++                    .references
++                    .drain(..)
++                    .filter_map(|id| resource.get_element_by_id(cx.no_gc(), &Atom::from(id)))
++                    .filter(|element| element.is_svg_element()),
++            );
++        }
++        Some(copies)
++    }
++}
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 1ce343c485363f82a676158eea1967acd197aab5..82d31d668104da170a7006a986c58ed7d53a66dc 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -181,6 +181,10 @@ impl SVGSVGElement {
+         self.upcast::<SVGElement>().outermost_svg().as_deref() == Some(self)
+     }
+ 
++    pub(super) fn uuid(&self) -> &Uuid {
++        &self.uuid
++    }
++
+     pub(super) fn animations(&self) -> &DomRefCell<Option<Box<AnimationSet>>> {
+         &self.animations
+     }
+@@ -505,7 +509,14 @@ impl SVGSVGElement {
+                 }
+                 match *element.local_name() {
+                     local_name!("use") => {
+-                        clones.extend(self.process_single_use_element(cx, element, &mut referenced))
++                        match self.process_external_use_element(cx, element, &mut referenced) {
++                            Some(copies) => clones.extend(copies),
++                            None => clones.extend(self.process_single_use_element(
++                                cx,
++                                element,
++                                &mut referenced,
++                            )),
++                        }
+                     },
+                     local_name!("text") => self.serialized_subtree_has_text.set(true),
+                     _ => {},
+diff --git a/components/script/dom/svg/svguseelement.rs b/components/script/dom/svg/svguseelement.rs
+index c0ffdc28b8b9877df2d9ac7332f9b0bf3a95b3a3..7722d33acaafc7dbe6b1369d9abc91d211902c82 100644
+--- a/components/script/dom/svg/svguseelement.rs
++++ b/components/script/dom/svg/svguseelement.rs
+@@ -5,15 +5,18 @@
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+-use html5ever::{LocalName, Prefix};
++use html5ever::{LocalName, Prefix, local_name, ns};
++use js::context::JSContext;
+ use js::rust::HandleObject;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGUseElementBinding::SVGUseElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+-use crate::dom::node::Node;
++use crate::dom::element::attributes::storage::AttrRef;
++use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, Node, NodeTraits};
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svganimatedstring::{SVGAnimatedString, animated_string_getter};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+@@ -66,4 +69,31 @@ impl VirtualMethods for SVGUseElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+     }
++
++    /// <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
++    fn attribute_mutated(
++        &self,
++        cx: &mut JSContext,
++        attr: AttrRef<'_>,
++        mutation: AttributeMutation,
++    ) {
++        self.super_type()
++            .unwrap()
++            .attribute_mutated(cx, attr, mutation);
++        if attr.local_name() == &local_name!("href") &&
++            matches!(attr.namespace(), &ns!() | &ns!(xlink)) &&
++            self.upcast::<Node>().is_connected()
++        {
++            self.owner_document()
++                .load_use_element_reference(cx, self.upcast());
++        }
++    }
++
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.owner_document()
++                .load_use_element_reference(cx, self.upcast());
++        }
++    }
+ }

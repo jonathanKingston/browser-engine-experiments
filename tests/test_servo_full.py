@@ -24,12 +24,12 @@ class FullRunTests(unittest.TestCase):
         pins.start()
         self.addCleanup(pins.stop)
 
-    def reports(self, name, count=2, os="mac"):
+    def reports(self, name, count=2, os="mac", **extra):
         paths = []
         for i in range(6):
             path = self.folder / f"{name}-{i}.json"
             info = dict(product="servo", browser_version=name, revision=PINS["wpt"],
-                        processor="aarch64", os=os, os_version="27", debug=False)
+                        processor="aarch64", os=os, os_version="27", debug=False, **extra)
             sub = {"name": "repeated", "status": "PASS"}
             row = {"test": f"/{i}", "status": "OK", "subtests": [sub] * (count if i == 1 else 2)}
             path.write_text(json.dumps({"run_info": info, "results": [row]}))
@@ -64,6 +64,34 @@ class FullRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parent"):
             list(local_runs(self.folder))
 
+    def test_the_webrtc_backend_can_change_between_runs(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors", webrtc="libwebrtc"), self.folder)
+        platforms = [platform for _, platform, _ in local_runs(self.folder)]
+        self.assertEqual([p.get("webrtc") for p in platforms], [None, "libwebrtc"])
+        shards = self.reports("gridaxes", webrtc="libwebrtc")
+        report = json.loads(shards[0].read_text())
+        del report["run_info"]["webrtc"]
+        shards[0].write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "platforms"):
+            record("gridaxes", shards, self.folder)
+
+    def test_an_archive_must_name_the_pinned_sources(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors", count=1), self.folder)
+        path = self.folder / "selectors.json.xz"
+        data = json.loads(lzma.decompress(path.read_bytes()))
+        # Another tree with a matching digest: only the comparison with the pins can tell.
+        data["sources"] = {**data["sources"], "servo": "1" * 40}
+        raw = encode(data)
+        path.write_bytes(lzma.compress(raw))
+        index = self.folder / "runs.json"
+        records = json.loads(index.read_text())
+        records[-1]["sha256"] = hashlib.sha256(raw).hexdigest()
+        index.write_text(json.dumps(records))
+        with self.assertRaisesRegex(ValueError, "sources"):
+            list(local_runs(self.folder))
+
     def test_reject_wrong_shards_or_stage(self):
         parts = self.reports("base")
         with self.assertRaisesRegex(ValueError, "base"):
@@ -84,8 +112,9 @@ class FullRunTests(unittest.TestCase):
 
 class ServoRebaseTests(unittest.TestCase):
     def test_formatting_only_maps_the_named_archive_and_tree(self):
-        from servo_score import PREVIOUS, full_sources, recorded_sources
-        current = full_sources()
+        from servo_score import PREVIOUS, first_rebase_pins, full_sources, recorded_sources, source_pins
+        comparison = PREVIOUS["comparison"]
+        current = {**full_sources(), comparison: source_pins(first_rebase_pins())[comparison]}
         for name, entry in PREVIOUS["formatted_sources"].items():
             with self.subTest(name=name):
                 digest = entry["sha256"]
@@ -105,6 +134,20 @@ class ServoRebaseTests(unittest.TestCase):
                     self.assertNotEqual(original[repo], tree)
                     with self.assertRaisesRegex(ValueError, "formatted"):
                         recorded_sources(name, {**pins, repo: "unrelated"}, digest)
+
+    def test_measured_trees_stand_beside_the_pinned_ones(self):
+        from servo_score import DATA, PREVIOUS, full_sources
+        readme = (DATA / "README.md").read_text()
+        sources = full_sources()
+        measured = {name: entry["measured"] for name, entry in PREVIOUS["formatted_sources"].items() if "measured" in entry}
+        # The runs whose README section names a tree that the result file does not.
+        self.assertEqual(set(measured), {"canvasmath", "svgsubpixels"})
+        for name, trees in measured.items():
+            for repo, tree in trees.items():
+                with self.subTest(name=name, repo=repo):
+                    self.assertRegex(tree, "^[0-9a-f]{40}$")
+                    self.assertIn(f"`{tree}`", readme)
+                    self.assertNotEqual(tree, sources[name][repo])
 
     def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
         from servo_score import PREVIOUS, first_rebase_pins, full_sources, previous_pins, source_pins

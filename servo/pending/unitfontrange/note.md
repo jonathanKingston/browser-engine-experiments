@@ -1,0 +1,1 @@
+**Skip fonts that exclude `0` or `水` for the `ch` and `ic` units.** The first available font can have a `unicode-range` that leaves out the character that a unit measures. It never draws that character, but `ch` and `ic` still used its width. They now use the font that would draw it. Drop when upstream Servo checks the range for these units.

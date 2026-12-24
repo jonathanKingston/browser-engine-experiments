@@ -1,0 +1,1649 @@
+Subject: [PATCH] servo: Check the origin of Cache Storage requests
+
+diff --git a/components/constellation/cache_storage.rs b/components/constellation/cache_storage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8621855ee8683643079c9a9c2b57f07049478b6
+--- /dev/null
++++ b/components/constellation/cache_storage.rs
+@@ -0,0 +1,109 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Decides which content processes can use the cache storage of which storage keys.
++//!
++//! Content processes can't reach the cache storage threads. Each one is given a
++//! [`CacheStorageConnector`] that is created here, so the constellation knows which process a
++//! request comes from without having to believe what the process says about itself.
++
++use crossbeam_channel::{Receiver, Sender, unbounded};
++use log::warn;
++use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_base::id::ScriptEventLoopId;
++use storage_traits::cache_storage::{
++    CacheStorageConnector, CacheStorageRequest, CacheStorageThreadMessage,
++};
++use storage_traits::client_storage::StorageKey;
++
++pub(crate) struct CacheStorage {
++    /// The cache storage threads for public and private browsing.
++    pub(crate) public_sender: GenericSender<CacheStorageThreadMessage>,
++    pub(crate) private_sender: GenericSender<CacheStorageThreadMessage>,
++    /// Requests from script event loops, which can host several storage keys and gain more.
++    /// The constellation checks these against the pipelines of the event loop.
++    event_loop_sender: Sender<(ScriptEventLoopId, CacheStorageRequest)>,
++    pub(crate) event_loop_receiver: Receiver<(ScriptEventLoopId, CacheStorageRequest)>,
++}
++
++fn send(
++    sender: &GenericSender<CacheStorageThreadMessage>,
++    storage_key: StorageKey,
++    request: CacheStorageRequest,
++) {
++    let message = CacheStorageThreadMessage::Operation(storage_key, request.operation);
++    if let Err(error) = sender.send(message) {
++        warn!("Failed to send a request to the cache storage thread: {error}");
++    }
++}
++
++impl CacheStorage {
++    pub(crate) fn new(
++        public_sender: GenericSender<CacheStorageThreadMessage>,
++        private_sender: GenericSender<CacheStorageThreadMessage>,
++    ) -> Self {
++        let (event_loop_sender, event_loop_receiver) = unbounded();
++        Self {
++            public_sender,
++            private_sender,
++            event_loop_sender,
++            event_loop_receiver,
++        }
++    }
++
++    fn sender(&self, is_private: bool) -> &GenericSender<CacheStorageThreadMessage> {
++        if is_private {
++            &self.private_sender
++        } else {
++            &self.public_sender
++        }
++    }
++
++    /// Hand over a request of a client whose storage key was found.
++    pub(crate) fn send(
++        &self,
++        storage_key: StorageKey,
++        request: CacheStorageRequest,
++        is_private: bool,
++    ) {
++        send(self.sender(is_private), storage_key, request);
++    }
++
++    pub(crate) fn connector_for_event_loop(
++        &self,
++        id: ScriptEventLoopId,
++    ) -> Option<CacheStorageConnector> {
++        let sender = self.event_loop_sender.clone();
++        GenericCallback::new(move |request| match request {
++            Ok(request) => {
++                let _ = sender.send((id, request));
++            },
++            Err(error) => warn!("Invalid cache storage request: {error:?}"),
++        })
++        .ok()
++    }
++
++    /// A connector for shared or service workers, which can outlive the pipeline that they send
++    /// their messages in the name of. It is bound to their storage key instead.
++    pub(crate) fn connector_for_storage_key(
++        &self,
++        storage_key: StorageKey,
++        is_private: bool,
++    ) -> Option<CacheStorageConnector> {
++        let sender = self.sender(is_private).clone();
++        GenericCallback::new(
++            move |request: Result<CacheStorageRequest, _>| match request {
++                Ok(request) if request.origin == *storage_key.origin() => {
++                    send(&sender, storage_key.clone(), request)
++                },
++                Ok(request) => {
++                    warn!("Attempt to use cache storage from an unexpected origin.");
++                    request.refuse();
++                },
++                Err(error) => warn!("Invalid cache storage request: {error:?}"),
++            },
++        )
++        .ok()
++    }
++}
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 6477127cf388dcdb87fcb5eea287f7ac237a08be..23375bb7f70ca1d519292020ab439bfb4db15001 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -185,7 +185,7 @@ use servo_constellation_traits::{
+ };
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+-use storage_traits::cache_storage::CacheStorageThreadMessage;
++use storage_traits::cache_storage::{CacheStorageRequest, CacheStorageThreadMessage};
+ use storage_traits::client_storage::ClientStorageThreadMessage;
+ use storage_traits::client_storage::connection::ToClient;
+ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+@@ -203,6 +203,7 @@ use crate::browsingcontext::{
+     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
+     NewBrowsingContextInfo,
+ };
++use crate::cache_storage::CacheStorage;
+ use crate::constellation_webview::{
+     ConstellationWebView, OngoingHistoryTraversalRequest, QueuedHistoryTraversalRequest,
+ };
+@@ -474,6 +475,9 @@ pub struct Constellation<STF, SWF> {
+     /// Access to the web locks threads, on behalf of content processes.
+     pub(crate) web_locks: WebLocks,
+ 
++    /// Gives content processes access to cache storage.
++    pub(crate) cache_storage: CacheStorage,
++
+     /// A channel for the constellation to send messages to the font
+     /// cache thread.
+     pub(crate) system_font_service: Arc<SystemFontServiceProxy>,
+@@ -708,6 +712,12 @@ pub struct InitialConstellationState {
+     /// A channel to the storage thread.
+     pub private_storage_threads: StorageThreads,
+ 
++    /// A channel to the cache storage thread for public browsing.
++    pub public_cache_storage_sender: GenericSender<CacheStorageThreadMessage>,
++
++    /// A channel to the cache storage thread for private browsing.
++    pub private_cache_storage_sender: GenericSender<CacheStorageThreadMessage>,
++
+     /// A channel to the web locks thread for public browsing.
+     pub public_web_locks_sender: Sender<NewWebLocksConnection>,
+ 
+@@ -862,6 +872,10 @@ where
+                         state.public_web_locks_sender,
+                         state.private_web_locks_sender,
+                     ),
++                    cache_storage: CacheStorage::new(
++                        state.public_cache_storage_sender,
++                        state.private_cache_storage_sender,
++                    ),
+                     system_font_service: state.system_font_service,
+                     sw_managers: Default::default(),
+                     service_worker_creators: Default::default(),
+@@ -1345,6 +1359,7 @@ where
+             BackgroundHangMonitor(HangAlert),
+             Embedder(EmbedderToConstellationMessage),
+             WebLocks(ScriptEventLoopId, WebLocksConnect),
++            CacheStorage(ScriptEventLoopId, CacheStorageRequest),
+             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
+             RemoveProcess(usize),
+         }
+@@ -1367,6 +1382,7 @@ where
+         sel.recv(&self.shared_worker_exit_receiver);
+         sel.recv(&self.service_worker_client_query_receiver);
+         sel.recv(&self.web_locks.event_loop_receiver);
++        sel.recv(&self.cache_storage.event_loop_receiver);
+ 
+         #[cfg(feature = "multiprocess")]
+         self.process_manager.register(&mut sel);
+@@ -1409,9 +1425,15 @@ where
+                         .expect("Unexpected web locks channel disconnect");
+                     Ok(Request::WebLocks(event_loop_id, connection))
+                 },
++                7 => {
++                    let (event_loop_id, request) = oper
++                        .recv(&self.cache_storage.event_loop_receiver)
++                        .expect("Unexpected cache storage channel disconnect");
++                    Ok(Request::CacheStorage(event_loop_id, request))
++                },
+                 _ => {
+                     // This can only be a error reading on a closed lifeline receiver.
+-                    let process_index = index - 7;
++                    let process_index = index - 8;
+                     #[cfg(feature = "multiprocess")]
+                     let _ = oper.recv(self.process_manager.receiver_at(process_index));
+                     Ok(Request::RemoveProcess(process_index))
+@@ -1462,6 +1484,9 @@ where
+             Request::WebLocks(event_loop_id, connection) => {
+                 self.handle_web_locks_connect(event_loop_id, connection)
+             },
++            Request::CacheStorage(event_loop_id, request) => {
++                self.handle_cache_storage_request(event_loop_id, request)
++            },
+             #[cfg(feature = "multiprocess")]
+             Request::RemoveProcess(index) => self.process_manager.remove(index),
+             #[cfg(not(feature = "multiprocess"))]
+@@ -2670,17 +2695,46 @@ where
+         })
+     }
+ 
+-    /// Hands a web locks connection over to the web locks thread, if the event loop that
+-    /// opened it can use the origin's locks. Otherwise the client's end is dropped, which
+-    /// the client sees as the connection closing.
+-    fn handle_web_locks_connect(&mut self, id: ScriptEventLoopId, connection: WebLocksConnect) {
+-        // The final URL of a redirected document is sent before the document runs, but on
+-        // another channel. So first handle the script messages that are already waiting.
++    /// The final URL of a redirected document is sent before the document runs, but on another
++    /// channel than that of the web locks and cache storage of the document. So handle the script
++    /// messages that are already waiting before those.
++    fn handle_waiting_requests_from_script(&mut self) {
+         for _ in 0..self.script_receiver.len() {
+             if let Ok(Ok(message)) = self.script_receiver.try_recv() {
+                 self.handle_request_from_script(message);
+             }
+         }
++    }
++
++    /// Hands a cache storage request over to the cache storage thread, if the client is in the
++    /// event loop that sent it. The storage key is for the origin of the pipeline of the client.
++    fn handle_cache_storage_request(
++        &mut self,
++        id: ScriptEventLoopId,
++        request: CacheStorageRequest,
++    ) {
++        self.handle_waiting_requests_from_script();
++        let pipeline = self
++            .pipelines
++            .get(&request.pipeline_id)
++            .filter(|pipeline| pipeline.event_loop.id() == id);
++        let storage_key = pipeline
++            .and_then(|pipeline| self.pipeline_origin(pipeline.id))
++            .filter(|origin| *origin == request.origin)
++            .and_then(StorageKey::new);
++        let (Some(pipeline), Some(storage_key)) = (pipeline, storage_key) else {
++            warn!("Attempt to use cache storage from an unexpected client.");
++            return request.refuse();
++        };
++        let is_private = pipeline.event_loop.is_private();
++        self.cache_storage.send(storage_key, request, is_private);
++    }
++
++    /// Hands a web locks connection over to the web locks thread, if the event loop that
++    /// opened it can use the origin's locks. Otherwise the client's end is dropped, which
++    /// the client sees as the connection closing.
++    fn handle_web_locks_connect(&mut self, id: ScriptEventLoopId, connection: WebLocksConnect) {
++        self.handle_waiting_requests_from_script();
+         if !self.event_loop_hosts_origin(id, &connection.origin) {
+             return warn!("Attempt to use web locks from an unexpected origin.");
+         }
+@@ -2746,6 +2800,20 @@ where
+                         .connector_for_origin(origin.clone(), is_private),
+                 );
+         }
++        if let Some(storage_key) = self
++            .pipeline_origin(pipeline_id)
++            .filter(|pipeline_origin| *pipeline_origin == origin)
++            .and_then(StorageKey::new)
++        {
++            request
++                .creation
++                .init
++                .storage_threads
++                .set_cache_storage_connector(
++                    self.cache_storage
++                        .connector_for_storage_key(storage_key, is_private),
++                );
++        }
+         request.creation.init.script_to_constellation_chan = self.script_sender.clone();
+         request.creation.init.pipeline_id = pipeline_id;
+         request.creation.init.ancestor_sites = pipeline.ancestor_sites.clone();
+@@ -3878,6 +3946,12 @@ where
+                     namespace_request_sender: self.namespace_ipc_sender.clone(),
+                     client_query_sender,
+                     web_locks_connector: self.web_locks.connector_for_origin(origin.clone(), false),
++                    cache_storage_connector: StorageKey::new(origin.clone()).and_then(
++                        |storage_key| {
++                            self.cache_storage
++                                .connector_for_storage_key(storage_key, false)
++                        },
++                    ),
+                 };
+ 
+                 #[cfg(feature = "multiprocess")]
+@@ -4152,17 +4226,23 @@ where
+         }
+ 
+         debug!("Exiting public cache storage thread.");
+-        if let Err(e) = generic_channel::GenericSend::send(
+-            &self.public_storage_threads,
+-            CacheStorageThreadMessage::Exit(public_cache_storage_generic_sender),
+-        ) {
++        if let Err(e) = self
++            .cache_storage
++            .public_sender
++            .send(CacheStorageThreadMessage::Exit(
++                public_cache_storage_generic_sender,
++            ))
++        {
+             warn!("Exit public cache storage thread failed ({})", e);
+         }
+         debug!("Exiting private cache storage thread.");
+-        if let Err(e) = generic_channel::GenericSend::send(
+-            &self.private_storage_threads,
+-            CacheStorageThreadMessage::Exit(private_cache_storage_generic_sender),
+-        ) {
++        if let Err(e) = self
++            .cache_storage
++            .private_sender
++            .send(CacheStorageThreadMessage::Exit(
++                private_cache_storage_generic_sender,
++            ))
++        {
+             warn!("Exit private cache storage thread failed ({})", e);
+         }
+ 
+diff --git a/components/constellation/event_loop.rs b/components/constellation/event_loop.rs
+index be05c621b1af4f18cef4f35c5a49a9e11ee7fd7f..4cfda3dacbd8021b6baec710951c7e91c4f8e236 100644
+--- a/components/constellation/event_loop.rs
++++ b/components/constellation/event_loop.rs
+@@ -79,6 +79,11 @@ impl EventLoop {
+                 .web_locks
+                 .connector_for_event_loop(event_loop_id),
+         );
++        storage_threads.set_cache_storage_connector(
++            constellation
++                .cache_storage
++                .connector_for_event_loop(event_loop_id),
++        );
+         let initial_script_state = InitialScriptState {
+             id: event_loop_id,
+             script_to_constellation_sender: constellation.script_sender.clone(),
+diff --git a/components/constellation/lib.rs b/components/constellation/lib.rs
+index 4db86d502f77e34ec0650639864bbd92158c30ee..d833a62b660450c5399f6e43b787f366591980d2 100644
+--- a/components/constellation/lib.rs
++++ b/components/constellation/lib.rs
+@@ -12,6 +12,7 @@ mod web_locks;
+ 
+ mod broadcastchannel;
+ mod browsingcontext;
++mod cache_storage;
+ mod constellation;
+ mod constellation_webview;
+ mod embedder;
+diff --git a/components/script/dom/serviceworker/cachestorage.rs b/components/script/dom/serviceworker/cachestorage.rs
+index 586d76724e68a68c0068b984d23eefdb7ae1290a..b985d64f9fd468ad3a070660c110370bb97e75fd 100644
+--- a/components/script/dom/serviceworker/cachestorage.rs
++++ b/components/script/dom/serviceworker/cachestorage.rs
+@@ -21,10 +21,10 @@ use net_traits::service_workers::{ServiceWorkerFetchResponse, ServiceWorkerRespo
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::js_string_to_code_units;
+-use servo_base::generic_channel::{GenericCallback, GenericSend};
+-use servo_url::ImmutableOrigin;
+-use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+-use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
++use servo_base::generic_channel::GenericCallback;
++use storage_traits::cache_storage::{
++    CacheStorageOperation, CacheStorageRequest, CacheStorageSteps, CacheStorageThreadResponse,
++};
+ 
+ use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::{
+     CacheStorageMethods, MultiCacheQueryOptions,
+@@ -99,6 +99,24 @@ impl CacheStorage {
+         callback
+     }
+ 
++    /// Run the parallel steps of a method in the backend, and return the promise that the
++    /// response settles.
++    fn run_steps(
++        &self,
++        cx: &mut JSContext,
++        promise: RootedPromise,
++        steps: CacheStorageSteps,
++    ) -> RootedPromise {
++        match run_steps(&self.global(), steps, self.get_or_setup_callback()) {
++            Ok(()) => self
++                .pending_promises
++                .borrow_mut()
++                .push_back(promise.to_traced()),
++            Err(error) => promise.reject_error(cx, error),
++        }
++        promise
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cachestorage-interface>
+     fn handle_response(&self, cx: &mut JSContext, response: Option<CacheStorageThreadResponse>) {
+         let response = match response {
+@@ -238,6 +256,18 @@ impl CacheStorage {
+                     .collect();
+                 promise.resolve_native(cx, &cache_keys);
+             },
++            CacheStorageThreadResponse::Refused(error) => {
++                let Some(promise) = self
++                    .pending_promises
++                    .borrow_mut()
++                    .pop_front()
++                    .map(|promise| promise.root(cx))
++                else {
++                    debug_assert!(false, "No pending promise for Refused response.");
++                    return;
++                };
++                promise.reject_error(cx, Error::Operation(Some(error)));
++            },
+         }
+     }
+ }
+@@ -301,40 +331,26 @@ impl ToJSValConvertible for CacheName {
+     }
+ }
+ 
+-/// <https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map>
+-fn relevant_name_to_cache_map(
++/// Run steps of `global` in the backend, on the
++/// [relevant name to cache map](https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map).
++fn run_steps(
+     global: &GlobalScope,
+-    origin: ImmutableOrigin,
+-) -> Result<StorageProxyMap, Error> {
+-    // The relevant name to cache map for a CacheStorage object
+-    // is the name to cache map associated with the result of
+-    // running obtain a local storage bottle map with
+-    // the object’s relevant settings object and "caches".
+-    // <https://storage.spec.whatwg.org/#obtain-a-local-storage-bottle-map>
++    steps: CacheStorageSteps,
++    callback: GenericCallback<CacheStorageThreadResponse>,
++) -> Fallible<()> {
+     // An opaque origin has no storage key, so it has no such map.
++    let origin = global.origin().immutable().clone();
+     if !origin.is_tuple() {
+         return Err(Error::Security(None));
+     }
+-    let handle = global.storage_threads().client_storage_handle();
+-    let message = handle
+-        .obtain_a_storage_bottle_map(
+-            StorageType::Local,
+-            global.webview_id(),
+-            StorageIdentifier::Caches,
++    global
++        .storage_threads()
++        .send_cache_storage_request(CacheStorageRequest {
++            pipeline_id: global.pipeline_id(),
+             origin,
+-        )
+-        .recv();
+-    let Ok(response) = message else {
+-        return Err(Error::Operation(Some(
+-            "Could not obtain a local storage bottle map.".to_string(),
+-        )));
+-    };
+-    let Ok(proxy_map) = response else {
+-        return Err(Error::Operation(Some(
+-            "Could not obtain a local storage bottle map.".to_string(),
+-        )));
+-    };
+-    Ok(proxy_map)
++            operation: CacheStorageOperation { steps, callback },
++        })
++        .map_err(|_| Error::Operation(Some("Could not run the parallel steps.".to_string())))
+ }
+ 
+ /// The part of <https://w3c.github.io/ServiceWorker/#handle-fetch> for a static route with
+@@ -351,11 +367,6 @@ pub(crate) fn respond_from_cache(
+ 
+     // Let caches be the result of running obtain a local storage bottle map with environment
+     // and "caches".
+-    let origin = global.origin().immutable().clone();
+-    let Ok(proxy) = relevant_name_to_cache_map(global, origin.clone()) else {
+-        return fall_back(&response_sender);
+-    };
+-
+     let sender = response_sender.clone();
+     let callback = GenericCallback::new(move |message| {
+         let response = match message {
+@@ -381,17 +392,12 @@ pub(crate) fn respond_from_cache(
+     // For each cacheName → cache of caches: Let requestResponses be the result of running Query
+     // Cache with request, a new CacheQueryOptions, and cache.
+     let is_sent = callback.is_ok_and(|callback| {
+-        global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::MatchCaches {
+-                cache_name,
+-                request,
+-                options: Default::default(),
+-                callback,
+-                proxy,
+-                origin,
+-            })
+-            .is_ok()
++        let steps = CacheStorageSteps::MatchCaches {
++            cache_name,
++            request,
++            options: Default::default(),
++        };
++        run_steps(global, steps, callback).is_ok()
+     });
+     if !is_sent {
+         fall_back(&response_sender);
+@@ -439,40 +445,15 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+             },
+         };
+ 
+-        let callback = self.get_or_setup_callback();
+-        let origin = global.origin().immutable().clone();
+-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
+-            Ok(proxy_map) => proxy_map,
+-            Err(err) => {
+-                promise.reject_error(cx, err);
+-                return promise;
+-            },
+-        };
+-        if global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::MatchCaches {
++        self.run_steps(
++            cx,
++            promise,
++            CacheStorageSteps::MatchCaches {
+                 cache_name,
+                 request: Box::new(request),
+                 options: storage_query_options(&options.parent),
+-                callback,
+-                proxy: proxy_map,
+-                origin,
+-            })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-            return promise;
+-        }
+-
+-        self.pending_promises
+-            .borrow_mut()
+-            .push_back(promise.to_traced());
+-
+-        // Step 2.3: Return promise.
+-        promise
++            },
++        )
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+@@ -490,37 +471,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         };
+ 
+         // Step 2: Run the following substeps in parallel:
+-        let callback = self.get_or_setup_callback();
+-        let origin = global.origin().immutable().clone();
+-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
+-            Ok(proxy_map) => proxy_map,
+-            Err(err) => {
+-                promise.reject_error(cx, err);
+-                return promise;
+-            },
+-        };
+-        if global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::HasCache {
+-                cache_name,
+-                callback,
+-                proxy: proxy_map,
+-                origin,
+-            })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-            return promise;
+-        }
+-
+-        self.pending_promises
+-            .borrow_mut()
+-            .push_back(promise.to_traced());
+-
+-        promise
++        self.run_steps(cx, promise, CacheStorageSteps::HasCache { cache_name })
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-open>
+@@ -537,38 +488,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         };
+ 
+         // Step 2: Run the following substeps in parallel:
+-        let callback = self.get_or_setup_callback();
+-        let origin = global.origin().immutable().clone();
+-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
+-            Ok(proxy_map) => proxy_map,
+-            Err(err) => {
+-                promise.reject_error(cx, err);
+-                return promise;
+-            },
+-        };
+-        if global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::OpenCache {
+-                cache_name,
+-                callback,
+-                proxy: proxy_map,
+-                origin,
+-            })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-            return promise;
+-        }
+-
+-        self.pending_promises
+-            .borrow_mut()
+-            .push_back(promise.to_traced());
+-
+-        // Step 3: Return promise.
+-        promise
++        self.run_steps(cx, promise, CacheStorageSteps::OpenCache { cache_name })
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
+@@ -592,38 +512,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         };
+ 
+         // Step 3: Run the following substeps in parallel:
+-        let callback = self.get_or_setup_callback();
+-        let origin = global.origin().immutable().clone();
+-        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
+-            Ok(proxy_map) => proxy_map,
+-            Err(err) => {
+-                promise.reject_error(cx, err);
+-                return promise;
+-            },
+-        };
+-        if global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::DeleteCache {
+-                cache_name,
+-                callback,
+-                proxy: proxy_map,
+-                origin,
+-            })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-            return promise;
+-        }
+-
+-        self.pending_promises
+-            .borrow_mut()
+-            .push_back(promise.to_traced());
+-
+-        // Step 4: Return cacheJobPromise.
+-        promise
++        self.run_steps(cx, promise, CacheStorageSteps::DeleteCache { cache_name })
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
+@@ -634,25 +523,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         let promise = Promise::new(cx, &global);
+ 
+         // Step 2: Run the following substeps in parallel:
+-        let origin = global.origin().immutable().clone();
+-        let callback = self.get_or_setup_callback();
+-        if global
+-            .storage_threads()
+-            .send(CacheStorageThreadMessage::CacheNames { origin, callback })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-            return promise;
+-        }
+-
+-        self.pending_promises
+-            .borrow_mut()
+-            .push_back(promise.to_traced());
+-
+-        // Step 3: Return promise.
+-        promise
++        self.run_steps(cx, promise, CacheStorageSteps::CacheNames)
+     }
+ }
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index cbffa5141c3ab027c6a8ecae7251f4ad034c6757..646d25c020472b68b1a6f5d7da7297cbe7dc9838 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -43,6 +43,7 @@ use servo_constellation_traits::{
+     ServiceWorkerType, ServiceWorkerUpdate, UpdateViaCacheMode,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
++use storage_traits::cache_storage::CacheStorageConnector;
+ use storage_traits::weblocks::WebLocksConnector;
+ #[cfg(feature = "devtools")]
+ use uuid::Uuid;
+@@ -284,6 +285,8 @@ pub struct ServiceWorkerManager {
+     paint_api: CrossProcessPaintApi,
+     /// Opens web locks connections for the workers of this manager's origin.
+     web_locks_connector: Option<WebLocksConnector>,
++    /// Runs cache storage operations for the workers of this manager's storage key.
++    cache_storage_connector: Option<CacheStorageConnector>,
+ }
+ 
+ impl ServiceWorkerManager {
+@@ -298,6 +301,7 @@ impl ServiceWorkerManager {
+         paint_api: CrossProcessPaintApi,
+         image_cache_factory: Arc<dyn ImageCacheFactory>,
+         web_locks_connector: Option<WebLocksConnector>,
++        cache_storage_connector: Option<CacheStorageConnector>,
+     ) -> ServiceWorkerManager {
+         // Install a pipeline-namespace in the current thread.
+         PipelineNamespace::auto_install();
+@@ -323,6 +327,7 @@ impl ServiceWorkerManager {
+             paint_api,
+             image_cache_factory,
+             web_locks_connector,
++            cache_storage_connector,
+         }
+     }
+ 
+@@ -1915,6 +1920,10 @@ impl ServiceWorkerManager {
+             .init
+             .storage_threads
+             .set_web_locks_connector(self.web_locks_connector.clone());
++        scope_things
++            .init
++            .storage_threads
++            .set_cache_storage_connector(self.cache_storage_connector.clone());
+ 
+         let image_cache = self.image_cache_factory.create(
+             scope_things.webview_id,
+@@ -2157,6 +2166,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+             namespace_request_sender,
+             paint_api,
+             web_locks_connector,
++            cache_storage_connector,
+         } = sw_senders;
+ 
+         let from_constellation = receiver.route_preserving_errors();
+@@ -2183,6 +2193,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+                 paint_api,
+                 image_cache_factory,
+                 web_locks_connector,
++                cache_storage_connector,
+             )
+             .handle_message()
+         };
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index ef62f457dc7372d65a625317275a061f51c9e029..ccbed2d3da48f151c5b20de6864bbfd11a44db0a 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -96,8 +96,11 @@ use servo_geometry::{
+ use servo_media::ServoMedia;
+ use servo_media::player::context::GlContext;
+ use servo_wakelock::DefaultWakeLockDelegate;
+-use storage::{DataDirectory, new_storage_threads, new_web_locks_thread};
++use storage::{
++    CacheStorageThreadFactory, DataDirectory, new_storage_threads, new_web_locks_thread,
++};
+ use storage_traits::StorageThreads;
++use storage_traits::cache_storage::CacheStorageThreadHandle;
+ #[cfg(feature = "multiprocess")]
+ use style::global_style_data::StyleThreadPool;
+ #[cfg(feature = "storage-sql-conformance")]
+@@ -1468,6 +1471,11 @@ fn create_constellation(
+         mem_profiler_chan.clone(),
+     ));
+ 
++    let public_cache_storage: CacheStorageThreadHandle =
++        CacheStorageThreadFactory::new(public_storage_threads.client_storage_handle());
++    let private_cache_storage: CacheStorageThreadHandle =
++        CacheStorageThreadFactory::new(private_storage_threads.client_storage_handle());
++
+     let initial_state = InitialConstellationState {
+         paint_proxy,
+         embedder_proxy,
+@@ -1482,6 +1490,8 @@ fn create_constellation(
+         service_worker_managers,
+         public_storage_threads,
+         private_storage_threads,
++        public_cache_storage_sender: public_cache_storage.into(),
++        private_cache_storage_sender: private_cache_storage.into(),
+         public_web_locks_sender: new_web_locks_thread(),
+         private_web_locks_sender: new_web_locks_thread(),
+         time_profiler_chan,
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index f37d8c989e9c7cae633b2b24e337574b9d28ddb6..7386562dc4db5c901007b02c363f0016cf262a4f 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -52,6 +52,7 @@ use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
+ use servo_canvas_traits::webgl::WebGLChan;
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::StorageThreads;
++use storage_traits::cache_storage::CacheStorageConnector;
+ use storage_traits::client_storage::connection::ToClient;
+ use storage_traits::weblocks::WebLocksConnector;
+ use storage_traits::webstorage_thread::WebStorageType;
+@@ -374,6 +375,8 @@ pub struct SWManagerSenders {
+     pub client_query_sender: ServiceWorkerClientQuerySender,
+     /// Opens web locks connections for the workers of the manager's origin.
+     pub web_locks_connector: Option<WebLocksConnector>,
++    /// Runs cache storage operations for the workers of the manager's storage key.
++    pub cache_storage_connector: Option<CacheStorageConnector>,
+ }
+ 
+ /// Asks the constellation for the clients of a single origin, that of the service worker
+diff --git a/components/shared/storage/cache_storage.rs b/components/shared/storage/cache_storage.rs
+index bad53a9bc3a56fea94cdb5d2a44349b4c8ec3286..cbe9f4d27dc7f061cab29e3b03167bd3418175ee 100644
+--- a/components/shared/storage/cache_storage.rs
++++ b/components/shared/storage/cache_storage.rs
+@@ -9,9 +9,10 @@ use net_traits::request::RequestBuilder;
+ use net_traits::response::Response;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_base::id::PipelineId;
+ use servo_url::ImmutableOrigin;
+ 
+-use crate::client_storage::StorageProxyMap;
++use crate::client_storage::StorageKey;
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum CacheStorageError<T> {
+@@ -123,43 +124,64 @@ pub enum CacheOperationResponse {
+     KeysResult(Result<Vec<RequestBuilder>, String>),
+ }
+ 
+-#[derive(Clone, Debug, Deserialize, Serialize)]
+-pub enum CacheStorageThreadMessage {
++/// Runs operations on the cache storage of a client in one content process.
++///
++/// Script can't reach the thread by itself. The constellation gives each content process a
++/// connector that identifies the process, and works out the storage key of the client.
++pub type CacheStorageConnector = GenericCallback<CacheStorageRequest>;
++
++/// A client's request to run an operation on its cache storage.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct CacheStorageRequest {
++    /// The pipeline and the origin of the client, which its [`CacheStorageConnector`] checks.
++    pub pipeline_id: PipelineId,
++    pub origin: ImmutableOrigin,
++    pub operation: CacheStorageOperation,
++}
++
++impl CacheStorageRequest {
++    /// Tell the client that its request was refused.
++    pub fn refuse(self) {
++        let error = "This client cannot use this cache storage.".to_owned();
++        let _ = self
++            .operation
++            .callback
++            .send(CacheStorageThreadResponse::Refused(error));
++    }
++}
++
++/// An operation on the cache storage of a client.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct CacheStorageOperation {
++    pub steps: CacheStorageSteps,
++    pub callback: GenericCallback<CacheStorageThreadResponse>,
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++pub enum CacheStorageSteps {
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+     MatchCaches {
+         /// The one cache to look in, or `None` for all of them.
+         cache_name: Option<String>,
+         request: Box<RequestBuilder>,
+         options: CacheQueryOptions,
+-        callback: GenericCallback<CacheStorageThreadResponse>,
+-        proxy: StorageProxyMap,
+-        origin: ImmutableOrigin,
+     },
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+-    HasCache {
+-        cache_name: String,
+-        callback: GenericCallback<CacheStorageThreadResponse>,
+-        proxy: StorageProxyMap,
+-        origin: ImmutableOrigin,
+-    },
++    HasCache { cache_name: String },
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
+-    OpenCache {
+-        cache_name: String,
+-        callback: GenericCallback<CacheStorageThreadResponse>,
+-        proxy: StorageProxyMap,
+-        origin: ImmutableOrigin,
+-    },
+-    DeleteCache {
+-        cache_name: String,
+-        callback: GenericCallback<CacheStorageThreadResponse>,
+-        proxy: StorageProxyMap,
+-        origin: ImmutableOrigin,
+-    },
++    OpenCache { cache_name: String },
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-delete>
++    DeleteCache { cache_name: String },
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
+-    CacheNames {
+-        origin: ImmutableOrigin,
+-        callback: GenericCallback<CacheStorageThreadResponse>,
+-    },
++    CacheNames,
++}
++
++/// Messages from the constellation to the cache storage thread. Content processes do not have a
++/// sender for these.
++#[derive(Debug, Deserialize, Serialize)]
++pub enum CacheStorageThreadMessage {
++    /// An operation, along with the storage key that the constellation found for its client.
++    Operation(StorageKey, CacheStorageOperation),
+     Exit(GenericSender<()>),
+ }
+ 
+@@ -172,4 +194,6 @@ pub enum CacheStorageThreadResponse {
+     OpenCacheResult(Result<CacheHandle, String>),
+     DeleteCacheResult(Result<bool, String>),
+     CacheNames(Vec<String>),
++    /// The client is not allowed to use the cache storage that it asked for.
++    Refused(String),
+ }
+diff --git a/components/shared/storage/lib.rs b/components/shared/storage/lib.rs
+index c3c1711131a8dc390012344b13ec9effa6b10903..f6371cd36379bf01f50efca55d21430bdc2cd0d1 100644
+--- a/components/shared/storage/lib.rs
++++ b/components/shared/storage/lib.rs
+@@ -9,7 +9,7 @@ use servo_base::generic_channel::{
+ };
+ use servo_url::ImmutableOrigin;
+ 
+-use crate::cache_storage::CacheStorageThreadMessage;
++use crate::cache_storage::{CacheStorageConnector, CacheStorageRequest};
+ use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
+ use crate::indexeddb::IndexedDBThreadMsg;
+ use crate::weblocks::{WebLocksConnect, WebLocksConnector};
+@@ -27,7 +27,8 @@ pub struct StorageThreads {
+     client_storage_thread: GenericSender<ClientStorageThreadMessage>,
+     idb_thread: GenericSender<IndexedDBThreadMsg>,
+     web_storage_thread: GenericSender<WebStorageThreadMsg>,
+-    cache_storage_thread: GenericSender<CacheStorageThreadMessage>,
++    /// Runs cache storage operations for the process that these threads were given to.
++    cache_storage_connector: Option<CacheStorageConnector>,
+     /// Opens web locks connections for the process that these threads were given to.
+     web_locks_connector: Option<WebLocksConnector>,
+ }
+@@ -37,17 +38,29 @@ impl StorageThreads {
+         client_storage_thread: GenericSender<ClientStorageThreadMessage>,
+         idb_thread: GenericSender<IndexedDBThreadMsg>,
+         web_storage_thread: GenericSender<WebStorageThreadMsg>,
+-        cache_storage_thread: GenericSender<CacheStorageThreadMessage>,
+     ) -> StorageThreads {
+         StorageThreads {
+             client_storage_thread,
+             idb_thread,
+             web_storage_thread,
+-            cache_storage_thread,
++            cache_storage_connector: None,
+             web_locks_connector: None,
+         }
+     }
+ 
++    /// Set by the constellation for each process, see [`CacheStorageConnector`].
++    pub fn set_cache_storage_connector(&mut self, connector: Option<CacheStorageConnector>) {
++        self.cache_storage_connector = connector;
++    }
++
++    /// Run an operation on the cache storage of a client in this process.
++    pub fn send_cache_storage_request(&self, request: CacheStorageRequest) -> SendResult {
++        self.cache_storage_connector
++            .as_ref()
++            .ok_or(SendError::Disconnected)?
++            .send(request)
++    }
++
+     /// Set by the constellation for each process, see [`weblocks`].
+     pub fn set_web_locks_connector(&mut self, connector: Option<WebLocksConnector>) {
+         self.web_locks_connector = connector;
+@@ -150,15 +163,5 @@ impl GenericSend<WebStorageThreadMsg> for StorageThreads {
+     }
+ }
+ 
+-impl GenericSend<CacheStorageThreadMessage> for StorageThreads {
+-    fn send(&self, msg: CacheStorageThreadMessage) -> SendResult {
+-        self.cache_storage_thread.send(msg)
+-    }
+-
+-    fn sender(&self) -> GenericSender<CacheStorageThreadMessage> {
+-        self.cache_storage_thread.clone()
+-    }
+-}
+-
+ // Ignore the sub-fields
+ malloc_size_of_is_0!(StorageThreads);
+diff --git a/components/storage/cache_storage.rs b/components/storage/cache_storage.rs
+index f2479c819a3722f846bf52720ae2520875634fe9..cc174e3ea2f44cdee144490c88d3cb8d33f745d2 100644
+--- a/components/storage/cache_storage.rs
++++ b/components/storage/cache_storage.rs
+@@ -15,13 +15,14 @@ use net_traits::fetch::headers::{get_decode_and_split_header_name, get_value_fro
+ use net_traits::request::RequestBuilder;
+ use net_traits::response::Response;
+ use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+-use servo_url::ImmutableOrigin;
+ use storage_traits::cache_storage::{
+     CacheHandle, CacheOperation, CacheOperationResponse, CachePutError, CacheQueryOptions,
+-    CacheStorageError, CacheStorageThreadHandle, CacheStorageThreadMessage,
++    CacheStorageError, CacheStorageSteps, CacheStorageThreadHandle, CacheStorageThreadMessage,
+     CacheStorageThreadResponse,
+ };
+-use storage_traits::client_storage::StorageProxyMap;
++use storage_traits::client_storage::{
++    ClientStorageThreadHandle, StorageIdentifier, StorageKey, StorageProxyMap, StorageType,
++};
+ use url::Position;
+ 
+ trait CacheStorageEngine {
+@@ -33,7 +34,7 @@ trait CacheStorageEngine {
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+     fn match_caches(
+         &self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         cache_name: Option<&str>,
+         request: &RequestBuilder,
+         options: &CacheQueryOptions,
+@@ -42,25 +43,25 @@ trait CacheStorageEngine {
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+     fn has_cache(
+         &self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         cache_name: &str,
+     ) -> Result<bool, CacheStorageError<Self::Error>>;
+ 
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
+     fn open_cache(
+         &mut self,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         cache_name: String,
+         proxy_map: &StorageProxyMap,
+     ) -> Result<CacheHandle, CacheStorageError<Self::Error>>;
+ 
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
+-    fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String>;
++    fn cache_names(&self, storage_key: &StorageKey) -> Vec<String>;
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
+     fn delete_cache(
+         &mut self,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         cache_name: &str,
+         proxy_map: &StorageProxyMap,
+     ) -> Result<bool, CacheStorageError<Self::Error>>;
+@@ -364,7 +365,7 @@ impl Drop for CacheReference {
+ pub struct MemCacheStorageEngine {
+     /// “A name to cache map is an ordered map”
+     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
+-    caches_by_origin: HashMap<ImmutableOrigin, IndexMap<String, Arc<CacheReference>>>,
++    caches_by_storage_key: HashMap<StorageKey, IndexMap<String, Arc<CacheReference>>>,
+     caches: HashMap<CacheId, RequestResponseList>,
+     next_cache_id: u64,
+     events: Sender<CacheEvent>,
+@@ -391,7 +392,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+     /// The parallel steps.
+     fn match_caches(
+         &self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         cache_name: Option<&str>,
+         request: &RequestBuilder,
+         options: &CacheQueryOptions,
+@@ -404,8 +405,8 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+         // Step 2.2.1.2: Return the result of running the algorithm specified in match(request,
+         // options) method of Cache interface with request and options as the arguments.
+         // Note: promise resolved in script.
+-        self.caches_by_origin
+-            .get(origin)?
++        self.caches_by_storage_key
++            .get(storage_key)?
+             .iter()
+             .filter(|(name, _)| cache_name.is_none_or(|cache_name| cache_name == name.as_str()))
+             .filter_map(|(_, cache)| self.caches.get(&cache.id))
+@@ -416,7 +417,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+     /// The parallel steps.
+     fn has_cache(
+         &self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         cache_name: &str,
+     ) -> Result<bool, CacheStorageError<Self::Error>> {
+         // Step 2.1:For each key → value of the relevant name to cache map:
+@@ -424,8 +425,8 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+         // Step 2.2: Resolve promise with false.
+         // Note: promise resolved in the callback in CacheStorage.
+         Ok(self
+-            .caches_by_origin
+-            .get(origin)
++            .caches_by_storage_key
++            .get(storage_key)
+             .is_some_and(|caches| caches.contains_key(cache_name)))
+     }
+ 
+@@ -433,15 +434,15 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+     /// The parallel steps.
+     fn open_cache(
+         &mut self,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         cache_name: String,
+         proxy_map: &StorageProxyMap,
+     ) -> Result<CacheHandle, CacheStorageError<Self::Error>> {
+         // Step 2.1: For each key → value of the relevant name to cache map:
+         // Step 2.1.1: If cacheName matches key, then:
+         if let Some(cache) = self
+-            .caches_by_origin
+-            .get(&origin)
++            .caches_by_storage_key
++            .get(&storage_key)
+             .and_then(|map| map.get(&cache_name))
+         {
+             // Step 2.1.1.1: Resolve promise with a new Cache object that represents value.
+@@ -475,8 +476,8 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+             return Err(CacheStorageError::Internal(()));
+         }
+         self.caches.insert(id, list);
+-        self.caches_by_origin
+-            .entry(origin)
++        self.caches_by_storage_key
++            .entry(storage_key)
+             .or_default()
+             .insert(cache_name, cache);
+ 
+@@ -485,12 +486,12 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+         Ok(handle)
+     }
+ 
+-    fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String> {
++    fn cache_names(&self, storage_key: &StorageKey) -> Vec<String> {
+         // Step 2.1: Let cacheKeys be the result of getting the keys of the relevant name to cache map.
+         // Note: The items in the result ordered set are in the order that their corresponding entry
+         // was added to the name to cache map.
+-        self.caches_by_origin
+-            .get(origin)
++        self.caches_by_storage_key
++            .get(storage_key)
+             .map(|caches| caches.keys().cloned().collect())
+             .unwrap_or_default()
+     }
+@@ -499,7 +500,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+     /// The "running the algorithm specified in has" part, and the parallel steps.
+     fn delete_cache(
+         &mut self,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         cache_name: &str,
+         proxy: &StorageProxyMap,
+     ) -> Result<bool, CacheStorageError<Self::Error>> {
+@@ -511,7 +512,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+ 
+         // Step 2.1: If cacheExists is false, then:
+         // Step 2.1.1: Return false.
+-        let Some(caches) = self.caches_by_origin.get_mut(&origin) else {
++        let Some(caches) = self.caches_by_storage_key.get_mut(&storage_key) else {
+             return Ok(false);
+         };
+ 
+@@ -519,7 +520,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+         // Step 2.3.1: Remove the relevant name to cache map[cacheName].
+         let has = caches.shift_remove(cache_name).is_some();
+         if caches.is_empty() {
+-            self.caches_by_origin.remove(&origin);
++            self.caches_by_storage_key.remove(&storage_key);
+         }
+ 
+         if has {
+@@ -542,12 +543,12 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+ }
+ 
+ pub trait CacheStorageThreadFactory {
+-    fn new() -> Self;
++    fn new(client_storage: ClientStorageThreadHandle) -> Self;
+ }
+ 
+ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
+     /// <https://html.spec.whatwg.org/multipage/#starting-a-new-parallel-queue>
+-    fn new() -> CacheStorageThreadHandle {
++    fn new(client_storage: ClientStorageThreadHandle) -> CacheStorageThreadHandle {
+         // Current memory-only implementation needs no tempdir or config dir.
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let sender_clone = generic_sender.clone();
+@@ -558,7 +559,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
+             .name("CacheStorageThread".to_owned())
+             .spawn(move || {
+                 let engine = MemCacheStorageEngine {
+-                    caches_by_origin: Default::default(),
++                    caches_by_storage_key: Default::default(),
+                     caches: HashMap::new(),
+                     next_cache_id: 0,
+                     events: events_sender,
+@@ -567,6 +568,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
+                     sender_clone,
+                     generic_receiver,
+                     events_receiver,
++                    client_storage,
+                     engine,
+                 );
+                 cache_storage_thread.start();
+@@ -582,6 +584,8 @@ struct CacheStorageThread<E: CacheStorageEngine> {
+     events: Receiver<CacheEvent>,
+     // Note: a sender to self might be required later for the storage engine.
+     _sender: GenericSender<CacheStorageThreadMessage>,
++    /// Keeps the registry of the caches.
++    client_storage: ClientStorageThreadHandle,
+     engine: E,
+ }
+ 
+@@ -594,12 +598,14 @@ where
+         _sender: GenericSender<CacheStorageThreadMessage>,
+         receiver: GenericReceiver<CacheStorageThreadMessage>,
+         events: Receiver<CacheEvent>,
++        client_storage: ClientStorageThreadHandle,
+         engine: E,
+     ) -> CacheStorageThread<E> {
+         CacheStorageThread {
+             _sender,
+             receiver: receiver.route_preserving_errors(),
+             events,
++            client_storage,
+             engine,
+         }
+     }
+@@ -621,96 +627,12 @@ where
+                 },
+             };
+             match message {
+-                CacheStorageThreadMessage::MatchCaches {
+-                    cache_name,
+-                    request,
+-                    options,
+-                    callback,
+-                    proxy: _,
+-                    origin,
+-                } => {
+-                    // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+-                    // Step 1.1: [...] run the following substeps in parallel:
+-                    let response = self.engine.match_caches(
+-                        &origin,
+-                        cache_name.as_deref(),
+-                        &request,
+-                        &options,
+-                    );
+-                    if callback
+-                        .send(CacheStorageThreadResponse::MatchCachesResult(
+-                            response.map(Box::new),
+-                        ))
+-                        .is_err()
+-                    {
+-                        error!("Failed to send response to script for MatchCaches message.");
+-                    }
+-                },
+-                CacheStorageThreadMessage::HasCache {
+-                    cache_name,
+-                    callback,
+-                    proxy: _,
+-                    origin,
+-                } => {
+-                    // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+-                    // Step 2: Run the following substeps in parallel:
+-                    let result = self.engine.has_cache(&origin, &cache_name);
+-                    if callback
+-                        .send(CacheStorageThreadResponse::HasCacheResult(
+-                            result.map_err(|e| format!("{:?}", e)),
+-                        ))
+-                        .is_err()
+-                    {
+-                        error!("Failed to send response to script for HasCache message.");
+-                    }
+-                },
+-                CacheStorageThreadMessage::OpenCache {
+-                    cache_name,
+-                    callback,
+-                    proxy,
+-                    origin,
+-                } => {
+-                    // <https://w3c.github.io/ServiceWorker/#cache-storage-open>
+-                    // Step 2: Run the following substeps in parallel:
+-                    let result = self.engine.open_cache(origin, cache_name, &proxy);
+-                    if callback
+-                        .send(CacheStorageThreadResponse::OpenCacheResult(
+-                            result.map_err(|e| format!("{:?}", e)),
+-                        ))
+-                        .is_err()
+-                    {
+-                        error!("Failed to send response to script for OpenCache message.");
+-                    }
+-                },
+-                CacheStorageThreadMessage::CacheNames { origin, callback } => {
+-                    // <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
+-                    // Step 2: Run the following substeps in parallel:
+-                    let names = self.engine.cache_names(&origin);
+-                    if callback
+-                        .send(CacheStorageThreadResponse::CacheNames(names))
+-                        .is_err()
+-                    {
+-                        error!("Failed to send response to script for CacheNames message.");
+-                    }
+-                },
+-                CacheStorageThreadMessage::DeleteCache {
+-                    cache_name,
+-                    callback,
+-                    proxy,
+-                    origin,
+-                } => {
+-                    // <https://w3c.github.io/ServiceWorker/#cache-storage-delete>
+-                    // Step 2.3: Run the following substeps in parallel:
+-                    let result = self
+-                        .engine
+-                        .delete_cache(origin.clone(), &cache_name, &proxy);
+-                    if callback
+-                        .send(CacheStorageThreadResponse::DeleteCacheResult(
+-                            result.map_err(|e| format!("{:?}", e)),
+-                        ))
+-                        .is_err()
+-                    {
+-                        error!("Failed to send response to script for DeleteCache message.");
++                CacheStorageThreadMessage::Operation(storage_key, operation) => {
++                    let response = self.run_steps(storage_key, operation.steps);
++                    if operation.callback.send(response).is_err() {
++                        error!(
++                            "Failed to send the response of a cache storage operation to script."
++                        );
+                     }
+                 },
+                 CacheStorageThreadMessage::Exit(sender) => {
+@@ -720,4 +642,85 @@ where
+             }
+         }
+     }
++
++    /// The steps that a method of CacheStorage runs in parallel.
++    fn run_steps(
++        &mut self,
++        storage_key: StorageKey,
++        steps: CacheStorageSteps,
++    ) -> CacheStorageThreadResponse {
++        match steps {
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++            // Step 1.1: [...] run the following substeps in parallel:
++            CacheStorageSteps::MatchCaches {
++                cache_name,
++                request,
++                options,
++            } => {
++                let response = self.engine.match_caches(
++                    &storage_key,
++                    cache_name.as_deref(),
++                    &request,
++                    &options,
++                );
++                CacheStorageThreadResponse::MatchCachesResult(response.map(Box::new))
++            },
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
++            // Step 2: Run the following substeps in parallel:
++            CacheStorageSteps::HasCache { cache_name } => {
++                let result = self.engine.has_cache(&storage_key, &cache_name);
++                CacheStorageThreadResponse::HasCacheResult(result.map_err(|e| format!("{:?}", e)))
++            },
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-open>
++            // Step 2: Run the following substeps in parallel:
++            CacheStorageSteps::OpenCache { cache_name } => {
++                let result = self
++                    .relevant_name_to_cache_map(&storage_key)
++                    .and_then(|proxy_map| {
++                        self.engine
++                            .open_cache(storage_key, cache_name, &proxy_map)
++                            .map_err(|e| format!("{:?}", e))
++                    });
++                CacheStorageThreadResponse::OpenCacheResult(result)
++            },
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-delete>
++            // Step 2.3: Run the following substeps in parallel:
++            CacheStorageSteps::DeleteCache { cache_name } => {
++                let result = self
++                    .relevant_name_to_cache_map(&storage_key)
++                    .and_then(|proxy_map| {
++                        self.engine
++                            .delete_cache(storage_key, &cache_name, &proxy_map)
++                            .map_err(|e| format!("{:?}", e))
++                    });
++                CacheStorageThreadResponse::DeleteCacheResult(result)
++            },
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
++            // Step 2: Run the following substeps in parallel:
++            CacheStorageSteps::CacheNames => {
++                CacheStorageThreadResponse::CacheNames(self.engine.cache_names(&storage_key))
++            },
++        }
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map>
++    fn relevant_name_to_cache_map(
++        &self,
++        storage_key: &StorageKey,
++    ) -> Result<StorageProxyMap, String> {
++        // The relevant name to cache map for a CacheStorage object
++        // is the name to cache map associated with the result of
++        // running obtain a local storage bottle map with
++        // the object’s relevant settings object and "caches".
++        // <https://storage.spec.whatwg.org/#obtain-a-local-storage-bottle-map>
++        self.client_storage
++            .obtain_a_storage_bottle_map(
++                StorageType::Local,
++                None,
++                StorageIdentifier::Caches,
++                storage_key.origin().clone(),
++            )
++            .recv()
++            .map_err(|_| "Could not obtain a local storage bottle map.".to_owned())?
++    }
+ }
+diff --git a/components/storage/storage_thread.rs b/components/storage/storage_thread.rs
+index 5f83355904052c16f6af050b28a2095e2cd35c41..7fadb0a89fbfb73a111f4040c7d2f89da58ddf28 100644
+--- a/components/storage/storage_thread.rs
++++ b/components/storage/storage_thread.rs
+@@ -15,7 +15,6 @@ use net_traits::filemanager_thread::FileRegistry;
+ use profile_traits::mem::ProfilerChan as MemProfilerChan;
+ use servo_base::generic_channel::GenericSender;
+ use storage_traits::StorageThreads;
+-use storage_traits::cache_storage::CacheStorageThreadHandle;
+ use storage_traits::client_storage::ClientStorageThreadHandle;
+ use storage_traits::indexeddb::IndexedDBThreadMsg;
+ use storage_traits::webstorage_thread::WebStorageThreadMsg;
+@@ -23,8 +22,7 @@ use storage_traits::webstorage_thread::WebStorageThreadMsg;
+ use vedro_sql::{Provider, conformance};
+ 
+ use crate::{
+-    CacheStorageThreadFactory, ClientStorageThreadFactory, DataDirectory, IndexedDBThreadFactory,
+-    WebStorageThreadFactory,
++    ClientStorageThreadFactory, DataDirectory, IndexedDBThreadFactory, WebStorageThreadFactory,
+ };
+ 
+ enum StorageThreadType {
+@@ -66,14 +64,8 @@ fn new_storage_thread_group(
+         mem_profiler_chan,
+         format!("storage-reporter-{label}"),
+     );
+-    let cache_storage: CacheStorageThreadHandle = CacheStorageThreadFactory::new();
+ 
+-    StorageThreads::new(
+-        client_storage.into(),
+-        idb,
+-        web_storage,
+-        cache_storage.into(),
+-    )
++    StorageThreads::new(client_storage.into(), idb, web_storage)
+ }
+ 
+ pub fn new_storage_threads(
+diff --git a/components/storage/tests/cache_storage.rs b/components/storage/tests/cache_storage.rs
+index 5707818d6f8a9e4d931362b86bc8380360585fe5..3d9f5e7799f5e418af99260a34e390c37d49821c 100644
+--- a/components/storage/tests/cache_storage.rs
++++ b/components/storage/tests/cache_storage.rs
+@@ -2,20 +2,119 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use servo_base::generic_channel;
+-use storage::CacheStorageThreadFactory;
+-use storage_traits::cache_storage::{CacheStorageThreadHandle, CacheStorageThreadMessage};
++use servo_base::generic_channel::{self, GenericCallback};
++use servo_url::ServoUrl;
++use storage::{CacheStorageThreadFactory, ClientStorageThreadFactory, DataDirectory};
++use storage_traits::cache_storage::{
++    CacheStorageOperation, CacheStorageSteps, CacheStorageThreadHandle, CacheStorageThreadMessage,
++    CacheStorageThreadResponse,
++};
++use storage_traits::client_storage::{
++    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageKey,
++};
++
++struct Threads {
++    client_storage: ClientStorageThreadHandle,
++    cache_storage: CacheStorageThreadHandle,
++    _directory: DataDirectory,
++}
++
++impl Threads {
++    fn new() -> Self {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let client_storage: ClientStorageThreadHandle =
++            ClientStorageThreadFactory::new(&directory, None);
++        Self {
++            cache_storage: CacheStorageThreadFactory::new(client_storage.clone()),
++            client_storage,
++            _directory: directory,
++        }
++    }
++
++    fn run(
++        &self,
++        storage_key: &StorageKey,
++        steps: CacheStorageSteps,
++    ) -> CacheStorageThreadResponse {
++        let (sender, receiver) = crossbeam_channel::unbounded();
++        let callback = GenericCallback::new(move |response| {
++            let _ = sender.send(response);
++        })
++        .unwrap();
++        self.cache_storage
++            .send(CacheStorageThreadMessage::Operation(
++                storage_key.clone(),
++                CacheStorageOperation { steps, callback },
++            ))
++            .unwrap();
++        receiver.recv().unwrap().unwrap()
++    }
++
++    fn open(&self, storage_key: &StorageKey, cache_name: &str) {
++        let cache_name = cache_name.to_owned();
++        assert!(matches!(
++            self.run(storage_key, CacheStorageSteps::OpenCache { cache_name }),
++            CacheStorageThreadResponse::OpenCacheResult(Ok(_))
++        ));
++    }
++
++    fn delete(&self, storage_key: &StorageKey, cache_name: &str) -> bool {
++        let cache_name = cache_name.to_owned();
++        match self.run(storage_key, CacheStorageSteps::DeleteCache { cache_name }) {
++            CacheStorageThreadResponse::DeleteCacheResult(Ok(deleted)) => deleted,
++            response => panic!("Unexpected response: {response:?}"),
++        }
++    }
++
++    fn names(&self, storage_key: &StorageKey) -> Vec<String> {
++        match self.run(storage_key, CacheStorageSteps::CacheNames) {
++            CacheStorageThreadResponse::CacheNames(names) => names,
++            response => panic!("Unexpected response: {response:?}"),
++        }
++    }
++
++    fn exit(self) {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        self.cache_storage
++            .send(CacheStorageThreadMessage::Exit(sender))
++            .unwrap();
++        receiver.recv().unwrap();
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        self.client_storage
++            .send(ClientStorageThreadMessage::Exit(sender))
++            .unwrap();
++        receiver.recv().unwrap();
++
++        // Workaround for https://github.com/servo/servo/issues/32912
++        #[cfg(windows)]
++        std::thread::sleep(std::time::Duration::from_millis(1000));
++    }
++}
++
++fn storage_key(url: &str) -> StorageKey {
++    StorageKey::new(ServoUrl::parse(url).unwrap().origin()).unwrap()
++}
+ 
+ #[test]
+ fn test_exit() {
+-    let handle: CacheStorageThreadHandle = CacheStorageThreadFactory::new();
+-    let (sender, receiver) = generic_channel::channel().unwrap();
+-    handle
+-        .send(CacheStorageThreadMessage::Exit(sender.into()))
+-        .unwrap();
+-    receiver.recv().unwrap();
++    Threads::new().exit();
++}
++
++#[test]
++fn test_caches_are_kept_by_storage_key() {
++    let threads = Threads::new();
++    let first = storage_key("https://first.test");
++    let second = storage_key("https://second.test");
++
++    threads.open(&first, "a");
++    threads.open(&first, "");
++    threads.open(&second, "a");
++    assert_eq!(threads.names(&first), ["a", ""]);
++    assert_eq!(threads.names(&second), ["a"]);
+ 
+-    // Workaround for https://github.com/servo/servo/issues/32912
+-    #[cfg(windows)]
+-    std::thread::sleep(std::time::Duration::from_millis(1000));
++    assert!(threads.delete(&first, "a"));
++    assert!(!threads.delete(&first, "a"));
++    assert_eq!(threads.names(&first), [""]);
++    assert_eq!(threads.names(&second), ["a"]);
++    threads.exit();
+ }
+diff --git a/components/storage/tests/storage_thread.rs b/components/storage/tests/storage_thread.rs
+index 573345dd388d3611549ab3dd5e5967f3a48d8061..4fd65735a7702c14bd44ec59d0ae89301d05f238 100644
+--- a/components/storage/tests/storage_thread.rs
++++ b/components/storage/tests/storage_thread.rs
+@@ -6,7 +6,6 @@ use profile::mem as profile_mem;
+ use servo_base::generic_channel::{self, GenericSend};
+ use storage::DataDirectory;
+ use storage_traits::StorageThreads;
+-use storage_traits::cache_storage::CacheStorageThreadMessage;
+ use storage_traits::client_storage::ClientStorageThreadMessage;
+ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+ use storage_traits::webstorage_thread::WebStorageThreadMsg;
+@@ -19,16 +18,6 @@ fn shutdown_storage_group(threads: &StorageThreads) {
+         .recv()
+         .expect("failed to receive client storage exit ack");
+ 
+-    let (cache_sender, cache_receiver) = generic_channel::channel().unwrap();
+-    GenericSend::send(
+-        threads,
+-        CacheStorageThreadMessage::Exit(cache_sender.into()),
+-    )
+-    .expect("failed to send cache storage exit");
+-    cache_receiver
+-        .recv()
+-        .expect("failed to receive cache storage exit ack");
+-
+     let (idb_sender, idb_receiver) = generic_channel::channel().unwrap();
+     GenericSend::send(
+         threads,

@@ -1,0 +1,798 @@
+Subject: [PATCH] servo: Save downloads in servoshell
+
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index f801b1be662d2b048bd3ae12e22643156083bfdf..704e7d58b81e90690b98fd76210476b6483ca1e6 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -57,9 +57,13 @@ use winit::window::Window;
+ use crate::desktop::event_loop::AppEvent;
+ use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
+ use crate::desktop::webview_widget::WebViewWidget;
++use crate::downloads::{DownloadItem, DownloadState, Downloads};
+ use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
+ use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
+ 
++/// The height of the list of downloads before it scrolls.
++const MAX_DOWNLOADS_HEIGHT: f32 = 100.0;
++
+ pub struct ActiveTooltip {
+     id: EmbedderControlId,
+     webview_id: WebViewId,
+@@ -114,6 +118,23 @@ pub struct Gui {
+     webview_widget_focused: bool,
+ }
+ 
++fn format_bytes(bytes: u64) -> String {
++    let mut value = bytes as f64;
++    let mut unit = "bytes";
++    for next_unit in ["kB", "MB", "GB", "TB"] {
++        if value < 1000.0 {
++            break;
++        }
++        value /= 1000.0;
++        unit = next_unit;
++    }
++    if unit == "bytes" {
++        format!("{bytes} {unit}")
++    } else {
++        format!("{value:.1} {unit}")
++    }
++}
++
+ fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
+     if input.chars().count() > max_length {
+         let truncated: String = input.chars().take(max_length.saturating_sub(1)).collect();
+@@ -435,6 +456,50 @@ impl Gui {
+         tab_frame.end(ui);
+     }
+ 
++    /// Draws the name, the source and the progress of a download, with a button to cancel it or to
++    /// remove it from the list.
++    fn download_row(ui: &mut egui::Ui, downloads: &Downloads, item: &Arc<DownloadItem>) {
++        ui.horizontal(|ui| {
++            let state = item.state();
++            let is_in_progress = matches!(state, DownloadState::InProgress);
++            let button_text = if is_in_progress { "Cancel" } else { "Dismiss" };
++            let button = ui.add(Gui::toolbar_button(button_text));
++            button.widget_info(|| {
++                let mut info = WidgetInfo::new(Role::Button);
++                info.label = Some(format!("{button_text} {}", item.filename));
++                info
++            });
++            if button.clicked() {
++                if is_in_progress {
++                    item.cancel();
++                } else {
++                    downloads.dismiss(item);
++                }
++            }
++
++            let progress = match state {
++                DownloadState::InProgress => {
++                    let received = format_bytes(item.received_bytes());
++                    match item.size {
++                        Some(size) => format!("{received} of {}", format_bytes(size)),
++                        None => received,
++                    }
++                },
++                DownloadState::Saved(path) => format!("saved as {}", path.display()),
++                DownloadState::Failed(error) => format!("failed: {error}"),
++                DownloadState::Cancelled => "canceled".into(),
++            };
++            ui.add(
++                Label::new(format!(
++                    "{} from {}: {progress}",
++                    truncate_with_ellipsis(&item.filename, 60),
++                    truncate_with_ellipsis(&item.source, 60),
++                ))
++                .truncate(),
++            );
++        });
++    }
++
+     /// Update the user interface, but do not paint the updated state.
+     pub(crate) fn update(
+         &mut self,
+@@ -669,6 +734,22 @@ impl Gui {
+                 });
+ 
+                 *toolbar_height = Length::new(outer.response.rect.max.y);
++
++                let downloads = state.downloads.items();
++                if !downloads.is_empty() {
++                    let outer = Panel::top("downloads").show(ctx, |ui| {
++                        egui::ScrollArea::vertical()
++                            .max_height(MAX_DOWNLOADS_HEIGHT)
++                            .min_scrolled_height(MAX_DOWNLOADS_HEIGHT)
++                            .show(ui, |ui| {
++                                // The newest first.
++                                for item in downloads.iter().rev() {
++                                    Self::download_row(ui, &state.downloads, item);
++                                }
++                            })
++                    });
++                    *toolbar_height = Length::new(outer.response.rect.max.y);
++                }
+             } else {
+                 *toolbar_height = Length::default();
+             }
+diff --git a/ports/servoshell/downloads.rs b/ports/servoshell/downloads.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b11a69e0afa12fd4dc5481d36bb8a5f9d26e653
+--- /dev/null
++++ b/ports/servoshell/downloads.rs
+@@ -0,0 +1,470 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Saves the files that pages offer into one folder, which only the user can choose.
++
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++
++use log::{error, info, warn};
++use servo::{Download, DownloadCanceller, DownloadError, DownloadRequest, EventLoopWaker};
++
++/// A page can offer any number of files. The others wait for one of these to end.
++const MAX_ACTIVE_DOWNLOADS: usize = 8;
++
++/// The time between two updates of the user interface for the progress of a download.
++const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
++
++/// The number of names to try when files with the same name exist.
++const MAX_FILENAME_ATTEMPTS: usize = 10_000;
++
++#[derive(Clone)]
++pub(crate) enum DownloadState {
++    /// Waiting, or receiving data.
++    InProgress,
++    /// The whole file is at this path.
++    Saved(PathBuf),
++    /// Nothing was saved, for this reason.
++    Failed(String),
++    Cancelled,
++}
++
++/// What the user interface shows for a download. A worker thread keeps it up to date.
++pub(crate) struct DownloadItem {
++    pub(crate) filename: String,
++    /// Where the file comes from. That can be a different site than the page.
++    pub(crate) source: String,
++    pub(crate) size: Option<u64>,
++    received_bytes: AtomicU64,
++    state: Mutex<DownloadState>,
++    canceller: DownloadCanceller,
++}
++
++impl DownloadItem {
++    pub(crate) fn received_bytes(&self) -> u64 {
++        self.received_bytes.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn state(&self) -> DownloadState {
++        self.state.lock().unwrap().clone()
++    }
++
++    pub(crate) fn cancel(&self) {
++        self.canceller.cancel();
++    }
++
++    fn is_in_progress(&self) -> bool {
++        matches!(*self.state.lock().unwrap(), DownloadState::InProgress)
++    }
++}
++
++pub(crate) struct Downloads {
++    /// `None` if this platform has no folder for downloads.
++    directory: Option<PathBuf>,
++    items: RefCell<Vec<Arc<DownloadItem>>>,
++    waiting: RefCell<VecDeque<(Arc<DownloadItem>, Download)>>,
++    workers: RefCell<Vec<JoinHandle<()>>>,
++    needs_update: Arc<AtomicBool>,
++    event_loop_waker: Box<dyn EventLoopWaker>,
++}
++
++impl Downloads {
++    pub(crate) fn new(
++        directory: Option<PathBuf>,
++        event_loop_waker: Box<dyn EventLoopWaker>,
++    ) -> Self {
++        Self {
++            directory,
++            items: Default::default(),
++            waiting: Default::default(),
++            workers: Default::default(),
++            needs_update: Default::default(),
++            event_loop_waker,
++        }
++    }
++
++    pub(crate) fn save(&self, request: DownloadRequest) {
++        if self.directory.is_none() {
++            error!(
++                "There is no folder for downloads, so {:?} was not saved",
++                request.suggested_filename()
++            );
++            request.deny();
++            return;
++        }
++
++        let filename = request.suggested_filename().to_owned();
++        let source = match request.url().host_str() {
++            Some(host) => host.to_owned(),
++            None => request.url().scheme().to_owned(),
++        };
++        info!("Downloading {filename:?} from {source}");
++
++        let download = request.accept();
++        let item = Arc::new(DownloadItem {
++            filename,
++            source,
++            size: download.size(),
++            received_bytes: Default::default(),
++            state: Mutex::new(DownloadState::InProgress),
++            canceller: download.canceller(),
++        });
++        self.items.borrow_mut().push(item.clone());
++        self.waiting.borrow_mut().push_back((item, download));
++        self.needs_update.store(true, Ordering::Relaxed);
++        self.start_waiting_downloads();
++    }
++
++    /// Start the downloads that there is room for now. Returns whether there is news to show.
++    pub(crate) fn update(&self) -> bool {
++        self.start_waiting_downloads();
++        self.needs_update.swap(false, Ordering::Relaxed)
++    }
++
++    fn start_waiting_downloads(&self) {
++        let Some(directory) = &self.directory else {
++            return;
++        };
++        let mut waiting = self.waiting.borrow_mut();
++        let items = self.items.borrow();
++        let unfinished = items.iter().filter(|item| item.is_in_progress()).count();
++        let room = MAX_ACTIVE_DOWNLOADS.saturating_sub(unfinished - waiting.len());
++        let starting = room.min(waiting.len());
++
++        let mut workers = self.workers.borrow_mut();
++        workers.retain(|worker| !worker.is_finished());
++        for (item, download) in waiting.drain(..starting) {
++            let worker = DownloadWorker {
++                item: item.clone(),
++                directory: directory.clone(),
++                needs_update: self.needs_update.clone(),
++                event_loop_waker: self.event_loop_waker.clone(),
++            };
++            match thread::Builder::new()
++                .name("Download".into())
++                .spawn(move || worker.run(download))
++            {
++                Ok(worker) => workers.push(worker),
++                Err(error) => {
++                    error!(
++                        "Could not start the download of {:?}: {error}",
++                        item.filename
++                    );
++                    *item.state.lock().unwrap() = DownloadState::Failed(error.to_string());
++                },
++            }
++        }
++    }
++
++    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
++    pub(crate) fn items(&self) -> Vec<Arc<DownloadItem>> {
++        self.items.borrow().clone()
++    }
++
++    /// Remove a download that has ended from the list. The file stays.
++    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
++    pub(crate) fn dismiss(&self, item: &Arc<DownloadItem>) {
++        self.items
++            .borrow_mut()
++            .retain(|other| !Arc::ptr_eq(item, other));
++        self.needs_update.store(true, Ordering::Relaxed);
++    }
++
++    /// Cancel all downloads, and wait until their incomplete files are gone.
++    pub(crate) fn shut_down(&self) {
++        self.waiting.borrow_mut().clear();
++        for item in self.items.borrow().iter() {
++            if item.is_in_progress() {
++                warn!("Canceled the download of {:?} to exit", item.filename);
++                item.cancel();
++            }
++        }
++        for worker in self.workers.borrow_mut().drain(..) {
++            let _ = worker.join();
++        }
++    }
++}
++
++struct DownloadWorker {
++    item: Arc<DownloadItem>,
++    directory: PathBuf,
++    needs_update: Arc<AtomicBool>,
++    event_loop_waker: Box<dyn EventLoopWaker>,
++}
++
++impl DownloadWorker {
++    fn run(self, mut download: Download) {
++        let mut last_update = Instant::now();
++        let result = save_file(
++            &mut download,
++            &self.directory,
++            &self.item.filename,
++            |received_bytes| {
++                self.item
++                    .received_bytes
++                    .store(received_bytes, Ordering::Relaxed);
++                if last_update.elapsed() >= PROGRESS_INTERVAL {
++                    last_update = Instant::now();
++                    self.request_update();
++                }
++            },
++        );
++
++        let filename = &self.item.filename;
++        let state = match result {
++            Ok(path) => {
++                info!("Saved the download of {filename:?} as {}", path.display());
++                DownloadState::Saved(path)
++            },
++            Err(error) if is_cancellation(&error) => {
++                info!("Canceled the download of {filename:?}");
++                DownloadState::Cancelled
++            },
++            Err(error) => {
++                error!("The download of {filename:?} failed: {error}");
++                DownloadState::Failed(error.to_string())
++            },
++        };
++        *self.item.state.lock().unwrap() = state;
++        self.request_update();
++    }
++
++    fn request_update(&self) {
++        self.needs_update.store(true, Ordering::Relaxed);
++        self.event_loop_waker.wake();
++    }
++}
++
++fn is_cancellation(error: &io::Error) -> bool {
++    error
++        .get_ref()
++        .and_then(|error| error.downcast_ref::<DownloadError>())
++        .is_some_and(|error| *error == DownloadError::Cancelled)
++}
++
++/// A file that is removed again unless it is kept.
++struct IncompleteFile {
++    path: PathBuf,
++    file: Option<File>,
++    is_kept: bool,
++}
++
++impl IncompleteFile {
++    /// Move the file to a path that belongs to this download.
++    fn keep(mut self, path: &Path) -> io::Result<()> {
++        // Windows cannot rename an open file.
++        self.file = None;
++        fs::rename(&self.path, path)?;
++        self.is_kept = true;
++        Ok(())
++    }
++}
++
++impl Drop for IncompleteFile {
++    fn drop(&mut self) {
++        self.file = None;
++        if !self.is_kept &&
++            let Err(error) = fs::remove_file(&self.path)
++        {
++            warn!("Could not remove {}: {error}", self.path.display());
++        }
++    }
++}
++
++/// Write everything from `reader` to a new file in `directory`, and return its path. After an
++/// error there is no file.
++///
++/// The data goes to a file with the extension `part` first, so that a file with the right name is
++/// always complete.
++fn save_file(
++    reader: &mut impl Read,
++    directory: &Path,
++    filename: &str,
++    mut on_progress: impl FnMut(u64),
++) -> io::Result<PathBuf> {
++    // A download that fails at once needs no file.
++    let mut buffer = vec![0; 64 * 1024];
++    let mut length = read_some(reader, &mut buffer)?;
++
++    fs::create_dir_all(directory)?;
++    let (path, file) = create_new_file(directory, filename, ".part")?;
++    let mut incomplete_file = IncompleteFile {
++        path,
++        file: Some(file),
++        is_kept: false,
++    };
++    let mut received_bytes = 0;
++    while length > 0 {
++        if let Some(file) = &mut incomplete_file.file {
++            file.write_all(&buffer[..length])?;
++        }
++        received_bytes += length as u64;
++        on_progress(received_bytes);
++        length = read_some(reader, &mut buffer)?;
++    }
++
++    // Reserve the name first. Renaming alone would replace a file that has it.
++    let (path, _) = create_new_file(directory, filename, "")?;
++    if let Err(error) = incomplete_file.keep(&path) {
++        let _ = fs::remove_file(&path);
++        return Err(error);
++    }
++    Ok(path)
++}
++
++fn read_some(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
++    loop {
++        match reader.read(buffer) {
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
++            result => return result,
++        }
++    }
++}
++
++/// Create a file that did not exist, with a number in its name if necessary. This does not follow
++/// a symbolic link with that name.
++fn create_new_file(directory: &Path, filename: &str, suffix: &str) -> io::Result<(PathBuf, File)> {
++    for number in 0..MAX_FILENAME_ATTEMPTS {
++        let path = directory.join(format!("{}{suffix}", numbered_filename(filename, number)));
++        match OpenOptions::new().write(true).create_new(true).open(&path) {
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
++            // Windows reports a folder with the same name like this.
++            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && path.exists() => {},
++            result => return result.map(|file| (path, file)),
++        }
++    }
++    Err(io::ErrorKind::AlreadyExists.into())
++}
++
++fn numbered_filename(filename: &str, number: usize) -> String {
++    if number == 0 {
++        return filename.into();
++    }
++    match filename.rsplit_once('.') {
++        Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({number}).{extension}"),
++        _ => format!("{filename} ({number})"),
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use std::io::{self, Cursor, Read};
++    use std::path::PathBuf;
++    use std::{env, fs, process};
++
++    use servo::DownloadError;
++
++    use super::{is_cancellation, numbered_filename, save_file};
++
++    struct TestDirectory(PathBuf);
++
++    impl TestDirectory {
++        fn new(name: &str) -> Self {
++            let path =
++                env::temp_dir().join(format!("servoshell-downloads-{name}-{}", process::id()));
++            let _ = fs::remove_dir_all(&path);
++            Self(path)
++        }
++
++        fn filenames(&self) -> Vec<String> {
++            let mut filenames: Vec<_> = fs::read_dir(&self.0)
++                .into_iter()
++                .flatten()
++                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
++                .collect();
++            filenames.sort();
++            filenames
++        }
++    }
++
++    impl Drop for TestDirectory {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
++
++    struct FailingReader(DownloadError);
++
++    impl Read for FailingReader {
++        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
++            Err(io::Error::other(self.0.clone()))
++        }
++    }
++
++    #[test]
++    fn test_save_file_in_new_directory() {
++        let directory = TestDirectory::new("new");
++        let data: Vec<u8> = (0..200_000).map(|number| number as u8).collect();
++        let mut progress = Vec::new();
++        let path = save_file(&mut Cursor::new(&data), &directory.0, "a.bin", |bytes| {
++            progress.push(bytes)
++        })
++        .unwrap();
++        assert_eq!(path, directory.0.join("a.bin"));
++        assert_eq!(fs::read(path).unwrap(), data);
++        assert_eq!(directory.filenames(), ["a.bin"]);
++        assert_eq!(progress.last(), Some(&200_000));
++    }
++
++    #[test]
++    fn test_save_file_does_not_overwrite() {
++        let directory = TestDirectory::new("overwrite");
++        fs::create_dir_all(directory.0.join("a.txt.part")).unwrap();
++        for content in ["first", "", "third"] {
++            save_file(&mut content.as_bytes(), &directory.0, "a.txt", |_| {}).unwrap();
++        }
++        assert_eq!(
++            directory.filenames(),
++            ["a (1).txt", "a (2).txt", "a.txt", "a.txt.part"]
++        );
++        let read = |name| fs::read_to_string(directory.0.join(name)).unwrap();
++        assert_eq!(read("a.txt"), "first");
++        assert_eq!(read("a (1).txt"), "");
++        assert_eq!(read("a (2).txt"), "third");
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_save_file_does_not_follow_links() {
++        let directory = TestDirectory::new("links");
++        fs::create_dir_all(&directory.0).unwrap();
++        let target = directory.0.join("target");
++        std::os::unix::fs::symlink(&target, directory.0.join("a.txt")).unwrap();
++        std::os::unix::fs::symlink(&target, directory.0.join("a.txt.part")).unwrap();
++        save_file(&mut "text".as_bytes(), &directory.0, "a.txt", |_| {}).unwrap();
++        assert!(!target.exists());
++        assert_eq!(directory.filenames(), ["a (1).txt", "a.txt", "a.txt.part"]);
++    }
++
++    #[test]
++    fn test_failed_download_leaves_no_file() {
++        let directory = TestDirectory::new("failed");
++        for (first, error) in [
++            ("", DownloadError::HttpStatus(404)),
++            ("data", DownloadError::Network("Request failed".into())),
++            ("data", DownloadError::Cancelled),
++        ] {
++            let mut reader = first.as_bytes().chain(FailingReader(error.clone()));
++            let result = save_file(&mut reader, &directory.0, "a.txt", |_| {}).unwrap_err();
++            assert_eq!(result.to_string(), error.to_string());
++            assert_eq!(is_cancellation(&result), error == DownloadError::Cancelled);
++            assert!(directory.filenames().is_empty());
++        }
++    }
++
++    #[test]
++    fn test_numbered_filename() {
++        assert_eq!(numbered_filename("a.txt", 0), "a.txt");
++        assert_eq!(numbered_filename("a.txt", 2), "a (2).txt");
++        assert_eq!(numbered_filename("a.tar.gz", 1), "a.tar (1).gz");
++        assert_eq!(numbered_filename("README", 1), "README (1)");
++    }
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index e25da4f1f085a501046c9fee213337805f4e6d9e..3fff0f3fece1a9996556ff3b9b95f9fe2118dff2 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -13,6 +13,7 @@ mod backtrace;
+ mod crash_handler;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ pub(crate) mod desktop;
++mod downloads;
+ #[cfg(any(target_os = "android", target_env = "ohos"))]
+ mod egl;
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 3102ab9147af302002f2c775ff4856fc5b0d0004..8839157dd17bca43354456fd58a2a77a0481739c 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -155,6 +155,8 @@ pub(crate) struct ServoShellPreferences {
+     /// Where to load userscripts from, if any.
+     /// and if the option isn't passed userscripts won't be loaded.
+     pub userscripts_directory: Option<PathBuf>,
++    /// The folder to save downloads in, or `None` if they cannot be saved.
++    pub download_directory: Option<PathBuf>,
+     /// A set of [`UserStylesheets`] to load for content.
+     pub user_stylesheets: Vec<Rc<UserStyleSheet>>,
+     /// `None` to disable WebDriver or `Some` with a port number to start a server to listen to
+@@ -194,6 +196,7 @@ impl Default for ServoShellPreferences {
+             output_image_path: None,
+             exit_after_stable_image: false,
+             userscripts_directory: None,
++            download_directory: default_download_directory(),
+             user_stylesheets: Default::default(),
+             webdriver_port: Cell::new(None),
+             #[cfg(target_env = "ohos")]
+@@ -223,6 +226,17 @@ pub fn default_cache_directory() -> Option<PathBuf> {
+     Some(::dirs::cache_dir()?.join("servoshell"))
+ }
+ 
++#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
++fn default_download_directory() -> Option<PathBuf> {
++    ::dirs::download_dir().or_else(|| Some(::dirs::home_dir()?.join("Downloads")))
++}
++
++/// Applications on Android and OHOS cannot write to the user's folders directly.
++#[cfg(any(target_os = "android", target_env = "ohos"))]
++fn default_download_directory() -> Option<PathBuf> {
++    None
++}
++
+ /// The default application files directory for Android and OHOS, which use the same directory for
+ /// configuration, cache, and storage.
+ #[cfg(any(target_os = "android", target_env = "ohos"))]
+@@ -483,6 +497,11 @@ struct CmdArgs {
+     )]
+     debug: Vec<String>,
+ 
++    ///
++    ///  Folder to save downloads in. The default is the user's folder for downloads.
++    #[bpaf(argument("~/Downloads"))]
++    download_dir: Option<PathBuf>,
++
+     ///
+     ///  Device pixels per px.
+     #[bpaf(argument("1.0"))]
+@@ -817,6 +836,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
+         output_image_path: cmd_args.output.map(|p| p.to_string_lossy().into_owned()),
+         exit_after_stable_image: cmd_args.exit,
+         userscripts_directory: cmd_args.userscripts,
++        download_directory: cmd_args.download_dir.or_else(default_download_directory),
+         user_stylesheets: cmd_args.user_stylesheet,
+         experimental_preferences_enabled: cmd_args.enable_experimental_web_platform_features,
+         #[cfg(target_env = "ohos")]
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 104985ddf3d344a02511bd86d2dc5226c5c9b16c..1a311ed72e46697920f9f4610a22e2a2136e7efb 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -30,11 +30,11 @@ use servo::GamepadIndex;
+ use servo::{
+     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
+     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, CursorId, DeviceIntPoint, DeviceIntSize,
+-    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId,
+-    InputEventResult, JSValue, LoadStatus, MediaCaptureState, PermissionRequest, PrefValue,
+-    Preferences, ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
+-    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+-    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
++    DownloadRequest, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent,
++    InputEventId, InputEventResult, JSValue, LoadStatus, MediaCaptureState, PermissionRequest,
++    PrefValue, Preferences, ScreenshotCaptureError, Servo, ServoDelegate, ServoError,
++    UserContentManager, WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage,
++    WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate, WebViewId,
+ };
+ use url::Url;
+ 
+@@ -43,6 +43,7 @@ use url::Url;
+     not(any(target_os = "android", target_env = "ohos"))
+ ))]
+ pub(crate) use crate::desktop::gamepad::ServoshellGamepadDelegate;
++use crate::downloads::Downloads;
+ use crate::prefs::{EXPERIMENTAL_PREFS, ServoShellPreferences};
+ use crate::webdriver::WebDriverEmbedderControls;
+ use crate::window::{
+@@ -225,6 +226,9 @@ pub(crate) struct RunningAppState {
+     /// The [`UserContentManager`] for all `WebView`s created.
+     pub(crate) user_content_manager: Rc<UserContentManager>,
+ 
++    /// The files that pages have offered since startup.
++    pub(crate) downloads: Rc<Downloads>,
++
+     /// Whether or not program exit has been triggered. This means that all windows
+     /// will be destroyed and shutdown will start at the end of the current event loop.
+     exit_scheduled: Cell<bool>,
+@@ -268,7 +272,13 @@ impl RunningAppState {
+         ))]
+         gamepad_delegate: Option<Rc<ServoshellGamepadDelegate>>,
+     ) -> Self {
+-        servo.set_delegate(Rc::new(ServoShellServoDelegate));
++        let downloads = Rc::new(Downloads::new(
++            servoshell_preferences.download_directory.clone(),
++            event_loop_waker.clone(),
++        ));
++        servo.set_delegate(Rc::new(ServoShellServoDelegate {
++            downloads: downloads.clone(),
++        }));
+ 
+         // Logging is set up by now on all platforms.
+         #[cfg(feature = "storage-sql-conformance")]
+@@ -305,6 +315,7 @@ impl RunningAppState {
+             servoshell_preferences,
+             servo,
+             achieved_stable_image: Default::default(),
++            downloads,
+             exit_scheduled: Default::default(),
+             #[cfg(feature = "storage-sql-conformance")]
+             storage_sql_check: Cell::new(storage_sql_check),
+@@ -489,6 +500,12 @@ impl RunningAppState {
+ 
+         self.servo.spin_event_loop();
+ 
++        if self.downloads.update() {
++            for window in self.windows.borrow().iter() {
++                window.set_needs_repaint();
++            }
++        }
++
+         for window in self.windows.borrow().iter() {
+             window.update_and_request_repaint_if_necessary(self);
+         }
+@@ -513,16 +530,21 @@ impl RunningAppState {
+             self.schedule_exit()
+         }
+ 
++        let should_exit = self.exit_scheduled.get();
++
+         // Wait for the check, so that `-x` does not cut it off.
+         #[cfg(feature = "storage-sql-conformance")]
+-        if self.exit_scheduled.get() &&
++        if should_exit &&
+             let Some(check) = self.storage_sql_check.take() &&
+             check.join().is_err()
+         {
+             error!("The storage SQL conformance check panicked");
+         }
+ 
+-        !self.exit_scheduled.get()
++        if should_exit {
++            self.downloads.shut_down();
++        }
++        !should_exit
+     }
+ 
+     fn maybe_window_for_webview(&self, webview: &WebView) -> Option<Rc<ServoShellWindow>> {
+@@ -781,6 +803,10 @@ impl WebViewDelegate for RunningAppState {
+             .show_http_authentication_dialog(webview.id(), authentication_request);
+     }
+ 
++    fn request_download(&self, _webview: WebView, download_request: DownloadRequest) {
++        self.downloads.save(download_request);
++    }
++
+     fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
+         let window = self.window_for_webview(&parent_webview);
+ 
+@@ -930,7 +956,10 @@ impl WebViewDelegate for RunningAppState {
+     }
+ }
+ 
+-struct ServoShellServoDelegate;
++struct ServoShellServoDelegate {
++    downloads: Rc<Downloads>,
++}
++
+ impl ServoDelegate for ServoShellServoDelegate {
+     fn notify_devtools_server_started(&self, port: u16, _token: String) {
+         info!("Devtools Server running on port {port}");
+@@ -940,6 +969,10 @@ impl ServoDelegate for ServoShellServoDelegate {
+         request.allow();
+     }
+ 
++    fn request_download(&self, download_request: DownloadRequest) {
++        self.downloads.save(download_request);
++    }
++
+     fn notify_error(&self, error: ServoError) {
+         error!("Saw Servo error: {error:?}!");
+     }

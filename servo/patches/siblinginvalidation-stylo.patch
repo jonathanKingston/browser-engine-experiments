@@ -1,0 +1,302 @@
+Subject: [PATCH] stylo: Find the descendants that a sibling change can affect
+
+diff --git a/selectors/context.rs b/selectors/context.rs
+index f5b0701e6668d9dd66b9d7960adf3c275a999d12..092ee2b36d2e16fa50193ccbc0702f7a2f8a7c79 100644
+--- a/selectors/context.rs
++++ b/selectors/context.rs
+@@ -169,6 +169,10 @@ where
+     /// A scope boundary can affect the matching of any descendant.
+     pub(crate) in_scope_condition: bool,
+ 
++    /// Siblings were added or removed since the last match, so an invalidation
++    /// comparison cannot tell what a sibling combinator matched before.
++    pub siblings_changed: bool,
++
+     /// Whether the subject is a pseudo-element with a style of its own, so
+     /// restyling the element being matched does not restyle the subject.
+     pub for_separate_pseudo_element: bool,
+@@ -294,6 +298,7 @@ where
+             nesting_level: 0,
+             in_negation: false,
+             in_scope_condition: false,
++            siblings_changed: false,
+             for_separate_pseudo_element: false,
+             pseudo_element_matching_fn: None,
+             extra_data: Default::default(),
+diff --git a/selectors/matching.rs b/selectors/matching.rs
+index 4744abef67551f606b34583584cbfe5642e029f6..f050953b5934907157f9cda9215ede85c7f7467c 100644
+--- a/selectors/matching.rs
++++ b/selectors/matching.rs
+@@ -108,6 +108,10 @@ bitflags! {
+         /// A sibling combinator or child index was tested outside the subject
+         /// compound. Affected siblings may need their descendants rematched too.
+         const HAS_NON_SUBJECT_STRUCTURAL_SELECTOR = 1 << 16;
++
++        /// Like the previous flag, but the invalidation map has no dependency
++        /// for the test, so affected siblings need their whole subtrees restyled.
++        const HAS_UNTRACKED_STRUCTURAL_SELECTOR = 1 << 17;
+     }
+ }
+ 
+@@ -134,6 +138,7 @@ impl ElementSelectorFlags {
+                 | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
+                 | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR
+                 | ElementSelectorFlags::HAS_NON_SUBJECT_STRUCTURAL_SELECTOR
++                | ElementSelectorFlags::HAS_UNTRACKED_STRUCTURAL_SELECTOR
+                 | ElementSelectorFlags::MAY_HAVE_TREE_COUNTING_FUNCTION);
+         if self.intersects(
+             Self::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING
+@@ -805,11 +810,12 @@ fn structural_selector_flags<Impl: SelectorImpl>(
+     rightmost: SubjectOrPseudoElement,
+     context: &MatchingContext<Impl>,
+ ) -> ElementSelectorFlags {
+-    if rightmost == SubjectOrPseudoElement::No
+-        || context.in_scope_condition
++    if context.in_scope_condition
+         || context.for_separate_pseudo_element
+         || context.relative_selector_anchor().is_some()
+     {
++        flags.insert(ElementSelectorFlags::HAS_UNTRACKED_STRUCTURAL_SELECTOR);
++    } else if rightmost == SubjectOrPseudoElement::No {
+         flags.insert(ElementSelectorFlags::HAS_NON_SUBJECT_STRUCTURAL_SELECTOR);
+     }
+     flags
+@@ -948,6 +954,14 @@ where
+         return SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling;
+     }
+ 
++    if is_sibling_combinator
++        && context.siblings_changed
++        && context.matching_for_invalidation_comparison() == Some(true)
++    {
++        // The siblings that this matched before are not recorded.
++        return SelectorMatchingResult::Unknown;
++    }
++
+     if !is_pseudo_combinator {
+         rightmost = SubjectOrPseudoElement::No;
+     }
+diff --git a/style/invalidation/element/element_wrapper.rs b/style/invalidation/element/element_wrapper.rs
+index 18f16615d0061ad28f6bc3aad6183281ef2c4e15..97fab18abbb41d4b486bf663c362f2cf2b85aa0c 100644
+--- a/style/invalidation/element/element_wrapper.rs
++++ b/style/invalidation/element/element_wrapper.rs
+@@ -40,6 +40,11 @@ use std::fmt;
+ /// style. So we do it the same both ways for now to reduce complexity, but it's
+ /// worth measuring the performance impact (if any) of the mStateMask approach.
+ pub trait ElementSnapshot: Sized {
++    /// Whether siblings of the element were added or removed.
++    fn siblings_changed(&self) -> bool {
++        false
++    }
++
+     /// The state of the snapshot, if any.
+     fn state(&self) -> Option<ElementState>;
+ 
+diff --git a/style/invalidation/element/invalidation_map.rs b/style/invalidation/element/invalidation_map.rs
+index 51f9047a8ad2609ca06fb03112cf60f9e3fe37da..78fd20e7e90a652ecf22ac6cf227bbc68add0a01 100644
+--- a/style/invalidation/element/invalidation_map.rs
++++ b/style/invalidation/element/invalidation_map.rs
+@@ -307,6 +307,8 @@ pub struct DocumentStateDependency {
+ pub type IdOrClassDependencyMap = MaybeCaseInsensitiveHashMap<Atom, SmallVec<[Dependency; 1]>>;
+ /// Dependency mapping for non-tree-strctural pseudo-class states.
+ pub type StateDependencyMap = SelectorMap<StateDependency>;
++/// Dependency mapping for compounds that test the position of an element.
++pub type StructuralDependencyMap = SelectorMap<Dependency>;
+ /// Dependency mapping for local names.
+ pub type LocalNameDependencyMap = PrecomputedHashMap<LocalName, SmallVec<[Dependency; 1]>>;
+ /// Dependency mapping for customstates
+@@ -336,6 +338,10 @@ pub struct InvalidationMap {
+     pub other_attribute_affecting_selectors: LocalNameDependencyMap,
+     /// A map of CSS custom states
+     pub custom_state_affecting_selectors: CustomStateDependencyMap,
++    /// The compounds outside the subject that depend on the siblings of the
++    /// element they match, through a child index or a sibling combinator. Tests
++    /// inside a relative selector or a scope condition are not included.
++    pub structural_selectors: StructuralDependencyMap,
+ }
+ 
+ /// Tree-structural pseudoclasses that we care about for (Relative selector) invalidation.
+@@ -455,12 +461,14 @@ impl InvalidationMap {
+             document_state_selectors: Vec::new(),
+             other_attribute_affecting_selectors: LocalNameDependencyMap::default(),
+             custom_state_affecting_selectors: CustomStateDependencyMap::default(),
++            structural_selectors: StructuralDependencyMap::new(),
+         }
+     }
+ 
+     /// Returns the number of dependencies stored in the invalidation map.
+     pub fn len(&self) -> usize {
+         self.state_affecting_selectors.len()
++            + self.structural_selectors.len()
+             + self.document_state_selectors.len()
+             + self
+                 .other_attribute_affecting_selectors
+@@ -488,6 +496,7 @@ impl InvalidationMap {
+         self.document_state_selectors.clear();
+         self.other_attribute_affecting_selectors.clear();
+         self.custom_state_affecting_selectors.clear();
++        self.structural_selectors.clear();
+     }
+ 
+     /// Shrink the capacity of hash maps if needed.
+@@ -497,6 +506,7 @@ impl InvalidationMap {
+         self.state_affecting_selectors.shrink_if_needed();
+         self.other_attribute_affecting_selectors.shrink_if_needed();
+         self.custom_state_affecting_selectors.shrink_if_needed();
++        self.structural_selectors.shrink_if_needed();
+     }
+ }
+ 
+@@ -560,6 +570,9 @@ struct PerCompoundState {
+ 
+     /// The state this compound selector is affected by.
+     element_state: ElementState,
++
++    /// Whether this compound selector depends on the siblings of the element.
++    structural: bool,
+ }
+ 
+ impl PerCompoundState {
+@@ -567,6 +580,7 @@ impl PerCompoundState {
+         Self {
+             offset,
+             element_state: ElementState::empty(),
++            structural: false,
+         }
+     }
+ }
+@@ -1046,12 +1060,41 @@ impl<'a, 'b, 'c> SelectorDependencyCollector<'a, 'b, 'c> {
+             }
+ 
+             let combinator = iter.next_sequence();
++            self.compound_state.structural |= combinator.is_some_and(|c| c.is_sibling());
++            if let Err(err) = self.add_structural_dependency() {
++                *self.alloc_error = Some(err);
++                return false;
++            }
+             if combinator.is_none() {
+                 return true;
+             }
+             index += 1; // account for the combinator
+         }
+     }
++
++    fn add_structural_dependency(&mut self) -> Result<(), AllocErr> {
++        if !self.compound_state.structural
++            || self.relative_inner_collector.is_some()
++            || self.scope_dependencies.scope_kind.is_some()
++        {
++            return Ok(());
++        }
++        let dependency = self.dependency();
++        // The element itself is always restyled. A change that affects what
++        // follows a sibling combinator marks those later siblings as well.
++        if matches!(
++            dependency.kind,
++            DependencyInvalidationKind::Normal(
++                NormalDependencyInvalidationKind::Element
++                    | NormalDependencyInvalidationKind::Siblings
++            )
++        ) {
++            return Ok(());
++        }
++        self.map
++            .structural_selectors
++            .insert(dependency, self.quirks_mode)
++    }
+ }
+ 
+ impl<'a, 'b, 'c> SelectorVisitor for SelectorDependencyCollector<'a, 'b, 'c> {
+@@ -1088,9 +1131,10 @@ impl<'a, 'b, 'c> SelectorVisitor for SelectorDependencyCollector<'a, 'b, 'c> {
+                 state.relative_compound_state.added_entry = saved_added_entry.unwrap_or_default();
+             }
+             let combinator = iter.next_sequence();
+-            if combinator.is_none() {
++            let Some(combinator) = combinator else {
+                 continue;
+-            }
++            };
++            self.compound_state.structural |= combinator.is_sibling();
+ 
+             index += 1; // account for the combinator.
+ 
+@@ -1176,6 +1220,7 @@ impl<'a, 'b, 'c> SelectorVisitor for SelectorDependencyCollector<'a, 'b, 'c> {
+     }
+ 
+     fn visit_simple_selector(&mut self, s: &Component<SelectorImpl>) -> bool {
++        self.compound_state.structural |= matches!(s, Component::Nth(..) | Component::NthOf(..));
+         match on_simple_selector(s, self.quirks_mode, self) {
+             Ok(result) => {
+                 if let ComponentVisitResult::Handled(state) = result
+diff --git a/style/invalidation/element/state_and_attributes.rs b/style/invalidation/element/state_and_attributes.rs
+index 2f5c28e711a8e07119da4ae293c74f3a174345c2..f5b0ce60f29a6586d45fc9cd78eb850f40c3efb6 100644
+--- a/style/invalidation/element/state_and_attributes.rs
++++ b/style/invalidation/element/state_and_attributes.rs
+@@ -277,9 +277,15 @@ where
+             return false;
+         };
+ 
+-        if !snapshot.has_attrs() && !snapshot.has_custom_states() && state_changes.is_empty() {
++        let siblings_changed = snapshot.siblings_changed();
++        if !snapshot.has_attrs()
++            && !snapshot.has_custom_states()
++            && state_changes.is_empty()
++            && !siblings_changed
++        {
+             return false;
+         }
++        self.matching_context.siblings_changed = siblings_changed;
+ 
+         let mut classes_removed = SmallVec::<[Atom; 8]>::new();
+         let mut classes_added = SmallVec::<[Atom; 8]>::new();
+@@ -518,7 +524,25 @@ where
+             }
+         });
+ 
+-        self.collect_state_dependencies(&map.state_affecting_selectors)
++        self.collect_state_dependencies(&map.state_affecting_selectors);
++        self.collect_structural_dependencies(&map.structural_selectors)
++    }
++
++    fn collect_structural_dependencies(&mut self, map: &'selectors StructuralDependencyMap) {
++        if !self.snapshot.siblings_changed() {
++            return;
++        }
++        map.lookup_with_additional(
++            self.lookup_element,
++            self.matching_context.quirks_mode(),
++            self.removed_id,
++            self.classes_removed,
++            self.state_changes,
++            |dependency| {
++                self.scan_dependency(dependency, false);
++                true
++            },
++        );
+     }
+ 
+     fn collect_state_dependencies(&mut self, map: &'selectors SelectorMap<StateDependency>) {
+diff --git a/style/servo/selector_parser.rs b/style/servo/selector_parser.rs
+index dcf699dc264405bd888d3cea247b4a7a0880cab4..cca045abb8498204df2639202c023ea2caa96400 100644
+--- a/style/servo/selector_parser.rs
++++ b/style/servo/selector_parser.rs
+@@ -1001,6 +1001,8 @@ bitflags! {
+         /// with a `border` attribute with a value different than zero.
+         /// This is used for the `:-moz-table-border-nonzero` pseudo-class.
+         const IS_TABLE_BORDER_NONZERO = 1 << 4;
++        /// Whether siblings of this element were added or removed.
++        const SIBLINGS_CHANGED = 1 << 5;
+     }
+ }
+ 
+@@ -1076,6 +1078,10 @@ impl ElementSnapshot for ServoElementSnapshot {
+         self.state.clone()
+     }
+ 
++    fn siblings_changed(&self) -> bool {
++        self.flags.contains(SnapshotFlags::SIBLINGS_CHANGED)
++    }
++
+     fn has_attrs(&self) -> bool {
+         self.attrs.is_some()
+     }

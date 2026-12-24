@@ -1,0 +1,2133 @@
+Subject: [PATCH] servo: Animate the view transition pseudo-elements
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 1bc66a9cad20227c89833202d0085f931f6a7d4b..a228a779593d72436c7c8c09a6477951321cc72f 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -102,7 +102,7 @@ pub(crate) mod gradient;
+ mod hit_test;
+ mod mask;
+ mod paint_timing_handler;
+-mod paint_traversal;
++pub(crate) mod paint_traversal;
+ mod painted_region;
+ mod scroll_snap;
+ mod stacking_context;
+diff --git a/components/layout/fragment_tree/base_fragment.rs b/components/layout/fragment_tree/base_fragment.rs
+index 564c6c474d88c12f6b638da052c670ab63cf007d..f50b0c8d203e3dad5cb0879e3146852b8dd4a7e5 100644
+--- a/components/layout/fragment_tree/base_fragment.rs
++++ b/components/layout/fragment_tree/base_fragment.rs
+@@ -188,6 +188,12 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
+         if node.as_element().is_some_and(|element| element.is_root()) {
+             flags.insert(FragmentFlags::IS_ROOT_ELEMENT);
+         }
++        if node.is_view_transition() {
++            flags.insert(FragmentFlags::IS_VIEW_TRANSITION);
++        }
++        if node.is_captured_in_view_transition() {
++            flags.insert(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION);
++        }
+ 
+         if let Some(element) = node.as_html_element() {
+             if element.is_body_element_of_html_element_root() {
+@@ -321,6 +327,10 @@ bitflags! {
+         const IS_HIDDEN_BY_POSITION_VISIBILITY = 1 << 24;
+         /// A box inside of a column that spans all columns.
+         const IS_COLUMN_SPANNER = 1 << 25;
++        /// The `::view-transition` pseudo-element.
++        const IS_VIEW_TRANSITION = 1 << 26;
++        /// <https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition>
++        const IS_CAPTURED_IN_VIEW_TRANSITION = 1 << 27;
+     }
+ }
+ 
+diff --git a/components/layout/fragment_tree/containing_block.rs b/components/layout/fragment_tree/containing_block.rs
+index e1e4ce125de9e440c835c6b4666df6aeb768db6e..4a39ccac26139086b891ebbf31f20344025ba624 100644
+--- a/components/layout/fragment_tree/containing_block.rs
++++ b/components/layout/fragment_tree/containing_block.rs
+@@ -4,7 +4,7 @@
+ 
+ use style::computed_values::position::T as ComputedPosition;
+ 
+-use crate::fragment_tree::BoxFragment;
++use crate::fragment_tree::{BoxFragment, FragmentFlags};
+ 
+ /// A data structure used to track the containing block when recursing
+ /// through the Fragment tree. It tracks the three types of containing
+@@ -51,6 +51,15 @@ pub(crate) struct ContainingBlockManager<'a, T> {
+ 
+ impl<'a, T> ContainingBlockManager<'a, T> {
+     pub(crate) fn containing_block_for_box(&self, fragment: &BoxFragment) -> &T {
++        // The containing block of `::view-transition` covers the viewport and does not scroll.
++        // https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block-concept
++        if fragment
++            .base
++            .flags
++            .contains(FragmentFlags::IS_VIEW_TRANSITION)
++        {
++            return self.for_absolute_and_fixed_descendants;
++        }
+         match fragment.style().get_box().position {
+             ComputedPosition::Fixed => self.for_absolute_and_fixed_descendants,
+             ComputedPosition::Absolute => self
+diff --git a/components/layout/fragment_tree/fragment_tree.rs b/components/layout/fragment_tree/fragment_tree.rs
+index 8870de08cd7c21a1122bc8b9dbb7132b8ef7faec..2787738c38c3ce5b8860db6c06d68ac68b2e33f9 100644
+--- a/components/layout/fragment_tree/fragment_tree.rs
++++ b/components/layout/fragment_tree/fragment_tree.rs
+@@ -115,7 +115,11 @@ impl FragmentTree {
+                     if fragment
+                         .retrieve_box_fragment()
+                         .is_some_and(|box_fragment| {
+-                            box_fragment.style().get_box().position == Position::Fixed
++                            box_fragment.style().get_box().position == Position::Fixed ||
++                                box_fragment
++                                    .base
++                                    .flags
++                                    .contains(FragmentFlags::IS_VIEW_TRANSITION)
+                         })
+                     {
+                         return overflow;
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index b7f1f3a245a789637bafe1f96cf8bab6394cb8e8..1c7f729ed8b054c73982c7116048ee34009315d3 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -32,7 +32,7 @@ use layout_api::{
+     ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+     ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent,
+     ScrollSnapPreferences, ScrollTimelineGeometry, TextSegmentQuery, TrustedNodeAddress,
+-    with_layout_state,
++    ViewTransitionElement, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -120,6 +120,7 @@ use crate::query::{
+     process_offset_parent_query, process_padding_request, process_resolved_font_style_query,
+     process_resolved_style_request, process_scroll_container_query,
+     process_scroll_timeline_geometry_query, process_text_range_areas_request,
++    process_view_transition_element_request, process_view_transition_elements_request,
+     resolve_style_for_unstyled_node,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+@@ -884,6 +885,38 @@ impl Layout for LayoutThread {
+         })
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_view_transition_elements(&self) -> Vec<(UntrustedNodeAddress, bool)> {
++        with_layout_state(|| {
++            self.stacking_context_tree
++                .borrow()
++                .as_ref()
++                .map(process_view_transition_elements_request)
++                .unwrap_or_default()
++        })
++    }
++
++    #[servo_tracing::instrument(skip_all)]
++    fn query_view_transition_element(
++        &self,
++        node: TrustedNodeAddress,
++        is_fragmented: bool,
++    ) -> Option<ViewTransitionElement> {
++        with_layout_state(|| {
++            let node = unsafe { ServoLayoutNode::new(&node) };
++            let stacking_context_tree = self.stacking_context_tree.borrow();
++            let root = self.fragment_tree.borrow().as_ref()?.root_box_fragment()?;
++            let root_zoom = root.style().effective_zoom;
++            process_view_transition_element_request(
++                self,
++                stacking_context_tree.as_ref()?,
++                node,
++                is_fragmented,
++                root_zoom,
++            )
++        })
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<f32, CSSPixel> {
+         with_layout_state(|| {
+@@ -2969,7 +3002,8 @@ impl ReflowPhases {
+                 QueryMsg::FlushForUpdateTheRenderingQuery |
+                 QueryMsg::OffsetParentQuery |
+                 QueryMsg::ScrollingAreaOrOffsetQuery |
+-                QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
++                QueryMsg::TextIndexOrSegmentQuery |
++                QueryMsg::ViewTransitionElementsQuery => Self::StackingContextTreeConstruction,
+                 QueryMsg::ClientRectQuery |
+                 QueryMsg::CurrentCSSZoomQuery |
+                 QueryMsg::EffectiveOverflow |
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 357989fde8a5064940ca87fd2fb6275f80ac8060..64e9fe2faef95297d12cf2ad36e8d4f359d6da4a 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -12,12 +12,12 @@ use std::sync::Arc;
+ use app_units::Au;
+ use bitflags::bitflags;
+ use embedder_traits::UntrustedNodeAddress;
+-use euclid::{Point2D, Rect, Size2D};
++use euclid::{Point2D, Rect, Size2D, Transform3D};
+ use layout_api::{
+-    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
++    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, Layout, LayoutElement,
+     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, RenderedText,
+     ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry,
+-    required_line_break_count,
++    ViewTransitionElement, required_line_break_count,
+ };
+ use paint_api::display_list::ScrollTree;
+ use script::layout_dom::ServoLayoutNode;
+@@ -58,12 +58,16 @@ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{LayoutPixel, LayoutTransform};
+ 
+ use crate::cell::RefOrAtomicRef;
++use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+ use crate::display_list::{
+-    ClosestFragmentSearch, StackingContextTree, ToWebRender, au_rect_to_length_rect,
++    ClosestFragmentSearch, StackingContext, StackingContextTree, ToWebRender,
++    au_rect_to_length_rect,
+ };
+ use crate::dom::NodeExt;
+ use crate::flow::inline::text_transform::TextTransformationIterator;
+-use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree, Tag, TextFragment};
++use crate::fragment_tree::{
++    BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, FragmentTree, Tag, TextFragment,
++};
+ use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides};
+ use crate::layout_impl::LayoutThread;
+ use crate::style_ext::ComputedValuesExt;
+@@ -168,6 +172,151 @@ pub(crate) fn process_box_area_request(
+     })
+ }
+ 
++/// Collects the elements that have a view transition name, or that had one when they were
++/// captured. Such elements always establish a stacking context, so the traversal does not need
++/// to look at other boxes.
++#[derive(Default)]
++struct ViewTransitionElementCollector {
++    elements: Vec<CollectedElement>,
++}
++
++struct CollectedElement {
++    node: OpaqueNode,
++    is_table: bool,
++    is_fragmented: bool,
++}
++
++impl PaintTraversalHandler for ViewTransitionElementCollector {
++    type StackingContextState = ();
++
++    fn visit_stacking_context(&mut self, stacking_context: &StackingContext) {
++        let Some(fragment) = stacking_context.fragment() else {
++            return;
++        };
++        let Some(tag) = fragment.base.tag else {
++            return;
++        };
++        let is_captured = fragment
++            .base
++            .flags
++            .contains(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION);
++        if !tag.pseudo_element_chain.is_empty() ||
++            !is_captured &&
++                fragment
++                    .style()
++                    .get_ui()
++                    .view_transition_name
++                    .value
++                    .is_none()
++        {
++            return;
++        }
++        let is_table = fragment.is_table_wrapper();
++        match self
++            .elements
++            .iter_mut()
++            .find(|element| element.node == tag.node)
++        {
++            // A table wrapper and its grid have the same tag, but are one box.
++            Some(element) => {
++                element.is_fragmented |=
++                    !fragment.with_style().is_inline_box() && element.is_table == is_table
++            },
++            None => self.elements.push(CollectedElement {
++                node: tag.node,
++                is_table,
++                is_fragmented: false,
++            }),
++        }
++    }
++
++    fn leave_stacking_context(&mut self, _: &TraversalState, _: ()) {}
++    fn visit_box(&mut self, _: &TraversalState, _: &BoxFragmentWithStyle<'_>) {}
++    fn visit_text(&mut self, _: &TraversalState, _: PhysicalRect<Au>, _: &Arc<TextFragment>) {}
++}
++
++/// Every rendered element with a view transition name, in paint order, and whether it is
++/// fragmented.
++pub(crate) fn process_view_transition_elements_request(
++    stacking_context_tree: &StackingContextTree,
++) -> Vec<(UntrustedNodeAddress, bool)> {
++    let mut collector = ViewTransitionElementCollector::default();
++    PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut collector);
++    collector
++        .elements
++        .into_iter()
++        .map(|element| (element.node.into(), element.is_fragmented))
++        .collect()
++}
++
++/// What a view transition captures of `node`. Returns `None` if its name does not come from
++/// the style sheets of the document, because only those names take part.
++pub(crate) fn process_view_transition_element_request(
++    layout_thread: &LayoutThread,
++    stacking_context_tree: &StackingContextTree,
++    node: ServoLayoutNode<'_>,
++    is_fragmented: bool,
++    root_zoom: Zoom,
++) -> Option<ViewTransitionElement> {
++    let element = node.as_element()?;
++    // The pseudo-elements inherit the zoom of the root element, so take it out of the geometry.
++    let unzoom_size = |size: Size2D<Au, CSSPixel>| {
++        let unzoom = |length: Au| Au::from_f32_px(root_zoom.unzoom(length.to_f32_px()));
++        Size2D::new(unzoom(size.width), unzoom(size.height))
++    };
++    stacking_context_tree.with_box_fragments(node, |fragments| {
++        let fragment = fragments.first()?.retrieve_box_fragment()?;
++        let style = fragment.style().clone();
++        if !fragment
++            .base
++            .flags
++            .contains(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION) &&
++            !element.is_document_scoped(style.get_ui().view_transition_name.scope)
++        {
++            return None;
++        }
++        let classes = &style.get_ui().view_transition_class;
++        let classes = if element.is_document_scoped(classes.scope) {
++            classes.value.iter().map(|class| class.0.clone()).collect()
++        } else {
++            Vec::new()
++        };
++        if element.is_root() {
++            return Some(ViewTransitionElement {
++                node: node.opaque().into(),
++                classes,
++                style,
++                size: unzoom_size(layout_thread.device().au_viewport_size().cast_unit()),
++                transform: Transform3D::identity(),
++                is_fragmented: false,
++            });
++        }
++        let rect = fragments
++            .iter()
++            .filter_map(|fragment| {
++                fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())
++            })
++            .reduce(|union, rect| union.union(&rect))?;
++        let transform =
++            root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments)?;
++        let origin = rect.origin.map(|value| value.to_f32_px());
++        let unzoom = root_zoom.unzoom(1.);
++        let transform =
++            Transform3D::<_, LayoutPixel, LayoutPixel>::translation(origin.x, origin.y, 0.)
++                .then(&transform.to_transform())
++                .pre_scale(1. / unzoom, 1. / unzoom, 1. / unzoom)
++                .then_scale(unzoom, unzoom, unzoom);
++        Some(ViewTransitionElement {
++            node: node.opaque().into(),
++            classes,
++            style,
++            size: unzoom_size(rect.size.cast_unit()),
++            transform: transform.with_source().with_destination(),
++            is_fragmented,
++        })
++    })
++}
++
+ pub(crate) fn process_box_areas_request(
+     layout_thread: &LayoutThread,
+     stacking_context_tree: &StackingContextTree,
+@@ -428,6 +577,7 @@ pub fn process_resolved_style_request(
+     pseudo: &Option<PseudoElement>,
+     property: &PropertyId,
+ ) -> String {
++    // The view transition pseudo-elements that exist are queried as elements.
+     if pseudo.is_some_and(|pseudo| pseudo.is_view_transition()) ||
+         node.as_element()
+             .is_none_or(|element| element.style_data().is_none())
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index b60a3c60c47530c913bd8c910695f043dad59ec7..d8f086fdfb188dcbb856514a55e6170f9d2a2749 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -961,6 +961,7 @@ impl ComputedValuesExt for ComputedValues {
+             self.get_box().isolation == ComputedIsolation::Isolate ||
+             effects.mix_blend_mode != ComputedMixBlendMode::Normal ||
+             self.has_view_transition_name() ||
++            fragment_flags.contains(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION) ||
+             self.has_containment(fragment_flags, Contain::PAINT)
+         {
+             return ComputedTransformStyle::Flat;
+@@ -1165,7 +1166,9 @@ impl ComputedValuesExt for ComputedValues {
+         // > Elements […] whose view-transition-name computed value is not none (at any time)
+         // > form a stacking context.
+         // Note `will-change: view-transition-name` is handled above by `VIEW_TRANSITION_NAME`.
+-        if self.has_view_transition_name() {
++        if self.has_view_transition_name() ||
++            fragment_flags.contains(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION)
++        {
+             return true;
+         }
+ 
+@@ -1247,7 +1250,9 @@ impl ComputedValuesExt for ComputedValues {
+         // From <https://drafts.csswg.org/css-view-transitions-1/#named-and-transitioning>:
+         // > Elements […] whose view-transition-name computed value is not none (at any time)
+         // > form a backdrop root.
+-        if self.has_view_transition_name() {
++        if self.has_view_transition_name() ||
++            fragment_flags.contains(FragmentFlags::IS_CAPTURED_IN_VIEW_TRANSITION)
++        {
+             return true;
+         }
+ 
+diff --git a/components/layout/stylesheets/user-agent.css b/components/layout/stylesheets/user-agent.css
+index d8071a448180fa99b44af8a9dac86ccd74492d9a..1726a5f7ea4fdfec8f3f1bec6a5ef32ac1d9f69f 100644
+--- a/components/layout/stylesheets/user-agent.css
++++ b/components/layout/stylesheets/user-agent.css
+@@ -534,3 +534,54 @@ input:is(
+ {
+   user-select: none;
+ }
++
++/* https://drafts.csswg.org/css-view-transitions-1/#ua-styles */
++:root {
++  view-transition-name: root;
++}
++::view-transition {
++  position: absolute;
++  inset: 0;
++  -servo-top-layer: auto !important;
++}
++::view-transition-group(*) {
++  position: absolute;
++  top: 0;
++  left: 0;
++  animation-duration: 0.25s;
++  animation-fill-mode: both;
++}
++::view-transition-image-pair(*) {
++  position: absolute;
++  inset: 0;
++  animation-duration: inherit;
++  animation-fill-mode: inherit;
++  animation-delay: inherit;
++  animation-timing-function: inherit;
++  animation-iteration-count: inherit;
++  animation-direction: inherit;
++  animation-play-state: inherit;
++}
++::view-transition-old(*), ::view-transition-new(*) {
++  position: absolute;
++  inset-block-start: 0;
++  inline-size: 100%;
++  block-size: auto;
++  animation-duration: inherit;
++  animation-fill-mode: inherit;
++  animation-delay: inherit;
++  animation-timing-function: inherit;
++  animation-iteration-count: inherit;
++  animation-direction: inherit;
++  animation-play-state: inherit;
++}
++@keyframes -ua-view-transition-fade-out {
++  to { opacity: 0; }
++}
++@keyframes -ua-view-transition-fade-in {
++  from { opacity: 0; }
++}
++@keyframes -ua-mix-blend-mode-plus-lighter {
++  from { mix-blend-mode: plus-lighter; }
++  to { mix-blend-mode: plus-lighter; }
++}
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index a0616f29b79b4c29aeb1b0073e732530febe88fa..07e07e461ec9c5cfd502643e99e8fa4a650cdf26 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -356,11 +356,12 @@ impl Animation {
+                 DomRoot::upcast(CSSTransition::new(cx, &window, property))
+             },
+         };
++        let (target, target_pseudo) = owner.reported_animation_target(pseudo);
+         let effect = KeyframeEffect::new_for_style(
+             cx,
+             &window,
+-            owner,
+-            pseudo,
++            &target,
++            target_pseudo,
+             style.composite,
+             style.keyframes,
+             style.generated_keyframe,
+@@ -1123,6 +1124,27 @@ impl Animation {
+         self.maybe_request_ticks();
+     }
+ 
++    /// Whether script animates a view transition pseudo-element of `root`, and the animation has
++    /// not finished.
++    pub(crate) fn has_active_view_transition_animations(root: &Element) -> bool {
++        root.rare_data()
++            .as_ref()
++            .and_then(|data| data.relevant_animations.as_ref())
++            .is_some_and(|animations| {
++                animations.iter().any(|animation| {
++                    matches!(
++                        animation.play_state(),
++                        AnimationPlayState::Running | AnimationPlayState::Paused
++                    ) && animation
++                        .associated_effect
++                        .get()
++                        .and_then(DomRoot::downcast::<KeyframeEffect>)
++                        .and_then(|effect| effect.target_pseudo()?.style())
++                        .is_some_and(|pseudo| pseudo.is_view_transition())
++                })
++            })
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
+     pub(crate) fn get_animations(
+         cx: &mut JSContext,
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index 39ada5e43afb55c924de7db59cd288c2be5f4697..6d3896bd64406e79a95271f1a26bfe61c42d4d5c 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -188,14 +188,14 @@ impl KeyframeEffect {
+     }
+ 
+     pub(super) fn sample(&self, time: f64, interval: IncludedEndpoints) -> Option<ScriptSample> {
+-        if !self.has_properties() ||
+-            !matches!(
+-                &*self.target_pseudo.borrow(),
+-                None | Some(AnimationPseudo::Style(
+-                    PseudoElement::Before | PseudoElement::After
+-                ))
+-            )
+-        {
++        let can_sample = match &*self.target_pseudo.borrow() {
++            None | Some(AnimationPseudo::Style(PseudoElement::Before | PseudoElement::After)) => {
++                true
++            },
++            Some(AnimationPseudo::Style(pseudo)) => pseudo.is_view_transition(),
++            Some(AnimationPseudo::Named(_)) => false,
++        };
++        if !self.has_properties() || !can_sample {
+             return None;
+         }
+         self.animationeffect.script_sample(
+diff --git a/components/script/dom/css/computedstylemap.rs b/components/script/dom/css/computedstylemap.rs
+index b0b0c79cc864d5e315f0a1898e8a88eb1f982531..ed65d7ecdd651f9e3ab5d92b6db651a65e33af31 100644
+--- a/components/script/dom/css/computedstylemap.rs
++++ b/components/script/dom/css/computedstylemap.rs
+@@ -55,19 +55,23 @@ impl ComputedProperties {
+         cx: &mut JSContext,
+         pseudo: Option<PseudoElement>,
+     ) -> Option<Arc<ComputedValues>> {
++        let (element, pseudo) = self.element.resolve_animation_target(pseudo)?;
+         let node = self.element.upcast::<Node>();
+         if !node.owner_doc().is_fully_active() || !node.is_in_flat_tree(cx.no_gc()) {
+             return None;
+         }
+-        let style = self.element.style(cx);
++        let style = element.style(cx);
+         if pseudo.is_none() && style.is_some() {
+             return style;
+         }
+-        self.style_from_layout(pseudo)
++        Self::style_from_layout(&element, pseudo)
+     }
+ 
+-    fn style_from_layout(&self, pseudo: Option<PseudoElement>) -> Option<Arc<ComputedValues>> {
+-        let node = self.element.upcast::<Node>();
++    fn style_from_layout(
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++    ) -> Option<Arc<ComputedValues>> {
++        let node = element.upcast::<Node>();
+         node.owner_window()
+             .query_element_style(node.to_trusted_node_address(), pseudo)
+     }
+@@ -181,7 +185,7 @@ impl ComputedProperties {
+         let style = self
+             .element
+             .style_without_reflow()
+-            .or_else(|| self.style_from_layout(None))?;
++            .or_else(|| Self::style_from_layout(&self.element, None))?;
+         let value = Self::from_style(&style, &id)?;
+         Some((id, value))
+     }
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index bfa66da3e0f7572904872e3ea7a515ab8eb8b819..9a58ed071f55fa3acdb43806fce90a1578d42c8c 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -325,10 +325,14 @@ impl CSSStyleDeclaration {
+                 if self.is_empty(cx.no_gc()) {
+                     return DOMString::new();
+                 }
+-                let node = style.element.upcast::<Node>();
++                let (element, pseudo) = style
++                    .element
++                    .resolve_animation_target(self.pseudo)
++                    .unwrap_or_else(|| (style.element.as_rooted(), self.pseudo));
++                let node = element.upcast::<Node>();
+                 let addr = node.to_trusted_node_address();
+                 node.owner_window()
+-                    .resolved_style_query(cx, addr, self.pseudo, property)
++                    .resolved_style_query(cx, addr, pseudo, property)
+             },
+             CSSStyleOwner::Null => DOMString::new(),
+         }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index edf20c17f118a788f4ea6a0a3f15c6fc6ab3f5d6..bc06bac73d30a9cb2778c32224971f881f88fe5c 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -70,6 +70,7 @@ use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::bindings::weakref::DOMTracker;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
++use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::keyframeeffect::Keyframe;
+ use crate::dom::namedtimeline::{
+     NamedTimeline, NamedTimelineKind, NamedTimelines, ResolvedTimeline,
+@@ -1072,6 +1073,15 @@ impl AnimationManager {
+         pseudo: Option<PseudoElement>,
+     ) {
+         let mut pending = Vec::new();
++        let target = root
++            .downcast::<Element>()
++            .filter(|_| !subtree)
++            .map(|element| element.resolve_animation_target(pseudo));
++        let (target, pseudo) = match target {
++            Some(None) => return,
++            Some(Some((target, pseudo))) => (DomRoot::upcast::<Node>(target), pseudo),
++            None => (DomRoot::from_ref(root), pseudo),
++        };
+         {
+             let mut sets = self.sets.sets.write();
+             if sets.is_empty() {
+@@ -1085,12 +1095,15 @@ impl AnimationManager {
+                 if !Self::exposes_animations(key.pseudo_element) {
+                     return;
+                 }
+-                if subtree && !root.is_inclusive_ancestor_of(cx.no_gc(), node) {
+-                    return;
+-                }
+                 let Some(element) = node.downcast::<Element>() else {
+                     return;
+                 };
++                if subtree {
++                    let (target, _) = element.reported_animation_target(key.pseudo_element);
++                    if !root.is_inclusive_ancestor_of(cx.no_gc(), target.upcast()) {
++                        return;
++                    }
++                }
+                 self.collect_style_animations(element, key.pseudo_element, set, None, &mut pending);
+             };
+             if subtree {
+@@ -1098,7 +1111,7 @@ impl AnimationManager {
+                     collect(key, set);
+                 }
+             } else {
+-                let key = AnimationSetKey::new(root.to_opaque(), pseudo);
++                let key = AnimationSetKey::new(target.to_opaque(), pseudo);
+                 if let Some(set) = sets.get_mut(&key) {
+                     collect(&key, set);
+                 }
+@@ -1245,8 +1258,13 @@ impl AnimationManager {
+         effect: &KeyframeEffect,
+         sample: ScriptSample,
+     ) {
++        let Some((target, pseudo)) = target.resolve_animation_target(effect.sampled_pseudo())
++        else {
++            return;
++        };
+         let node = target.upcast::<Node>();
+-        let pseudo = effect.sampled_pseudo();
++        // The target can be a view transition pseudo-element instead of the effect's own target.
++        node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+         let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+         let update = self
+             .sets
+@@ -1281,7 +1299,7 @@ impl AnimationManager {
+                     ScriptOrder::Transition(..) => RestyleHint::RESTYLE_CSS_TRANSITIONS,
+                     _ => RestyleHint::RESTYLE_CSS_ANIMATIONS,
+                 };
+-                Self::restyle_animation_rule(no_gc, target, hint);
++                Self::restyle_animation_rule(no_gc, &target, hint);
+             },
+             ScriptUpdate::Progress | ScriptUpdate::Keyframes => {
+                 node.dirty(no_gc, NodeDamage::Style)
+@@ -1296,6 +1314,9 @@ impl AnimationManager {
+         pseudo: Option<PseudoElement>,
+         order: ScriptOrder,
+     ) {
++        let Some((target, pseudo)) = target.resolve_animation_target(pseudo) else {
++            return;
++        };
+         let node = target.upcast::<Node>();
+         let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+         let mut sets = self.sets.sets.write();
+@@ -1322,6 +1343,9 @@ impl AnimationManager {
+         target: &Element,
+         pseudo: Option<PseudoElement>,
+     ) -> WritingMode {
++        let Some((target, pseudo)) = target.resolve_animation_target(pseudo) else {
++            return WritingMode::horizontal_tb();
++        };
+         let key = AnimationSetKey::new(target.upcast::<Node>().to_opaque(), pseudo);
+         self.sets
+             .sets
+@@ -1512,6 +1536,23 @@ impl AnimationManager {
+     /// A pending play or pause, a finite effect with no animated properties,
+     /// or an undelivered playback event can need a rendering opportunity even
+     /// when there is no native animation to drive the next frame.
++    /// Whether an element below `root` has an animation that is running or paused.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame>
++    pub(crate) fn has_active_animations_in(&self, no_gc: &NoGC, root: &Node) -> bool {
++        let sets = self.sets.sets.read();
++        root.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
++            .any(|node| {
++                let is_active = |state: &AnimationState| {
++                    !matches!(state, AnimationState::Finished | AnimationState::Canceled)
++                };
++                sets.get(&AnimationSetKey::new_for_non_pseudo(node.to_opaque()))
++                    .is_some_and(|set| {
++                        set.animations.iter().any(|item| is_active(&item.state)) ||
++                            set.transitions.iter().any(|item| is_active(&item.state))
++                    })
++            })
++    }
++
+     pub(crate) fn needs_animation_ticks(&self) -> bool {
+         self.has_running_web_or_svg_animations() ||
+             !self.pending_playback_events.borrow().is_empty() ||
+@@ -2076,6 +2117,11 @@ impl AnimationManager {
+                 },
+             };
+ 
++            let (target, pseudo_element) = match node.downcast::<Element>() {
++                Some(element) => element.reported_animation_target(event.pseudo_element),
++                None => continue,
++            };
++            let node = DomRoot::upcast::<Node>(target);
+             let event_atom = event.event_type.atom();
+             let parent = EventInit {
+                 bubbles: true,
+@@ -2085,11 +2131,9 @@ impl AnimationManager {
+ 
+             let property_or_animation_name =
+                 TracedDOMString::from(event.property_or_animation_name).root();
+-            let pseudo_element = event
+-                .pseudo_element
+-                .map_or_else(DOMString::new, |pseudo_element| {
+-                    DOMString::from(pseudo_element.to_css_string())
+-                });
++            let pseudo_element = pseudo_element.map_or_else(DOMString::new, |pseudo_element| {
++                DOMString::from(pseudo_element.to_css_string())
++            });
+             // Cancellation samples the native clock. Keep its resolution in
+             // line with the document timeline, preserving authored durations
+             // and delays for the other CSS events.
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 01f47b73fa1c3f9fa480b5f48e134d9025798911..f183a2968a3460c497261a9a5e597d822a09116e 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -98,7 +98,6 @@ use style::stylesheets::{Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
+ use style::values::CustomIdent;
+ use stylo_atoms::Atom;
+-use stylo_dom::ElementState;
+ use time::Duration as TimeDuration;
+ use url::Host;
+ use webrender_api::ExternalScrollId;
+@@ -2844,18 +2843,13 @@ impl Document {
+         }
+     }
+ 
+-    /// Update the root element's state for `:active-view-transition` and
+-    /// `:active-view-transition-type()`.
+     fn set_active_view_transition(&self, no_gc: &NoGC, transition: Option<&ViewTransition>) {
+-        if let Some(root) = self
+-            .active_view_transition()
+-            .and_then(|old| old.transition_root())
+-        {
+-            root.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, false);
++        if let Some(old) = self.active_view_transition() {
++            old.set_active_state(no_gc, false);
+         }
+         self.active_view_transition.set(transition);
+-        if let Some(root) = transition.and_then(|transition| transition.transition_root()) {
+-            root.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, true);
++        if let Some(transition) = transition {
++            transition.set_active_state(no_gc, true);
+         }
+     }
+ 
+@@ -2872,9 +2866,10 @@ impl Document {
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
+-    pub(crate) fn clear_view_transition(&self, no_gc: &NoGC, transition: &ViewTransition) {
++    pub(crate) fn clear_view_transition(&self, cx: &mut JSContext, transition: &ViewTransition) {
+         if self.active_view_transition == Some(transition) {
+-            self.set_active_view_transition(no_gc, None);
++            transition.clear_pseudo_elements(cx);
++            self.set_active_view_transition(cx.no_gc(), None);
+             self.schedule_view_transition_frame();
+         }
+     }
+@@ -6850,7 +6845,8 @@ impl Document {
+         if pref!(layout_css_has_selector_enabled) || pref!(layout_css_nth_child_of_enabled) {
+             self.invalidate_dependent_selectors(no_gc);
+         }
+-        self.pending_restyles
++        let mut restyles: Vec<_> = self
++            .pending_restyles
+             .borrow_mut()
+             .drain()
+             .filter_map(|(element, restyle)| {
+@@ -6861,7 +6857,22 @@ impl Document {
+                 element.note_dirty_descendants(no_gc);
+                 Some((node.to_trusted_node_address(), restyle.0))
+             })
+-            .collect()
++            .collect();
++        // Invalidation does not visit the view transition pseudo-elements, which any change to
++        // the root element or to the style sheets can affect.
++        if let Some(pseudo_element) = self
++            .active_view_transition()
++            .and_then(|transition| transition.rendered_view_transition())
++        {
++            pseudo_element.note_dirty_descendants(no_gc);
++            let mut restyle = PendingRestyle::default();
++            restyle.hint.insert(RestyleHint::restyle_subtree());
++            restyles.push((
++                pseudo_element.upcast::<Node>().to_trusted_node_address(),
++                restyle,
++            ));
++        }
++        restyles
+     }
+ 
+     pub(crate) fn advance_animation_timeline_for_testing(&self, delta: TimeDuration) {
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 5f6a3f254c4b32a1c574720a747380819085913f..14c10a9c217db5f4e697b021524796d4c3ade3ae 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -1502,6 +1502,40 @@ pub(crate) fn get_attr_for_layout<'dom>(
+         .map(|e: &AttributeEntry| e.value_for_layout())
+ }
+ 
++impl Element {
++    /// The element whose style `pseudo` animates or queries on this element. View transition
++    /// pseudo-elements are elements in a separate tree. Returns `None` if one does not exist.
++    pub(crate) fn resolve_animation_target(
++        &self,
++        pseudo: Option<PseudoElement>,
++    ) -> Option<(DomRoot<Element>, Option<PseudoElement>)> {
++        match pseudo {
++            Some(pseudo) if pseudo.is_view_transition() => {
++                let transition = self.owner_document().active_view_transition()?;
++                if transition.transition_root().as_deref() != Some(self) {
++                    return None;
++                }
++                Some((transition.pseudo_element(pseudo)?, None))
++            },
++            _ => Some((DomRoot::from_ref(self), pseudo)),
++        }
++    }
++
++    /// The reverse of [`Self::resolve_animation_target`].
++    pub(crate) fn reported_animation_target(
++        &self,
++        pseudo: Option<PseudoElement>,
++    ) -> (DomRoot<Element>, Option<PseudoElement>) {
++        if let Some(implemented) = self.upcast::<Node>().implemented_pseudo_element() &&
++            implemented.is_view_transition() &&
++            let Some(root) = self.containing_shadow_root()
++        {
++            return (root.Host(), Some(implemented));
++        }
++        (DomRoot::from_ref(self), pseudo)
++    }
++}
++
+ impl<'dom> LayoutDom<'dom, Element> {
+     #[inline]
+     pub(crate) fn is_root(&self) -> bool {
+@@ -2144,6 +2178,21 @@ impl<'dom> LayoutDom<'dom, Element> {
+         self.unsafe_get().get_selector_flags()
+     }
+ 
++    /// The `::view-transition` pseudo-element that this element originates, if there is one.
++    #[inline]
++    pub(crate) fn view_transition_pseudo_element(self) -> Option<LayoutDom<'dom, Node>> {
++        if !self
++            .get_state_for_layout()
++            .contains(ElementState::ACTIVE_VIEW_TRANSITION)
++        {
++            return None;
++        }
++        self.upcast::<Node>()
++            .owner_doc_for_layout()
++            .active_view_transition_for_layout()?
++            .view_transition_for_layout()
++    }
++
+     #[inline]
+     #[expect(unsafe_code)]
+     pub(crate) fn implicit_anchor_for_layout(self) -> Option<LayoutDom<'dom, HTMLElement>> {
+@@ -6454,6 +6503,12 @@ impl VirtualMethods for Element {
+             document.event_handler().unbind_hover_target(self, parent);
+         }
+ 
++        if self.state().contains(ElementState::ACTIVE_VIEW_TRANSITION) &&
++            let Some(transition) = document.active_view_transition()
++        {
++            transition.root_was_removed(cx);
++        }
++
+         // 3. If removedNode is an element whose namespace is the HTML namespace, and this standard
+         // defines HTML element removing steps for removedNode's local name, then run the
+         // corresponding HTML element removing steps given removedNode, isSubtreeRoot, and
+diff --git a/components/script/dom/viewtransition/capturedelement.rs b/components/script/dom/viewtransition/capturedelement.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2aba0538fa91374ba0c3d80d6746004ff82d2fd5
+--- /dev/null
++++ b/components/script/dom/viewtransition/capturedelement.rs
+@@ -0,0 +1,326 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use app_units::Au;
++use cssparser::Parser;
++use euclid::{Size2D, Transform3D};
++use layout_api::ViewTransitionElement;
++use servo_arc::{Arc as ServoArc, ArcBorrow};
++use style::Atom;
++use style::properties::longhands::{animation_name, isolation};
++use style::properties::{
++    ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock,
++};
++use style::selector_parser::PseudoElement;
++use style::shared_lock::{Locked, SharedRwLock};
++use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelectors, KeyframesAnimation};
++use style::values::KeyframesName;
++use style::values::computed::ToComputedValue;
++use style::values::generics::NonNegative;
++use style::values::generics::transform::{Matrix, Matrix3D, TransformOperation};
++use style::values::specified::{
++    AnimationName, LengthPercentage, NoCalcLength, Number, Size, Transform,
++};
++use style_traits::CSSPixel;
++
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::element::Element;
++
++const FADE_IN: &str = "-ua-view-transition-fade-in";
++const FADE_OUT: &str = "-ua-view-transition-fade-out";
++const PLUS_LIGHTER: &str = "-ua-mix-blend-mode-plus-lighter";
++
++type DeclarationBlock = ServoArc<Locked<PropertyDeclarationBlock>>;
++
++/// The position and styles that a `::view-transition-group()` copies from an element.
++#[derive(Clone, MallocSizeOf)]
++pub(crate) struct CapturedGeometry {
++    size: Size2D<Au, CSSPixel>,
++    transform: Transform3D<f32, CSSPixel, CSSPixel>,
++    #[ignore_malloc_size_of = "Arc"]
++    style: ServoArc<ComputedValues>,
++}
++
++impl CapturedGeometry {
++    fn new(element: &ViewTransitionElement) -> Self {
++        Self {
++            size: element.size,
++            transform: element.transform,
++            style: element.style.clone(),
++        }
++    }
++
++    /// The declarations that the `from` keyframe of a group animation also has.
++    fn animated_declarations(&self) -> Vec<PropertyDeclaration> {
++        let length = |length: Au| {
++            Size::LengthPercentage(NonNegative(LengthPercentage::Length(
++                NoCalcLength::from_px(length.to_f32_px()),
++            )))
++        };
++        vec![
++            PropertyDeclaration::Width(length(self.size.width)),
++            PropertyDeclaration::Height(length(self.size.height)),
++            PropertyDeclaration::Transform(self.transform_declaration()),
++            PropertyDeclaration::BackdropFilter(ToComputedValue::from_computed_value(
++                &self.style.slow_clone_backdrop_filter(),
++            )),
++        ]
++    }
++
++    /// The captured transform is relative to the top left corner of the box, but the group's
++    /// `transform-origin` is the center unless the page changes it.
++    fn transform_declaration(&self) -> Transform {
++        let center = Size2D::<_, CSSPixel>::new(
++            self.size.width.to_f32_px() / 2.,
++            self.size.height.to_f32_px() / 2.,
++        );
++        let transform =
++            Transform3D::<_, CSSPixel, CSSPixel>::translation(center.width, center.height, 0.)
++                .then(&self.transform)
++                .then_translate((-center.width, -center.height, 0.).into());
++        let number = Number::new;
++        let operation = if transform.is_2d() {
++            TransformOperation::Matrix(Matrix {
++                a: number(transform.m11),
++                b: number(transform.m12),
++                c: number(transform.m21),
++                d: number(transform.m22),
++                e: number(transform.m41),
++                f: number(transform.m42),
++            })
++        } else {
++            TransformOperation::Matrix3D(Matrix3D {
++                m11: number(transform.m11),
++                m12: number(transform.m12),
++                m13: number(transform.m13),
++                m14: number(transform.m14),
++                m21: number(transform.m21),
++                m22: number(transform.m22),
++                m23: number(transform.m23),
++                m24: number(transform.m24),
++                m31: number(transform.m31),
++                m32: number(transform.m32),
++                m33: number(transform.m33),
++                m34: number(transform.m34),
++                m41: number(transform.m41),
++                m42: number(transform.m42),
++                m43: number(transform.m43),
++                m44: number(transform.m44),
++            })
++        };
++        style::values::generics::transform::Transform(vec![operation].into())
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#style-transition-pseudo-elements-algorithm>
++    fn group_declarations(&self) -> Vec<PropertyDeclaration> {
++        let mut declarations = self.animated_declarations();
++        declarations.extend([
++            PropertyDeclaration::WritingMode(self.style.slow_clone_writing_mode()),
++            PropertyDeclaration::Direction(self.style.slow_clone_direction()),
++            PropertyDeclaration::TextOrientation(self.style.slow_clone_text_orientation()),
++            PropertyDeclaration::MixBlendMode(self.style.slow_clone_mix_blend_mode()),
++            PropertyDeclaration::ColorScheme(ToComputedValue::from_computed_value(
++                &self.style.slow_clone_color_scheme(),
++            )),
++        ]);
++        declarations
++    }
++}
++
++fn block(declarations: Vec<PropertyDeclaration>) -> PropertyDeclarationBlock {
++    let mut block = PropertyDeclarationBlock::new();
++    for declaration in declarations {
++        block.push(declaration, Importance::Normal);
++    }
++    block
++}
++
++fn animation_names(names: &[&str]) -> PropertyDeclaration {
++    PropertyDeclaration::AnimationName(animation_name::SpecifiedValue(
++        names
++            .iter()
++            .map(|name| AnimationName(KeyframesName::from_ident(name)))
++            .collect(),
++    ))
++}
++
++/// The pseudo-elements of one captured element.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct CapturedPseudoElements {
++    pub(crate) group: Dom<Element>,
++    pub(crate) image_pair: Dom<Element>,
++    pub(crate) old: Option<Dom<Element>>,
++    pub(crate) new: Option<Dom<Element>>,
++}
++
++/// <https://drafts.csswg.org/css-view-transitions-1/#captured-element>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct CapturedElement {
++    #[no_trace]
++    pub(crate) name: Atom,
++    #[no_trace]
++    classes: Vec<Atom>,
++    #[no_trace]
++    old: Option<CapturedGeometry>,
++    pub(crate) new_element: Option<Dom<Element>>,
++    pub(crate) pseudo_elements: Option<CapturedPseudoElements>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Arc"]
++    group_style: Option<DeclarationBlock>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Arc"]
++    group_keyframes: Option<ServoArc<KeyframesAnimation>>,
++    /// This exists only when there are two images to blend.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Arc"]
++    image_pair_style: Option<DeclarationBlock>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Arc"]
++    old_image_style: Option<DeclarationBlock>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Arc"]
++    new_image_style: Option<DeclarationBlock>,
++}
++
++impl CapturedElement {
++    pub(crate) fn new(name: Atom) -> Self {
++        Self {
++            name,
++            classes: Default::default(),
++            old: None,
++            new_element: None,
++            pseudo_elements: None,
++            group_style: None,
++            group_keyframes: None,
++            image_pair_style: None,
++            old_image_style: None,
++            new_image_style: None,
++        }
++    }
++
++    pub(crate) fn has_old_image(&self) -> bool {
++        self.old.is_some()
++    }
++
++    fn set_classes(&mut self, element: &ViewTransitionElement) {
++        self.classes.clone_from(&element.classes);
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-old-state-algorithm>
++    pub(crate) fn capture_old(&mut self, element: &ViewTransitionElement) {
++        self.set_classes(element);
++        self.old = Some(CapturedGeometry::new(element));
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-new-state-algorithm>
++    pub(crate) fn capture_new(&mut self, element: &ViewTransitionElement, node: &Element) {
++        self.set_classes(element);
++        self.new_element = Some(Dom::from_ref(node));
++    }
++
++    /// Generate the styles that do not change during the transition.
++    pub(crate) fn generate_static_styles(&mut self, lock: &SharedRwLock) {
++        let wrap = |declarations| ServoArc::new(lock.wrap(block(declarations)));
++        let Some(old) = &self.old else {
++            self.new_image_style = Some(wrap(vec![animation_names(&[FADE_IN])]));
++            return;
++        };
++        self.group_style = Some(wrap(old.group_declarations()));
++        if self.new_element.is_none() {
++            self.old_image_style = Some(wrap(vec![animation_names(&[FADE_OUT])]));
++            return;
++        }
++
++        let selector = KeyframeSelectors::parse(&mut Parser::new("from"))
++            .expect("This is a valid keyframe selector");
++        let from = ServoArc::new(lock.wrap(Keyframe {
++            selector,
++            block: wrap(old.animated_declarations()),
++            source_location: Default::default(),
++        }));
++        self.group_keyframes = Some(ServoArc::new(KeyframesAnimation::from_keyframes(
++            &[from],
++            None,
++            &lock.read(),
++        )));
++        self.image_pair_style = Some(wrap(vec![PropertyDeclaration::Isolation(
++            isolation::SpecifiedValue::Isolate,
++        )]));
++        self.old_image_style = Some(wrap(vec![animation_names(&[FADE_OUT, PLUS_LIGHTER])]));
++        self.new_image_style = Some(wrap(vec![animation_names(&[FADE_IN, PLUS_LIGHTER])]));
++    }
++
++    /// Follow the new element's position and styles. Returns whether anything changed.
++    pub(crate) fn update_group_style(
++        &mut self,
++        element: &ViewTransitionElement,
++        lock: &SharedRwLock,
++    ) -> bool {
++        let mut declarations = CapturedGeometry::new(element).group_declarations();
++        if self.old.is_some() {
++            declarations.push(animation_names(&[&self.group_animation_name()]));
++        }
++        let block = block(declarations);
++        if self
++            .group_style
++            .as_ref()
++            .is_some_and(|old| *old.read_with(&lock.read()) == block)
++        {
++            return false;
++        }
++        self.group_style = Some(ServoArc::new(lock.wrap(block)));
++        true
++    }
++
++    fn group_animation_name(&self) -> String {
++        format!("-ua-view-transition-group-anim-{}", self.name)
++    }
++
++    pub(crate) fn pseudo_element(&self, pseudo: PseudoElement) -> Option<DomRoot<Element>> {
++        let elements = self.pseudo_elements.as_ref()?;
++        match pseudo {
++            PseudoElement::ViewTransitionGroup(_) => Some(&elements.group),
++            PseudoElement::ViewTransitionImagePair(_) => Some(&elements.image_pair),
++            PseudoElement::ViewTransitionOld(_) => elements.old.as_ref(),
++            PseudoElement::ViewTransitionNew(_) => elements.new.as_ref(),
++            _ => None,
++        }
++        .map(|element| element.as_rooted())
++    }
++
++    pub(crate) fn has_classes(&self, classes: &[Atom]) -> bool {
++        classes.iter().all(|class| self.classes.contains(class))
++    }
++
++    /// The declarations that <https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet>
++    /// has for a pseudo-element.
++    pub(crate) fn generated_style(
++        &self,
++        pseudo: PseudoElement,
++    ) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
++        match pseudo {
++            PseudoElement::ViewTransitionGroup(_) => self.group_style.as_ref(),
++            PseudoElement::ViewTransitionImagePair(_) => self.image_pair_style.as_ref(),
++            PseudoElement::ViewTransitionOld(_) => self.old_image_style.as_ref(),
++            PseudoElement::ViewTransitionNew(_) => self.new_image_style.as_ref(),
++            _ => None,
++        }
++        .map(|block| block.borrow_arc())
++    }
++
++    pub(crate) fn generated_keyframes(
++        &self,
++        pseudo: PseudoElement,
++        name: &Atom,
++    ) -> Option<ServoArc<KeyframesAnimation>> {
++        if !matches!(pseudo, PseudoElement::ViewTransitionGroup(_)) ||
++            **name != *self.group_animation_name()
++        {
++            return None;
++        }
++        self.group_keyframes.clone()
++    }
++}
+diff --git a/components/script/dom/viewtransition/mod.rs b/components/script/dom/viewtransition/mod.rs
+index cd93629b67c0e7235eada3f39b66e887de72fb1f..f46a90323dd4b0a189fb0b3219041644e771dd8f 100644
+--- a/components/script/dom/viewtransition/mod.rs
++++ b/components/script/dom/viewtransition/mod.rs
+@@ -8,4 +8,6 @@
+ )]
+ pub(crate) mod viewtransition;
+ pub(crate) use self::viewtransition::*;
++mod capturedelement;
++pub(crate) use self::capturedelement::CapturedElement;
+ pub(crate) mod viewtransitiontypeset;
+diff --git a/components/script/dom/viewtransition/viewtransition.rs b/components/script/dom/viewtransition/viewtransition.rs
+index da5e36f1f15202f43d18a567287e9cf506a9cefc..cc49537a265fbbe28b05752e80bd146e67d6e014 100644
+--- a/components/script/dom/viewtransition/viewtransition.rs
++++ b/components/script/dom/viewtransition/viewtransition.rs
+@@ -6,27 +6,48 @@ use std::cell::Cell;
+ use std::time::Duration;
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use euclid::Size2D;
++use html5ever::{QualName, local_name, ns};
++use js::context::{JSContext, NoGC};
+ use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
++use layout_api::{QueryMsg, ViewTransitionElement};
+ use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use style::Atom;
++use style::dom::OpaqueNode;
++use style::selector_parser::{PseudoElement, PtNameAndClassSelector};
+ use style::values::CustomIdent;
++use style_traits::CSSPixel;
+ use stylo_atoms::atom;
++use stylo_dom::ElementState;
+ 
++use crate::dom::animations::animation::Animation;
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
++    ShadowRootMode, SlotAssignmentMode,
++};
+ use crate::dom::bindings::codegen::Bindings::ViewTransitionBinding::{
+     ViewTransitionMethods, ViewTransitionUpdateCallback,
+ };
+ use crate::dom::bindings::error::{Error, ErrorToJsval};
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, ToLayout};
++use crate::dom::bindings::root::{
++    Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional,
++};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::document::Document;
+-use crate::dom::element::Element;
++use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
++use crate::dom::node::{Node, NodeDamage, NodeFlags, from_untrusted_node_address};
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::dom::shadowroot::{IsUserAgentWidget, ShadowRoot};
++use crate::dom::viewtransition::capturedelement::{CapturedElement, CapturedPseudoElements};
+ use crate::dom::viewtransition::viewtransitiontypeset::ViewTransitionTypeSet;
+ use crate::event_loop::timers::OneshotTimerCallback;
+ use crate::realms::enter_auto_realm;
+@@ -56,7 +77,14 @@ pub(crate) struct ViewTransition {
+     finished: TracedPromise,
+     types: Dom<ViewTransitionTypeSet>,
+     /// This is null only when the document has no root element.
+-    transition_root: Option<Dom<Element>>,
++    transition_root: MutNullableDom<Element>,
++    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-named-elements>
++    named_elements: DomRefCell<Vec<CapturedElement>>,
++    /// <https://drafts.csswg.org/css-view-transitions-1/#viewtransition-initial-snapshot-containing-block-size>
++    #[no_trace]
++    initial_viewport_size: Cell<Size2D<f32, CSSPixel>>,
++    /// The tree of pseudo-elements, which the root element does not use as its shadow root.
++    tree: MutNullableDom<ShadowRoot>,
+ }
+ 
+ impl ViewTransition {
+@@ -84,14 +112,32 @@ impl ViewTransition {
+                 ready: ready.to_traced(),
+                 finished: finished.to_traced(),
+                 types: Dom::from_ref(&*types),
+-                transition_root: transition_root.map(Dom::from_ref),
++                transition_root: MutNullableDom::new(transition_root),
++                named_elements: Default::default(),
++                initial_viewport_size: Default::default(),
++                tree: Default::default(),
+             }),
+             window,
+         )
+     }
+ 
+     pub(crate) fn transition_root(&self) -> Option<DomRoot<Element>> {
+-        self.transition_root.as_deref().map(DomRoot::from_ref)
++        self.transition_root.get()
++    }
++
++    /// Update the root element's state for `:active-view-transition` and
++    /// `:active-view-transition-type()`.
++    pub(crate) fn set_active_state(&self, no_gc: &NoGC, active: bool) {
++        if let Some(root) = self.transition_root() {
++            root.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, active);
++        }
++    }
++
++    /// The pseudo-elements cannot be rendered without the element that they originate from.
++    pub(crate) fn root_was_removed(&self, cx: &mut JSContext) {
++        if self.phase.get() == ViewTransitionPhase::Animating {
++            self.skip_with_invalid_state(cx, "The root element was removed");
++        }
+     }
+ 
+     pub(crate) fn type_set(&self) -> &ViewTransitionTypeSet {
+@@ -120,6 +166,12 @@ impl ViewTransition {
+             return;
+         }
+ 
++        // Step 4. Capture the old state. If it fails, then skip the transition.
++        if !self.capture_old_state(cx) {
++            self.skip_with_invalid_state(cx, "The old state could not be captured");
++            return;
++        }
++
+         // Step 5. Set document's rendering suppression for view transitions to true.
+         self.document
+             .set_rendering_suppressed_for_view_transition(true);
+@@ -135,6 +187,8 @@ impl ViewTransition {
+                 if this.phase.get() == ViewTransitionPhase::Done {
+                     return;
+                 }
++                // The callback can already query the styles of the old state's pseudo-elements.
++                this.setup_pseudo_elements(cx);
+                 // Step 6.2 and 6.3. Schedule the update callback and flush the queue.
+                 this.document.schedule_view_transition_update_callback(&this);
+                 this.document.flush_view_transition_update_callbacks(cx);
+@@ -150,8 +204,42 @@ impl ViewTransition {
+         // Step 2. Set rendering suppression for view transitions to false.
+         self.document
+             .set_rendering_suppressed_for_view_transition(false);
++        // Step 3. If the size of the snapshot containing block changed, then skip transition.
++        if self.initial_viewport_size.get() != self.viewport_size() {
++            self.skip_with_invalid_state(cx, "The viewport changed size");
++            return;
++        }
++        // The page can have a new root element by now, which must host the pseudo-elements.
++        let Some(root) = self.document.GetDocumentElement() else {
++            self.skip_with_invalid_state(cx, "The document has no root element");
++            return;
++        };
++        if self.transition_root().as_ref() != Some(&root) {
++            self.set_active_state(cx.no_gc(), false);
++            self.transition_root.set(Some(&root));
++            self.set_active_state(cx.no_gc(), true);
++            self.tree.set(None);
++            for captured in self.named_elements.safe_borrow_mut(cx.no_gc()).iter_mut() {
++                captured.pseudo_elements = None;
++            }
++        }
++        // Step 4. Capture the new state. If it fails, then skip the transition.
++        let Some(elements) = self.capture_new_state(cx) else {
++            self.skip_with_invalid_state(cx, "The new state could not be captured");
++            return;
++        };
++        // Step 6. Setup transition pseudo-elements.
++        self.setup_pseudo_elements(cx);
++        self.generate_static_styles(cx.no_gc());
++        // Step 7. Update pseudo-element styles.
++        self.update_pseudo_element_styles(cx.no_gc(), &elements);
+         // Step 8. Set transition's phase to "animating".
+         self.phase.set(ViewTransitionPhase::Animating);
++        self.dirty_captured_elements(cx.no_gc());
++        // The animations must exist before the next frame looks for them.
++        self.document
++            .window()
++            .layout_reflow(cx, QueryMsg::StyleQuery);
+         self.document.schedule_view_transition_frame();
+         // Step 9. Resolve transition's ready promise.
+         self.ready.root(cx).resolve_native(cx, &());
+@@ -159,10 +247,310 @@ impl ViewTransition {
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame>
+     fn handle_transition_frame(&self, cx: &mut JSContext) {
+-        // Nothing is captured yet, so there are no animations to wait for.
+-        self.phase.set(ViewTransitionPhase::Done);
+-        self.document.clear_view_transition(cx.no_gc(), self);
+-        self.settle_finished(cx);
++        // Steps 1 to 4. Finish the transition once no pseudo-element has an active animation.
++        if !self.has_active_animations(cx.no_gc()) {
++            self.phase.set(ViewTransitionPhase::Done);
++            self.document.clear_view_transition(cx, self);
++            self.settle_finished(cx);
++            return;
++        }
++
++        // Step 5. If the size of the snapshot containing block changed, then skip transition.
++        if self.initial_viewport_size.get() != self.viewport_size() {
++            self.skip_with_invalid_state(cx, "The viewport changed size");
++            return;
++        }
++
++        // Step 6. Update pseudo-element styles, or skip the transition if that fails.
++        let elements = self.document.window().view_transition_elements_query(cx);
++        if !self.update_pseudo_element_styles(cx.no_gc(), &elements) {
++            self.skip_with_invalid_state(cx, "A new element cannot be captured any more");
++        }
++    }
++
++    fn viewport_size(&self) -> Size2D<f32, CSSPixel> {
++        self.document.window().viewport_details().size
++    }
++
++    fn skip_with_invalid_state(&self, cx: &mut JSContext, message: &str) {
++        self.skip_with_error(cx, Error::InvalidState(Some(message.into())));
++    }
++
++    /// The transition name of an element in this document.
++    #[expect(unsafe_code)]
++    fn resolve(&self, element: &ViewTransitionElement) -> Option<(DomRoot<Element>, Atom)> {
++        let node = unsafe { from_untrusted_node_address(element.node) };
++        let name = element.style.slow_clone_view_transition_name().value;
++        // An element that was already captured can lose its name.
++        if name.is_none() {
++            return None;
++        }
++        let name = name.as_atom().clone();
++        let name = if name == atom!("match-element") {
++            Atom::from(format!(
++                "-ua-match-element-{}",
++                node.unique_id(self.document.window().pipeline_id())
++            ))
++        } else {
++            name
++        };
++        Some((DomRoot::downcast::<Element>(node)?, name))
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-old-state-algorithm>
++    fn capture_old_state(&self, cx: &mut JSContext) -> bool {
++        self.initial_viewport_size.set(self.viewport_size());
++        let elements = self.document.window().view_transition_elements_query(cx);
++        let mut named_elements = self.named_elements.safe_borrow_mut(cx.no_gc());
++        let elements: Vec<_> = elements
++            .iter()
++            .filter(|element| !element.is_fragmented)
++            .filter_map(|element| Some((element, self.resolve(element)?)))
++            .collect();
++        for (index, (_, (_, name))) in elements.iter().enumerate() {
++            if elements[..index]
++                .iter()
++                .any(|(_, (_, other))| other == name)
++            {
++                return false;
++            }
++        }
++        for (element, (_, name)) in elements {
++            named_elements.push(CapturedElement::new(name));
++            if let Some(captured) = named_elements.last_mut() {
++                captured.capture_old(element);
++            }
++        }
++        true
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-new-state-algorithm>
++    fn capture_new_state(&self, cx: &mut JSContext) -> Option<Vec<ViewTransitionElement>> {
++        let elements = self.document.window().view_transition_elements_query(cx);
++        let mut named_elements = self.named_elements.safe_borrow_mut(cx.no_gc());
++        for element in elements.iter().filter(|element| !element.is_fragmented) {
++            let Some((node, name)) = self.resolve(element) else {
++                continue;
++            };
++            let index = named_elements
++                .iter()
++                .position(|captured| captured.name == name)
++                .unwrap_or_else(|| {
++                    named_elements.push(CapturedElement::new(name));
++                    named_elements.len() - 1
++                });
++            if named_elements[index].new_element.is_some() {
++                return None;
++            }
++            named_elements[index].capture_new(element, &node);
++        }
++        Some(elements)
++    }
++
++    /// Create the pseudo-elements of all the images that exist so far.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#setup-transition-pseudo-elements>
++    fn setup_pseudo_elements(&self, cx: &mut JSContext) {
++        let Some(view_transition) = self.ensure_tree(cx) else {
++            return;
++        };
++        let images: Vec<_> = self
++            .named_elements
++            .borrow()
++            .iter()
++            .map(|captured| {
++                (
++                    captured.name.clone(),
++                    captured.has_old_image(),
++                    captured.new_element.is_some(),
++                )
++            })
++            .collect();
++        for (index, (name, has_old, has_new)) in images.into_iter().enumerate() {
++            let name = PtNameAndClassSelector::from_name(name);
++            let image_pair = PseudoElement::ViewTransitionImagePair(name);
++            let image_pair = self.pseudo_element(image_pair).unwrap_or_else(|| {
++                let group =
++                    self.create_pseudo_element(cx, PseudoElement::ViewTransitionGroup(name));
++                let image_pair = self.create_pseudo_element(cx, image_pair);
++                let _ = group.upcast::<Node>().AppendChild(cx, image_pair.upcast());
++                let _ = view_transition.AppendChild(cx, group.upcast());
++                self.named_elements.safe_borrow_mut(cx.no_gc())[index].pseudo_elements =
++                    Some(CapturedPseudoElements {
++                        group: group.as_traced(),
++                        image_pair: image_pair.as_traced(),
++                        old: None,
++                        new: None,
++                    });
++                image_pair
++            });
++            for (pseudo, exists) in [
++                (PseudoElement::ViewTransitionOld(name), has_old),
++                (PseudoElement::ViewTransitionNew(name), has_new),
++            ] {
++                if !exists || self.pseudo_element(pseudo).is_some() {
++                    continue;
++                }
++                let image = self.create_pseudo_element(cx, pseudo);
++                let _ = image_pair.upcast::<Node>().AppendChild(cx, image.upcast());
++                if let Some(pseudo_elements) =
++                    &mut self.named_elements.safe_borrow_mut(cx.no_gc())[index].pseudo_elements
++                {
++                    match pseudo {
++                        PseudoElement::ViewTransitionOld(_) => {
++                            pseudo_elements.old = Some(image.as_traced())
++                        },
++                        _ => pseudo_elements.new = Some(image.as_traced()),
++                    }
++                }
++            }
++        }
++    }
++
++    fn generate_static_styles(&self, no_gc: &NoGC) {
++        let lock = &self.document.shared_style_locks().ua_or_user;
++        for captured in self.named_elements.safe_borrow_mut(no_gc).iter_mut() {
++            captured.generate_static_styles(lock);
++        }
++    }
++
++    /// The boxes of captured elements depend on whether the transition is running.
++    fn dirty_captured_elements(&self, no_gc: &NoGC) {
++        if let Some(root) = self.transition_root() {
++            root.upcast::<Node>()
++                .dirty(no_gc, NodeDamage::ContentOrHeritage);
++        }
++        for captured in self.named_elements.borrow().iter() {
++            if let Some(element) = &captured.new_element {
++                element
++                    .upcast::<Node>()
++                    .dirty(no_gc, NodeDamage::ContentOrHeritage);
++            }
++        }
++    }
++
++    /// Returns the `::view-transition` pseudo-element.
++    fn ensure_tree(&self, cx: &mut JSContext) -> Option<DomRoot<Node>> {
++        if let Some(tree) = self.tree.get() {
++            return tree.upcast::<Node>().GetFirstChild();
++        }
++        let root = self.transition_root()?;
++        let tree = ShadowRoot::new(
++            cx,
++            &root,
++            &self.document,
++            ShadowRootMode::Closed,
++            SlotAssignmentMode::Manual,
++            false,
++            IsUserAgentWidget::Yes,
++        );
++        tree.upcast::<Node>().mark_in_ua_widget();
++        // Only connected nodes can be restyled.
++        tree.upcast::<Node>()
++            .set_flag(NodeFlags::IS_CONNECTED, true);
++        tree.upcast::<Node>()
++            .set_containing_shadow_root(Some(&tree));
++        let view_transition = self.create_pseudo_element(cx, PseudoElement::ViewTransition);
++        let _ = tree
++            .upcast::<Node>()
++            .AppendChild(cx, view_transition.upcast());
++        self.tree.set(Some(&tree));
++        Some(DomRoot::upcast(view_transition))
++    }
++
++    fn create_pseudo_element(&self, cx: &mut JSContext, pseudo: PseudoElement) -> DomRoot<Element> {
++        let element = Element::create(
++            cx,
++            QualName::new(None, ns!(html), local_name!("div")),
++            None,
++            &self.document,
++            ElementCreator::ScriptCreated,
++            CustomElementCreationMode::Asynchronous,
++            None,
++        );
++        let node = element.upcast::<Node>();
++        node.mark_in_ua_widget();
++        node.set_implemented_pseudo_element(pseudo);
++        element
++    }
++
++    /// Returns false if a new element is not rendered any more.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#update-pseudo-element-styles>
++    fn update_pseudo_element_styles(
++        &self,
++        no_gc: &NoGC,
++        elements: &[ViewTransitionElement],
++    ) -> bool {
++        let lock = &self.document.shared_style_locks().ua_or_user;
++        for captured in self.named_elements.safe_borrow_mut(no_gc).iter_mut() {
++            let Some(new_element) = &captured.new_element else {
++                continue;
++            };
++            let address = new_element.upcast::<Node>().to_opaque().into();
++            let Some(element) = elements.iter().find(|element| element.node == address) else {
++                return false;
++            };
++            if element.is_fragmented {
++                return false;
++            }
++            if captured.update_group_style(element, lock) &&
++                let Some(pseudo_elements) = &captured.pseudo_elements
++            {
++                pseudo_elements
++                    .group
++                    .upcast::<Node>()
++                    .dirty(no_gc, NodeDamage::Style);
++            }
++        }
++        true
++    }
++
++    fn has_active_animations(&self, no_gc: &NoGC) -> bool {
++        self.tree.get().is_some_and(|tree| {
++            self.document
++                .animation_manager()
++                .has_active_animations_in(no_gc, tree.upcast())
++        }) || self
++            .transition_root()
++            .is_some_and(|root| Animation::has_active_view_transition_animations(&root))
++    }
++
++    /// The `::view-transition` pseudo-element, if it is rendered.
++    pub(crate) fn rendered_view_transition(&self) -> Option<DomRoot<Element>> {
++        if self.phase.get() != ViewTransitionPhase::Animating {
++            return None;
++        }
++        self.pseudo_element(PseudoElement::ViewTransition)
++    }
++
++    /// The element that stands for `pseudo` during this transition.
++    pub(crate) fn pseudo_element(&self, pseudo: PseudoElement) -> Option<DomRoot<Element>> {
++        let Some(name) = pseudo.view_transition_name_and_class() else {
++            if pseudo != PseudoElement::ViewTransition {
++                return None;
++            }
++            return self
++                .tree
++                .get()?
++                .upcast::<Node>()
++                .GetFirstChild()
++                .and_then(DomRoot::downcast);
++        };
++        self.named_elements
++            .borrow()
++            .iter()
++            .find(|captured| captured.name == *name.name())?
++            .pseudo_element(pseudo)
++    }
++
++    /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
++    pub(crate) fn clear_pseudo_elements(&self, cx: &mut JSContext) {
++        if let Some(tree) = self.tree.take() {
++            if let Some(child) = tree.upcast::<Node>().GetFirstChild() {
++                child.remove_self(cx);
++            }
++        }
++        self.dirty_captured_elements(cx.no_gc());
++        self.named_elements.safe_borrow_mut(cx.no_gc()).clear();
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
+@@ -234,7 +622,7 @@ impl ViewTransition {
+         // Step 6. Set transition's phase to "done". Clearing the transition reads the phase.
+         self.phase.set(ViewTransitionPhase::Done);
+         // Step 5. If document's active view transition is transition, clear it.
+-        self.document.clear_view_transition(cx.no_gc(), self);
++        self.document.clear_view_transition(cx, self);
+         // Step 7. Reject transition's ready promise with reason.
+         self.ready.root(cx).reject(cx, reason);
+         // Step 8. Resolve the finished promise with the result of reacting to the update callback.
+@@ -331,6 +719,43 @@ impl Callback for RejectFinished {
+ }
+ 
+ impl<'dom> LayoutDom<'dom, ViewTransition> {
++    /// The `::view-transition` pseudo-element, if it exists.
++    #[expect(unsafe_code)]
++    pub(crate) fn view_transition_for_layout(self) -> Option<LayoutDom<'dom, Node>> {
++        if !self.is_animating_for_layout() {
++            return None;
++        }
++        unsafe { self.unsafe_get().tree.to_layout() }?
++            .upcast::<Node>()
++            .first_child_ref()
++    }
++
++    fn is_animating_for_layout(self) -> bool {
++        self.unsafe_get().phase.get() == ViewTransitionPhase::Animating
++    }
++
++    /// Whether the new image of a pseudo-element shows `node`.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition>
++    #[expect(unsafe_code)]
++    pub(crate) fn captures_for_layout(self, node: OpaqueNode) -> bool {
++        self.is_animating_for_layout() &&
++            unsafe { self.unsafe_get().named_elements.borrow_for_layout() }
++                .iter()
++                .any(|captured| {
++                    captured
++                        .new_element
++                        .as_ref()
++                        .is_some_and(|element| element.upcast::<Node>().to_opaque() == node)
++                })
++    }
++
++    #[expect(unsafe_code)]
++    pub(crate) fn captured_element_for_layout(self, name: &Atom) -> Option<&'dom CapturedElement> {
++        unsafe { self.unsafe_get().named_elements.borrow_for_layout() }
++            .iter()
++            .find(|captured| captured.name == *name)
++    }
++
+     /// Whether one of `types` is an active type, for `:active-view-transition-type()`.
+     #[expect(unsafe_code)]
+     pub(crate) fn has_type_for_layout(self, types: &[CustomIdent]) -> bool {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 88f75e13150507782e75c6702e2c8c618b8aa0f5..b3dab5c84999fd551d5de00b45dfa609f0d5123f 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -56,7 +56,7 @@ use layout_api::{
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+     ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent, ScrollSnapPreferences,
+     ScrollTimelineGeometry, SegmentGranularity, TextSegmentQuery, TrustedNodeAddress,
+-    combine_id_with_fragment_type,
++    ViewTransitionElement, combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+@@ -3723,6 +3723,24 @@ impl Window {
+         ))
+     }
+ 
++    /// The elements that a view transition captures, in paint order.
++    #[expect(unsafe_code)]
++    pub(crate) fn view_transition_elements_query(
++        &self,
++        cx: &mut JSContext,
++    ) -> Vec<ViewTransitionElement> {
++        self.layout_reflow(cx, QueryMsg::ViewTransitionElementsQuery);
++        let layout = self.layout.borrow();
++        layout
++            .query_view_transition_elements()
++            .into_iter()
++            .filter_map(|(address, is_fragmented)| {
++                let node = unsafe { from_untrusted_node_address(address) };
++                layout.query_view_transition_element(node.to_trusted_node_address(), is_fragmented)
++            })
++            .collect()
++    }
++
+     pub(crate) fn box_areas_query(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/layout_dom/iterators.rs b/components/script/layout_dom/iterators.rs
+index 7216b10aa0fb3367de35764c6f1159ae27ba44c6..45d4206bb8ee056acf6bca6352b432767b2d0f65 100644
+--- a/components/script/layout_dom/iterators.rs
++++ b/components/script/layout_dom/iterators.rs
+@@ -35,6 +35,9 @@ impl<'dom> Iterator for ReverseChildrenIterator<'dom> {
+ pub enum ServoLayoutNodeChildrenIterator<'dom> {
+     /// Iterating over the children of a node
+     Node(Option<ServoLayoutNode<'dom>>),
++    /// Iterating over the children of the root element during a view transition. The
++    /// `::view-transition` pseudo-element comes after the other children.
++    NodeAndViewTransition(Option<ServoLayoutNode<'dom>>, Option<ServoLayoutNode<'dom>>),
+     /// Iterating over the assigned nodes of a `HTMLSlotElement`
+     Slottables(<Vec<ServoDangerousStyleNode<'dom>> as IntoIterator>::IntoIter),
+ }
+@@ -43,6 +46,15 @@ impl<'dom> ServoLayoutNodeChildrenIterator<'dom> {
+     #[expect(unsafe_code)]
+     pub(super) fn new_for_flat_tree(parent: ServoLayoutNode<'dom>) -> Self {
+         if let Some(element) = parent.as_element() {
++            if let Some(view_transition) = element.view_transition_pseudo_element() {
++                let parent = element
++                    .shadow_root()
++                    .map_or(parent, |shadow| shadow.as_node().layout_node());
++                return Self::NodeAndViewTransition(
++                    unsafe { parent.dangerous_first_child() },
++                    Some(view_transition),
++                );
++            }
+             if let Some(shadow) = element.shadow_root() {
+                 return Self::new_for_flat_tree(shadow.as_node().layout_node());
+             };
+@@ -74,6 +86,15 @@ impl<'dom> Iterator for ServoLayoutNodeChildrenIterator<'dom> {
+                 let next_sibling = unsafe { (*node)?.dangerous_next_sibling() };
+                 std::mem::replace(node, next_sibling)
+             },
++            Self::NodeAndViewTransition(node, view_transition) => match *node {
++                Some(current) => {
++                    #[expect(unsafe_code)]
++                    let next_sibling = unsafe { current.dangerous_next_sibling() };
++                    *node = next_sibling;
++                    Some(current)
++                },
++                None => view_transition.take(),
++            },
+             Self::Slottables(slots) => slots.next().map(|node| node.layout_node()),
+         }
+     }
+@@ -94,6 +115,12 @@ pub enum DOMDescendantIterator<'dom> {
+     /// Iterating over the children of a node, including children of a potential
+     /// [ShadowRoot](crate::dom::shadow_root::ShadowRoot)
+     Children(DomChildren<ServoDangerousStyleNode<'dom>>),
++    /// Iterating over the children of the root element, followed by its `::view-transition`
++    /// pseudo-element.
++    ChildrenAndViewTransition(
++        DomChildren<ServoDangerousStyleNode<'dom>>,
++        Option<ServoDangerousStyleNode<'dom>>,
++    ),
+     /// Iterating over the content's of a [`<slot>`](HTMLSlotElement) element.
+     Slottables {
+         slot: ServoDangerousStyleElement<'dom>,
+@@ -107,6 +134,9 @@ impl<'dom> Iterator for DOMDescendantIterator<'dom> {
+     fn next(&mut self) -> Option<Self::Item> {
+         match self {
+             Self::Children(children) => children.next(),
++            Self::ChildrenAndViewTransition(children, view_transition) => {
++                children.next().or_else(|| view_transition.take())
++            },
+             Self::Slottables { slot, index } => {
+                 let slottables = slot.slotted_nodes();
+                 let slot = slottables.get(*index)?;
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index fe79c25656a825d82ad29242efcb3240c61572fc..a813fdda5594447c17bdc31361cf67437207fb5d 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -29,11 +29,14 @@ use style::context::SharedStyleContext;
+ use style::data::{ElementDataMut, ElementDataRef};
+ use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
+ use style::properties::{ComputedValues, PropertyDeclarationBlock};
++use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+ use style::selector_parser::{
+     AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
+     SelectorImpl, extended_filtering,
+ };
+ use style::shared_lock::Locked as StyleLocked;
++use style::stylesheets::keyframes_rule::KeyframesAnimation;
++use style::stylesheets::layer_rule::LayerOrder;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+ use style::values::computed::{Display, Image};
+ use style::values::generics::counters::{Content, ContentItem, GenericContentItems};
+@@ -50,6 +53,7 @@ use crate::dom::bindings::root::LayoutDom;
+ use crate::dom::element::Element;
+ use crate::dom::html::htmlslotelement::HTMLSlotElement;
+ use crate::dom::node::{Node, NodeFlags};
++use crate::dom::viewtransition::CapturedElement;
+ use crate::layout_dom::{
+     DOMDescendantIterator, ServoDangerousStyleNode, ServoDangerousStyleShadowRoot,
+     ServoLayoutDomTypeBundle, ServoLayoutElement, ServoLayoutNode,
+@@ -87,6 +91,15 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
+     pub(crate) fn rooted(self) -> DomRoot<Element> {
+         DomRoot::from_ref(unsafe { self.element.as_ref() })
+     }
++
++    /// The captured element of a named view transition pseudo-element.
++    fn captured_element(&self, pseudo: PseudoElement) -> Option<&'dom CapturedElement> {
++        self.element
++            .upcast::<Node>()
++            .owner_doc_for_layout()
++            .active_view_transition_for_layout()?
++            .captured_element_for_layout(pseudo.view_transition_name_and_class()?.name())
++    }
+ }
+ 
+ impl<'dom> From<LayoutDom<'dom, Element>> for ServoDangerousStyleElement<'dom> {
+@@ -118,7 +131,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+             } else {
+                 self.as_node().dom_children()
+             };
+-            DOMDescendantIterator::Children(children)
++            match self.element.view_transition_pseudo_element() {
++                Some(view_transition) => DOMDescendantIterator::ChildrenAndViewTransition(
++                    children,
++                    Some(view_transition.into()),
++                ),
++                None => DOMDescendantIterator::Children(children),
++            }
+         } else {
+             DOMDescendantIterator::Slottables {
+                 slot: *self,
+@@ -134,6 +153,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+     }
+ 
+     fn inheritance_parent(&self) -> Option<Self> {
++        if self
++            .implemented_pseudo_element()
++            .is_some_and(|pseudo| pseudo.is_view_transition())
++        {
++            // The root element for `::view-transition`, and another pseudo-element for the rest.
++            return self.traversal_parent();
++        }
+         if self.is_pseudo_element() {
+             // The inheritance parent of an implemented pseudo-element should be the
+             // originating element, except if `is_element_backed()` is true, then it should
+@@ -463,6 +489,29 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+             .synthesize_presentational_hints_for_legacy_attributes(hints);
+     }
+ 
++    fn synthesize_view_transition_dynamic_rules<'a, V>(&self, rules: &mut V)
++    where
++        V: Push<ApplicableDeclarationBlock<'a>>,
++        Self: 'a,
++    {
++        if let Some(pseudo) = self.implemented_pseudo_element() &&
++            let Some(captured) = self.captured_element(pseudo) &&
++            let Some(block) = captured.generated_style(pseudo)
++        {
++            rules.push(ApplicableDeclarationBlock::from_declarations(
++                StyleSourceBorrow::from_declarations(block),
++                CascadeLevel::new(CascadeOrigin::UA),
++                LayerOrder::root(),
++            ));
++        }
++    }
++
++    fn view_transition_group_keyframes(&self, name: &Atom) -> Option<Arc<KeyframesAnimation>> {
++        let pseudo = self.implemented_pseudo_element()?;
++        self.captured_element(pseudo)?
++            .generated_keyframes(pseudo, name)
++    }
++
+     /// The shadow root this element is a host of.
+     fn shadow_root(&self) -> Option<ServoDangerousStyleShadowRoot<'dom>> {
+         self.element.get_shadow_root_for_layout().map(Into::into)
+@@ -962,7 +1011,16 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         pseudo: &PseudoElement,
+         _context: &mut MatchingContext<Self::Impl>,
+     ) -> bool {
+-        self.implemented_pseudo_element() == Some(*pseudo)
++        let Some(implemented) = self.implemented_pseudo_element() else {
++            return false;
++        };
++        if implemented.is_named_view_transition() {
++            return implemented.matches_named_view_transition_pseudo_element(pseudo, |classes| {
++                self.captured_element(implemented)
++                    .is_some_and(|captured| captured.has_classes(classes))
++            });
++        }
++        implemented == *pseudo
+     }
+ 
+     #[inline]
+diff --git a/components/script/layout_dom/servo_layout_element.rs b/components/script/layout_dom/servo_layout_element.rs
+index be5ca5d914620c0af6dbc5ba66b2129b87c2afd1..667949b5d482dd974e6e5f87dd1caa8a1b0e113f 100644
+--- a/components/script/layout_dom/servo_layout_element.rs
++++ b/components/script/layout_dom/servo_layout_element.rs
+@@ -164,6 +164,20 @@ impl<'dom> ServoLayoutElement<'dom> {
+         CounterStyleScope(level.get_shadow_root_for_scoped(element))
+     }
+ 
++    /// Whether `level` refers to the document's style sheets rather than to those of a
++    /// shadow tree.
++    pub fn is_document_scoped(&self, level: CascadeLevel) -> bool {
++        self.counter_style_scope(level).0.is_none()
++    }
++
++    /// The `::view-transition` pseudo-element that this element originates, if there is one.
++    pub(super) fn view_transition_pseudo_element(&self) -> Option<ServoLayoutNode<'dom>> {
++        if !self.pseudo_element_chain.is_empty() {
++            return None;
++        }
++        Some(self.element.view_transition_pseudo_element()?.into())
++    }
++
+     pub(super) fn is_html_element(&self) -> bool {
+         self.element.is_html_element()
+     }
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+index c7b73fbd44b517076e8a7ee2a3993313b91d4805..c455b3deaa87a33367a515b9d17d43453fc8ff63 100644
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -305,6 +305,18 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
+         self.node.load_time()
+     }
+ 
++    fn is_view_transition(&self) -> bool {
++        self.node.implemented_pseudo_element() == Some(PseudoElement::ViewTransition)
++    }
++
++    fn is_captured_in_view_transition(&self) -> bool {
++        self.pseudo_element_chain().is_empty() &&
++            self.node
++                .owner_doc_for_layout()
++                .active_view_transition_for_layout()
++                .is_some_and(|transition| transition.captures_for_layout(self.opaque()))
++    }
++
+     fn canvas_data(&self) -> Option<HTMLCanvasData> {
+         self.node.canvas_data()
+     }
+diff --git a/components/shared/layout/layout_node.rs b/components/shared/layout/layout_node.rs
+index 88634b0bcc82840822fb320a05a11fade0414b52..9d60113022b822cd40fe9ebb7135081518bc6fe5 100644
+--- a/components/shared/layout/layout_node.rs
++++ b/components/shared/layout/layout_node.rs
+@@ -243,6 +243,12 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
+     /// Return the [`HTMLCanvas`] data for this node, if it is a canvas.
+     fn canvas_data(&self) -> Option<HTMLCanvasData>;
+ 
++    /// Whether this is the `::view-transition` pseudo-element.
++    fn is_view_transition(&self) -> bool;
++
++    /// Whether a running view transition shows an image of this node instead of the node.
++    fn is_captured_in_view_transition(&self) -> bool;
++
+     /// Return the [`SVGElementData`] for this node, if it is an SVG subtree.
+     fn svg_data(&self) -> Option<SVGElementData<'dom>>;
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 00bb729e448eae1afe2d53907e4ccefe32edb4ec..8c4e3d42d28487f6bb0867ef03245d9ffd2cb710 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -39,7 +39,7 @@ pub use container_timing_record::ContainerTimingRecord;
+ use embedder_traits::{
+     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
+ };
+-use euclid::{Point2D, Rect};
++use euclid::{Point2D, Rect, Size2D, Transform3D};
+ use fonts::{CanvasPalette, FontContext, FontRef, WebFontDocumentContext, WebFontSetDifference};
+ pub use largest_contentful_paint_candidate::LCPCandidate;
+ pub use layout_damage::LayoutDamage;
+@@ -557,6 +557,14 @@ pub trait Layout {
+     -> Option<LayoutTransform>;
+     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<f32, CSSPixel>;
++    /// The rendered elements with a view transition name, in paint order, and whether each one
++    /// is fragmented.
++    fn query_view_transition_elements(&self) -> Vec<(UntrustedNodeAddress, bool)>;
++    fn query_view_transition_element(
++        &self,
++        node: TrustedNodeAddress,
++        is_fragmented: bool,
++    ) -> Option<ViewTransitionElement>;
+     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
+     /// Whether an ancestor of this node in the flat tree skips its contents.
+     fn query_is_in_skipped_contents(&self, node: TrustedNodeAddress) -> bool;
+@@ -691,6 +699,21 @@ pub trait Layout {
+     fn font_context(&self) -> &Arc<FontContext>;
+ }
+ 
++/// An element that has a view transition name and takes part in painting.
++/// <https://drafts.csswg.org/css-view-transitions-1/#captured-element>
++pub struct ViewTransitionElement {
++    pub node: UntrustedNodeAddress,
++    /// The classes that come from the style sheets of the document.
++    pub classes: Vec<Atom>,
++    pub style: ServoArc<ComputedValues>,
++    /// The size of the border box, or of the viewport for the root element.
++    pub size: Size2D<Au, CSSPixel>,
++    /// The transform from the origin of the border box to the viewport.
++    pub transform: Transform3D<f32, CSSPixel, CSSPixel>,
++    /// Whether the element has more than one box, for example in a multi-column container.
++    pub is_fragmented: bool,
++}
++
+ /// A segment containing the given position, or the next selectable unit on
+ /// the requested side. A grapheme or word may span several inline elements.
+ #[derive(Clone, Copy)]
+@@ -871,6 +894,7 @@ pub enum QueryMsg {
+     ScrollingAreaOrOffsetQuery,
+     StyleQuery,
+     TextIndexOrSegmentQuery,
++    ViewTransitionElementsQuery,
+     PaddingQuery,
+     FlushForUpdateTheRenderingQuery,
+     AccessKitNodeQuery,

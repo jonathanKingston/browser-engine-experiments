@@ -1,1 +1,0 @@
-**Give ranges the rectangles of what they select.** `Range.getClientRects()` had no rectangles for text, and often returned those of every element after the range. Return one for each piece of selected text, without a width for a collapsed range, and those of each outermost selected element. [Causes and measurements](notes/library-trial.md#first-patches).

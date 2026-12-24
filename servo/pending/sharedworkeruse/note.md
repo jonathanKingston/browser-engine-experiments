@@ -1,1 +1,0 @@
-**Let shared workers use their registration.** They did not report it, because the manager never heard when one ended. A registration can no longer replace or drop the service worker that a shared worker still depends on.

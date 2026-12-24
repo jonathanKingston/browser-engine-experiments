@@ -55,7 +55,7 @@ These older gaps now show on emoji too:
 
 `canvasjoinedemoji` acts only after a character from a color font, so other text keeps its pixels. The zero width joiner still splits Arabic and Indic words in canvas text, which page text avoids.
 
-`measureText()` still returns the ink height as `fontBoundingBoxAscent` and `fontBoundingBoxDescent`, and the font’s height as `actualBoundingBoxAscent` and `actualBoundingBoxDescent`. They are swapped for all text, also without our patches, and these entries leave that alone.
+`measureText()` returned the ink height as `fontBoundingBoxAscent` and `fontBoundingBoxDescent`, and the font’s height as `actualBoundingBoxAscent` and `actualBoundingBoxDescent`, for all text. These entries left that alone. Stage 1519 `textmetricsorder` puts them the right way round.
 
 ## Tests
 

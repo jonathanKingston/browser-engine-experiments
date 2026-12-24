@@ -1,0 +1,279 @@
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 8918eb862e2cc07a8c953c6c509b5735ef3375ed..55ccff0e2e01b259f75735519e2c36637ee7b6da 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -845,8 +845,12 @@ pub async fn main_fetch(
+         // TODO Step 18. If request is a navigation request, then set internalResponse’s navigation
+         // timing allow values list to a clone of request’s navigation timing allow values list.
+ 
+-        // TODO Step 19. If request’s timing allow failed flag is unset, then set internalResponse’s
++        // Step 19. If request’s timing allow failed flag is unset, then set internalResponse’s
+         // timing allow passed flag.
++        // Note: the check does not look at a response from a service worker, which can come from a
++        // request for which it failed.
++        internal_response.timing_allow_passed &=
++            fetch_params.timing_info.inner().timing_check_passed;
+ 
+         // Step 20. If response is not a network error and any of the following returns blocked
+         // * should internalResponse to request be blocked as mixed content
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7dee9ba626dfb1eef752422ff93083b48e6bb380..91ce26ab31b626ec55b2fcd3484fb384e2b725b4 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1206,12 +1206,21 @@ pub(crate) async fn http_fetch(
+     // Set timingInfo’s server-timing headers to the result of getting, decoding, and splitting
+     // `Server-Timing` given response’s internal response’s header list.
+     // Note: whether the client is a secure context is checked where script reads them.
+-    fetch_params
+-        .timing_info
+-        .set_attribute(ResourceAttribute::ServerTimingHeaders(
+-            get_decode_and_split_header_name("server-timing", &response.actual_response().headers)
++    // Note: by the specification, the headers of any response from a service worker are exposed.
++    // Other browsers hide those from a request of the worker for which the timing allow check failed.
++    if response.actual_response().timing_allow_passed ||
++        !compat!(compat_service_worker_timing_enabled)
++    {
++        fetch_params
++            .timing_info
++            .set_attribute(ResourceAttribute::ServerTimingHeaders(
++                get_decode_and_split_header_name(
++                    "server-timing",
++                    &response.actual_response().headers,
++                )
+                 .unwrap_or_default(),
+-        ));
++            ));
++    }
+ 
+     response.resource_timing = fetch_params.timing_info.clone();
+ 
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 2d6472c25c15eba16c30fa67e8661e86dbd0aa93..691ae24d643cbd20659c454dede52d15f3a6e038 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -1006,6 +1006,7 @@ fn response_from_service_worker(request: &Request, response: ServiceWorkerRespon
+         status,
+         headers,
+         request_includes_credentials,
++        timing_allow_passed,
+         body: _,
+     } = response;
+ 
+@@ -1024,6 +1025,7 @@ fn response_from_service_worker(request: &Request, response: ServiceWorkerRespon
+         .collect();
+     response.headers = headers;
+     response.request_includes_credentials = request_includes_credentials;
++    response.timing_allow_passed = timing_allow_passed;
+     // The range-requested flag gets lost in the worker. Assume that a partial response is the
+     // answer to a range request, so that it cannot pass for the whole of an opaque resource.
+     response.range_requested = response.status.is_a_range_status();
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 5b99558cef9839e47dc44ef53d25dbe2edae53af..8090f571bdf3ca3d5c84d9a695ea4189e23a6368 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -104,6 +104,7 @@ fn service_worker_response(response_type: ResponseType, status: u16) -> ServiceW
+         status: http::StatusCode::from_u16(status).unwrap().into(),
+         headers,
+         request_includes_credentials: true,
++        timing_allow_passed: true,
+         body: ServiceWorkerResponseBody::Complete(SECRET.to_vec()),
+     }
+ }
+@@ -789,6 +790,7 @@ fn credentialless_client_gets_response(request_includes_credentials: bool) -> bo
+         move |fetch, _| {
+             let response = ServiceWorkerResponse {
+                 request_includes_credentials,
++                timing_allow_passed: true,
+                 ..service_worker_response(ResponseType::Opaque, 200)
+             };
+             fetch
+@@ -825,3 +827,25 @@ fn test_worker_starts_before_fetch_in_resource_timing() {
+     assert_eq!(connection.connection_start_time, timing.fetch_start);
+     assert!(connection.secure_connection_start_time.is_none());
+ }
++
++#[test]
++fn test_server_timing_of_service_worker_response() {
++    for timing_allow_passed in [true, false] {
++        let mut response = service_worker_response(ResponseType::Cors, 200);
++        response
++            .headers
++            .insert("server-timing", HeaderValue::from_static("metric"));
++        response.timing_allow_passed = timing_allow_passed;
++        let response = fetch_from_service_worker(
++            RequestMode::CorsMode,
++            RedirectMode::Follow,
++            HeaderMap::new(),
++            response,
++        );
++        let timing = response.get_resource_timing().inner().clone();
++        assert_eq!(
++            !timing.server_timing_headers.is_empty(),
++            timing_allow_passed
++        );
++    }
++}
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 7eb90bda8a8e1f070b6e66fc6aa9e22f9a7e16c4..46c9cce333d2b67b025f31db1f7f6b60f400889f 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -75,6 +75,9 @@ pub(crate) struct Response {
+     internal_response: DomRefCell<Option<Box<NetTraitsResponse>>>,
+     /// The stream of the body of `internal_response`.
+     internal_body_stream: MutNullableDom<ReadableStream>,
++    /// Whether the timing allow check passed for all requests that led to the response.
++    /// <https://fetch.spec.whatwg.org/#concept-response-timing-allow-passed>
++    timing_allow_passed: Cell<bool>,
+ }
+ 
+ impl Response {
+@@ -93,6 +96,7 @@ impl Response {
+             fetch_request_id: Default::default(),
+             internal_response: DomRefCell::new(None),
+             internal_body_stream: Default::default(),
++            timing_allow_passed: Cell::new(true),
+         }
+     }
+ 
+@@ -410,6 +414,8 @@ impl ResponseMethods<crate::DomTypeHolder> for Response {
+             .borrow_mut()
+             .clone_from(&self.url_list.borrow());
+ 
++        new_response.set_timing_allow_passed(self.timing_allow_passed.get());
++
+         // <https://fetch.spec.whatwg.org/#concept-response-clone>
+         // Step 3: If response’s body is non-null, then set newResponse’s body
+         // to the result of cloning response’s body.
+@@ -579,6 +585,7 @@ impl Response {
+         if let Some(internal_response) = self.internal_response.borrow().as_deref() {
+             let mut internal_response = internal_response.clone();
+             internal_response.body = Arc::new(Mutex::new(ResponseBody::Empty));
++            internal_response.timing_allow_passed = self.timing_allow_passed.get();
+             return internal_response.to_filtered(response_type);
+         }
+ 
+@@ -589,6 +596,7 @@ impl Response {
+         response.url_list.clone_from(&self.url_list.borrow());
+         response.status.clone_from(&self.status.borrow());
+         response.headers = self.Headers(cx).get_headers_list();
++        response.timing_allow_passed = self.timing_allow_passed.get();
+         response
+     }
+ 
+@@ -662,6 +670,7 @@ impl Response {
+             .transpose()?;
+ 
+         let dom_response = Response::new(cx, global);
++        dom_response.set_timing_allow_passed(response.actual_response().timing_allow_passed);
+         *dom_response.response_type.borrow_mut() = match response.response_type {
+             NetTraitsResponseType::Basic => DOMResponseType::Basic,
+             NetTraitsResponseType::Cors => DOMResponseType::Cors,
+@@ -712,6 +721,10 @@ impl Response {
+         });
+     }
+ 
++    pub(crate) fn set_timing_allow_passed(&self, timing_allow_passed: bool) {
++        self.timing_allow_passed.set(timing_allow_passed);
++    }
++
+     pub(crate) fn set_status(&self, status: &HttpStatus) {
+         self.status.borrow_mut().clone_from(status);
+     }
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 1fc3f09b2e2d52d915128392796525ea86fd9046..6283b274c070ee60a9fbff713437f36f1d6bf6e4 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -664,6 +664,10 @@ impl FetchCallState {
+         }
+         let mut realm = enter_auto_realm(cx, &*self.promise);
+         let cx = &mut realm.current_realm();
++        if let Ok(metadata) = &fetch_metadata {
++            self.response
++                .set_timing_allow_passed(metadata.metadata().timing_allow_passed);
++        }
+         match fetch_metadata {
+             // Step 12.3. If response is a network error, then reject
+             // p with a TypeError and abort these steps.
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index b26ad0664cb30a8e3a01d51e5d3042269ef260f6..7c03d8e0eae0a48cd89cf6cae33971925b7b4ea7 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -1286,6 +1286,9 @@ pub struct Metadata {
+     pub redirect_taint: RedirectTaint,
+     /// <https://fetch.spec.whatwg.org/#response-request-includes-credentials>
+     pub request_includes_credentials: bool,
++    /// Whether the timing allow check passed for all requests that led to the response.
++    /// <https://fetch.spec.whatwg.org/#concept-response-timing-allow-passed>
++    pub timing_allow_passed: bool,
+     /// The service worker that controls the document or worker that is created from the response.
+     pub service_worker_controller: Option<ServiceWorkerController>,
+ }
+@@ -1308,6 +1311,7 @@ impl Metadata {
+             tls_security_info: None,
+             redirect_taint: Default::default(),
+             request_includes_credentials: true,
++            timing_allow_passed: true,
+             service_worker_controller: None,
+         }
+     }
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+index c41d86bae88367f23b8ed00fea9dab8f4213be3e..14785f24e91874e80254c76d1b6d6ab018818803 100644
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -171,6 +171,10 @@ pub struct Response {
+     /// A response has an associated request-includes-credentials, which is initially true.
+     pub request_includes_credentials: bool,
+ 
++    /// Whether the timing allow check passed for all requests that led to the response.
++    /// <https://fetch.spec.whatwg.org/#concept-response-timing-allow-passed>
++    pub timing_allow_passed: bool,
++
+     /// The service worker that controls the client that is created from this response,
+     /// if it is the response of a navigation or the script of a worker.
+     pub service_worker_controller: Option<ServiceWorkerController>,
+@@ -204,6 +208,7 @@ impl Response {
+             resource_timing: resource_timing.into(),
+             range_requested: false,
+             request_includes_credentials: true,
++            timing_allow_passed: true,
+             service_worker_controller: None,
+             redirect_taint: Default::default(),
+         }
+@@ -272,6 +277,7 @@ impl Response {
+             resource_timing: ResourceFetchTiming::new(ResourceTimingType::Error).into(),
+             range_requested: false,
+             request_includes_credentials: true,
++            timing_allow_passed: true,
+             service_worker_controller: None,
+             redirect_taint: Default::default(),
+         }
+@@ -437,6 +443,7 @@ impl Response {
+                 .clone_from(&response.tls_security_info);
+             metadata.redirect_taint = response.redirect_taint;
+             metadata.request_includes_credentials = response.request_includes_credentials;
++            metadata.timing_allow_passed = response.timing_allow_passed;
+             metadata
+                 .service_worker_controller
+                 .clone_from(&response.service_worker_controller);
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index f073230814051c0a55787a0ba717f0e97aa72f3e..fee80b69cb9c5a3a642e34082456b028863f6c8e 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -206,6 +206,7 @@ impl ServiceWorkerFetchResponse {
+             status: response.status,
+             headers: response.headers,
+             request_includes_credentials: response.request_includes_credentials,
++            timing_allow_passed: response.timing_allow_passed,
+             body,
+         }))
+     }
+@@ -227,6 +228,9 @@ pub struct ServiceWorkerResponse {
+     pub headers: HeaderMap,
+     /// <https://fetch.spec.whatwg.org/#response-request-includes-credentials>
+     pub request_includes_credentials: bool,
++    /// Whether the timing allow check passed for all requests that led to the response.
++    /// <https://fetch.spec.whatwg.org/#concept-response-timing-allow-passed>
++    pub timing_allow_passed: bool,
+     pub body: ServiceWorkerResponseBody,
+ }
+ 

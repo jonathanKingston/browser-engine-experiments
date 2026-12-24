@@ -1,0 +1,157 @@
+diff --git a/components/layout/flow/inline/line_clamp.rs b/components/layout/flow/inline/line_clamp.rs
+index 680c08bd5ceac8d7636d86a578f9dc3323f6df5d..4ca96ffcf065e15fec17408e87bfd7a533c69856 100644
+--- a/components/layout/flow/inline/line_clamp.rs
++++ b/components/layout/flow/inline/line_clamp.rs
+@@ -4,18 +4,20 @@
+ 
+ //! <https://drafts.csswg.org/css-overflow-4/#block-ellipsis>
+ 
++use std::ops::Range;
+ use std::sync::{Arc, OnceLock};
+ 
+ use app_units::Au;
+ use fonts::{FontRef, ShapedTextSlicer, ShapingOptions};
++use icu_locale_core::LanguageIdentifier;
+ use servo_base::text::Utf32CodeUnits;
+ use style::Zero;
+ use style::properties::ComputedValues;
+ use style::values::generics::box_::BlockEllipsis;
+-use unicode_bidi::Direction;
++use unicode_bidi::{Direction, Level};
+ 
+ use super::line::{LineItem, TextRunLineItem, hoist_inline_absolute};
+-use super::text_run::{FontAndScriptInfo, SharedTextRunData};
++use super::text_run::{FontAndScriptInfo, SharedTextRunData, character_cannot_change_font};
+ use super::{InlineFormattingContextLayout, InlineItem, LineUnderConstruction, TypesetOrientation};
+ use crate::fragment_tree::BaseFragmentInfo;
+ use crate::geom::LogicalVec2;
+@@ -57,10 +59,11 @@ impl InlineFormattingContextLayout<'_> {
+             BlockEllipsis::Ellipsis => "…",
+             BlockEllipsis::String(value) => value.as_ref(),
+         };
+-        let Some(run) = self.ellipsis_run(text) else {
++        let runs = self.block_ellipsis_runs(text);
++        if runs.is_empty() {
+             return false;
+-        };
+-        let advance = run.advance();
++        }
++        let advance = runs.iter().map(TextRunLineItem::advance).sum();
+         let available =
+             self.available_line_space() - self.current_line.cloneable_inline_box_pbm_size.end;
+         self.current_line
+@@ -68,17 +71,66 @@ impl InlineFormattingContextLayout<'_> {
+         self.current_line.inline_position += advance;
+         self.current_line
+             .line_items
+-            .push(LineItem::TextRun(None, run));
++            .extend(runs.into_iter().map(|run| LineItem::TextRun(None, run)));
+         true
+     }
+ 
++    /// Shape a block ellipsis, one run for each stretch that font fallback gives to one font. The
++    /// runs are in logical order and share the direction of the whole string.
++    fn block_ellipsis_runs(&self, text: &str) -> Vec<TextRunLineItem> {
++        let Some(default_font) = self.ifc.default_font.clone() else {
++            return Vec::new();
++        };
++        let style = self.containing_block().style;
++        let font_style = style.clone_font();
++        let language = LanguageIdentifier::try_from_locale_bytes(font_style._x_lang.0.as_bytes())
++            .unwrap_or(LanguageIdentifier::UNKNOWN)
++            .language;
++        let font_context = &self.layout_context.font_context;
++        let font_group = font_context.font_group(font_style);
++
++        let mut stretches: Vec<(FontRef, Range<usize>)> = Vec::new();
++        let mut characters = text.char_indices().peekable();
++        while let Some((start, character)) = characters.next() {
++            let end = start + character.len_utf8();
++            let next_character = characters.peek().map(|&(_, character)| character);
++            let font = if character_cannot_change_font(character) {
++                None
++            } else {
++                font_group.find_by_codepoint(font_context, character, next_character, language)
++            };
++            match stretches.last_mut() {
++                Some((current, range)) if font.as_ref().is_none_or(|font| font == current) => {
++                    range.end = end;
++                },
++                _ => stretches.push((font.unwrap_or_else(|| default_font.clone()), start..end)),
++            }
++        }
++
++        let bidi_level = ellipsis_bidi_level(text, style);
++        stretches
++            .into_iter()
++            .filter_map(|(font, range)| self.shape_ellipsis(&text[range], font, bidi_level))
++            .collect()
++    }
++
+     /// Shape an ellipsis with the style of the block container.
+     pub(super) fn ellipsis_run(&self, text: &str) -> Option<TextRunLineItem> {
++        let font = self.ifc.default_font.clone()?;
++        let bidi_level = ellipsis_bidi_level(text, self.containing_block().style);
++        self.shape_ellipsis(text, font, bidi_level)
++    }
++
++    fn shape_ellipsis(
++        &self,
++        text: &str,
++        font: FontRef,
++        bidi_level: Level,
++    ) -> Option<TextRunLineItem> {
+         if text.is_empty() {
+             return None;
+         }
+-        let font = self.ifc.default_font.clone()?;
+-        let info = ellipsis_info(font, text, self.containing_block().style);
++        let info = ellipsis_info(font, text, bidi_level, self.containing_block().style);
+         let shaped = info
+             .font_info
+             .font
+@@ -115,17 +167,25 @@ impl InlineFormattingContextLayout<'_> {
+     }
+ }
+ 
+-/// The ellipsis is a single run in the inline direction of its own text. A
+-/// string without strong characters, such as the default ellipsis, takes the
+-/// direction of the block container.
+-fn ellipsis_info(font: FontRef, text: &str, style: &ComputedValues) -> FontAndScriptInfo {
++/// The ellipsis runs in the inline direction of its own text. A string without
++/// strong characters, such as the default ellipsis, takes the direction of the
++/// block container.
++fn ellipsis_bidi_level(text: &str, style: &ComputedValues) -> Level {
+     let paragraph_level = style.to_bidi_level();
+-    let bidi_level = match unicode_bidi::get_base_direction(text) {
++    match unicode_bidi::get_base_direction(text) {
+         Direction::Ltr if paragraph_level.is_rtl() => paragraph_level.new_explicit_next_ltr(),
+         Direction::Rtl => paragraph_level.new_lowest_ge_rtl(),
+         _ => Ok(paragraph_level),
+     }
+-    .unwrap_or(paragraph_level);
++    .unwrap_or(paragraph_level)
++}
++
++fn ellipsis_info(
++    font: FontRef,
++    text: &str,
++    bidi_level: Level,
++    style: &ComputedValues,
++) -> FontAndScriptInfo {
+     let orientation = text
+         .chars()
+         .next()
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index 7c452e0bbcdb640853ef119b7f2d314e6b57e44a..132b998c18c7d80870abcf2ccd5e6e0b704fa048 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -992,7 +992,7 @@ pub(super) fn is_cursive_script(script: Script) -> bool {
+ /// Whether or not this character should be able to change the font during segmentation.  Certain
+ /// character are not rendered at all, so it doesn't matter what font we use to render them. They
+ /// should just be added to the current segment.
+-fn character_cannot_change_font(character: char) -> bool {
++pub(super) fn character_cannot_change_font(character: char) -> bool {
+     if character.is_control() {
+         return true;
+     }

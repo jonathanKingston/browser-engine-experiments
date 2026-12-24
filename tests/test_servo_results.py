@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
-from servo_results import comparisons, encode, load_pair, main, read, render, save_pair, summary
-from servo_score import DATA, PINS, RESULTS
+from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, locked_crate, prepare, verify
+from servo_results import HEADER, comparisons, encode, load_pair, main, read, render, save_pair, summary
+from servo_score import DATA, PINS, REBASES, RESULTS, archived_pins
 from setup import git
 
 
@@ -133,19 +133,31 @@ class ServoResultsTests(unittest.TestCase):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
         after = {"a": ["TIMEOUT", []], "b": ["FAIL", []], "c": ["CRASH", []]}
         row = summary("set", before, after, set())
-        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 |"))
+        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 | 1 | 0 |"))
+
+    def test_new_timeouts_and_errors_have_their_own_columns(self):
+        # None of these pages passed before, so no URL or subtest column moves.
+        before = {"a": ["OK", [["one", "FAIL"]]], "b": ["FAIL", []], "c": ["TIMEOUT", []], "d": ["ERROR", []],
+                  "e": ["TIMEOUT", []]}
+        after = {"a": ["TIMEOUT", [["one", "FAIL"]]], "b": ["ERROR", []], "c": ["TIMEOUT", []], "d": ["TIMEOUT", []],
+                 "e": ["FAIL", []]}
+        row = summary("set", before, after, set())
+        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 |"), row)
+        self.assertEqual(len(row.split("|")), len(HEADER[0].split("|")))
 
     def test_saved_series(self):
         self.assertEqual(render(), (RESULTS / "focused.md").read_text())
         previous = None
         seen = {"base"}
         sources = set(SOURCES)
+        # A rebase can drop the patch of a stage that upstream made unnecessary.
+        archived = {stage["name"] for rebase in REBASES for stage in archived_pins(rebase)["patches"]}
         for stage in PINS["patches"]:
             self.assertNotIn(stage["name"], seen)
             seen.add(stage["name"])
             sources.update(CRATES.keys() & stage["files"].keys())
             self.assertEqual(set(stage["trees"]), sources)
-            self.assertTrue(stage["files"])
+            self.assertTrue(stage["files"] or stage["name"] in archived)
             for repo, tree in stage["trees"].items():
                 self.assertRegex(tree, r"^[0-9a-f]{40}$")
                 if previous:
@@ -186,7 +198,8 @@ class ServoResultsTests(unittest.TestCase):
         rev = PINS["stylo"]
         stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
         prefix = stylo * len(STYLO)
-        for key, crate in CRATES.items():
+        for key in CRATES:
+            crate = locked_crate(key)
             with self.subTest(key=key):
                 package = crate.header() + crate.source()
                 other = b'\nname = "example"\nversion = "1.0.0"\n' + crate.source()
@@ -204,12 +217,13 @@ class ServoResultsTests(unittest.TestCase):
         rev = PINS["stylo"]
         stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
         keys = {"taffy": "taffy", "xml5ever": "xml5ever/xml5ever", "usvg": "usvg/crates/usvg"}
-        headers = b"".join(CRATES[k].header() for k in keys)
-        original = stylo * len(STYLO) + b"".join(CRATES[k].header() + CRATES[k].source() for k in keys)
+        headers = b"".join(locked_crate(k).header() for k in keys)
+        original = stylo * len(STYLO) + b"".join(locked_crate(k).header() + locked_crate(k).source() for k in keys)
         lock.write_bytes(original)
 
         def check_build(args, **kwargs):
             self.assertIn("--locked", args)
+            self.assertEqual("libwebrtc" in args[:args.index("--")], webrtc == "libwebrtc")
             self.assertEqual(kwargs["env"].get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), level)
             config = (out / "stylo.toml").read_text()
             for key, directory in keys.items():
@@ -219,12 +233,12 @@ class ServoResultsTests(unittest.TestCase):
             raise RuntimeError("stopped build")
 
         # A quick build lowers the optimization level. An optimized one leaves Servo's settings alone.
-        for optimized, level in ((False, "1"), (True, None)):
+        for optimized, level, webrtc in ((False, "1", "rtc"), (True, None, "libwebrtc")):
             with patch("replay_servo.source_pins", return_value={"nested": keys}), \
                     patch("replay_servo.subprocess.run", side_effect=check_build), \
                     patch.dict("os.environ", clear=True):
                 with self.assertRaisesRegex(RuntimeError, "stopped build"):
-                    build(out, "nested", 1, optimized=optimized)
+                    build(out, "nested", 1, optimized=optimized, webrtc=webrtc)
             self.assertEqual(lock.read_bytes(), original)
 
     def test_resume_with_new_dependency(self):

@@ -1,0 +1,409 @@
+Subject: [PATCH] stylo: Parse the view transition pseudo-elements
+
+diff --git a/style/properties/properties.mako.rs b/style/properties/properties.mako.rs
+index c37b08d4d2c63f8efe5d11fda71aa403008af36e..8a3d44831192a972df17b22efc7d32536bd9b1c8 100644
+--- a/style/properties/properties.mako.rs
++++ b/style/properties/properties.mako.rs
+@@ -2863,7 +2863,7 @@ macro_rules! longhand_properties_idents {
+ #[cfg(feature = "gecko")]
+ size_of_test!(ComputedValues, 248);
+ #[cfg(feature = "servo")]
+-size_of_test!(ComputedValues, 232);
++size_of_test!(ComputedValues, 240);
+ 
+ // FFI relies on this.
+ size_of_test!(Option<Arc<ComputedValues>>, 8);
+diff --git a/style/servo/selector_parser.rs b/style/servo/selector_parser.rs
+index 9bac59dbebecdcd9a3e5ca09a37989be4064c754..9a37f48338cf3012a23ef47b6d8d3bd08d2c72af 100644
+--- a/style/servo/selector_parser.rs
++++ b/style/servo/selector_parser.rs
+@@ -17,21 +17,182 @@ use crate::properties::longhands::display::computed_value::T as Display;
+ use crate::properties::{ComputedValues, PropertyFlags};
+ use crate::selector_parser::AttrValue as SelectorAttrValue;
+ use crate::selector_parser::{Direction, PseudoElementCascadeType, SelectorParser};
+-use crate::values::{AtomIdent, AtomString, CustomIdent};
++use crate::values::{AtomIdent, AtomString, CustomIdent, serialize_atom_identifier};
+ use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
+-use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
++use cssparser::{Parser as CssParser, ToCss, Token, match_ignore_ascii_case, serialize_identifier};
+ use dom::{DocumentState, ElementState};
+ use indexmap::IndexSet;
+ use parking_lot::RwLock;
+ use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
+ use selectors::parser::SelectorParseErrorKind;
+ use serde::{Deserialize, Deserializer, Serialize, Serializer};
++use smallvec::SmallVec;
+ use std::fmt;
+ use std::ops::{Deref, DerefMut};
+-use std::sync::LazyLock;
++use std::sync::{LazyLock, Mutex};
+ use style_traits::{CssWriter, ParseError, StyleParseErrorKind};
+ use thin_vec::ThinVec;
+ 
++/// The target we are using for parsing pseudo-elements.
++pub enum Target {
++    /// When parsing a selector, we want to use the full syntax.
++    Selector,
++    /// When parsing the pseudo-element string (from CSSOM), we only accept CustomIdent for named
++    /// view transition pseudo-elements.
++    Cssom,
++}
++
++/// The type to hold the value of `<pt-name-and-class-selector>`.
++///
++/// `<pt-name-and-class-selector> = <pt-name-selector> <pt-class-selector>? | <pt-class-selector>`
++/// `<pt-name-selector> = '*' | <custom-ident>`
++/// `<pt-class-selector> = ['.' <custom-ident>]+`
++///
++/// This type should have at least one element.
++/// If there is no <pt-name-selector>, the first element would be the universal symbol, i.e. '*'.
++/// In other words, when we match it, ".abc" is the same as "*.abc".
++/// Note that we also serialize ".abc" as "*.abc".
++///
++/// `PseudoElement` is `Copy` in Servo, so equal lists share one allocation that is never freed. The
++/// first atom is the name and the others are the classes.
++///
++/// https://drafts.csswg.org/css-view-transitions-2/#typedef-pt-name-and-class-selector
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++pub struct PtNameAndClassSelector(&'static Box<[Atom]>);
++
++malloc_size_of::malloc_size_of_is_0!(PtNameAndClassSelector);
++to_shmem::impl_trivial_to_shmem!(PtNameAndClassSelector);
++
++impl Serialize for PtNameAndClassSelector {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        self.0.serialize(serializer)
++    }
++}
++
++impl<'de> Deserialize<'de> for PtNameAndClassSelector {
++    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        Ok(Self::intern(&Vec::deserialize(deserializer)?))
++    }
++}
++
++impl PtNameAndClassSelector {
++    /// The atom we use to represent the universal type. This can't be a valid name (and note that * can
++    /// be a valid name because of escapes).
++    const UNIVERSAL_NAME: Atom = atom!("");
++
++    fn intern(name_and_classes: &[Atom]) -> Self {
++        static INTERNED: LazyLock<Mutex<FxHashMap<&'static [Atom], &'static Box<[Atom]>>>> =
++            LazyLock::new(Default::default);
++        let mut interned = INTERNED.lock().unwrap();
++        if let Some(existing) = interned.get(name_and_classes) {
++            return Self(existing);
++        }
++        // A thin pointer keeps `PseudoElement` small.
++        let new: &'static Box<[Atom]> = Box::leak(Box::new(name_and_classes.into()));
++        interned.insert(&**new, new);
++        Self(new)
++    }
++
++    /// Constructs a new one from a name.
++    pub fn from_name(name: Atom) -> Self {
++        Self::intern(&[name])
++    }
++
++    /// Returns the name component.
++    pub fn name(&self) -> &'static Atom {
++        debug_assert!(!self.0.is_empty());
++        self.0.first().expect("Shouldn't be empty")
++    }
++
++    /// Returns the classes component.
++    pub fn classes(&self) -> &'static [Atom] {
++        debug_assert!(!self.0.is_empty());
++        &self.0[1..]
++    }
++
++    /// Parse the pseudo-element tree name and/or class.
++    /// |for_selector| is true if we are parsing the CSS selectors and so need to check the
++    /// universal symbol, i.e. '*', and classes.
++    // Note: We share the same type for both pseudo-element and pseudo-element selector. The
++    // universal symbol (i.e. '*') and `<pt-class-selector>` are used only in the selector (for
++    // matching).
++    pub fn parse(input: &mut CssParser, target: Target) -> Result<Self, ParseError> {
++        // <pt-name-selector> = '*' | <custom-ident>
++        let parse_pt_name = |input: &mut CssParser| {
++            // For pseudo-element string, we don't accept '*'.
++            if matches!(target, Target::Selector)
++                && input.try_parse(|i| i.expect_delim('*')).is_ok()
++            {
++                Ok(Self::UNIVERSAL_NAME)
++            } else {
++                CustomIdent::parse(input, &[]).map(|c| c.0)
++            }
++        };
++        let name = input.try_parse(parse_pt_name);
++
++        // Skip <pt-class-selector> for pseudo-element string.
++        if matches!(target, Target::Cssom) {
++            return name.map(Self::from_name);
++        }
++
++        // <pt-class-selector> = ['.' <custom-ident>]+
++        let parse_pt_class = |input: &mut CssParser| {
++            // The white space is forbidden:
++            // 1. Between <pt-name-selector> and <pt-class-selector>
++            // 2. Between any of the components of <pt-class-selector>.
++            match input.next_including_whitespace()? {
++                Token::Delim('.') => (),
++                _ => return Err(ParseError::unexpected_token()),
++            }
++            // Whitespace is not allowed between '.' and the class name.
++            if input.try_parse(|i| i.expect_whitespace()).is_ok() {
++                return Err(ParseError::unexpected_token());
++            }
++            CustomIdent::parse(input, &[]).map(|c| c.0)
++        };
++        // If there is no `<pt-name-selector>`, it's fine to have whitespaces before the first '.'.
++        if name.is_err() {
++            input.skip_whitespace();
++        }
++        let mut classes = SmallVec::<[Atom; 2]>::new();
++        while let Ok(class) = input.try_parse(parse_pt_class) {
++            classes.push(class);
++        }
++
++        // If we don't have `<pt-name-selector>`, we must have `<pt-class-selector>`, per the
++        // syntax: `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`.
++        if name.is_err() && classes.is_empty() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++
++        // Use the universal selector as the first element to present the part of
++        // `<pt-name-selector>` because they are equivalent (and the serialization is the same).
++        classes.insert(0, name.unwrap_or(Self::UNIVERSAL_NAME));
++        Ok(Self::intern(&classes))
++    }
++}
++
++impl ToCss for PtNameAndClassSelector {
++    fn to_css<W>(&self, dest: &mut W) -> fmt::Result
++    where
++        W: fmt::Write,
++    {
++        let name = self.name();
++        if *name == Self::UNIVERSAL_NAME {
++            dest.write_char('*')?;
++        } else {
++            serialize_atom_identifier(name, dest)?;
++        }
++
++        for class in self.classes() {
++            dest.write_char('.')?;
++            serialize_atom_identifier(class, dest)?;
++        }
++
++        Ok(())
++    }
++}
++
+ /// A pseudo-element, both public and private.
+ ///
+ /// NB: If you add to this list, be sure to update `each_simple_pseudo_element` too.
+@@ -67,6 +228,14 @@ pub enum PseudoElement {
+     MozMeterBar,
+     MozProgressBar,
+ 
++    // The view transition tree:
++    // https://drafts.csswg.org/css-view-transitions-1/#view-transition-pseudos
++    ViewTransition,
++    ViewTransitionGroup(PtNameAndClassSelector),
++    ViewTransitionImagePair(PtNameAndClassSelector),
++    ViewTransitionOld(PtNameAndClassSelector),
++    ViewTransitionNew(PtNameAndClassSelector),
++
+     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
+     ServoTextControlInnerContainer,
+     ServoTextControlInnerEditor,
+@@ -114,6 +283,11 @@ impl ToCss for PseudoElement {
+             SliderThumb => "::slider-thumb",
+             MozMeterBar => "::-moz-meter-bar",
+             MozProgressBar => "::-moz-progress-bar",
++            ViewTransition => "::view-transition",
++            ViewTransitionGroup(..) => "::view-transition-group",
++            ViewTransitionImagePair(..) => "::view-transition-image-pair",
++            ViewTransitionOld(..) => "::view-transition-old",
++            ViewTransitionNew(..) => "::view-transition-new",
+             ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
+             ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
+             ServoAnonymousBox => "::-servo-anonymous-box",
+@@ -122,7 +296,13 @@ impl ToCss for PseudoElement {
+             ServoAnonymousTableRow => "::-servo-anonymous-table-row",
+             ServoTableGrid => "::-servo-table-grid",
+             ServoTableWrapper => "::-servo-table-wrapper",
+-        })
++        })?;
++        if let Some(name_and_class) = self.view_transition_name_and_class() {
++            dest.write_char('(')?;
++            name_and_class.to_css(dest)?;
++            dest.write_char(')')?;
++        }
++        Ok(())
+     }
+ }
+ 
+@@ -146,13 +326,29 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
+         )
+     }
+ 
++    fn accepts_state_pseudo_classes(&self) -> bool {
++        // Descendants of a pseudo-element accept `:only-child`.
++        self.is_named_view_transition()
++    }
++
+     fn specificity_count(&self) -> u32 {
+         match *self {
+             // https://drafts.csswg.org/css-pseudo-4/#selectordef-highlight-highlight-name-selector
+             Self::Highlight(HighlightNameSelector::UNIVERSAL) => 0,
+-            _ => 1,
++            // A `*` argument without classes has no specificity.
++            // https://drafts.csswg.org/css-view-transitions-2/#pseudo-element-class-additions
++            _ => self
++                .view_transition_name_and_class()
++                .is_none_or(|name_and_class| {
++                    name_and_class.name() != &PtNameAndClassSelector::UNIVERSAL_NAME
++                        || !name_and_class.classes().is_empty()
++                }) as u32,
+         }
+     }
++
++    fn is_in_pseudo_element_tree(&self) -> bool {
++        self.is_named_view_transition()
++    }
+ }
+ 
+ /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
+@@ -311,6 +507,11 @@ impl PseudoElement {
+             | PseudoElement::MozMeterBar
+             | PseudoElement::MozProgressBar
+             | PseudoElement::Highlight(_)
++            | PseudoElement::ViewTransition
++            | PseudoElement::ViewTransitionGroup(..)
++            | PseudoElement::ViewTransitionImagePair(..)
++            | PseudoElement::ViewTransitionOld(..)
++            | PseudoElement::ViewTransitionNew(..)
+             | PseudoElement::ServoTextControlInnerContainer
+             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
+             PseudoElement::ServoAnonymousBox
+@@ -372,7 +573,79 @@ impl PseudoElement {
+     /// Whether this pseudo-element takes an argument.
+     #[inline]
+     pub fn has_argument(&self) -> bool {
+-        self.is_highlight()
++        self.is_highlight() || self.is_named_view_transition()
++    }
++
++    /// Whether this pseudo-element is a named view transition pseudo-element.
++    #[inline]
++    pub fn is_named_view_transition(&self) -> bool {
++        self.view_transition_name_and_class().is_some()
++    }
++
++    /// The argument of a named view transition pseudo-element.
++    #[inline]
++    pub fn view_transition_name_and_class(&self) -> Option<PtNameAndClassSelector> {
++        match *self {
++            Self::ViewTransitionGroup(name_and_class)
++            | Self::ViewTransitionImagePair(name_and_class)
++            | Self::ViewTransitionOld(name_and_class)
++            | Self::ViewTransitionNew(name_and_class) => Some(name_and_class),
++            _ => None,
++        }
++    }
++
++    /// Whether this pseudo-element is part of a view transition tree.
++    #[inline]
++    pub fn is_view_transition(&self) -> bool {
++        *self == Self::ViewTransition || self.is_named_view_transition()
++    }
++
++    /// Returns true if this pseudo-element, whose argument is its name, matches `selector`.
++    /// `has_classes` is called when the selector also has classes to match.
++    pub fn matches_named_view_transition_pseudo_element(
++        &self,
++        selector: &Self,
++        has_classes: impl FnOnce(&[Atom]) -> bool,
++    ) -> bool {
++        if self.index() != selector.index() {
++            return false;
++        }
++        let (Some(name), Some(selector)) = (
++            self.view_transition_name_and_class(),
++            selector.view_transition_name_and_class(),
++        ) else {
++            return false;
++        };
++        // Named view transition pseudos accept the universal selector as the name.
++        // https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo
++        if selector.name() != name.name()
++            && selector.name() != &PtNameAndClassSelector::UNIVERSAL_NAME
++        {
++            return false;
++        }
++        selector.classes().is_empty() || has_classes(selector.classes())
++    }
++
++    /// Parse a functional pseudo-element, for a selector or for CSSOM.
++    pub fn parse_functional(
++        name: &str,
++        parser: &mut CssParser,
++        target: Target,
++    ) -> Result<Self, ParseError> {
++        if name.eq_ignore_ascii_case("highlight") {
++            return Ok(Self::Highlight(HighlightNameSelector::parse(parser)?));
++        }
++        let constructor = match_ignore_ascii_case! { name,
++            "view-transition-group" => Self::ViewTransitionGroup,
++            "view-transition-image-pair" => Self::ViewTransitionImagePair,
++            "view-transition-old" => Self::ViewTransitionOld,
++            "view-transition-new" => Self::ViewTransitionNew,
++            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
++        };
++        if !crate::pref!("layout.css.view-transitions.enabled") {
++            return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
++        }
++        Ok(constructor(PtNameAndClassSelector::parse(parser, target)?))
+     }
+ 
+     /// Whether this pseudo-element is the ::target-text pseudo.
+@@ -405,6 +678,11 @@ impl PseudoElement {
+                     | Self::SliderTrack
+                     | Self::MozMeterBar
+                     | Self::MozProgressBar
++                    | Self::ViewTransition
++                    | Self::ViewTransitionGroup(..)
++                    | Self::ViewTransitionImagePair(..)
++                    | Self::ViewTransitionOld(..)
++                    | Self::ViewTransitionNew(..)
+                     | Self::ServoTextControlInnerContainer
+                     | Self::ServoTextControlInnerEditor,
+             )
+@@ -892,6 +1170,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "slider-fill" => SliderFill,
+             "slider-thumb" => SliderThumb,
+             "slider-track" => SliderTrack,
++            "view-transition" if crate::pref!("layout.css.view-transitions.enabled") => {
++                ViewTransition
++            },
+             "-moz-meter-bar" => MozMeterBar,
+             "-moz-progress-bar" => MozProgressBar,
+             "-servo-anonymous-box" => {
+@@ -942,14 +1223,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+         name: &str,
+         arguments: &mut CssParser<'i>,
+     ) -> Result<PseudoElement, ParseError> {
+-        if name.eq_ignore_ascii_case("highlight") {
+-            return Ok(PseudoElement::Highlight(HighlightNameSelector::parse(
+-                arguments,
+-            )?));
+-        }
+-        Err(ParseError::custom(
+-            SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+-        ))
++        PseudoElement::parse_functional(name, arguments, Target::Selector)
+     }
+ 
+     fn default_namespace(&self) -> Option<Namespace> {

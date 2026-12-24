@@ -1,0 +1,217 @@
+diff --git a/components/script/dom/html/form_controls/htmlinputelement.rs b/components/script/dom/html/form_controls/htmlinputelement.rs
+index f3c0d7d15a75c7686bf5685f23a09760cccdf47c..6d32a0dca224edf6a8c9f48a10c59bf79f892fc0 100644
+--- a/components/script/dom/html/form_controls/htmlinputelement.rs
++++ b/components/script/dom/html/form_controls/htmlinputelement.rs
+@@ -3,8 +3,11 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::{Cell, RefCell};
++use std::fmt::Write;
++use std::iter::Peekable;
+ use std::ptr;
+ use std::rc::Rc;
++use std::str::Chars;
+ 
+ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+ use bytes::Bytes;
+@@ -857,13 +860,13 @@ impl HTMLInputElement {
+             return false;
+         }
+ 
+-        let pattern = format!("^(?:{})$", pattern_str);
+-        let linear = linear_input_pattern(&pattern);
++        let linear = linear_input_pattern(&pattern_str);
+         rooted!(&in(cx) let mut js_pattern = ptr::null_mut::<JSObject>());
+         if linear.is_none() {
+             let flags = RegExpFlags {
+                 flags_: RegExpFlag_UnicodeSets,
+             };
++            let pattern = format!("^(?:{})$", pattern_str);
+             if !new_js_regex(cx, &pattern, flags, js_pattern.handle_mut()) {
+                 return false;
+             }
+@@ -3236,35 +3239,162 @@ impl Activatable for HTMLInputElement {
+     }
+ }
+ 
+-/// Repeated groups can require exponential backtracking. For the common
+-/// subset below the two engines agree on a whole-string match. HTML never
+-/// observes captures. Leave Unicode sets, lookarounds, flags, backreferences
+-/// and other JS-specific syntax to SpiderMonkey.
++/// A backtracking engine can need exponential time on a pattern such as
++/// `(.+)*$`, and the match cannot be interrupted. HTML only asks whether the
++/// whole value matches and never observes captures, so any engine that
++/// accepts the same language gives the same answer. Rewrite the syntax both
++/// engines share for one that runs in linear time. Lookarounds,
++/// backreferences, named groups, word boundaries, property escapes and class
++/// set operations are left to SpiderMonkey.
+ /// <https://html.spec.whatwg.org/multipage/#compiled-pattern-regular-expression>
+ fn linear_input_pattern(pattern: &str) -> Option<regex::Regex> {
+-    if !pattern.contains(")*") && !pattern.contains(")+") {
+-        return None;
+-    }
+-    let mut bytes = pattern.bytes().peekable();
+-    while let Some(byte) = bytes.next() {
+-        match byte {
+-            b'(' if bytes.peek() == Some(&b'?') => {
+-                bytes.next();
+-                if bytes.next() != Some(b':') {
++    let mut linear = String::from("^(?:");
++    let mut chars = pattern.chars().peekable();
++    while let Some(c) = chars.next() {
++        match c {
++            '(' => {
++                if chars.next_if_eq(&'?').is_some() && chars.next() != Some(':') {
+                     return None;
+                 }
++                linear.push_str("(?:");
+             },
+-            b'\\' if matches!(bytes.next(), Some(b'd' | b'w')) => {},
+-            b'(' | b')' | b'|' | b'+' | b'*' | b'?' | b'^' | b'$' | b'-' | b'_' | b' ' => {},
+-            _ if byte.is_ascii_alphanumeric() => {},
+-            _ => return None,
++            ')' | '|' | '*' | '+' | '?' | '^' | '$' => linear.push(c),
++            // The pattern has been checked, so this opens a quantifier.
++            '{' => {
++                linear.push(c);
++                loop {
++                    let c = chars.next()?;
++                    linear.push(c);
++                    match c {
++                        '}' => break,
++                        ',' => {},
++                        _ if c.is_ascii_digit() => {},
++                        _ => return None,
++                    }
++                }
++            },
++            '.' => linear.push_str(r"[^\n\r\x{2028}\x{2029}]"),
++            '[' => {
++                linear.push('[');
++                if chars.next_if_eq(&'^').is_some() {
++                    linear.push('^');
++                }
++                // An empty class matches nothing, which the other syntax cannot say.
++                if chars.peek() == Some(&']') {
++                    return None;
++                }
++                loop {
++                    let first = match chars.next()? {
++                        ']' => break,
++                        '\\' => linear_pattern_escape(&mut chars, &mut linear, true)?,
++                        // A nested class, or the start of a set operation.
++                        '[' | '-' => return None,
++                        '&' if chars.peek() == Some(&'&') => return None,
++                        c => Some(c),
++                    };
++                    let Some(first) = first else {
++                        continue;
++                    };
++                    push_linear_pattern_literal(&mut linear, first);
++                    if chars.next_if_eq(&'-').is_none() {
++                        continue;
++                    }
++                    let last = match chars.next()? {
++                        '\\' => {
++                            let mut last = String::new();
++                            let c = linear_pattern_escape(&mut chars, &mut last, true)?;
++                            // A class escape cannot end a range.
++                            c?
++                        },
++                        '[' | ']' | '-' => return None,
++                        c => c,
++                    };
++                    linear.push('-');
++                    push_linear_pattern_literal(&mut linear, last);
++                }
++                linear.push(']');
++            },
++            '\\' => {
++                if let Some(c) = linear_pattern_escape(&mut chars, &mut linear, false)? {
++                    push_linear_pattern_literal(&mut linear, c);
++                }
++            },
++            _ => push_linear_pattern_literal(&mut linear, c),
+         }
+     }
+-    // JavaScript \d and \w are ASCII classes without case folding.
+-    regex::RegexBuilder::new(pattern)
+-        .unicode(false)
+-        .build()
+-        .ok()
++    linear.push_str(")$");
++    // A pattern that would need too large a program is also left to SpiderMonkey.
++    regex::Regex::new(&linear).ok()
++}
++
++/// Write a character so that it has no special meaning anywhere in a pattern.
++fn push_linear_pattern_literal(linear: &mut String, c: char) {
++    let _ = write!(linear, r"\x{{{:X}}}", c as u32);
++}
++
++/// Translate the escape that follows a backslash. A character class escape is
++/// written to `linear`, and an escaped character is returned. JavaScript's
++/// classes are the ASCII ones, and its whitespace is the set below.
++/// <https://tc39.es/ecma262/#prod-CharacterClassEscape>
++fn linear_pattern_escape(
++    chars: &mut Peekable<Chars>,
++    linear: &mut String,
++    in_class: bool,
++) -> Option<Option<char>> {
++    macro_rules! whitespace {
++        ($open:literal) => {
++            concat!(
++                $open,
++                r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}",
++                r"\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]"
++            )
++        };
++    }
++    let hex = |chars: &mut Peekable<Chars>, digits: usize| {
++        let mut value = 0;
++        for _ in 0..digits {
++            value = value * 16 + chars.next()?.to_digit(16)?;
++        }
++        Some(value)
++    };
++    let c = chars.next()?;
++    let class = match c {
++        'd' => "[0-9]",
++        'D' => "[^0-9]",
++        'w' => "[0-9A-Za-z_]",
++        'W' => "[^0-9A-Za-z_]",
++        's' => whitespace!("["),
++        'S' => whitespace!("[^"),
++        _ => "",
++    };
++    if !class.is_empty() {
++        linear.push_str(class);
++        return Some(None);
++    }
++    Some(Some(match c {
++        't' => '\t',
++        'n' => '\n',
++        'v' => '\x0B',
++        'f' => '\x0C',
++        'r' => '\r',
++        'b' if in_class => '\x08',
++        '0' if !chars.peek().is_some_and(char::is_ascii_digit) => '\0',
++        'x' => char::from_u32(hex(chars, 2)?)?,
++        'u' if chars.next_if_eq(&'{').is_some() => {
++            let mut value = 0u32;
++            loop {
++                match chars.next()? {
++                    '}' => break,
++                    digit => value = value.checked_mul(16)?.checked_add(digit.to_digit(16)?)?,
++                }
++            }
++            char::from_u32(value)?
++        },
++        // A surrogate is not a character, so a pair of them is left to SpiderMonkey.
++        'u' => char::from_u32(hex(chars, 4)?)?,
++        _ if c.is_ascii_punctuation() => c,
++        _ => return None,
++    }))
+ }
+ 
+ #[expect(unsafe_code)]

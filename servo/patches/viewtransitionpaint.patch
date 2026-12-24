@@ -1,0 +1,1991 @@
+Subject: [PATCH] servo: Paint the images of a view transition
+
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+index 6069951ad3395b1d0a4d100a2150b163ddbf6231..478cbae7fb1259499814026ef29be7af6847a71e 100644
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -53,6 +53,8 @@ pub(crate) struct HitTest<'a> {
+     /// Clips applied by enclosing WebRender stacking contexts during paint.
+     /// Hit testing must apply these even though the inner clip chain was reset.
+     captured_clips: Vec<ClipId>,
++    /// The number of enclosing stacking contexts that a view transition paints into images.
++    captured_ancestors: usize,
+ }
+ 
+ impl<'a> HitTest<'a> {
+@@ -70,6 +72,7 @@ impl<'a> HitTest<'a> {
+             dom_position_candidate: None,
+             clip_hit_test_results: FxHashMap::default(),
+             captured_clips: Default::default(),
++            captured_ancestors: 0,
+         };
+ 
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
+@@ -175,14 +178,25 @@ impl<'a> HitTest<'a> {
+ }
+ 
+ impl PaintTraversalHandler for HitTest<'_> {
+-    /// Number of captured clips before entering the stacking context.
+-    type StackingContextState = usize;
++    /// Number of captured clips and ancestors before entering the stacking context.
++    type StackingContextState = (usize, usize);
+ 
+     fn visit_stacking_context(
+         &mut self,
+         stacking_context: &StackingContext,
+     ) -> Self::StackingContextState {
+-        let old_len = self.captured_clips.len();
++        let old_state = (self.captured_clips.len(), self.captured_ancestors);
++        // Only the images take part in hit testing. The root element is the exception, because
++        // pages can let events pass through the pseudo-elements.
++        if stacking_context
++            .snapshot_key(&self.stacking_context_tree.captured_nodes)
++            .is_some() &&
++            stacking_context
++                .fragment()
++                .is_some_and(|fragment| !fragment.is_root_element())
++        {
++            self.captured_ancestors += 1;
++        }
+         if let Some(reference_frame_info) = stacking_context.reference_frame_info.as_ref() &&
+             reference_frame_info.captured_clip_id != ClipId::INVALID
+         {
+@@ -192,14 +206,22 @@ impl PaintTraversalHandler for HitTest<'_> {
+         if stacking_context.captures_filter_clip() {
+             self.captured_clips.push(stacking_context.clip_id);
+         }
+-        old_len
++        old_state
+     }
+ 
+-    fn leave_stacking_context(&mut self, _: &TraversalState, old_len: Self::StackingContextState) {
+-        self.captured_clips.truncate(old_len);
++    fn leave_stacking_context(
++        &mut self,
++        _: &TraversalState,
++        (clips, ancestors): Self::StackingContextState,
++    ) {
++        self.captured_clips.truncate(clips);
++        self.captured_ancestors = ancestors;
+     }
+ 
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
++        if self.captured_ancestors > 0 {
++            return;
++        }
+         Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
+     }
+ 
+@@ -209,6 +231,9 @@ impl PaintTraversalHandler for HitTest<'_> {
+         _line_box_rect: PhysicalRect<Au>,
+         fragment: &Arc<TextFragment>,
+     ) {
++        if self.captured_ancestors > 0 {
++            return;
++        }
+         Fragment::Text(fragment.clone()).hit_test(state, self);
+     }
+ }
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index a228a779593d72436c7c8c09a6477951321cc72f..d35e198bd2a65d660f31e1d01a5e5c4e99b0b196 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -45,10 +45,12 @@ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+ use style::properties::longhands::visibility::computed_value::T as Visibility;
+ use style::properties::style_structs::{Border, Font as FontStyleStruct};
+-use style::values::computed::basic_shape::{ClipPath as ComputedClipPath, ShapeOutside};
++use style::values::computed::basic_shape::{
++    ClipPath as ComputedClipPath, ObjectViewBox, ShapeOutside,
++};
+ use style::values::computed::{
+     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
+-    NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
++    NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle, Overflow as ComputedOverflow,
+ };
+ use style::values::generics::NonNegative;
+ use style::values::generics::color::ColorOrAuto;
+@@ -105,6 +107,7 @@ mod paint_timing_handler;
+ pub(crate) mod paint_traversal;
+ mod painted_region;
+ mod scroll_snap;
++mod snapshot;
+ mod stacking_context;
+ mod sticky;
+ 
+@@ -116,6 +119,7 @@ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
+ pub(crate) use scroll_snap::ScrollSnapState;
++pub(crate) use snapshot::{CapturedNodes, SnapshotAreaCollector, SnapshotAreas};
+ pub(crate) use stacking_context::*;
+ 
+ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
+@@ -281,6 +285,11 @@ pub(crate) struct DisplayListBuilder<'a> {
+ 
+     /// The custom highlights to paint.
+     highlighted_text: &'a HighlightedTextMap,
++    /// The elements that are painted into images.
++    captured_nodes: &'a CapturedNodes,
++
++    /// The areas of all the images of a view transition.
++    snapshot_areas: &'a SnapshotAreas,
+ }
+ 
+ struct InspectorHighlight {
+@@ -325,6 +334,7 @@ impl DisplayListBuilder<'_> {
+     #[expect(clippy::too_many_arguments)]
+     pub(crate) fn build(
+         stacking_context_tree: &mut StackingContextTree,
++        snapshot_areas: &SnapshotAreas,
+         fragment_tree: &FragmentTree,
+         image_resolver: Arc<ImageResolver>,
+         device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
+@@ -394,10 +404,10 @@ impl DisplayListBuilder<'_> {
+             emphasis_text_position: TextPosition::default(),
+             column_slices: column_slice::ColumnSlices::new(&stacking_context_tree.column_fragments),
+             highlighted_text,
++            captured_nodes: &stacking_context_tree.captured_nodes,
++            snapshot_areas,
+         };
+ 
+-        builder.color_glyph_images.begin();
+-
+         // Clear any caret color from previous display list constructions.
+         builder.paint_info.caret_property_binding = None;
+ 
+@@ -481,6 +491,30 @@ impl DisplayListBuilder<'_> {
+         let mut mapping = Vec::with_capacity(scroll_tree.nodes.len());
+ 
+         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
++
++        // WebRender does not apply scroll offsets when it paints offscreen.
++        if self.paint_info.is_view_transition_capture {
++            for index in 1..scroll_tree.nodes.len() {
++                let id = ScrollTreeNodeId { index };
++                let parent = scroll_tree
++                    .get_node(id)
++                    .parent
++                    .expect("Should have already added root reference frame");
++                let info = scroll_tree.node_without_scrolling(id);
++                mapping.push(self.wr().push_reference_frame(
++                    info.origin,
++                    mapping[parent.index],
++                    info.transform_style,
++                    PropertyBinding::Value(*info.transform.to_transform()),
++                    info.kind,
++                ));
++                self.wr().pop_reference_frame();
++            }
++            scroll_tree.update_mapping(mapping);
++            self.paint_info.scroll_tree = scroll_tree;
++            return;
++        }
++
+         mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
+ 
+         for node in scroll_tree.nodes.iter().skip(2) {
+@@ -691,6 +725,57 @@ impl DisplayListBuilder<'_> {
+         }))
+     }
+ 
++    /// Paint a captured element into its image, and not into the page. Returns false if the
++    /// stacking context does not belong to a captured element.
++    fn push_snapshot_stacking_context_if_necessary(
++        &mut self,
++        stacking_context: &StackingContext,
++    ) -> bool {
++        let Some(key) = stacking_context.snapshot_key(self.captured_nodes) else {
++            return false;
++        };
++        let Some(snapshot) = self.snapshot_areas.get(&key.as_image()) else {
++            return false;
++        };
++        // The image of the root element covers the viewport, and does not scroll.
++        let is_page = matches!(
++            stacking_context.fragment,
++            StackingContextFragments::CapturedPage(..)
++        );
++        let spatial_id = if is_page {
++            SpatialId::root_reference_frame(self.pipeline_id())
++        } else {
++            self.spatial_id(stacking_context.scroll_tree_node_id)
++        };
++        self.wr().push_stacking_context(
++            spatial_id,
++            PrimitiveFlags::default(),
++            None, // clip_chain_id
++            TransformStyle::Flat,
++            MixBlendMode::Normal,
++            &[], // filters
++            &[], // filter_datas
++            wr::RasterSpace::Screen,
++            StackingContextFlags::empty(),
++            Some(wr::SnapshotInfo {
++                key,
++                area: snapshot.area,
++                detached: true,
++            }),
++        );
++        if snapshot.has_page_background {
++            let common = CommonItemProperties {
++                clip_rect: snapshot.area,
++                clip_chain_id: ClipChainId::INVALID,
++                spatial_id,
++                flags: PrimitiveFlags::default(),
++            };
++            self.wr()
++                .push_rect(&common, snapshot.area, wr::ColorF::WHITE);
++        }
++        true
++    }
++
+     fn push_webrender_stacking_context_for_transform_if_necessary(
+         &mut self,
+         stacking_context: &StackingContext,
+@@ -776,7 +861,12 @@ impl DisplayListBuilder<'_> {
+                 needs_backdrop_root_surface =
+                     establishes_backdrop_root && stacking_context.contains_backdrop_filter;
+ 
+-                mix_blend_mode = effects.mix_blend_mode.to_webrender();
++                // The group of a captured element has the blend mode instead.
++                mix_blend_mode = if fragment.snapshot_key(self.captured_nodes).is_some() {
++                    MixBlendMode::Normal
++                } else {
++                    effects.mix_blend_mode.to_webrender()
++                };
+ 
+                 // WebRender only uses the stacking context to apply certain effects. If we don't
+                 // actually need to create a stacking context, just avoid creating one.
+@@ -1191,7 +1281,14 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+     ) -> Self::StackingContextState {
+         let (mut stacking_contexts_pushed, old_reference_frame) =
+             self.visit_stacking_context_reference_frame_info(stacking_context);
+-        if self.push_webrender_stacking_context_for_transform_if_necessary(stacking_context) {
++        let is_snapshot = self.push_snapshot_stacking_context_if_necessary(stacking_context);
++        if is_snapshot {
++            stacking_contexts_pushed += 1;
++        }
++        // The image of an element does not include the element's own transform.
++        if !is_snapshot &&
++            self.push_webrender_stacking_context_for_transform_if_necessary(stacking_context)
++        {
+             stacking_contexts_pushed += 1;
+         }
+         if self.push_webrender_stacking_context_if_necessary(stacking_context) {
+@@ -1336,15 +1433,43 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         }
+ 
+         let image_rendering = style.get_inherited_box().image_rendering.to_webrender();
+-        let rect = fragment
++        let mut rect = fragment
+             .base
+             .rect()
+             .translate(containing_block.origin.to_vector())
+             .to_webrender();
+-        let clip = fragment
++        let mut clip = fragment
+             .clip
+             .translate(containing_block.origin.to_vector())
+             .to_webrender();
++        if fragment.is_view_transition_image {
++            // The image can be larger than the element's border box, which has the natural size.
++            let Some(snapshot) = fragment
++                .image_key
++                .and_then(|key| self.snapshot_areas.get(&key))
++            else {
++                return;
++            };
++            let (Some(width), Some(height)) = (fragment.natural_width, fragment.natural_height)
++            else {
++                return;
++            };
++            if width.is_zero() || height.is_zero() {
++                return;
++            }
++            let scale_x = rect.width() / width.to_f32_px();
++            let scale_y = rect.height() / height.to_f32_px();
++            rect = snapshot
++                .area
++                .translate(-snapshot.origin.to_vector())
++                .scale(scale_x, scale_y)
++                .translate(rect.min.to_vector());
++            if style.get_box().overflow_x == ComputedOverflow::Visible &&
++                style.get_object_view_box() == &ObjectViewBox::None
++            {
++                clip = rect;
++            }
++        }
+         let common = self.common_properties(state, clip, &style);
+ 
+         if let Some(image_key) = fragment.image_key {
+@@ -2432,7 +2557,10 @@ impl<'a> BuilderForBoxFragment<'a> {
+         // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
+ 
+         let style = self.fragment.style();
+-        if !style.has_backdrop_filter(self.fragment.base.flags) {
++        // The group of a captured element has the backdrop filter instead.
++        if !style.has_backdrop_filter(self.fragment.base.flags) ||
++            self.fragment.snapshot_key(builder.captured_nodes).is_some()
++        {
+             return;
+         }
+         let effects = style.get_effects();
+diff --git a/components/layout/display_list/snapshot.rs b/components/layout/display_list/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47255f5ba6b45c3994db5129776cc52d90984d1d
+--- /dev/null
++++ b/components/layout/display_list/snapshot.rs
+@@ -0,0 +1,316 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The images that view transitions capture from elements.
++
++use std::sync::Arc;
++
++use app_units::Au;
++use rustc_hash::FxHashMap;
++use servo_base::id::ScrollTreeNodeId;
++use style::dom::OpaqueNode;
++use style::values::generics::effects::Filter;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutVector2D};
++use webrender_api::{ImageKey, SnapshotImageKey};
++
++use super::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
++use super::stacking_context::StackingContextFragments;
++use super::{OUTLINE_AUTO_WIDTH, StackingContext, StackingContextTree, ToWebRender};
++use crate::fragment_tree::{
++    BoxFragment, BoxFragmentWithStyle, IFrameFragment, ImageFragment, TextFragment,
++};
++use crate::geom::PhysicalRect;
++use crate::style_ext::ComputedValuesExt;
++
++/// The elements whose stacking contexts are painted into images instead of into the page.
++pub(crate) type CapturedNodes = FxHashMap<OpaqueNode, SnapshotImageKey>;
++
++/// The part of an element's painted output that its image contains.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct SnapshotArea {
++    /// The area in the coordinates of the element's stacking context.
++    pub area: LayoutRect,
++    /// The top left corner of the element's border box in the same coordinates.
++    pub origin: LayoutPoint,
++    /// Whether to start with the opaque white background of a top-level page.
++    pub has_page_background: bool,
++}
++
++pub(crate) type SnapshotAreas = FxHashMap<ImageKey, SnapshotArea>;
++
++impl StackingContext {
++    /// The image that this stacking context should be painted into, if any.
++    pub(crate) fn snapshot_key(&self, captured: &CapturedNodes) -> Option<SnapshotImageKey> {
++        if captured.is_empty() || self.continues_snapshot {
++            return None;
++        }
++        match &self.fragment {
++            StackingContextFragments::CapturedPage(key) => Some(*key),
++            _ => self.fragment()?.snapshot_key(captured),
++        }
++    }
++}
++
++impl BoxFragment {
++    pub(crate) fn snapshot_key(&self, captured: &CapturedNodes) -> Option<SnapshotImageKey> {
++        let tag = self.base.tag?;
++        if !tag.pseudo_element_chain.is_empty() ||
++            !self.style().establishes_stacking_context(self.base.flags)
++        {
++            return None;
++        }
++        captured.get(&tag.node).copied()
++    }
++}
++
++/// Finds the ink overflow of every captured element. This may overestimate it.
++pub(crate) struct SnapshotAreaCollector<'a> {
++    tree: &'a StackingContextTree,
++    is_iframe: bool,
++    /// The painted bounds of each open stacking context, in its own coordinates.
++    bounds: Vec<(ScrollTreeNodeId, Option<LayoutRect>)>,
++    areas: SnapshotAreas,
++}
++
++impl<'a> SnapshotAreaCollector<'a> {
++    pub(crate) fn collect(tree: &'a StackingContextTree, is_iframe: bool) -> SnapshotAreas {
++        if tree.captured_nodes.is_empty() {
++            return Default::default();
++        }
++        let mut collector = Self {
++            tree,
++            is_iframe,
++            bounds: Vec::new(),
++            areas: Default::default(),
++        };
++        PaintTraversal::traverse(&tree.root_stacking_context, &mut collector);
++        collector.areas
++    }
++
++    fn map_rect(
++        &self,
++        rect: LayoutRect,
++        from: ScrollTreeNodeId,
++        to: ScrollTreeNodeId,
++    ) -> Option<LayoutRect> {
++        if from == to {
++            return Some(rect);
++        }
++        let scroll_tree = &self.tree.paint_info.scroll_tree;
++        let transform = scroll_tree
++            .cumulative_node_to_root_transform(from)
++            .then(&scroll_tree.cumulative_root_to_node_transform(to)?);
++        transform.to_transform().outer_transformed_box2d(&rect)
++    }
++
++    fn add(&mut self, spatial_id: ScrollTreeNodeId, rect: LayoutRect) {
++        if rect.is_empty() {
++            return;
++        }
++        let Some(to) = self.bounds.last().map(|bounds| bounds.0) else {
++            return;
++        };
++        let Some(rect) = self.map_rect(rect, spatial_id, to) else {
++            return;
++        };
++        if let Some((_, bounds)) = self.bounds.last_mut() {
++            *bounds = Some(bounds.map_or(rect, |bounds| bounds.union(&rect)));
++        }
++    }
++
++    /// WebRender cannot render very large images. Leave out what is far from the viewport.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image>
++    fn limit_size(&self, area: LayoutRect, spatial_id: ScrollTreeNodeId) -> LayoutRect {
++        const MAXIMUM_LENGTH: f32 = 4096.;
++        let details = &self.tree.paint_info.viewport_details;
++        let maximum = MAXIMUM_LENGTH / details.hidpi_scale_factor.get();
++        if area.width() <= maximum && area.height() <= maximum {
++            return area;
++        }
++        let viewport = LayoutRect::from_size(details.layout_size());
++        let root = self.tree.paint_info.root_reference_frame_id;
++        let near = self
++            .map_rect(viewport, root, spatial_id)
++            .unwrap_or(viewport);
++        let near = near.inflate(near.width() / 2., near.height() / 2.);
++        // Take the part of the area that is nearest to the viewport, even if none of it is inside.
++        let limit = |start: f32, end: f32, near_start: f32, near_end: f32| {
++            let length = (near_end - near_start).min(maximum);
++            if end - start <= length {
++                return (start, end);
++            }
++            let start = near_start.clamp(start, end - length);
++            (start, start + length)
++        };
++        let (left, right) = limit(area.min.x, area.max.x, near.min.x, near.max.x);
++        let (top, bottom) = limit(area.min.y, area.max.y, near.min.y, near.max.y);
++        LayoutRect::new(LayoutPoint::new(left, top), LayoutPoint::new(right, bottom)).round_out()
++    }
++}
++
++impl PaintTraversalHandler for SnapshotAreaCollector<'_> {
++    /// The image of a captured element, and whether that is the root element.
++    type StackingContextState = Option<(SnapshotImageKey, bool)>;
++
++    fn visit_stacking_context(
++        &mut self,
++        stacking_context: &StackingContext,
++    ) -> Self::StackingContextState {
++        self.bounds
++            .push((stacking_context.scroll_tree_node_id, None));
++        if let StackingContextFragments::CapturedPage(key) = &stacking_context.fragment {
++            // The root element's image is what the viewport shows.
++            let viewport =
++                LayoutRect::from_size(self.tree.paint_info.viewport_details.layout_size());
++            self.areas.insert(
++                key.as_image(),
++                SnapshotArea {
++                    area: viewport,
++                    origin: viewport.min,
++                    has_page_background: !self.is_iframe,
++                },
++            );
++            return Some((*key, true));
++        }
++        let fragment = stacking_context.fragment()?;
++        if stacking_context.continues_snapshot {
++            if fragment.is_root_element() {
++                return None;
++            }
++            let border_box = fragment
++                .border_rect()
++                .translate(stacking_context.containing_block_origin.to_vector())
++                .to_webrender();
++            let key = fragment.snapshot_key(&self.tree.captured_nodes)?;
++            self.areas.entry(key.as_image()).and_modify(|entry| {
++                entry.area = entry.area.union(&border_box);
++                entry.origin = entry.origin.min(border_box.min);
++            });
++            return None;
++        }
++        let key = stacking_context.snapshot_key(&self.tree.captured_nodes)?;
++        let border_box = fragment
++            .border_rect()
++            .translate(stacking_context.containing_block_origin.to_vector())
++            .to_webrender();
++        self.areas.insert(
++            key.as_image(),
++            SnapshotArea {
++                area: border_box,
++                origin: border_box.min,
++                has_page_background: false,
++            },
++        );
++        Some((key, false))
++    }
++
++    fn leave_stacking_context(&mut self, _: &TraversalState, captured: Self::StackingContextState) {
++        let Some((spatial_id, bounds)) = self.bounds.pop() else {
++            return;
++        };
++        match (captured, bounds) {
++            (Some((_, true)), _) | (None, None) => {},
++            (Some((key, false)), bounds) => {
++                let key = key.as_image();
++                let border_box = self.areas[&key].area;
++                let area = bounds.map_or(border_box, |bounds| bounds.union(&border_box));
++                let area = self.limit_size(area.round_out(), spatial_id);
++                self.areas.entry(key).and_modify(|entry| entry.area = area);
++            },
++            (None, Some(bounds)) => self.add(spatial_id, bounds),
++        }
++    }
++
++    fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
++        let style = fragment.style();
++        let border_box = fragment
++            .border_rect()
++            .translate(state.origin.to_vector())
++            .to_webrender();
++        self.add(state.spatial_id, border_box);
++
++        let effects = style.get_effects();
++        for shadow in effects.box_shadow.0.iter().filter(|shadow| !shadow.inset) {
++            let spread = shadow.spread.px() + shadow.base.blur.px();
++            let offset =
++                LayoutVector2D::new(shadow.base.horizontal.px(), shadow.base.vertical.px());
++            self.add(
++                state.spatial_id,
++                border_box.inflate(spread, spread).translate(offset),
++            );
++        }
++
++        let outline = style.get_outline();
++        if !outline.outline_style.none_or_hidden() {
++            // Browsers choose the width of `outline: auto`.
++            let width = outline.outline_width.0.to_f32_px().max(OUTLINE_AUTO_WIDTH);
++            let offset = width + outline.outline_offset.to_f32_px();
++            self.add(state.spatial_id, border_box.inflate(offset, offset));
++        }
++
++        // Filters apply to the descendants too, but their overflow is nearly always no larger than
++        // that of the box that has the filter.
++        for filter in effects.filter.0.iter() {
++            match filter {
++                Filter::Blur(radius) => {
++                    let radius = radius.0.px() * 3.;
++                    self.add(state.spatial_id, border_box.inflate(radius, radius));
++                },
++                Filter::DropShadow(shadow) => {
++                    let radius = shadow.blur.px() * 3.;
++                    let offset = LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px());
++                    self.add(
++                        state.spatial_id,
++                        border_box.inflate(radius, radius).translate(offset),
++                    );
++                },
++                _ => {},
++            }
++        }
++    }
++
++    fn visit_image(
++        &mut self,
++        state: &TraversalState,
++        containing_block: PhysicalRect<Au>,
++        fragment: &Arc<ImageFragment>,
++    ) {
++        let rect = fragment
++            .clip
++            .translate(containing_block.origin.to_vector())
++            .to_webrender();
++        self.add(state.spatial_id, rect);
++    }
++
++    fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
++        let rect = fragment
++            .clip
++            .translate(state.origin.to_vector())
++            .to_webrender();
++        self.add(state.spatial_id, rect);
++    }
++
++    fn visit_text(
++        &mut self,
++        state: &TraversalState,
++        _: PhysicalRect<Au>,
++        fragment: &Arc<TextFragment>,
++    ) {
++        let style = fragment.style();
++        let rect = fragment
++            .base
++            .rect()
++            .translate(state.origin.to_vector())
++            .to_webrender();
++        // Glyphs and decorations can extend outside the font's own metrics.
++        let margin = style.get_font().font_size.computed_size().px();
++        let rect = rect.inflate(margin, margin);
++        self.add(state.spatial_id, rect);
++        for shadow in style.get_inherited_text().text_shadow.0.iter() {
++            let blur = shadow.blur.px();
++            let offset = LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px());
++            self.add(state.spatial_id, rect.inflate(blur, blur).translate(offset));
++        }
++    }
++}
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index c4c380b004dfd7fded0611d19420c578e7a414b3..1789a0c10885567244c2c6f8cb0dcfdc5faabfa5 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -14,7 +14,7 @@ use paint_api::display_list::{
+     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
+     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+ };
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use servo_base::id::ScrollTreeNodeId;
+ use servo_base::print_tree::PrintTree;
+ use servo_config::compat;
+@@ -39,7 +39,7 @@ use style::values::generics::transform::{
+ };
+ use style_traits::CSSPixel;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutTransform, LayoutVector2D};
+-use webrender_api::{self as wr, BorderRadius};
++use webrender_api::{self as wr, BorderRadius, ImageKey, SnapshotImageKey};
+ use wr::StickyOffsetBounds;
+ use wr::units::{LayoutPixel, LayoutSize};
+ 
+@@ -49,6 +49,7 @@ use super::mask::{ContainingRect, ContainingRects};
+ use super::scroll_snap::ScrollSnapData;
+ use super::sticky::StickyFrames;
+ use crate::display_list::conversions::ToWebRender;
++use crate::display_list::snapshot::CapturedNodes;
+ use crate::display_list::{
+     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+ };
+@@ -302,6 +303,14 @@ pub(crate) struct StackingContextTree {
+     #[conditional_malloc_size_of]
+     svg_path_clips: Arc<layout_api::SVGPathClips>,
+ 
++    /// The elements that a view transition paints into images.
++    #[conditional_malloc_size_of]
++    pub captured_nodes: Rc<CapturedNodes>,
++
++    /// The images that already have a stacking context.
++    #[ignore_malloc_size_of = "Empty unless a view transition is running"]
++    painted_snapshots: FxHashSet<ImageKey>,
++
+     /// Column layout splits cached boxes into pieces. Record the pieces in content
+     /// order as we assign their spatial nodes. The original cached box has none.
+     pub column_fragments: FxHashMap<Tag, ColumnFragments>,
+@@ -333,6 +342,7 @@ impl StackingContextTree {
+         top_layer_contents: TopLayerContents<'_>,
+         svg_path_clips: Arc<layout_api::SVGPathClips>,
+         anchor_viewport_offset: PhysicalVec<Au>,
++        captured_nodes: Rc<CapturedNodes>,
+         first_reflow: bool,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+@@ -389,6 +399,8 @@ impl StackingContextTree {
+             paint_info,
+             clip_store: Default::default(),
+             svg_path_clips,
++            captured_nodes,
++            painted_snapshots: Default::default(),
+             column_fragments: Default::default(),
+             sticky_frames: Default::default(),
+             scroll_snap_data: Default::default(),
+@@ -430,6 +442,12 @@ impl StackingContextTree {
+             .finish(&stacking_context_tree.paint_info.scroll_tree);
+ 
+         root_stacking_context.sort();
++        if let Some(key) = fragment_tree
++            .root_box_fragment()
++            .and_then(|fragment| fragment.snapshot_key(&stacking_context_tree.captured_nodes))
++        {
++            root_stacking_context.capture_page(key);
++        }
+         stacking_context_tree.root_stacking_context = root_stacking_context;
+ 
+         if debug.is_enabled(DiagnosticsLoggingOption::StackingContextTree) {
+@@ -574,6 +592,8 @@ pub(crate) enum StackingContextType {
+ #[derive(MallocSizeOf)]
+ pub(crate) enum StackingContextFragments {
+     Root,
++    /// Everything that is painted into the image of the root element.
++    CapturedPage(#[ignore_malloc_size_of = "defined in webrender_api"] SnapshotImageKey),
+     Fragment(#[conditional_malloc_size_of] Arc<BoxFragment>),
+ }
+ 
+@@ -641,6 +661,9 @@ pub struct StackingContext {
+ 
+     /// Whether or not any descendant of this [`StackingContext`] has a backdrop filter.
+     pub(crate) contains_backdrop_filter: bool,
++    /// Whether this belongs to a captured element that is painted into the image of an earlier
++    /// or a surrounding [`StackingContext`]. All boxes of an element are painted into one image.
++    pub(crate) continues_snapshot: bool,
+ }
+ 
+ impl StackingContext {
+@@ -659,7 +682,36 @@ impl StackingContext {
+             reference_frame_info: None,
+             participates_in_a_3d_rendering_context: false,
+             contains_backdrop_filter: false,
++            continues_snapshot: false,
++        }
++    }
++
++    /// The image of the root element also has the top layer in it, so put everything except for
++    /// the view transition itself into a new stacking context for that image.
++    /// <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image>
++    fn capture_page(&mut self, key: SnapshotImageKey) {
++        let (view_transition, mut page): (Vec<_>, Vec<_>) = std::mem::take(&mut self.children)
++            .into_iter()
++            .partition(|child| {
++                child.fragment().is_some_and(|fragment| {
++                    fragment
++                        .base
++                        .flags
++                        .contains(FragmentFlags::IS_VIEW_TRANSITION)
++                })
++            });
++        for child in &mut page {
++            child.continues_snapshot |= child
++                .fragment()
++                .is_some_and(|fragment| fragment.is_root_element());
+         }
++        self.children = vec![Self {
++            fragment: StackingContextFragments::CapturedPage(key),
++            children: page,
++            contains_backdrop_filter: self.contains_backdrop_filter,
++            ..Self::root(self.scroll_tree_node_id)
++        }];
++        self.children.extend(view_transition);
+     }
+ 
+     #[expect(clippy::too_many_arguments)]
+@@ -691,12 +743,13 @@ impl StackingContext {
+             participates_in_a_3d_rendering_context: parent_info
+                 .participates_in_a_3d_rendering_context,
+             contains_backdrop_filter: false,
++            continues_snapshot: false,
+         }
+     }
+ 
+     pub(crate) fn fragment(&self) -> Option<&Arc<BoxFragment>> {
+         match &self.fragment {
+-            StackingContextFragments::Root => None,
++            StackingContextFragments::Root | StackingContextFragments::CapturedPage(..) => None,
+             StackingContextFragments::Fragment(box_fragment) => Some(box_fragment),
+         }
+     }
+@@ -724,6 +777,7 @@ impl StackingContext {
+     fn print(&self, tree: &mut PrintTree) {
+         let fragment_string = match &self.fragment {
+             StackingContextFragments::Root => "Root".into(),
++            StackingContextFragments::CapturedPage(..) => "Captured page".into(),
+             StackingContextFragments::Fragment(box_fragment) => format!(
+                 "{:?} rect={:?}",
+                 box_fragment.base.tag,
+@@ -944,6 +998,27 @@ impl BoxFragment {
+         }
+ 
+         self.clear_stacking_context_tree_traversal_data();
++
++        // The image of a captured element does not include the clips of its ancestors.
++        // <https://drafts.csswg.org/css-view-transitions-1/#capture-the-image>
++        if containing_block.clip_id != ClipId::INVALID &&
++            self.snapshot_key(&stacking_context_tree.captured_nodes)
++                .is_some()
++        {
++            let containing_block = ContainingBlock {
++                clip_id: ClipId::INVALID,
++                ..containing_block.clone()
++            };
++            self.build_stacking_context_tree_maybe_creating_reference_frames(
++                stacking_context_tree,
++                &containing_block,
++                &containing_block_info.new_for_non_absolute_descendants(&containing_block),
++                parent_stacking_context,
++                parent_info,
++            );
++            return;
++        }
++
+         self.build_stacking_context_tree_maybe_creating_reference_frames(
+             stacking_context_tree,
+             containing_block,
+@@ -1188,6 +1263,15 @@ impl BoxFragment {
+             parent_info,
+         );
+ 
++        // An element can have boxes in different stacking contexts, and a table has two boxes.
++        if let Some(key) =
++            child_stacking_context.snapshot_key(&stacking_context_tree.captured_nodes)
++        {
++            child_stacking_context.continues_snapshot = !stacking_context_tree
++                .painted_snapshots
++                .insert(key.as_image());
++        }
++
+         // WebRender applies the stacking context's clip to the filter output.
+         // Start a fresh chain for the source, including any overflow clip that
+         // the filtered box itself establishes for its descendants.
+@@ -1236,9 +1320,27 @@ impl BoxFragment {
+             .contains_backdrop_filter ||
+             style.has_backdrop_filter(self.base.flags);
+ 
+-        parent_stacking_context
+-            .children
+-            .push(child_stacking_context);
++        // Paint all the boxes of a split inline into the same image if they are siblings.
++        let captured_nodes = &stacking_context_tree.captured_nodes;
++        let first_box = child_stacking_context
++            .continues_snapshot
++            .then(|| self.snapshot_key(captured_nodes))
++            .flatten()
++            .and_then(|key| {
++                parent_stacking_context
++                    .children
++                    .iter_mut()
++                    .find(|sibling| sibling.snapshot_key(captured_nodes) == Some(key))
++            });
++        match first_box {
++            Some(first_box) => {
++                first_box.children.push(child_stacking_context);
++                first_box.sort();
++            },
++            None => parent_stacking_context
++                .children
++                .push(child_stacking_context),
++        }
+         parent_stacking_context
+             .children
+             .append(&mut stolen_children);
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 4b33859a0d3a9597ba456ea43d55b6e2853dcc7e..744c80c50a85899dcb7fb7184e99dc39d4423d9f 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -168,6 +168,8 @@ pub(crate) struct ImageFragment {
+     pub showing_broken_image_icon: bool,
+     pub url: Option<ServoUrl>,
+     pub load_time: Option<CrossProcessInstant>,
++    /// Whether this is the image that a view transition captured from an element.
++    pub is_view_transition_image: bool,
+     /// The intrinsic (natural) width of the image, if known.
+     pub natural_width: Option<Au>,
+     /// The intrinsic (natural) height of the image, if known.
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 1c7f729ed8b054c73982c7116048ee34009315d3..e4e31d679739b1e87fb549941d8d0b4cc50dcb0d 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -105,8 +105,9 @@ use crate::context::{
+ };
+ use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+-    ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler,
+-    ScrollSnapState, StackingContextTree, TextHighlight, TopLayerContents,
++    CapturedNodes, ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest,
++    PaintTimingHandler, ScrollSnapState, SnapshotAreaCollector, SnapshotAreas, StackingContextTree,
++    TextHighlight, TopLayerContents,
+ };
+ use crate::dom::NodeExt;
+ use crate::positioned::{AnchorInputs, AnchorTree, PositionOptions};
+@@ -377,6 +378,11 @@ pub struct LayoutThread {
+     /// If this changed, then we need to create a new stacking context tree and display list.
+     top_layer: RefCell<Vec<OpaqueNode>>,
+ 
++    /// The elements that a view transition paints into images.
++    view_transition_captures: Rc<CapturedNodes>,
++    /// The areas of the images that were captured before the DOM changed.
++    old_snapshot_areas: RefCell<SnapshotAreas>,
++
+     /// Same-document paths may change independently of the boxes that reference them.
+     svg_path_clips: Arc<layout_api::SVGPathClips>,
+ 
+@@ -446,6 +452,13 @@ impl LayoutThread {
+                 .update_images(self.webview_id.into(), updates.into());
+         }
+     }
++
++    fn paint_color_glyph_images(&self, images: &mut ColorGlyphImages) {
++        if !images.is_empty() {
++            let rayon_pool = STYLE_THREAD_POOL.lock();
++            self.update_images(images.paint(rayon_pool.pool().as_ref()));
++        }
++    }
+ }
+ 
+ impl Layout for LayoutThread {
+@@ -1377,6 +1390,8 @@ impl LayoutThread {
+             debug: opts::get().debug.clone(),
+             previously_highlighted_dom_node: Cell::new(None),
+             top_layer: Default::default(),
++            view_transition_captures: Default::default(),
++            old_snapshot_areas: Default::default(),
+             svg_path_clips: Default::default(),
+             highlighted_text: Default::default(),
+             font_palette_values: Default::default(),
+@@ -1608,6 +1623,14 @@ impl LayoutThread {
+             self.update_highlighted_text(&reflow_request);
+         }
+ 
++        let captures = std::mem::take(&mut reflow_request.view_transition_captures);
++        let captures: CapturedNodes = captures.into_iter().collect();
++        if *self.view_transition_captures != captures {
++            self.view_transition_captures = Rc::new(captures);
++            self.need_new_stacking_context_tree.set(true);
++            self.need_new_display_list.set(true);
++        }
++
+         if self.can_skip_reflow_request_entirely(&reflow_request) {
+             // We can skip layout, but we might need to update a scroll node.
+             return self
+@@ -2344,6 +2367,7 @@ impl LayoutThread {
+             TopLayerContents::new(&self.top_layer.borrow()),
+             self.svg_path_clips.clone(),
+             self.anchor_inputs.lock().viewport_offset(),
++            self.view_transition_captures.clone(),
+             !self.have_ever_generated_display_list.get(),
+             &self.debug,
+         );
+@@ -2440,8 +2464,58 @@ impl LayoutThread {
+         };
+ 
+         let mut color_glyph_images = self.color_glyph_images.borrow_mut();
++        color_glyph_images.begin();
++
++        let is_view_transition_capture = !self.view_transition_captures.is_empty() &&
++            reflow_request.reflow_goal ==
++                ReflowGoal::LayoutQuery(QueryMsg::ViewTransitionPaintQuery);
++        stacking_context_tree.paint_info.is_view_transition_capture = is_view_transition_capture;
++        let mut snapshot_areas =
++            SnapshotAreaCollector::collect(stacking_context_tree, self.is_iframe);
++        if is_view_transition_capture {
++            self.old_snapshot_areas
++                .borrow_mut()
++                .clone_from(&snapshot_areas);
++        } else {
++            snapshot_areas.extend(self.old_snapshot_areas.borrow().iter());
++        }
++
++        // WebRender can paint an image after the elements that show it when both are in the same
++        // frame, so paint new images in a frame of their own first.
++        if !is_view_transition_capture && !self.view_transition_captures.is_empty() {
++            stacking_context_tree.paint_info.is_view_transition_capture = true;
++            let viewport_size = stacking_context_tree
++                .paint_info
++                .viewport_details
++                .layout_size();
++            let built_display_list = DisplayListBuilder::build(
++                stacking_context_tree,
++                &snapshot_areas,
++                fragment_tree,
++                image_resolver.clone(),
++                self.device().device_pixel_ratio(),
++                None, // highlighted_dom_node
++                &self.debug,
++                &mut PaintTimingHandler::new(viewport_size),
++                &mut ReflowStatistics::default(),
++                reflow_request.frame_focused,
++                &self.highlighted_text.borrow(),
++                &self.font_palette_values,
++                &self.font_context,
++                &mut color_glyph_images,
++            );
++            self.paint_color_glyph_images(&mut color_glyph_images);
++            self.paint_api.send_display_list(
++                self.webview_id,
++                &stacking_context_tree.paint_info,
++                built_display_list,
++            );
++            stacking_context_tree.paint_info.is_view_transition_capture = false;
++        }
++
+         let built_display_list = DisplayListBuilder::build(
+             stacking_context_tree,
++            &snapshot_areas,
+             fragment_tree,
+             image_resolver.clone(),
+             self.device().device_pixel_ratio(),
+@@ -2455,10 +2529,7 @@ impl LayoutThread {
+             &self.font_context,
+             &mut color_glyph_images,
+         );
+-        if !color_glyph_images.is_empty() {
+-            let rayon_pool = STYLE_THREAD_POOL.lock();
+-            self.update_images(color_glyph_images.paint(rayon_pool.pool().as_ref()));
+-        }
++        self.paint_color_glyph_images(&mut color_glyph_images);
+ 
+         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
+         let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
+@@ -2992,7 +3063,7 @@ impl ReflowPhases {
+                     Self::StackingContextTreeConstruction
+                 },
+                 QueryMsg::ResolvedStyleQuery(_) => Self::empty(),
+-                QueryMsg::NodesFromPointQuery => {
++                QueryMsg::NodesFromPointQuery | QueryMsg::ViewTransitionPaintQuery => {
+                     Self::StackingContextTreeConstruction | Self::DisplayListConstruction
+                 },
+                 QueryMsg::AccessKitNodeQuery |
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index e55bab6e848de55b5ce09b9808295fe238afe2e6..2dbc4f4d819498d525da2525af4c11382d6e6b95 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -234,6 +234,8 @@ pub(crate) enum ReplacedContentKind {
+     Image(ImageInfo),
+     IFrame(IFrameInfo),
+     Canvas(CanvasInfo),
++    /// The image that a view transition captured from an element.
++    ViewTransition(ImageKey),
+     Video(VideoInfo),
+     SVGElement {
+         is_object_root: bool,
+@@ -255,6 +257,7 @@ impl ReplacedContentKind {
+             ReplacedContentKind::Audio |
+                 ReplacedContentKind::MathSpace { .. } |
+                 ReplacedContentKind::IFrame(..) |
++                ReplacedContentKind::ViewTransition(..) |
+                 ReplacedContentKind::Canvas(..)
+         )
+     }
+@@ -273,6 +276,14 @@ impl ReplacedContents {
+                     ReplacedContentKind::Canvas(canvas_info),
+                     NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
+                 )
++            } else if let Some((key, size)) = node.view_transition_image() {
++                (
++                    ReplacedContentKind::ViewTransition(key.as_image()),
++                    NaturalSizes::from_width_and_height(
++                        size.width.to_f32_px(),
++                        size.height.to_f32_px(),
++                    ),
++                )
+             } else if let Some(iframe_info) = node.as_iframe() {
+                 let natural_size = iframe_info.svg_size.unwrap_or_default().into();
+                 (ReplacedContentKind::IFrame(iframe_info), natural_size)
+@@ -669,6 +680,7 @@ impl ReplacedContents {
+                             showing_broken_image_icon: image_info.showing_broken_image_icon,
+                             url: image_info.url.clone(),
+                             load_time: image_info.load_time,
++                            is_view_transition_image: false,
+                             natural_width: self.natural_size.width,
+                             natural_height: self.natural_size.height,
+                             selected: self.selected.clone(),
+@@ -692,6 +704,26 @@ impl ReplacedContents {
+                         showing_broken_image_icon: false,
+                         url: video_info.poster_or_src_url.clone(),
+                         load_time: video_info.frame_load_time,
++                        is_view_transition_image: false,
++                        natural_width: self.natural_size.width,
++                        natural_height: self.natural_size.height,
++                        selected: self.selected.clone(),
++                    })),
++                    logical_rect(rect),
++                )]
++            },
++            ReplacedContentKind::ViewTransition(image_key) => {
++                vec![FragmentAndLogicalRect::new(
++                    Fragment::Image(Arc::new(ImageFragment {
++                        base,
++                        style: style.clone().into(),
++                        selected_style: self.selected_style.clone(),
++                        clip,
++                        image_key: Some(*image_key),
++                        showing_broken_image_icon: false,
++                        url: None,
++                        load_time: None,
++                        is_view_transition_image: true,
+                         natural_width: self.natural_size.width,
+                         natural_height: self.natural_size.height,
+                         selected: self.selected.clone(),
+@@ -756,6 +788,7 @@ impl ReplacedContents {
+                         showing_broken_image_icon: false,
+                         url: None,
+                         load_time: None,
++                        is_view_transition_image: false,
+                         natural_width: self.natural_size.width,
+                         natural_height: self.natural_size.height,
+                         selected: self.selected.clone(),
+@@ -815,6 +848,7 @@ impl ReplacedContents {
+                                 showing_broken_image_icon: false,
+                                 url: None,
+                                 load_time: None,
++                                is_view_transition_image: false,
+                                 natural_width: self.natural_size.width,
+                                 natural_height: self.natural_size.height,
+                                 selected: self.selected.clone(),
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index cf766791df83361c135ee0aca810d5b87031855e..6104a5ab47d531ea04c5ef4c71f2063a96e1a76a 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1403,6 +1403,7 @@ malloc_size_of_is_0!(taffy::Layout);
+ malloc_size_of_is_0!(taffy::Baselines);
+ malloc_size_of_is_0!(taffy::DetailedGridItemsInfo);
+ malloc_size_of_is_0!(taffy::DetailedGridLanesItemInfo);
++malloc_size_of_is_0!(webrender_api::SnapshotImageKey);
+ impl<T> MallocSizeOf for taffy::Line<T>
+ where
+     T: MallocSizeOf,
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 709f3d9e6f03fb94ca87986674e2aa1270083069..3a4074ce0ceec1ff2e030de78c9c008a0535c4fe 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -6,6 +6,7 @@ use std::cell::{Cell, LazyCell};
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use crossbeam_channel::Sender;
+ use dpi::PhysicalSize;
+@@ -68,6 +69,9 @@ use crate::web_content_animation::WebContentAnimator;
+ use crate::webrender_external_images::WebGLExternalImages;
+ use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+ 
++/// The WebRender pipeline that contains the root pipeline of every `WebView`.
++const ROOT_PIPELINE: WebRenderPipelineId = WebRenderPipelineId(0, 1);
++
+ /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
+ /// This holds all of the WebRender specific data structures and state necessary for painting
+ /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
+@@ -96,6 +100,13 @@ pub(crate) struct Painter {
+     /// The number of frames that have ever been requested from WebRender.
+     requested_frames: Cell<usize>,
+ 
++    /// Whether the last frame that WebRender published is an offscreen one, which has nothing
++    /// to show in the window. The [`RenderNotifier`] sets this from another thread.
++    last_frame_is_offscreen: Arc<AtomicBool>,
++
++    /// Whether WebRender would draw an offscreen frame now.
++    current_frame_is_offscreen: Cell<bool>,
++
+     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
+     refresh_driver: Rc<BaseRefreshDriver>,
+ 
+@@ -235,9 +246,14 @@ impl Painter {
+         ));
+ 
+         let painter_id = PainterId::next();
++        let last_frame_is_offscreen = Arc::new(AtomicBool::new(false));
+         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
+             webrender_gl.clone(),
+-            Box::new(RenderNotifier::new(painter_id, paint.paint_proxy.clone())),
++            Box::new(RenderNotifier::new(
++                painter_id,
++                paint.paint_proxy.clone(),
++                last_frame_is_offscreen.clone(),
++            )),
+             webrender::WebRenderOptions {
+                 // We force the use of optimized shaders here because rendering is broken
+                 // on Android emulators with unoptimized shaders. This is due to a known
+@@ -289,6 +305,8 @@ impl Painter {
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
+             requested_frames: Default::default(),
++            last_frame_is_offscreen,
++            current_frame_is_offscreen: Default::default(),
+             screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
+             refresh_driver,
+             animation_refresh_driver_observer,
+@@ -484,8 +502,18 @@ impl Painter {
+             None,
+             time_profiler_channel.clone(),
+             || {
+-                if let Some(renderer) = self.webrender_renderer.as_mut() {
+-                    renderer.update();
++                // An offscreen frame replaces the frame for the window in WebRender until the
++                // next one is ready. Draw the frame that WebRender already has until then.
++                if !self.last_frame_is_offscreen.load(Ordering::Acquire) {
++                    if let Some(renderer) = self.webrender_renderer.as_mut() {
++                        renderer.update();
++                    }
++                    self.current_frame_is_offscreen
++                        .set(self.last_frame_is_offscreen.load(Ordering::Acquire));
++                }
++                // The offscreen frame arrived during the update. Keep what the window shows.
++                if self.current_frame_is_offscreen.get() {
++                    return;
+                 }
+ 
+                 // Paint the scene.
+@@ -506,7 +534,12 @@ impl Painter {
+             self.set_needs_repaint(RepaintReason::FrameStart);
+         }
+ 
+-        self.screenshot_taker.maybe_take_screenshots(self);
++        // The next frame for the window triggers another repaint.
++        if !self.last_frame_is_offscreen.load(Ordering::Acquire) &&
++            !self.current_frame_is_offscreen.get()
++        {
++            self.screenshot_taker.maybe_take_screenshots(self);
++        }
+         self.send_pending_paint_metrics_messages_after_composite();
+     }
+ 
+@@ -740,7 +773,7 @@ impl Painter {
+         // Every display list needs a pipeline, but we'd like to choose one that is unlikely
+         // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
+         // dummy pipeline, so we choose (0, 1).
+-        let root_pipeline = WebRenderPipelineId(0, 1);
++        let root_pipeline = ROOT_PIPELINE;
+         transaction.set_root_pipeline(root_pipeline);
+ 
+         let mut builder = webrender_api::DisplayListBuilder::new(root_pipeline);
+@@ -1142,6 +1175,7 @@ impl Painter {
+         );
+         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
+ 
++        let is_view_transition_capture = display_list_info.is_view_transition_capture;
+         let epoch = display_list_info.epoch.into();
+         let first_reflow = display_list_info.first_reflow;
+         if details.first_paint_metric == PaintMetricState::Waiting &&
+@@ -1182,6 +1216,17 @@ impl Painter {
+             &self.web_content_animator,
+         );
+ 
++        // The display list for the page, which a capture replaces only for its offscreen frame.
++        // Other pages can cause a new frame before this page sends its next display list.
++        let page_display_list = if is_view_transition_capture {
++            details.display_list.clone()
++        } else {
++            if pref!(dom_view_transitions_enabled) {
++                details.display_list = Some((epoch, built_display_list.clone()));
++            }
++            None
++        };
++
+         let mut transaction = Transaction::new();
+         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
+@@ -1191,6 +1236,14 @@ impl Painter {
+         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
+ 
+         self.update_transaction_with_all_scroll_offsets(&mut transaction);
++        if is_view_transition_capture {
++            transaction.render_offscreen(ROOT_PIPELINE);
++            // WebRender reports offscreen frames in the same way as other frames.
++            self.increment_pending_frames();
++        }
++        if let Some((epoch, display_list)) = page_display_list {
++            transaction.set_display_list(epoch, (pipeline_id, display_list));
++        }
+         self.send_transaction(transaction);
+     }
+ 
+@@ -1259,6 +1312,8 @@ impl Painter {
+                     self.frame_delayer.delete_image(key);
+                     self.animation_image_cache.remove(&key);
+                 },
++                ImageUpdate::AddSnapshotImage(key) => txn.add_snapshot_image(key),
++                ImageUpdate::DeleteSnapshotImage(key) => txn.delete_snapshot_image(key),
+                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
+                     if let Some(epoch) = epoch {
+                         self.frame_delayer.update_image(key, epoch);
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index d28354f473e08fa25b49154c19745b13c8dca422..8fca6d05c99e5bd6b2f517713ff439205b0891df 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -12,7 +12,7 @@ use servo_base::Epoch;
+ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
+ use style_traits::CSSPixel;
+ use webrender_api::units::{DevicePixel, LayoutRect};
+-use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
++use webrender_api::{BuiltDisplayList, Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+ 
+ use crate::painter::PaintMetricState;
+ use crate::web_content_animation::PipelineAnimations;
+@@ -70,6 +70,10 @@ pub(crate) struct PipelineDetails {
+     /// display list has been received.
+     pub display_list_epoch: Option<Epoch>,
+ 
++    /// The latest display list that is not for a view transition capture. This is only kept
++    /// when view transitions are enabled.
++    pub display_list: Option<(WebRenderEpoch, BuiltDisplayList)>,
++
+     /// Paint-driven animations associated with this [`PipelineDetails`]. Currently only text caret
+     /// is handled this way.
+     ///
+@@ -106,6 +110,7 @@ impl PipelineDetails {
+             container_timing_candidates: VecDeque::new(),
+             exited: PipelineExitSource::empty(),
+             display_list_epoch: None,
++            display_list: None,
+             animations: Default::default(),
+         }
+     }
+diff --git a/components/paint/render_notifier.rs b/components/paint/render_notifier.rs
+index de46c2332f217d7a1324b54f1fb69ccde931ee63..ef4856ca660023d6d79dc15a1416b0e55eae4c23 100644
+--- a/components/paint/render_notifier.rs
++++ b/components/paint/render_notifier.rs
+@@ -2,6 +2,9 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
+ use paint_api::{PaintMessage, PaintProxy};
+ use servo_base::id::PainterId;
+ use webrender_api::{DocumentId, FramePublishId, FrameReadyParams};
+@@ -10,13 +13,20 @@ use webrender_api::{DocumentId, FramePublishId, FrameReadyParams};
+ pub(crate) struct RenderNotifier {
+     painter_id: PainterId,
+     paint_proxy: PaintProxy,
++    /// Whether the last frame that WebRender published is an offscreen one.
++    last_frame_is_offscreen: Arc<AtomicBool>,
+ }
+ 
+ impl RenderNotifier {
+-    pub(crate) fn new(painter_id: PainterId, paint_proxy: PaintProxy) -> RenderNotifier {
++    pub(crate) fn new(
++        painter_id: PainterId,
++        paint_proxy: PaintProxy,
++        last_frame_is_offscreen: Arc<AtomicBool>,
++    ) -> RenderNotifier {
+         RenderNotifier {
+             painter_id,
+             paint_proxy,
++            last_frame_is_offscreen,
+         }
+     }
+ }
+@@ -26,6 +36,7 @@ impl webrender_api::RenderNotifier for RenderNotifier {
+         Box::new(RenderNotifier::new(
+             self.painter_id,
+             self.paint_proxy.clone(),
++            self.last_frame_is_offscreen.clone(),
+         ))
+     }
+ 
+@@ -37,6 +48,10 @@ impl webrender_api::RenderNotifier for RenderNotifier {
+         _: FramePublishId,
+         frame_ready_params: &FrameReadyParams,
+     ) {
++        if frame_ready_params.render {
++            self.last_frame_is_offscreen
++                .store(!frame_ready_params.present, Ordering::Release);
++        }
+         self.paint_proxy.send(PaintMessage::NewWebRenderFrameReady(
+             self.painter_id,
+             document_id,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index f183a2968a3460c497261a9a5e597d822a09116e..a75b0fda084c9f5be80b4503883b91a26635b790 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -57,6 +57,7 @@ use net_traits::request::{
+     UpgradeInsecureNavigations,
+ };
+ use net_traits::{ReferrerPolicy, ResourceFetchTiming};
++use paint_api::ImageUpdate;
+ use paint_api::display_list::PaintTimingInfo;
+ use percent_encoding::percent_decode;
+ use profile_traits::mem::{Report, ReportKind};
+@@ -100,8 +101,8 @@ use style::values::CustomIdent;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+ use url::Host;
+-use webrender_api::ExternalScrollId;
+ use webrender_api::units::LayoutVector2D;
++use webrender_api::{ExternalScrollId, SnapshotImageKey};
+ 
+ use crate::css::stylesheet_loader::StylesheetContextId;
+ use crate::css::stylesheet_set::StylesheetSetRef;
+@@ -860,6 +861,9 @@ pub(crate) struct Document {
+     rendering_update_reasons: Cell<RenderingUpdateReason>,
+     /// <https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition>
+     active_view_transition: MutNullableDom<ViewTransition>,
++    /// Images of finished transitions that the current display list can still refer to.
++    #[no_trace]
++    expired_view_transition_images: RefCell<Vec<SnapshotImageKey>>,
+     /// <https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions>
+     rendering_suppressed_for_view_transition: Cell<bool>,
+     /// <https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue>
+@@ -2865,10 +2869,35 @@ impl Document {
+         }
+     }
+ 
++    /// The elements that the active view transition paints into images.
++    pub(crate) fn view_transition_captures(&self) -> Vec<(OpaqueNode, SnapshotImageKey)> {
++        self.active_view_transition
++            .get()
++            .map_or_else(Vec::new, |transition| transition.captures())
++    }
++
++    /// Call this once a new display list has been built.
++    pub(crate) fn delete_expired_view_transition_images(&self) {
++        let images = self.expired_view_transition_images.take();
++        if images.is_empty() {
++            return;
++        }
++        self.window.paint_api().update_images(
++            self.webview_id().into(),
++            images
++                .into_iter()
++                .map(ImageUpdate::DeleteSnapshotImage)
++                .collect(),
++        );
++    }
++
+     /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
+     pub(crate) fn clear_view_transition(&self, cx: &mut JSContext, transition: &ViewTransition) {
+         if self.active_view_transition == Some(transition) {
+-            transition.clear_pseudo_elements(cx);
++            let images = transition.clear_pseudo_elements(cx);
++            self.expired_view_transition_images
++                .borrow_mut()
++                .extend(images);
+             self.set_active_view_transition(cx.no_gc(), None);
+             self.schedule_view_transition_frame();
+         }
+@@ -5916,6 +5945,7 @@ impl Document {
+             viewport_scroll_generation: Cell::new(0),
+             rendering_update_reasons: Default::default(),
+             active_view_transition: Default::default(),
++            expired_view_transition_images: Default::default(),
+             rendering_suppressed_for_view_transition: Cell::new(false),
+             view_transition_update_callbacks: Default::default(),
+             waiting_on_canvas_image_updates: Cell::new(false),
+diff --git a/components/script/dom/viewtransition/capturedelement.rs b/components/script/dom/viewtransition/capturedelement.rs
+index 2aba0538fa91374ba0c3d80d6746004ff82d2fd5..46b96f2cda704d28b951802314e98fc12614f633 100644
+--- a/components/script/dom/viewtransition/capturedelement.rs
++++ b/components/script/dom/viewtransition/capturedelement.rs
+@@ -8,6 +8,7 @@ use euclid::{Size2D, Transform3D};
+ use layout_api::ViewTransitionElement;
+ use servo_arc::{Arc as ServoArc, ArcBorrow};
+ use style::Atom;
++use style::dom::OpaqueNode;
+ use style::properties::longhands::{animation_name, isolation};
+ use style::properties::{
+     ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock,
+@@ -23,9 +24,12 @@ use style::values::specified::{
+     AnimationName, LengthPercentage, NoCalcLength, Number, Size, Transform,
+ };
+ use style_traits::CSSPixel;
++use webrender_api::SnapshotImageKey;
+ 
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::element::Element;
++use crate::dom::node::Node;
+ 
+ const FADE_IN: &str = "-ua-view-transition-fade-in";
+ const FADE_OUT: &str = "-ua-view-transition-fade-out";
+@@ -165,6 +169,13 @@ pub(crate) struct CapturedElement {
+     classes: Vec<Atom>,
+     #[no_trace]
+     old: Option<CapturedGeometry>,
++    #[no_trace]
++    old_image: Option<SnapshotImageKey>,
++    #[no_trace]
++    new_image: Option<SnapshotImageKey>,
++    /// The size of the new element's border box.
++    #[no_trace]
++    new_size: Size2D<Au, CSSPixel>,
+     pub(crate) new_element: Option<Dom<Element>>,
+     pub(crate) pseudo_elements: Option<CapturedPseudoElements>,
+     #[no_trace]
+@@ -191,6 +202,9 @@ impl CapturedElement {
+             name,
+             classes: Default::default(),
+             old: None,
++            old_image: None,
++            new_image: None,
++            new_size: Default::default(),
+             new_element: None,
+             pseudo_elements: None,
+             group_style: None,
+@@ -210,13 +224,25 @@ impl CapturedElement {
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#capture-old-state-algorithm>
+-    pub(crate) fn capture_old(&mut self, element: &ViewTransitionElement) {
++    pub(crate) fn capture_old(
++        &mut self,
++        element: &ViewTransitionElement,
++        image: Option<SnapshotImageKey>,
++    ) {
++        self.old_image = image;
+         self.set_classes(element);
+         self.old = Some(CapturedGeometry::new(element));
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#capture-new-state-algorithm>
+-    pub(crate) fn capture_new(&mut self, element: &ViewTransitionElement, node: &Element) {
++    pub(crate) fn capture_new(
++        &mut self,
++        element: &ViewTransitionElement,
++        node: &Element,
++        image: Option<SnapshotImageKey>,
++    ) {
++        self.new_image = image;
++        self.new_size = element.size;
+         self.set_classes(element);
+         self.new_element = Some(Dom::from_ref(node));
+     }
+@@ -275,6 +301,34 @@ impl CapturedElement {
+         true
+     }
+ 
++    /// Follow the size of the new element. Returns whether it changed.
++    pub(crate) fn update_new_size(&mut self, element: &ViewTransitionElement) -> bool {
++        std::mem::replace(&mut self.new_size, element.size) != element.size
++    }
++
++    /// The image of a `::view-transition-old()` or `::view-transition-new()` pseudo-element, and
++    /// its natural size.
++    pub(crate) fn image(
++        &self,
++        pseudo: PseudoElement,
++    ) -> Option<(SnapshotImageKey, Size2D<Au, CSSPixel>)> {
++        match pseudo {
++            PseudoElement::ViewTransitionOld(_) => Some((self.old_image?, self.old.as_ref()?.size)),
++            PseudoElement::ViewTransitionNew(_) => Some((self.new_image?, self.new_size)),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn images(&self) -> impl Iterator<Item = SnapshotImageKey> {
++        self.old_image.into_iter().chain(self.new_image)
++    }
++
++    /// The new element and its image.
++    pub(crate) fn new_capture(&self) -> Option<(OpaqueNode, SnapshotImageKey)> {
++        let element = self.new_element.as_ref()?;
++        Some((element.upcast::<Node>().to_opaque(), self.new_image?))
++    }
++
+     fn group_animation_name(&self) -> String {
+         format!("-ua-view-transition-group-anim-{}", self.name)
+     }
+diff --git a/components/script/dom/viewtransition/viewtransition.rs b/components/script/dom/viewtransition/viewtransition.rs
+index cc49537a265fbbe28b05752e80bd146e67d6e014..6d4940747cf509df207df7ee4eaac66f6894691c 100644
+--- a/components/script/dom/viewtransition/viewtransition.rs
++++ b/components/script/dom/viewtransition/viewtransition.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ use std::time::Duration;
+ 
+ use dom_struct::dom_struct;
+@@ -13,9 +13,11 @@ use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use layout_api::{QueryMsg, ViewTransitionElement};
++use paint_api::ImageUpdate;
+ use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use smallvec::smallvec;
+ use style::Atom;
+ use style::dom::OpaqueNode;
+ use style::selector_parser::{PseudoElement, PtNameAndClassSelector};
+@@ -23,9 +25,11 @@ use style::values::CustomIdent;
+ use style_traits::CSSPixel;
+ use stylo_atoms::atom;
+ use stylo_dom::ElementState;
++use webrender_api::SnapshotImageKey;
+ 
+ use crate::dom::animations::animation::Animation;
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
+     ShadowRootMode, SlotAssignmentMode,
+@@ -43,6 +47,7 @@ use crate::dom::bindings::root::{
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::document::Document;
+ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
++use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::node::{Node, NodeDamage, NodeFlags, from_untrusted_node_address};
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+@@ -85,6 +90,9 @@ pub(crate) struct ViewTransition {
+     initial_viewport_size: Cell<Size2D<f32, CSSPixel>>,
+     /// The tree of pseudo-elements, which the root element does not use as its shadow root.
+     tree: MutNullableDom<ShadowRoot>,
++    /// The elements of the old state while they are painted into images.
++    #[no_trace]
++    old_captures: RefCell<Vec<(OpaqueNode, SnapshotImageKey)>>,
+ }
+ 
+ impl ViewTransition {
+@@ -116,6 +124,7 @@ impl ViewTransition {
+                 named_elements: Default::default(),
+                 initial_viewport_size: Default::default(),
+                 tree: Default::default(),
++                old_captures: Default::default(),
+             }),
+             window,
+         )
+@@ -315,12 +324,39 @@ impl ViewTransition {
+                 return false;
+             }
+         }
+-        for (element, (_, name)) in elements {
++        for (element, (node, name)) in elements {
++            let image = self.create_image();
++            if let Some(image) = image {
++                self.old_captures
++                    .borrow_mut()
++                    .push((node.upcast::<Node>().to_opaque(), image));
++            }
+             named_elements.push(CapturedElement::new(name));
+             if let Some(captured) = named_elements.last_mut() {
+-                captured.capture_old(element);
++                captured.capture_old(element, image);
++            }
++        }
++        drop(named_elements);
++
++        // The image of an iframe must show the iframe's current state.
++        let iframes: Vec<_> = self.document.iframes().iter().collect();
++        for document in iframes
++            .iter()
++            .filter_map(|iframe| iframe.downcast::<HTMLIFrameElement>()?.GetContentDocument())
++        {
++            if !document.rendering_suppressed_for_view_transition() {
++                document
++                    .window()
++                    .layout_reflow(cx, QueryMsg::ViewTransitionPaintQuery);
+             }
+         }
++
++        // Paint the images, and then replace that display list with one for the page. The page
++        // does not get a new frame until the callback has finished.
++        let window = self.document.window();
++        window.layout_reflow(cx, QueryMsg::ViewTransitionPaintQuery);
++        self.old_captures.borrow_mut().clear();
++        window.layout_reflow(cx, QueryMsg::ViewTransitionPaintQuery);
+         true
+     }
+ 
+@@ -342,7 +378,7 @@ impl ViewTransition {
+             if named_elements[index].new_element.is_some() {
+                 return None;
+             }
+-            named_elements[index].capture_new(element, &node);
++            named_elements[index].capture_new(element, &node, self.create_image());
+         }
+         Some(elements)
+     }
+@@ -492,6 +528,15 @@ impl ViewTransition {
+             if element.is_fragmented {
+                 return false;
+             }
++            if captured.update_new_size(element) &&
++                let Some(new) = captured
++                    .pseudo_elements
++                    .as_ref()
++                    .and_then(|pseudo_elements| pseudo_elements.new.as_ref())
++            {
++                new.upcast::<Node>()
++                    .dirty(no_gc, NodeDamage::ContentOrHeritage);
++            }
+             if captured.update_group_style(element, lock) &&
+                 let Some(pseudo_elements) = &captured.pseudo_elements
+             {
+@@ -543,14 +588,44 @@ impl ViewTransition {
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
+-    pub(crate) fn clear_pseudo_elements(&self, cx: &mut JSContext) {
++    /// Returns the images of the transition, which the current display list can still refer to.
++    pub(crate) fn clear_pseudo_elements(&self, cx: &mut JSContext) -> Vec<SnapshotImageKey> {
+         if let Some(tree) = self.tree.take() {
+             if let Some(child) = tree.upcast::<Node>().GetFirstChild() {
+                 child.remove_self(cx);
+             }
+         }
+         self.dirty_captured_elements(cx.no_gc());
+-        self.named_elements.safe_borrow_mut(cx.no_gc()).clear();
++        let mut named_elements = self.named_elements.safe_borrow_mut(cx.no_gc());
++        let images = named_elements
++            .iter()
++            .flat_map(|captured| captured.images())
++            .collect();
++        named_elements.clear();
++        images
++    }
++
++    fn create_image(&self) -> Option<SnapshotImageKey> {
++        let webview_id = self.document.webview_id();
++        let paint_api = self.document.window().paint_api();
++        let key = SnapshotImageKey(paint_api.generate_image_key_blocking(webview_id)?);
++        paint_api.update_images(
++            webview_id.into(),
++            smallvec![ImageUpdate::AddSnapshotImage(key)],
++        );
++        Some(key)
++    }
++
++    /// The elements to paint into images instead of into the page.
++    pub(crate) fn captures(&self) -> Vec<(OpaqueNode, SnapshotImageKey)> {
++        if self.tree.get().is_none() {
++            return self.old_captures.borrow().clone();
++        }
++        self.named_elements
++            .borrow()
++            .iter()
++            .filter_map(|captured| captured.new_capture())
++            .collect()
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index b3dab5c84999fd551d5de00b45dfa609f0d5123f..4a9b4c998d7df9b0d567369611133c89bc35a405 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3316,6 +3316,7 @@ impl Window {
+             scroll_snap_preferences: self.scroll_snap_preferences(),
+             svg_path_clips: document.svg_path_clips(cx.no_gc()),
+             highlighted_text,
++            view_transition_captures: document.view_transition_captures(),
+         };
+ 
+         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+@@ -3355,6 +3356,13 @@ impl Window {
+             );
+         }
+ 
++        if reflow_result
++            .reflow_phases_run
++            .contains(ReflowPhasesRun::BuiltDisplayList)
++        {
++            document.delete_expired_view_transition_images();
++        }
++
+         if let Some(iframe_sizes) = reflow_result.iframe_sizes {
+             document
+                 .iframes()
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+index c455b3deaa87a33367a515b9d17d43453fc8ff63..54ce072ed468b1b672a26506e1ac7fa0d3debf7e 100644
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -7,7 +7,9 @@
+ 
+ use std::fmt;
+ 
++use app_units::Au;
+ use atomic_refcell::AtomicRef;
++use euclid::Size2D;
+ use layout_api::{
+     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutElement, LayoutNode,
+     LayoutNodeType, PseudoElementChain, SVGElementData, SVGIntrinsicSize, TextAreaSize,
+@@ -25,6 +27,8 @@ use style::context::SharedStyleContext;
+ use style::dom::{LayoutIterator, NodeInfo};
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
++use style_traits::CSSPixel;
++use webrender_api::SnapshotImageKey;
+ 
+ use super::ServoLayoutElement;
+ use crate::dom::bindings::root::LayoutDom;
+@@ -305,6 +309,16 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
+         self.node.load_time()
+     }
+ 
++    fn view_transition_image(&self) -> Option<(SnapshotImageKey, Size2D<Au, CSSPixel>)> {
++        let pseudo = self.node.implemented_pseudo_element()?;
++        let name = pseudo.view_transition_name_and_class()?.name();
++        self.node
++            .owner_doc_for_layout()
++            .active_view_transition_for_layout()?
++            .captured_element_for_layout(name)?
++            .image(pseudo)
++    }
++
+     fn is_view_transition(&self) -> bool {
+         self.node.implemented_pseudo_element() == Some(PseudoElement::ViewTransition)
+     }
+diff --git a/components/shared/layout/layout_node.rs b/components/shared/layout/layout_node.rs
+index 9d60113022b822cd40fe9ebb7135081518bc6fe5..44dc31b46edc20e925d63698db1e313a0792ccdf 100644
+--- a/components/shared/layout/layout_node.rs
++++ b/components/shared/layout/layout_node.rs
+@@ -7,7 +7,9 @@
+ 
+ use std::fmt::Debug;
+ 
++use app_units::Au;
+ use atomic_refcell::AtomicRef;
++use euclid::Size2D;
+ use net_traits::image_cache::Image;
+ use pixels::ImageMetadata;
+ use servo_arc::Arc;
+@@ -19,6 +21,8 @@ use style::context::SharedStyleContext;
+ use style::dom::{NodeInfo, OpaqueNode, TNode};
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
++use style_traits::CSSPixel;
++use webrender_api::SnapshotImageKey;
+ 
+ use crate::layout_dom::{DangerousStyleNodeOf, LayoutElementOf, LayoutNodeOf};
+ use crate::pseudo_element_chain::PseudoElementChain;
+@@ -243,6 +247,10 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
+     /// Return the [`HTMLCanvas`] data for this node, if it is a canvas.
+     fn canvas_data(&self) -> Option<HTMLCanvasData>;
+ 
++    /// If this is a `::view-transition-old()` or `::view-transition-new()` pseudo-element, get its
++    /// image and the image's natural size.
++    fn view_transition_image(&self) -> Option<(SnapshotImageKey, Size2D<Au, CSSPixel>)>;
++
+     /// Whether this is the `::view-transition` pseudo-element.
+     fn is_view_transition(&self) -> bool;
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 8c4e3d42d28487f6bb0867ef03245d9ffd2cb710..3f9b8a0422086d4bb1dd379a400a7918ce100602 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -102,7 +102,7 @@ use style::values::specified::length::LengthPercentage;
+ use style_traits::CSSPixel;
+ use uuid::Uuid;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D};
+-use webrender_api::{ExternalScrollId, ImageKey};
++use webrender_api::{ExternalScrollId, ImageKey, SnapshotImageKey};
+ 
+ pub use crate::writing_mode_ext::WritingModeExt;
+ 
+@@ -895,6 +895,7 @@ pub enum QueryMsg {
+     StyleQuery,
+     TextIndexOrSegmentQuery,
+     ViewTransitionElementsQuery,
++    ViewTransitionPaintQuery,
+     PaddingQuery,
+     FlushForUpdateTheRenderingQuery,
+     AccessKitNodeQuery,
+@@ -1142,6 +1143,8 @@ pub struct ReflowRequest {
+     pub svg_path_clips: SVGPathClips,
+     /// The text with custom highlights, or `None` if neither that nor its style changed.
+     pub highlighted_text: Option<Vec<HighlightedText>>,
++    /// The elements that a view transition paints into images instead of into the page.
++    pub view_transition_captures: Vec<(OpaqueNode, SnapshotImageKey)>,
+ }
+ 
+ impl ReflowRequest {
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index bb78e42eb3b1af74e9c63869fca45e318b20d827..b14482ee458c9ccadd3daa85d18fa94caa6f1854 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -758,6 +758,44 @@ impl ScrollTree {
+         Default::default()
+     }
+ 
++    /// Describe a node as a reference frame that places its contents where they are now,
++    /// for display lists that are painted without any scroll offsets.
++    pub fn node_without_scrolling(&self, node_id: ScrollTreeNodeId) -> ReferenceFrameNodeInfo {
++        let node = self.get_node(node_id);
++        let parent_sticky_offsets = node
++            .parent
++            .map(|parent_id| self.cumulative_sticky_offsets(parent_id))
++            .unwrap_or_default();
++        let offset = match &node.info {
++            SpatialTreeNodeInfo::ReferenceFrame(info) => {
++                let mut info = info.clone();
++                info.transform = self.reference_frame_transform(node, &info, parent_sticky_offsets);
++                if let ReferenceFrameKind::Perspective {
++                    scrolling_relative_to,
++                } = &mut info.kind
++                {
++                    *scrolling_relative_to = None;
++                }
++                return info;
++            },
++            SpatialTreeNodeInfo::Scroll(info) => -info.offset,
++            SpatialTreeNodeInfo::Sticky(..) => {
++                self.cumulative_sticky_offsets(node_id) - parent_sticky_offsets
++            },
++        };
++        ReferenceFrameNodeInfo {
++            origin: LayoutPoint::zero(),
++            frame_origin_for_query: LayoutPoint::zero(),
++            transform_style: TransformStyle::Flat,
++            transform: FastLayoutTransform::Offset(offset),
++            kind: ReferenceFrameKind::Transform {
++                is_2d_scale_translation: true,
++                should_snap: true,
++                paired_with_perspective: false,
++            },
++        }
++    }
++
+     /// Find the cumulative offsets of sticky positioned boxes from the given node up to
+     /// the root.
+     pub fn cumulative_sticky_offsets(&self, node_id: ScrollTreeNodeId) -> LayoutVector2D {
+@@ -1109,6 +1147,10 @@ pub struct PaintDisplayListInfo {
+     /// display list creation.
+     pub first_reflow: bool,
+ 
++    /// Whether this display list only paints the images of a view transition. It must not appear
++    /// on screen.
++    pub is_view_transition_capture: bool,
++
+     /// The paint-timing report for this display list.
+     pub paint_timing_report: PaintTimingReport,
+ 
+@@ -1178,6 +1220,7 @@ impl PaintDisplayListInfo {
+             root_reference_frame_id,
+             root_scroll_node_id,
+             first_reflow,
++            is_view_transition_capture: false,
+             lcp_candidate: None,
+             container_timing_candidates: Vec::new(),
+             paint_timing_report: PaintTimingReport::default(),
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index 976ee176b3242bc864e5b7bc66ca9bea6bb7df18..df5311d794df252f508396bcfc04d8d64748eb75 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -44,7 +44,7 @@ use webrender_api::{
+     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
+     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
+     FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
+-    PipelineId as WebRenderPipelineId,
++    PipelineId as WebRenderPipelineId, SnapshotImageKey,
+ };
+ 
+ use crate::viewport_description::ViewportDescription;
+@@ -729,6 +729,10 @@ pub enum ImageUpdate {
+     ),
+     /// Delete a previously registered image registration.
+     DeleteImage(ImageKey),
++    /// Register an image that a stacking context will be painted into.
++    AddSnapshotImage(SnapshotImageKey),
++    /// Delete an image that was registered with `AddSnapshotImage`.
++    DeleteSnapshotImage(SnapshotImageKey),
+     /// Update an existing image registration.
+     UpdateImage(
+         ImageKey,
+@@ -750,6 +754,10 @@ impl Debug for ImageUpdate {
+                 .field(image_desc)
+                 .field(is_animated_image)
+                 .finish(),
++            Self::AddSnapshotImage(key) => f.debug_tuple("AddSnapshotImage").field(key).finish(),
++            Self::DeleteSnapshotImage(key) => {
++                f.debug_tuple("DeleteSnapshotImage").field(key).finish()
++            },
+             Self::DeleteImage(image_key) => f.debug_tuple("DeleteImage").field(image_key).finish(),
+             Self::UpdateImage(image_key, image_desc, _, epoch) => f
+                 .debug_tuple("UpdateImage")

@@ -1,0 +1,236 @@
+diff --git a/components/media/webrtc/lib.rs b/components/media/webrtc/lib.rs
+index f4e25466cfcc6389f0257792679d584ab359e7d3..5ebfac1c99dc548df47a8e4c924024516a2d3e30 100644
+--- a/components/media/webrtc/lib.rs
++++ b/components/media/webrtc/lib.rs
+@@ -83,6 +83,10 @@ pub trait WebRtcControllerBackend: Send {
+     fn quit(&mut self);
+ }
+ 
++/// The longest message that can be sent over a data channel, in bytes, if the remote peer accepts
++/// it. Chromium has the same limit.
++pub const MAX_MESSAGE_SIZE: u32 = 256 * 1024;
++
+ pub trait WebRtcSignaller: Send {
+     fn on_ice_candidate(&self, controller: &WebRtcController, candidate: IceCandidate);
+     fn on_negotiation_needed(&self, controller: &WebRtcController);
+diff --git a/components/script/dom/webrtc/rtcdatachannel.rs b/components/script/dom/webrtc/rtcdatachannel.rs
+index f91d1353478a1bccd2b73745d48a6fcbed3ab204..49f52261da8524a52babfa6050cea968ca144f61 100644
+--- a/components/script/dom/webrtc/rtcdatachannel.rs
++++ b/components/script/dom/webrtc/rtcdatachannel.rs
+@@ -26,6 +26,7 @@ use crate::dom::bindings::codegen::Bindings::RTCDataChannelBinding::{
+     RTCDataChannelInit, RTCDataChannelMethods, RTCDataChannelState,
+ };
+ use crate::dom::bindings::codegen::Bindings::RTCErrorBinding::{RTCErrorDetailType, RTCErrorInit};
++use crate::dom::bindings::codegen::Bindings::RTCPeerConnectionBinding::RTCPeerConnectionMethods;
+ use crate::dom::bindings::codegen::Bindings::WebSocketBinding::BinaryType;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+@@ -308,6 +309,17 @@ impl RTCDataChannel {
+             DataChannelMessage::Text(text) => text.len(),
+             DataChannelMessage::Binary(data) => data.len(),
+         };
++        // If the byte size of data exceeds the value of channel's associated RTCSctpTransport's
++        // [[MaxMessageSize]], throw a TypeError.
++        if self
++            .peer_connection
++            .GetSctp()
++            .is_some_and(|transport| length as u64 > transport.max_message_size())
++        {
++            return Err(Error::Type(
++                c"The message is longer than maxMessageSize".to_owned(),
++            ));
++        }
+         let buffered_amount = self.buffered_amount.get().saturating_add(length);
+         if buffered_amount > MAX_BUFFERED_AMOUNT {
+             return Err(Error::Operation(None));
+diff --git a/components/script/dom/webrtc/rtcpeerconnection.rs b/components/script/dom/webrtc/rtcpeerconnection.rs
+index e549003011ddc940cfcc20b2aea38451b5969689..5ae19c72dfc996cfda34ab2e9d9f76051537cf89 100644
+--- a/components/script/dom/webrtc/rtcpeerconnection.rs
++++ b/components/script/dom/webrtc/rtcpeerconnection.rs
+@@ -832,7 +832,7 @@ impl RTCPeerConnection {
+     ///
+     /// The specification creates it with the answer, but all browsers do so with the offer. See
+     /// <https://github.com/w3c/webrtc-pc/issues/2898>.
+-    fn update_sctp_transport(&self, cx: &mut JSContext) {
++    fn update_sctp_transport(&self, cx: &mut JSContext, type_: RTCSdpType) {
+         let uses_data_channels = |description: &MutNullableDom<RTCSessionDescription>| {
+             description
+                 .get()
+@@ -861,9 +861,10 @@ impl RTCPeerConnection {
+             let dtls_transport = RTCDtlsTransport::new(cx, &global, &ice_transport, state);
+             RTCSctpTransport::new(cx, &global, &dtls_transport, state)
+         });
+-        if let Some(remote_size) = self
+-            .GetRemoteDescription()
+-            .and_then(|description| description.data_max_message_size())
++        if matches!(type_, RTCSdpType::Answer | RTCSdpType::Pranswer) &&
++            let Some(remote_size) = self
++                .GetRemoteDescription()
++                .and_then(|description| description.data_max_message_size())
+         {
+             transport.update_max_message_size(remote_size);
+         }
+@@ -1489,7 +1490,7 @@ impl RTCPeerConnection {
+             },
+         }
+ 
+-        self.update_sctp_transport(cx);
++        self.update_sctp_transport(cx, type_);
+ 
+         let signaling_state: RTCSignalingState = state.signaling_state.convert();
+         let old_signaling_state = self.signaling_state.replace(signaling_state);
+diff --git a/components/script/dom/webrtc/rtcsctptransport.rs b/components/script/dom/webrtc/rtcsctptransport.rs
+index f65c4203274eeb90d88fe5ca2234185b6fe57708..6695ec047bdba67ce961b7c1582c891a1d611774 100644
+--- a/components/script/dom/webrtc/rtcsctptransport.rs
++++ b/components/script/dom/webrtc/rtcsctptransport.rs
+@@ -7,7 +7,7 @@ use std::cell::Cell;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::reflect_dom_object;
+-use servo_media::webrtc::{SctpTransportState, TransportState};
++use servo_media::webrtc::{MAX_MESSAGE_SIZE, SctpTransportState, TransportState};
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::RTCSctpTransportBinding::{
+@@ -18,9 +18,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::rtcdtlstransport::RTCDtlsTransport;
+-
+-/// The longest message that the backend can send, in bytes.
+-const CAN_SEND_SIZE: u64 = 65536;
++use crate::dom::rtcsessiondescription::DEFAULT_MAX_MESSAGE_SIZE;
+ 
+ /// The transport of all data channels of a connection.
+ #[dom_struct]
+@@ -46,7 +44,7 @@ impl RTCSctpTransport {
+                 eventtarget: EventTarget::new_inherited(),
+                 transport: Dom::from_ref(transport),
+                 state: Cell::new(state.sctp.convert()),
+-                max_message_size: Cell::new(CAN_SEND_SIZE),
++                max_message_size: Cell::new(DEFAULT_MAX_MESSAGE_SIZE),
+                 max_channels: Cell::new(state.max_channels),
+             }),
+             global,
+@@ -57,13 +55,17 @@ impl RTCSctpTransport {
+         &self.transport
+     }
+ 
++    pub(crate) fn max_message_size(&self) -> u64 {
++        self.max_message_size.get()
++    }
++
+     /// <https://w3c.github.io/webrtc-pc/#dfn-update-the-data-max-message-size>
+     ///
+     /// `remote_size` is what the remote peer can receive, where 0 stands for any size.
+     pub(crate) fn update_max_message_size(&self, remote_size: u64) {
+         self.max_message_size.set(match remote_size {
+-            0 => CAN_SEND_SIZE,
+-            remote_size => remote_size.min(CAN_SEND_SIZE),
++            0 => MAX_MESSAGE_SIZE.into(),
++            remote_size => remote_size.min(MAX_MESSAGE_SIZE.into()),
+         });
+     }
+ 
+diff --git a/components/script/dom/webrtc/rtcsessiondescription.rs b/components/script/dom/webrtc/rtcsessiondescription.rs
+index 394fbaf07d93a1525a896da33d1bac70e45da1af..2162f3643c94c3920f558f7d27169acd6072006c 100644
+--- a/components/script/dom/webrtc/rtcsessiondescription.rs
++++ b/components/script/dom/webrtc/rtcsessiondescription.rs
+@@ -18,6 +18,11 @@ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::window::Window;
+ 
++/// What a peer can receive over its data channels if it doesn't say, in bytes.
++///
++/// <https://www.rfc-editor.org/rfc/rfc8841#section-6.1>
++pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: u64 = 65536;
++
+ #[dom_struct]
+ pub(crate) struct RTCSessionDescription {
+     reflector: Reflector,
+@@ -59,8 +64,6 @@ impl RTCSessionDescription {
+     ///
+     /// <https://www.rfc-editor.org/rfc/rfc8841#section-6>
+     pub(crate) fn data_max_message_size(&self) -> Option<u64> {
+-        const DEFAULT_SIZE: u64 = 65536;
+-
+         let sdp = self.sdp.borrow().to_string();
+         let (_, media_descriptions) = split_sdp(&sdp);
+         media_descriptions
+@@ -77,7 +80,7 @@ impl RTCSessionDescription {
+                     .lines()
+                     .find_map(|line| line.strip_prefix("a=max-message-size:"))
+                     .and_then(|size| size.trim().parse().ok())
+-                    .unwrap_or(DEFAULT_SIZE)
++                    .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE)
+             })
+     }
+ 
+diff --git a/components/webrtc/driver.rs b/components/webrtc/driver.rs
+index fdcfe4a8c57c96ba26a4af11ec867307349c755d..9f5db9f7ae2a8bf4cb8e080e413041ded6db6393 100644
+--- a/components/webrtc/driver.rs
++++ b/components/webrtc/driver.rs
+@@ -16,7 +16,9 @@ use rtc::data_channel::{
+ };
+ use rtc::ice::mdns::MulticastDnsMode;
+ use rtc::mdns::{MDNS_DEST_ADDR, MDNS_PORT};
+-use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
++use rtc::peer_connection::configuration::setting_engine::{
++    SctpMaxMessageSize, SettingEngineBuilder,
++};
+ use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+ use rtc::peer_connection::message::RTCMessage;
+ use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
+@@ -33,9 +35,9 @@ use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+ use servo_media_webrtc::{
+     DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage, DataChannelState,
+     DescriptionState, DescriptionType, DtlsTransportState, GatheringState, IceCandidate,
+-    IceConnectionState, IceRole, PeerConnectionState, SctpTransportState, SdpType,
+-    SelectedCandidate, SelectedCandidatePair, SessionDescription, SignalingState, TransportState,
+-    WebRtcController, WebRtcError, WebRtcResult, WebRtcSignaller,
++    IceConnectionState, IceRole, MAX_MESSAGE_SIZE, PeerConnectionState, SctpTransportState,
++    SdpType, SelectedCandidate, SelectedCandidatePair, SessionDescription, SignalingState,
++    TransportState, WebRtcController, WebRtcError, WebRtcResult, WebRtcSignaller,
+ };
+ 
+ use crate::Command;
+@@ -1083,6 +1085,7 @@ fn new_peer_connection(local_address: Ipv4Addr) -> Result<RTCPeerConnection, Web
+     let settings = SettingEngineBuilder::new()
+         .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
+         .with_multicast_dns_local_ip(Some(local_address.into()))
++        .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MAX_MESSAGE_SIZE))
+         .with_dtls_flight_interval(DTLS_RETRANSMISSION_INTERVAL)
+         .with_dtls_maximum_retransmit_number(DTLS_RETRANSMISSIONS)
+         // The first check of the remote peer usually arrives before its candidate, which makes the
+diff --git a/components/webrtc/tests/peer_connection.rs b/components/webrtc/tests/peer_connection.rs
+index 41ea760b05a921fcb227d350c2e72cdccfa9dd85..ceec4bc7335ef579457a9d8ac1c46ae9045dc2ef 100644
+--- a/components/webrtc/tests/peer_connection.rs
++++ b/components/webrtc/tests/peer_connection.rs
+@@ -14,7 +14,7 @@ use servo_media_streams::MediaStreamType;
+ use servo_media_streams::registry::MediaStreamId;
+ use servo_media_webrtc::{
+     DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage, DataChannelState,
+-    DescriptionState, GatheringState, IceCandidate, IceConnectionState, IceRole,
++    DescriptionState, GatheringState, IceCandidate, IceConnectionState, IceRole, MAX_MESSAGE_SIZE,
+     PeerConnectionState, SdpType, SelectedCandidate, SelectedCandidatePair, SessionDescription,
+     SignalingState, TransportState, WebRtcBackend, WebRtcController, WebRtcError, WebRtcSignaller,
+ };
+@@ -1384,6 +1384,18 @@ fn channels_have_an_id_at_once_after_connecting() {
+     assert_eq!(local.history(&format!("{local_id}: Close")).len(), 0);
+ }
+ 
++#[test]
++fn long_messages_arrive() {
++    let (local, local_id, remote, remote_id) = connected_pair();
++    for size in [65_537, 200_000, MAX_MESSAGE_SIZE as usize] {
++        let data: Vec<_> = (0..size).map(|index| (index % 251) as u8).collect();
++        local.send_binary(local_id, &data);
++        remote.expect_binary(remote_id, &data);
++        remote.send_binary(remote_id, &data);
++        local.expect_binary(local_id, &data);
++    }
++}
++
+ /// An offer with an audio section, followed by `extra` sections.
+ fn offer_with_media(audio_port: u16, extra: &str) -> SessionDescription {
+     // A rejected section is not part of the group.
