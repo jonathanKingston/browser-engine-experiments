@@ -1,0 +1,1 @@
+**Drop inter-script spacing left at the end of a line by an emergency break.** With `word-break: keep-all` and `overflow-wrap: anywhere`, a break between an ideograph and a letter kept the `text-autospace` gap on the first line, which could push it past the box. The gap does not apply at a line edge, so remove it before the break.
