@@ -1,1 +1,0 @@
-**Add `getStats()` to WebRTC senders and receivers:** also `RTCPeerConnection.getStats(track)`. The reports are empty until media is sent, because there are no RTP streams. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

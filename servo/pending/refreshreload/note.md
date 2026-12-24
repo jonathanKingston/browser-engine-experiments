@@ -1,1 +1,0 @@
-**Reload for a refresh with a separator or `url=` but no address.** `content="0;"` and `content="0; url="` name no other page, like `content="0"`. `compat_refresh_reload_enabled` turns the reload off, also the one of stage 482.

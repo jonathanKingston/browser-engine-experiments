@@ -1,1 +1,0 @@
-**Send the mouse event to an ancestor when a pointer listener removes the target.** `mousemove`, `mousedown` and `mouseup` went to the removed element, where nothing else could see them. Slots are not handled yet. Drop when upstream picks the target again.

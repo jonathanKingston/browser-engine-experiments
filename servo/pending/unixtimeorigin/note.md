@@ -1,1 +1,0 @@
-**Count `timeOrigin` and `performance.timing` from 1970.** They counted from when the computer started, so `Date.now() - performance.timing.navigationStart` was wrong. Later changes to the system clock have no effect.

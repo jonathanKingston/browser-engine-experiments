@@ -1,0 +1,605 @@
+Subject: [PATCH] servo: Leave the contents of content-visibility: hidden out of layout
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index b82911ea7a96f2745cd7b2f957694d16b21eed62..cf6851b5e838f8b01da8e5e950b127c79f2ebfb5 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashMap;
++use std::sync::atomic::AtomicBool;
+ use std::sync::{Arc, OnceLock};
+ 
+ use app_units::Au;
+@@ -21,7 +22,7 @@ use net_traits::image_cache::{
+ use net_traits::request::{CorsSettings, InternalRequest};
+ use parking_lot::{Mutex, RwLock};
+ use pixels::{CorsStatus, RasterImage};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use servo_base::id::PainterId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use style::context::SharedStyleContext;
+@@ -208,6 +209,16 @@ pub(crate) struct LayoutContext<'a> {
+     /// The elements that script checks for relevance to the user.
+     pub auto_visibility_boxes: &'a RwLock<AutoVisibilityBoxes>,
+ 
++    /// The elements whose skipped contents this layout includes, because a query needs
++    /// their geometry.
++    pub skipped_contents_to_lay_out: &'a FxHashSet<OpaqueNode>,
++
++    /// Set when this layout leaves the contents of a box out.
++    pub left_contents_out: &'a AtomicBool,
++
++    /// Set when this layout leaves out contents that the last layout of their box included.
++    pub left_contents_out_anew: &'a AtomicBool,
++
+     /// Inline sizes measured before cyclic percentages resolve. Only active
+     /// during the first layout of a document with orthogonal size queries.
+     pub intrinsic_queries: Option<OnceLock<Mutex<FxHashMap<OpaqueNode, Au>>>>,
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index e09b1881134db3dca542b9330ee063c87b67edde..aeb2882855a07c254287d207d29622bcc831108b 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::atomic::Ordering;
++
+ use app_units::Au;
+ use atomic_refcell::AtomicRefCell;
+ use layout_api::LayoutNode;
+@@ -25,7 +27,7 @@ use crate::fieldset::RenderedLegend;
+ use crate::flexbox::FlexContainer;
+ use crate::flow::inline::InlineFormattingContext;
+ use crate::flow::{BlockFormattingContext, BlockFormattingContextKind, ContentAlignment, MathBox};
+-use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
++use crate::fragment_tree::{BaseFragmentInfo, CollapsedBlockMargins, FragmentFlags};
+ use crate::geom::LogicalVec2;
+ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+ use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
+@@ -642,6 +644,34 @@ impl IndependentFormattingContext {
+         )
+     }
+ 
++    /// Whether layout can leave the contents of this box out because it skips them. Its
++    /// size then comes from size containment alone. A query for the geometry of the
++    /// contents has them laid out, and a scroll container always lays them out.
++    /// <https://drafts.csswg.org/css-contain-2/#skips-its-contents>
++    fn leaves_contents_out(&self, layout_context: &LayoutContext) -> bool {
++        let lays_out_contents = matches!(
++            self.contents,
++            IndependentFormattingContextContents::Flow(_) |
++                IndependentFormattingContextContents::Flex(_) |
++                IndependentFormattingContextContents::Grid(_)
++        );
++        // The contents of a scroll container give it its scrollable area, which its
++        // scroll position is kept within. A fieldset is at least as tall as its rendered legend.
++        let flags = self.base.base_fragment_info.flags;
++        if !lays_out_contents ||
++            self.rendered_legend.is_some() ||
++            !self.style().skips_contents(flags) ||
++            self.style().establishes_scroll_container(flags)
++        {
++            return false;
++        }
++        !self.base.base_fragment_info.tag.is_some_and(|tag| {
++            layout_context
++                .skipped_contents_to_lay_out
++                .contains(&tag.node)
++        })
++    }
++
+     #[servo_tracing::instrument(
+         name = "IndependentFormattingContext::layout_without_caching",
+         skip_all
+@@ -758,12 +788,20 @@ impl IndependentFormattingContext {
+         {
+             self.base.invalidate_size_caches(false);
+         }
+-        let content_block_size_under_default_constraint = match self
+-            .base
+-            .cached_independent_formatting_context_layout_if_applicable(
+-                positioning_context,
+-                containing_block_for_children,
+-            ) {
++        // A cached layout without the skipped contents is of no use to a query that needs
++        // their geometry.
++        let leaves_contents_out = self.leaves_contents_out(layout_context);
++        let cached_layout =
++            if !leaves_contents_out && self.base.contents_left_out.load(Ordering::Relaxed) {
++                Err(None)
++            } else {
++                self.base
++                    .cached_independent_formatting_context_layout_if_applicable(
++                        positioning_context,
++                        containing_block_for_children,
++                    )
++            };
++        let content_block_size_under_default_constraint = match cached_layout {
+             Ok(cached_layout_result) => {
+                 if let Some(legend) = &self.rendered_legend {
+                     lazy_block_size.resolve_at_least(legend.minimum_block_size(), || {
+@@ -807,7 +845,33 @@ impl IndependentFormattingContext {
+                 lazy_block_size,
+             )
+         };
+-        let mut result = if let Some(legend) = &self.rendered_legend {
++        let contents_left_out = leaves_contents_out && contained_size.is_some();
++        let were_left_out = self
++            .base
++            .contents_left_out
++            .swap(contents_left_out, Ordering::Relaxed);
++        let mut result = if contents_left_out {
++            layout_context
++                .left_contents_out
++                .store(true, Ordering::Relaxed);
++            if !were_left_out {
++                self.base
++                    .contents_hold_old_fragments
++                    .store(true, Ordering::Relaxed);
++                layout_context
++                    .left_contents_out_anew
++                    .store(true, Ordering::Relaxed);
++            }
++            IndependentFormattingContextLayoutResult {
++                fragments: Default::default(),
++                content_block_size: Au::zero(),
++                collapsible_margins_in_children: CollapsedBlockMargins::zero(),
++                content_inline_size_for_table: None,
++                baselines: Default::default(),
++                depends_on_block_constraints: false,
++                specific_layout_info: None,
++            }
++        } else if let Some(legend) = &self.rendered_legend {
+             legend.layout(
+                 layout_context,
+                 &mut child_positioning_context,
+diff --git a/components/layout/layout_box_base.rs b/components/layout/layout_box_base.rs
+index f25cfec68d9e525e3f503afa240ea3651af2ac73..12ba606af401d4d922fb913b0fc2f95923b0c3a7 100644
+--- a/components/layout/layout_box_base.rs
++++ b/components/layout/layout_box_base.rs
+@@ -65,6 +65,14 @@ pub(crate) struct LayoutBoxBase {
+ 
+     pub fragments: AtomicRefCell<Vec<Fragment>>,
+     pub parent_box: Option<WeakLayoutBox>,
++
++    /// Whether the last layout of this box left its skipped contents out.
++    /// <https://drafts.csswg.org/css-contain-2/#skips-its-contents>
++    pub contents_left_out: AtomicBool,
++
++    /// Whether the boxes of the contents can still hold fragments from before the layout
++    /// that left them out.
++    pub contents_hold_old_fragments: AtomicBool,
+ }
+ 
+ impl LayoutBoxBase {
+@@ -83,6 +91,8 @@ impl LayoutBoxBase {
+             subtree_size: AtomicUsize::default(),
+             fragments: AtomicRefCell::default(),
+             parent_box: None,
++            contents_left_out: AtomicBool::default(),
++            contents_hold_old_fragments: AtomicBool::default(),
+         }
+     }
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index af12d077edd5329f2a72bc917e2784f3aea93b83..2df289f6336a85b38ff5fc1183442772e2863fb6 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
+ use std::collections::HashMap;
+ use std::fmt::Debug;
+ use std::rc::Rc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, LazyLock};
+ 
+ use accesskit::{ActionRequest, Node};
+@@ -45,7 +46,7 @@ use profile_traits::time::{
+     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
+ };
+ use profile_traits::{path, time_profile};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
+ use script::layout_dom::{
+     HighlightStyleCache, ServoDangerousStyleDocument, ServoDangerousStyleElement,
+@@ -126,7 +127,7 @@ use crate::query::{
+     process_resolved_style_request, process_scroll_container_query,
+     process_scroll_timeline_geometry_query, process_text_range_areas_request,
+     process_view_transition_element_request, process_view_transition_elements_request,
+-    resolve_style_for_unstyled_node,
++    resolve_style_for_unstyled_node, skipped_contents_left_out,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+ use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+@@ -273,6 +274,15 @@ pub struct LayoutThread {
+     /// The elements whose boxes have `content-visibility: auto`.
+     auto_visibility_boxes: RwLock<AutoVisibilityBoxes>,
+ 
++    /// The elements whose skipped contents the next layout includes for a query.
++    skipped_contents_to_lay_out: FxHashSet<OpaqueNode>,
++
++    /// Whether a layout has left the contents of a box out.
++    left_contents_out: AtomicBool,
++
++    /// Whether the last layout left out contents that had been laid out before.
++    left_contents_out_anew: AtomicBool,
++
+     /// Styles outside anchor-positioned boxes that their last layout used.
+     anchor_inputs: Mutex<AnchorInputs>,
+ 
+@@ -698,6 +708,25 @@ impl Layout for LayoutThread {
+         })
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_skipped_contents_left_out(
++        &self,
++        node: TrustedNodeAddress,
++        including_node: bool,
++    ) -> Vec<OpaqueNode> {
++        if !self.left_contents_out.load(Ordering::Relaxed) {
++            return Vec::new();
++        }
++        with_layout_state(|| {
++            let node = unsafe { ServoLayoutNode::new(&node) };
++            skipped_contents_left_out(node, including_node)
++        })
++    }
++
++    fn lay_out_skipped_contents(&mut self, nodes: Vec<OpaqueNode>) {
++        self.skipped_contents_to_lay_out.extend(nodes);
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_element_inner_outer_text(&self, node: layout_api::TrustedNodeAddress) -> String {
+         with_layout_state(|| {
+@@ -1141,6 +1170,7 @@ impl Layout for LayoutThread {
+                 let restyled = reflow_request.restyle.is_some();
+                 let result = self.handle_reflow(reflow_request);
+                 if restyled {
++                    self.skipped_contents_to_lay_out.clear();
+                     self.remembered_sizes.get_mut().update(false);
+                     self.anchor_inputs.get_mut().remove_dropped_boxes();
+                 }
+@@ -1509,6 +1539,9 @@ impl LayoutThread {
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+             auto_visibility_boxes: Default::default(),
++            skipped_contents_to_lay_out: Default::default(),
++            left_contents_out: Default::default(),
++            left_contents_out_anew: Default::default(),
+             anchor_inputs: Default::default(),
+             position_options: Default::default(),
+             counter_values: Default::default(),
+@@ -2084,6 +2117,9 @@ impl LayoutThread {
+             counter_values: &mut counter_values,
+             remembered_sizes: &self.remembered_sizes,
+             auto_visibility_boxes: &self.auto_visibility_boxes,
++            skipped_contents_to_lay_out: &self.skipped_contents_to_lay_out,
++            left_contents_out: &self.left_contents_out,
++            left_contents_out_anew: &self.left_contents_out_anew,
+             style_context: self.build_shared_style_context(
+                 guards,
+                 &snapshot_map,
+@@ -2211,10 +2247,35 @@ impl LayoutThread {
+             dirty_root = dangerous_root_element;
+         }
+ 
++        self.forget_fragments_left_out(dangerous_root_element.as_node().layout_node());
++
+         let iframe_sizes = std::mem::take(&mut *layout_context.iframe_sizes.lock());
+         (phases, iframe_sizes, stylist_update.changed_web_fonts)
+     }
+ 
++    /// Drop the fragments of the contents that layout has just left out. They are from an
++    /// earlier layout and no longer part of the fragment tree, so a query must not find
++    /// them.
++    fn forget_fragments_left_out(&self, root: ServoLayoutNode<'_>) {
++        if !self.left_contents_out_anew.swap(false, Ordering::Relaxed) {
++            return;
++        }
++        let mut nodes = vec![root];
++        while let Some(node) = nodes.pop() {
++            let mut holds_old_fragments = false;
++            node.with_layout_box_base_including_pseudos(|base| {
++                holds_old_fragments |= base
++                    .contents_hold_old_fragments
++                    .swap(false, Ordering::Relaxed);
++            });
++            if holds_old_fragments {
++                node.clear_fragments_and_dirty_fragment_caches_of_descendants();
++            } else {
++                nodes.extend(node.flat_tree_children());
++            }
++        }
++    }
++
+     fn layout_styled_tree<'dom>(
+         &self,
+         layout_context: &mut LayoutContext,
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 64e9fe2faef95297d12cf2ad36e8d4f359d6da4a..c42c741df83b0c62a719408e34079fd994e3e9fc 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -8,6 +8,7 @@ use std::cell::LazyCell;
+ use std::ops::Deref;
+ use std::rc::Rc;
+ use std::sync::Arc;
++use std::sync::atomic::Ordering;
+ 
+ use app_units::Au;
+ use bitflags::bitflags;
+@@ -1530,6 +1531,37 @@ pub(crate) fn is_in_skipped_contents(node: ServoLayoutNode<'_>) -> bool {
+     .any(skips_contents)
+ }
+ 
++/// The ancestors of `node` in the flat tree whose boxes skip their contents, if the last
++/// layout left the contents of one of them out. A query for the geometry of `node` needs
++/// them. With `including_node` the node counts too, for a query about its own contents.
++#[expect(unsafe_code)]
++pub(crate) fn skipped_contents_left_out(
++    node: ServoLayoutNode<'_>,
++    including_node: bool,
++) -> Vec<OpaqueNode> {
++    let first = if including_node {
++        Some(node)
++    } else {
++        unsafe { node.dangerous_flat_tree_parent() }
++    };
++    let mut left_out = false;
++    let mut skipping = Vec::new();
++    for ancestor in std::iter::successors(first, |ancestor| unsafe {
++        ancestor.dangerous_flat_tree_parent()
++    }) {
++        // The box knows whether containment applies to it, which the style alone does not.
++        let mut skips_contents = false;
++        ancestor.with_layout_box_base_including_pseudos(|base| {
++            skips_contents |= base.style.skips_contents(base.base_fragment_info.flags);
++            left_out |= base.contents_left_out.load(Ordering::Relaxed);
++        });
++        if skips_contents {
++            skipping.push(ancestor.opaque());
++        }
++    }
++    if left_out { skipping } else { Vec::new() }
++}
++
+ /// Collect the geometry that progress is calculated from. If `viewport_writing_mode` is
+ /// set, `source` is the root element and the scroll container is the viewport.
+ /// <https://drafts.csswg.org/scroll-animations-1/#progress>
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index 9a58ed071f55fa3acdb43806fce90a1578d42c8c..66e6ff6ea63a66669b3d02a699c6117d3533cd14 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -330,9 +330,8 @@ impl CSSStyleDeclaration {
+                     .resolve_animation_target(self.pseudo)
+                     .unwrap_or_else(|| (style.element.as_rooted(), self.pseudo));
+                 let node = element.upcast::<Node>();
+-                let addr = node.to_trusted_node_address();
+                 node.owner_window()
+-                    .resolved_style_query(cx, addr, pseudo, property)
++                    .resolved_style_query(cx, node, pseudo, property)
+             },
+             CSSStyleOwner::Null => DOMString::new(),
+         }
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 7fd9a6f5564ead83864fb5db6c281665186c3211..348578946f5a6f2be8fbb7c11a4e129120c47c2b 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -477,6 +477,17 @@ impl Element {
+         }
+     }
+ 
++    /// Makes the next reflow lay this element out again.
++    pub(crate) fn relayout(&self, no_gc: &NoGC) {
++        let doc = self.node.owner_document_unrooted(no_gc);
++        let mut restyle = doc.ensure_pending_restyle(self);
++        restyle.hint.insert(RestyleHint::RESTYLE_SELF);
++        doc.note_dirty_element(no_gc, self);
++        restyle
++            .damage
++            .insert(RestyleDamage::from(LayoutDamage::Relayout));
++    }
++
+     pub(crate) fn has_dirty_descendants(&self) -> bool {
+         self.upcast::<Node>()
+             .get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS)
+diff --git a/components/script/dom/html/form_controls/htmlselectelement.rs b/components/script/dom/html/form_controls/htmlselectelement.rs
+index 7374d22f1f7a3c0c17b1a4460ac439336702817f..b86bb6e5ce93c71e3cf29781739b00fdc73ffd55 100644
+--- a/components/script/dom/html/form_controls/htmlselectelement.rs
++++ b/components/script/dom/html/form_controls/htmlselectelement.rs
+@@ -704,7 +704,7 @@ impl HTMLSelectElement {
+                 // The options have no style data of their own, since they are not in the flat tree.
+                 window.resolved_style_query(
+                     cx,
+-                    node.to_trusted_node_address(),
++                    &node,
+                     None,
+                     PropertyId::NonCustom(LonghandId::Display.into()),
+                 ) != "none"
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 6ac7d2d448bf0e9b13df6dda40c019fbabe405fc..4da7e29128c6d5343749ff8e6de9c85cdf559766 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3594,6 +3594,31 @@ impl Window {
+         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
+     }
+ 
++    /// Reflow for a query about the geometry of `node`. If the node is in skipped contents
++    /// that layout left out, lay them out too.
++    /// <https://drafts.csswg.org/css-contain-2/#cv-notes>
++    fn layout_reflow_for_node(&self, cx: &mut JSContext, query_msg: QueryMsg, node: &Node) {
++        // The scrollable area of a box comes from its own contents.
++        let including_node = query_msg == QueryMsg::ScrollingAreaOrOffsetQuery;
++        self.layout_reflow(cx, query_msg.clone());
++        let skipped = self
++            .layout
++            .borrow()
++            .query_skipped_contents_left_out(node.to_trusted_node_address(), including_node);
++        if skipped.is_empty() {
++            return;
++        }
++        for ancestor in node.inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc()) {
++            if skipped.contains(&ancestor.to_opaque()) &&
++                let Some(element) = ancestor.downcast::<Element>()
++            {
++                element.relayout(cx.no_gc());
++            }
++        }
++        self.layout.borrow_mut().lay_out_skipped_contents(skipped);
++        self.layout_reflow(cx, query_msg);
++    }
++
+     /// Trigger a reflow in preparation for subsequent queries that don't perform a reflow.
+     pub(crate) fn reflow_for_non_flushing_update_the_rendering_queries(&self, cx: &mut JSContext) {
+         self.reflow(
+@@ -3712,7 +3737,7 @@ impl Window {
+         area: BoxAreaType,
+         exclude_transform_and_inline: bool,
+     ) -> Option<Rect<Au, CSSPixel>> {
+-        self.layout_reflow(cx, QueryMsg::BoxArea);
++        self.layout_reflow_for_node(cx, QueryMsg::BoxArea, node);
+         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
+     }
+ 
+@@ -3774,14 +3799,14 @@ impl Window {
+         node: &Node,
+         area: BoxAreaType,
+     ) -> CSSPixelRectVec {
+-        self.layout_reflow(cx, QueryMsg::BoxAreas);
++        self.layout_reflow_for_node(cx, QueryMsg::BoxAreas, node);
+         self.layout
+             .borrow()
+             .query_box_areas(node.to_trusted_node_address(), area)
+     }
+ 
+     pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<f32, CSSPixel> {
+-        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
++        self.layout_reflow_for_node(cx, QueryMsg::ClientRectQuery, node);
+         self.layout
+             .borrow()
+             .query_client_rect(node.to_trusted_node_address())
+@@ -3829,7 +3854,12 @@ impl Window {
+         cx: &mut JSContext,
+         node: Option<&Node>,
+     ) -> Rect<f32, CSSPixel> {
+-        self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
++        match node {
++            Some(node) => {
++                self.layout_reflow_for_node(cx, QueryMsg::ScrollingAreaOrOffsetQuery, node)
++            },
++            None => self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery),
++        }
+         self.layout
+             .borrow()
+             .query_scrolling_area(node.map(Node::to_trusted_node_address))
+@@ -3925,16 +3955,16 @@ impl Window {
+     pub(crate) fn resolved_style_query(
+         &self,
+         cx: &mut JSContext,
+-        element: TrustedNodeAddress,
++        node: &Node,
+         pseudo: Option<PseudoElement>,
+         property: PropertyId,
+     ) -> DOMString {
+-        self.layout_reflow(cx, QueryMsg::ResolvedStyleQuery(property.clone()));
++        self.layout_reflow_for_node(cx, QueryMsg::ResolvedStyleQuery(property.clone()), node);
+ 
+         let document = self.Document();
+         let animations = document.animation_manager().sets();
+         DOMString::from(self.layout.borrow().query_resolved_style(
+-            element,
++            node.to_trusted_node_address(),
+             pseudo,
+             property,
+             animations,
+@@ -3974,7 +4004,7 @@ impl Window {
+         cx: &mut JSContext,
+         node: &Node,
+     ) -> (Option<DomRoot<Element>>, Rect<Au, CSSPixel>) {
+-        self.layout_reflow(cx, QueryMsg::OffsetParentQuery);
++        self.layout_reflow_for_node(cx, QueryMsg::OffsetParentQuery, node);
+         let response = self
+             .layout
+             .borrow()
+@@ -4004,7 +4034,10 @@ impl Window {
+         node: Option<&Node>,
+         flags: ScrollContainerQueryFlags,
+     ) -> Option<ScrollContainerResponse> {
+-        self.layout_reflow(cx, QueryMsg::ScrollParentQuery);
++        match node {
++            Some(node) => self.layout_reflow_for_node(cx, QueryMsg::ScrollParentQuery, node),
++            None => self.layout_reflow(cx, QueryMsg::ScrollParentQuery),
++        }
+         self.layout
+             .borrow()
+             .query_scroll_container(node.map(Node::to_trusted_node_address), flags)
+@@ -4083,7 +4116,7 @@ impl Window {
+         node: &Node,
+         point_in_viewport: Point2D<Au, CSSPixel>,
+     ) -> Option<(DomRoot<Node>, Utf32CodeUnits)> {
+-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        self.layout_reflow_for_node(cx, QueryMsg::TextIndexOrSegmentQuery, node);
+         let result = self
+             .layout
+             .borrow()
+@@ -4099,7 +4132,7 @@ impl Window {
+         node: &Node,
+         range: RangeAny<Utf32CodeUnits>,
+     ) -> CSSPixelRectVec {
+-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        self.layout_reflow_for_node(cx, QueryMsg::TextIndexOrSegmentQuery, node);
+         self.layout
+             .borrow()
+             .query_text_range_areas(node.to_trusted_node_address(), range)
+@@ -4116,7 +4149,7 @@ impl Window {
+         offset: Utf32CodeUnitsOrNodeOffset,
+         granularity: SegmentGranularity,
+     ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
+-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        self.layout_reflow_for_node(cx, QueryMsg::TextIndexOrSegmentQuery, node);
+         self.query_text_segment_without_reflow(
+             node,
+             offset,
+@@ -4161,7 +4194,7 @@ impl Window {
+         cx: &mut JSContext,
+         node: &Node,
+     ) -> Option<AxesOverflow> {
+-        self.layout_reflow(cx, QueryMsg::EffectiveOverflow);
++        self.layout_reflow_for_node(cx, QueryMsg::EffectiveOverflow, node);
+         self.query_effective_overflow_without_reflow(node)
+     }
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 6c1971af7fa061555613f1bf0fd56ff6c9cca9c2..70dc910279adf094911d5e59c19c022ad5439a49 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -575,6 +575,15 @@ pub trait Layout {
+     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
+     /// Whether an ancestor of this node in the flat tree skips its contents.
+     fn query_is_in_skipped_contents(&self, node: TrustedNodeAddress) -> bool;
++    /// The ancestors of this node in the flat tree that skip their contents, if the last
++    /// layout left the contents of one of them out. The node can count as one of them.
++    fn query_skipped_contents_left_out(
++        &self,
++        node: TrustedNodeAddress,
++        including_node: bool,
++    ) -> Vec<OpaqueNode>;
++    /// Makes the next layout include the skipped contents of these elements.
++    fn lay_out_skipped_contents(&mut self, nodes: Vec<OpaqueNode>);
+     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
+     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+     /// Query the scroll container for the given node. If node is `None`, the scroll container for
+@@ -905,7 +914,7 @@ impl ScrollTimelineGeometry {
+     }
+ }
+ 
+-#[derive(Debug, PartialEq)]
++#[derive(Clone, Debug, PartialEq)]
+ pub enum QueryMsg {
+     BoxArea,
+     BoxAreas,

@@ -1,1 +1,0 @@
-**Parse the SVG values of `pointer-events`.** Values such as `stroke`, `all` and `visiblePainted` needed the preference for unfinished SVG properties. They now always parse. `bounding-box` still doesn't.

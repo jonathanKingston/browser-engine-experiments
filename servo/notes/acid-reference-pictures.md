@@ -1,6 +1,6 @@
 # Why the Acid2 and Acid3 pictures fail
 
-`acid/acid2/reftest.html` and `acid/acid3/test.html` compare a finished page with a reference picture. Both fail in every saved full run. Each has one cause, and neither comes from the patch series: Servo never matches `:visited`, and WebRender's smooth sampling of a repeated 2×2 image is off by one colour level on some pixels. Both are in the unpatched pin and in upstream Servo's own [expected results](https://github.com/servo/servo/blob/875075355c13ed501ee9018ed0ba992d526addb6/tests/wpt/meta/acid/acid3/test.html.ini). The pending entry [`unscaledimages`](../pending/unscaledimages) removes the Acid2 difference on Linux. [The fix](#the-fix) below says what it does and what is still unchecked. The entry after it, [`borderpixelcentres`](../pending/borderpixelcentres), removes a fault of [border corners](#border-corners) that the first one brought out.
+`acid/acid2/reftest.html` and `acid/acid3/test.html` compare a finished page with a reference picture. Both fail in every saved full run. Each has one cause, and neither comes from the patch series: Servo never matches `:visited`, and WebRender's smooth sampling of a repeated 2×2 image is off by one colour level on some pixels. Both are in the unpatched pin and in upstream Servo's own [expected results](https://github.com/servo/servo/blob/875075355c13ed501ee9018ed0ba992d526addb6/tests/wpt/meta/acid/acid3/test.html.ini). Stage 1741, `unscaledimages`, removes the Acid2 difference on Linux. [The fix](#the-fix) below says what it does and what is still unchecked. Stage 1775, `borderpixelcentres`, removes a fault of [border corners](#border-corners) that the first one brought out.
 
 ## What was measured
 
@@ -100,7 +100,7 @@ No Mac or GPU run was made. A GPU rounds a sample position differently from Mesa
 
 ## Border corners
 
-The pending entry [`borderpixelcentres`](../pending/borderpixelcentres) follows `unscaledimages`. It removes the fault that cost [`background-size-042.html`](#the-page-that-lost-its-pass) its pass. The fault is in the unpatched pin.
+Stage 1775, `borderpixelcentres`, follows `unscaledimages`. It removes the fault that cost [`background-size-042.html`](#the-page-that-lost-its-pass) its pass. The fault is in the unpatched pin.
 
 ### Why a corner varies
 
