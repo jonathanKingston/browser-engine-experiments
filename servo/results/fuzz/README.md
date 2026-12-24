@@ -42,14 +42,18 @@ The first of these is also the `replaceWith()` bug above.
 
 A third run covered all nine page types with 250 new pages each. It used all 11 fixes on stage 824, still on `d7997db411`. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without `hiddenchildren`, `absolutesides` and `removeformathost`, and neither is fixed.
 
-- `mixed-700183`: removing an image next to an emoji leaves the old page height. It also fails on the unpatched pin.
+- `mixed-700183`, saved unreduced as [base-image-height](base-image-height.html): removing an image next to an emoji leaves the old page height. It also fails on the unpatched pin.
 - `layout-700183`: a nested table with padding of 10 million pixels changes size. The unpatched pin passes, so an earlier stage probably causes it.
 
 ## How it works
 
 Each page comes from a page type and a seed, so the same pair always gives the same page. The generator writes random CSS rules, then a tree of up to about 60 elements, then a list of script steps that change them. Three quarters of the CSS declarations on a page come from 14 properties picked for that page, which makes features meet more often than an even spread would. Values include ordinary, empty, huge and invalid ones.
 
-A page fails if the browser panics, exits or hangs. With `--relayout` it also fails if any box moves by more than a pixel once the root element has been hidden and shown again. `--reduce` deletes lines while the page still fails in the same way.
+A page fails if the browser panics, exits or hangs. With `--relayout` it also fails if any box moves by more than a pixel once the root element has been hidden and shown again. `--reduce` deletes lines while the page still fails in the same way. It reads the page saved in `--out` when there is one, and makes it from the seed otherwise.
+
+Failures are grouped by a signature: the place and message of a panic with its numbers removed, the first frame below the crash handler for a signal, or the name of the first element that moved for a stale layout. A reduced page keeps the signature of the page it started from.
+
+SVG and MathML trees start with an `svg` or `math` element, so that the HTML parser puts them in their namespace. Before that change about a fifth of the elements on `svg` and `mathml` pages were in it, and now about nine in ten are; the others are HTML inside `foreignObject`, `mtext` and `annotation-xml`. The seeds named in these results and in the notes came first. A `layout`, `typed`, `edit`, `canvas` or `idb` seed still gives the same page. An `svg`, `mathml`, `mixed` or `dom` seed gives a different one, so replay those from a saved page.
 
 To cover a new feature, add its properties to `PROPS`, or its elements and attributes to the matching lists. For a new page type, add its name to `KINDS` and its steps to `Gen`.
 

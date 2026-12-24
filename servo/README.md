@@ -571,7 +571,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result. The stage is named `filteroutsets`, but it changes only where the clip applies.
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
-491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
+491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing. Its `all-desc` case uses `div:nth-child(n)`, which matches every index and so records no dependency from this stage on: that time is the cost of skipping a selector that cannot change. The `quarter-desc` case measures the narrower restyle.
 492. **Use the computed line gap for MathML baselines.** Align the math strut with the same optional gap used by normal line height.
 493. **Carry same-origin initial history through document replacement.** Keep exposed entries when the initial blank document is replaced without sharing them across origins.
 494. **Dispatch navigation for inline frame documents.** Apply replacement rules to srcdoc loads and recheck the frame after running navigation handlers.
@@ -940,7 +940,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
 858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
 859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
-860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root. [check-root-paint.py](bench/check-root-paint.py) checks a screenshot of the [table root page](bench/root-table-background.html) on its own, and one of the [edge](bench/root-filter-edges.html) or [group](bench/root-filter-group.html) tiles against the saved Chromium 159 picture beside each page.
 861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
@@ -1832,7 +1832,7 @@ Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/resul
 | Full run, `svgroot` | 1,041 / 2,267 (45.92%) | 1,226 | 154 | 3 |
 | Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
 
-The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
+The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md). The [progress report](../blitz/results/servo.md) continues this table through the newest full run, so `blitz_overlap.py --check` fails after a full run until the report is written again.
 
 ### Timing and layout
 
@@ -2295,6 +2295,8 @@ python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
 python3 scripts/servo_peers.py
 python3 scripts/servo_peers.py --check
+python3 scripts/blitz_overlap.py
+python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
 
@@ -2321,6 +2323,8 @@ The known security advisories for the crates in Servo's `Cargo.lock` are in `res
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
 
 The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+
+The pages whose result changes between runs of one build are in `results/flaky/`, for the newest stage measured, unpatched Servo and four browsers' runs on wpt.fyi. A readiness check on the dashboard shows the share for the series. `scripts/servo_flaky.py` picks the sample and saves the runs, and [the note](notes/flaky-results.md) has the method.
 
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 
