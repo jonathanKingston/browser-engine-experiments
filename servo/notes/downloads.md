@@ -25,7 +25,11 @@ The name comes from the header, the attribute or the URL, in the order of the [s
 
 `net` then makes the name safe on every platform. It replaces path separators and the characters that Windows refuses, and removes control and invisible formatting characters, leading dots, and trailing dots and spaces. Windows device names get a leading underscore. `.lnk`, `.desktop` and similar files that a file manager acts on get the extension `.download`. Names are cut to 200 bytes and keep their extension. An empty result becomes `download`, with an extension for common types.
 
-The specification also asks for a matching extension when the name has a different one than the type. That is left out, because many servers send a generic type.
+The specification also adds a matching extension when the name has a different one than the type. The patch keeps the name, because servers often send a generic type. Turning off `compat_download_extension_enabled` follows the specification for the types that `net` has a list of extensions for.
+
+### Pings
+
+A link with both `download` and `ping` sends its pings before the navigate event, as other links do. The specification does not say in which order they come.
 
 ### Sandboxed frames
 
@@ -56,9 +60,9 @@ Everything here ran on Linux. The code for Windows and macOS is untested. Androi
 
 ## Measurements
 
-The release builds of `querytransition` and `linkdownload` ran 2,228 WPT pages with the same settings: every page about downloads, attachments and their sandbox, and controls for fetch, XHR, beacons, service workers, links, frames, history and the Navigation API. The runs were on Linux x86_64 without WPT's HTTP/3 server, because the machine has no IPv6. Then every page that changed ran four more times on both builds.
+The release builds of `svgcsstransform`, stage 1504, and `linkdownload` ran 2,228 WPT pages with the same settings: every page about downloads, attachments and their sandbox, and controls for fetch, XHR, beacons, service workers, links, frames, history and the Navigation API. The runs were on Linux x86_64 without WPT's HTTP/3 server, because the machine has no IPv6. Then every page that changed ran four more times on both builds.
 
-32 assertions on 14 pages never pass without the patches and pass in all five runs with them. There is no crash.
+32 assertions on 14 pages never pass without the patches and pass in all five runs with them. No page crashed, and no loss repeats.
 
 | Pages | Assertions gained |
 |---|---:|
@@ -68,11 +72,28 @@ The release builds of `querytransition` and `linkdownload` ran 2,228 WPT pages w
 | `fetch/metadata/generated/element-a` and `element-area` | 4 |
 | `navigation-api/ordering-and-transition/anchor-download` | 1 |
 
-The saved comparison holds one run of each build and also shows changes on `beacon-basic`, `stale-image`, `stale-script`, `window-open-204`, `the-history-interface/001`, `fetch-request-body-cancel` and `send-redirect`. These vary between runs of the same build. The one lost assertion is on `stale-script`. In 15 more runs it failed five times without the patches and four times with them.
+The saved comparison holds one run of each build, and also shows changes that are not from the patches.
+
+It loses 28 assertions on `fetch-event`, `static-router-fetch-event`, `static-router-mutiple-conditions` and `static-router-subresource`. `fetch-cors-exposed-header-names` ran before them in the same browser and [leaves its worker behind](service-worker-lifecycle.md#pages-that-depend-on-the-order). With that page first, both builds lose exactly these 28 in two of two runs. Without it, neither loses any.
+
+Nine more pages vary between runs of the same build. These are the runs that pass, or finish for `005` and the `srcdoc` page:
+
+| Page | Without | With |
+|---|---:|---:|
+| `redirect-keepalive` | 9 of 13 | 9 of 13 |
+| `stale-css` | 5 of 13 | 4 of 13 |
+| `stale-image` | 8 of 13 | 8 of 13 |
+| `navigation-unload-same-origin-fragment` | 9 of 13 | 8 of 13 |
+| `embedded-svg-document-fragment-does-not-scroll-parent` | 4 of 13 | 6 of 13 |
+| `unloading-documents/005` | 5 of 13 | 4 of 13 |
+| `iframe-loading-lazy-reload-location-reload` | 10 of 13 | 12 of 13 |
+| `iframe-loading-lazy-reload-navigation-reload` | 12 of 13 | 11 of 13 |
+| `srcdoc-lifecycle-crash-crbug-1472607` | 2 of 28 | 1 of 27 |
+
+All 21 pages in `html/semantics/links/downloading-resources` pass. 18 of them test link pings and passed before.
 
 Pages about downloads that still fail:
 
-- 18 `header-origin*` and `header-referrer*` pages test link pings.
 - Four `fetch-event-download*` pages load a worker script that is missing from the pinned WPT revision.
 - `resource-timing/iframe-with-download` and `back-204-205-download` fail as before. In the first, the frame still gets a timing entry. In the second, the page is unloaded before a response without content.
 - The WebDriver BiDi pages did not run.
@@ -83,6 +104,4 @@ WPT cannot see a saved file. `servo/bench/downloads.py` runs servoshell headless
 python3 servo/bench/downloads.py .runs/servo/servo/target/release/linkdownload
 ```
 
-Its 55 cases cover hostile, empty and long names, cross-origin links, sandboxed frames, existing files and symbolic links, a connection that breaks off, navigating away, stopping or closing the page during a download, exiting, and files of 1 GB. They pass by default, with `--multiprocess --temporary-storage`, and with permanent storage. Unit tests in `net`, `servo` and servoshell cover the API, canceling, the pauses and the names.
-
-The comparison was made on `querytransition`, the end of the series at the time. The patches also apply after `svgimagesize`, but no WPT pages ran there.
+Its 55 cases cover hostile, empty and long names, cross-origin links, sandboxed frames, existing files and symbolic links, a connection that breaks off, navigating away, stopping or closing the page during a download, exiting, and files of 1 GB. They pass by default, with `--multiprocess --temporary-storage`, and with permanent storage. Unit tests in `net`, `servo` and servoshell cover the API, canceling, the pauses and the names. All 55 also pass with `compat_download_extension_enabled` off, but only a unit test covers what that changes.

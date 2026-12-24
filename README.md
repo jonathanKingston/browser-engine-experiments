@@ -49,7 +49,7 @@ Run the same tests before and after each patch. Check for lost assertions even i
 
 The scripts, documentation and results in this repository use the [MIT License](LICENSE). Each patch keeps the license of the files it changes. A notice inside a patch takes precedence.
 
-* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The [ready-made counter styles](servo/patches/0023-international.patch) keep their W3C license.
+* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` and `*-webrender.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The [ready-made counter styles](servo/patches/0023-international.patch) keep their W3C license.
 * Patches to [Taffy](taffy/patches), including the `*-taffy.patch` files in the Servo series, use Taffy’s MIT License.
 * The `*-csp.patch`, `*-keyboard-types.patch`, `*-rtc.patch`, `*-rtc-ice.patch`, `*-rtc-sctp.patch`, `*-usvg.patch` and `*-xml5ever.patch` files in the Servo series use MIT OR Apache-2.0, like the crates they change.
 * [Blitz patches](blitz/patches) use MIT OR Apache-2.0, like most of Blitz, with these exceptions under MPL 2.0:

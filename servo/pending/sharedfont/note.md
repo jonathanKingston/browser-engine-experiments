@@ -1,0 +1,1 @@
+**Keep `@font-face` rules with the same file apart.** The font cache key gains the settings of the rule that change a font, so rules share one only if these agree. [Shared font faces](notes/shared-font-faces.md).
