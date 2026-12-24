@@ -4,7 +4,7 @@ Some patches do what other browsers or the WPT pages do, where a specification s
 
 Most of the preferences are named `compat_*_enabled` and are on by default. Turn one off with `--pref compat_drag_target_enabled=false`. The checkbox “Match other browsers where they differ from specifications” on `servo:preferences` changes all of those. A difference inside a new feature can use the preference of that feature instead, which turns off all of it.
 
-From `compattable` on, a patch adds a switch as a file, `components/config/compat/compat_NAME_enabled.md`, which holds the description. It reads the switch with `compat!(compat_NAME_enabled)`. The build makes the preference and its place under the checkbox from the file name. There is room for 64 switches.
+From `compattable` on, a patch adds a switch as a file, `components/config/compat/compat_NAME_enabled.md`, which holds the description. It reads the switch with `compat!(compat_NAME_enabled)`. The build makes the preference and its place under the checkbox from the file name. There is room for 64 switches, and for 256 with the pending `compatwords`.
 
 ## With a preference
 
