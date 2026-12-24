@@ -3168,6 +3168,65 @@ We ran the 19 pages with a lost page, a lost assertion or a new severe status si
 
 The other five lost pages passed again on both stages, except `send-redirect.htm`, which is unstable on both.
 
+## Full run through stage 1756
+
+The [topanchormode report](results/full/topanchormode.json.xz) records 108,120 passes out of 128,648 URLs (84.04%), a net gain of 731 over stage 1605. The Chrome and Safari priority group rose from 90,712 to 91,275 of 95,184 (95.89%). It is the first saved full run on Servo `158dd1a988`. The run at stage 1605 used `875075355c`, so the difference includes two days of upstream changes. The rest of the setup is the same. No shard was interrupted.
+
+The build came from the series at `9721a975`. Its Servo tree, `4cb42e5936`, differs from the pinned one by one line wrap in `element.rs`, and its `usvg` tree by one argument in a test. The report names the pinned trees.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 108,120 | 753 | 22 | 20,528 |
+| Both Firefox and Safari | 94,029 | 90,745 | 519 | 11 | 3,284 |
+| Either Firefox or Safari | 112,894 | 105,282 | 663 | 21 | 7,612 |
+| Firefox | 109,281 | 102,995 | 582 | 14 | 6,286 |
+| Safari | 97,642 | 93,032 | 600 | 18 | 4,610 |
+| Both Chrome and Safari | 95,184 | 91,275 | 574 | 11 | 3,909 |
+
+The comparison spans 151 stages. The largest gain is 386 pages in `css/css-view-transitions`. Next are 52 in `css/css-box`, 40 in `service-workers/service-worker` and 37 in `connection-allowlist/tentative`. Across all URLs, 3,805 assertions gained a pass and 58 lost one. Timeouts went from 1,203 to 1,075. No URL has a new crash.
+
+We ran the 39 pages with a lost page, a lost assertion or a new severe status six times on stages 1605 and 1756. 12 of the 22 lost pages passed every round at stage 1605 and failed every round at stage 1756. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| `clip-path-shape-circle-001.svg`\*, `-002.svg`\* and `-005.svg`\*, `preconnect-in-early-hints.h2`\* | [The move to the new Servo](notes/rebase-158dd1a988.md) |
+| `websockets/unload-a-document/002.html` in three variants and `004.html?default`; `traverse-after-crossorigin-redirect`, `traverse-keeps-own-activation` and `traverse-to-entry-initiated-by-crossorigin` with `?store` | They want the old document back from the history. [`reloadedframes` loads it again](notes/history-timeouts.md#pages-that-need-the-old-document). That note names three of them, and the others fail in the same way. |
+| `frame-ancestors-from-serviceworker-cross-site.https.sub` | [Partitioned service workers](notes/storage-partitioning.md) |
+
+The other ten are not repeatable losses. `bidi-box-model-005`, `position-absolute-in-inline-002` and `paste.https.html?white-space=pre` passed all twelve runs. The rest pass and fail on builds of stage 1605 or 1756.
+
+Ten of the 14 new timeouts and errors repeated in every round. Of those pages, only `frame-ancestors-from-serviceworker-cross-site` passed before. `table-attribute.html` loses 24 assertions every time, also from the move to the new Servo.
+
+## Full run through stage 2008
+
+The [hyphensproperty report](results/full/hyphensproperty.json.xz) records 109,128 passes out of 128,648 URLs (84.83%), a net gain of 1,008 over stage 1756. The Chrome and Safari priority group rose from 91,275 to 91,962 of 95,184 (96.61%). Both runs used Servo `158dd1a988`, WPT `c154e12b61`, macOS arm64, experimental features, dummy media and the `rtc` build. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 109,128 | 1,036 | 28 | 19,520 |
+| Both Firefox and Safari | 94,029 | 91,386 | 649 | 8 | 2,643 |
+| Either Firefox or Safari | 112,894 | 106,245 | 981 | 18 | 6,649 |
+| Firefox | 109,281 | 103,871 | 894 | 18 | 5,410 |
+| Safari | 97,642 | 93,760 | 736 | 8 | 3,882 |
+| Both Chrome and Safari | 95,184 | 91,962 | 695 | 8 | 3,222 |
+
+The comparison spans 252 stages. The largest gains are 102 pages in `html/cross-origin-opener-policy`, 80 in `html-ruby-extensions`, 62 in `css/css-sizing` and 48 in `css/css-ruby`. Across all URLs, 3,235 assertions gained a pass and 46 lost one. Timeouts went from 1,075 to 1,027. No URL has a new crash.
+
+We ran the 42 pages with a lost page, a lost assertion or a new severe status six times on stages 1756 and 2008. 24 of the 28 lost pages passed every round at stage 1756 and failed every round at stage 2008. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| Twelve in `html/canvas/*/layers/` | They passed by accident. Servo has no `beginLayer()`, and could not draw the SVG image in the reference either. `svgcanvas` draws it. |
+| `ruby-intrinsic-isize-002`\*, `ruby-justification-001`\*, `pseudo-first-line`, `line-clamp-026` | [Ruby layout](notes/ruby.md) |
+| `__secure.header.https`, `cross-origin-cookie-set`, `stateful-client-bounce.sub.https`, `stateless-client-bounce.sub.https` | [Third-party cookies are withheld](notes/third-party-cookies.md). |
+| `position-sticky-table-thead-top`\* | `positionedoffsetparent` |
+| `href-use-element`\*, `xml-lang-attribute.svg`\* | [They passed because nothing was drawn](notes/oldest-platform.md). The pending `svgusexlink` fixes the first. |
+| `grouping-pre-reftest-001`\* | Servo looks for a font with a glyph for the invisible U+202E, which makes the line taller. The pending `bidicontrolfont` is meant to fix it, but has not been tried on macOS. |
+
+The other four are not repeatable losses. `align-content-multicol` passed all twelve runs. `embedded-svg-document-fragment-does-not-scroll-parent.tentative`, `for-await-resolution-and-error.test262` and `mousemove-between` pass and fail on both stages.
+
+Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
