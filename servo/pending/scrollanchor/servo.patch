@@ -79,10 +79,10 @@ index 83fd5edd6087934cc362f7b7d0fce266a455df4e..10c19e644224eb993fbef0e4fa418064
  pub(crate) use stacking_context::*;
 diff --git a/components/layout/display_list/scroll_anchoring.rs b/components/layout/display_list/scroll_anchoring.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd4b699e61
+index 0000000000000000000000000000000000000000..0ac9dd2512a509894a3c6fe77565303c14a642ec
 --- /dev/null
 +++ b/components/layout/display_list/scroll_anchoring.rs
-@@ -0,0 +1,766 @@
+@@ -0,0 +1,851 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -90,7 +90,7 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +//! Adjust scroll positions so that content doesn't jump when something before it changes size.
 +//! <https://drafts.csswg.org/css-scroll-anchoring/>
 +
-+use std::cell::OnceCell;
++use std::cell::{Cell, OnceCell};
 +
 +use layout_api::{
 +    AxesOverflow, BoxAreaType, FragmentType, LayoutElement, LayoutNode,
@@ -107,6 +107,7 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +use style::dom::{NodeInfo, OpaqueNode};
 +use style::logical_geometry::WritingMode;
 +use style::properties::ComputedValues;
++use style::values::specified::Overflow;
 +use style::values::specified::box_::{Contain, OverflowAnchor};
 +use webrender_api::ExternalScrollId;
 +use webrender_api::units::{LayoutRect, LayoutVector2D};
@@ -127,6 +128,9 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +    /// The distance from the block start edge of the scrollport to that of the node, when
 +    /// the container isn't scrolled. It grows from left to right and from top to bottom.
 +    position: f32,
++    /// Whether to select another anchor after the next layout, because this one was selected
++    /// while there were nodes without a box that can be better.
++    is_provisional: bool,
 +}
 +
 +/// The anchors of all scroll containers that are scrolled, once a layout needs them.
@@ -134,6 +138,10 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +pub(crate) struct ScrollAnchoringState {
 +    #[ignore_malloc_size_of = "Keyed by a foreign type"]
 +    anchors: FxHashMap<ExternalScrollId, ScrollAnchor>,
++    /// The containers that were adjusted since the last rendering update, with the offsets that
++    /// they had before. Script can cause several adjustments that cancel each other out.
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    adjusted: FxHashMap<ExternalScrollId, LayoutVector2D>,
 +    /// The priority candidate that the anchors were selected with.
 +    #[ignore_malloc_size_of = "Contains a foreign type"]
 +    priority_candidate: Option<OpaqueNode>,
@@ -182,10 +190,36 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +        });
 +    }
 +
-+    /// Select another anchor before the next change to the layout.
++    /// Select other anchors before the next change to the layout, because something else has
++    /// scrolled a container. It can be a part of other containers and have their anchors in it.
 +    /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-invalidation>
-+    pub(crate) fn clear_anchor(&mut self, id: ExternalScrollId) {
-+        self.anchors.remove(&id);
++    pub(crate) fn note_scroll(&mut self, id: ExternalScrollId) {
++        self.anchors.clear();
++        self.adjusted.remove(&id);
++    }
++
++    /// Take the containers out of `moved_scroll_nodes` that script should hear about now.
++    /// Adjustments wait for a rendering update, and don't matter if they had no effect by then.
++    pub(crate) fn take_moved_scroll_nodes(
++        &mut self,
++        moved_scroll_nodes: &mut Vec<ExternalScrollId>,
++        scroll_tree: &ScrollTree,
++        is_rendering_update: bool,
++    ) -> Vec<ExternalScrollId> {
++        let mut result: Vec<_> = moved_scroll_nodes
++            .extract_if(.., |id| {
++                is_rendering_update || !self.adjusted.contains_key(id)
++            })
++            .collect();
++        if is_rendering_update {
++            let adjusted = std::mem::take(&mut self.adjusted);
++            result.retain(|id| {
++                adjusted
++                    .get(id)
++                    .is_none_or(|old_offset| scroll_tree.scroll_offset(*id) != Some(*old_offset))
++            });
++        }
++        result
 +    }
 +
 +    /// Select all anchors again if there is another priority candidate.
@@ -241,7 +275,14 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +                let Some(position) = container.position(node)
 +            {
 +                let node = node.opaque();
-+                self.anchors.insert(id, ScrollAnchor { node, position });
++                self.anchors.insert(
++                    id,
++                    ScrollAnchor {
++                        node,
++                        position,
++                        is_provisional: container.has_nodes_without_box.get(),
++                    },
++                );
 +            }
 +        }
 +    }
@@ -310,15 +351,21 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +                }
 +                offsets.insert(id, offset);
 +            }
-+            anchor.position = position;
-+            self.anchors.insert(id, anchor);
++            if !anchor.is_provisional {
++                anchor.position = position;
++                self.anchors.insert(id, anchor);
++            }
 +        }
 +
 +        let scroll_tree = &mut stacking_context_tree.paint_info.scroll_tree;
-+        scroll_tree
++        let moved: Vec<_> = scroll_tree
 +            .set_all_scroll_offsets(&offsets)
 +            .into_keys()
-+            .collect()
++            .collect();
++        for id in &moved {
++            self.adjusted.entry(*id).or_insert(old_offsets[id]);
++        }
++        moved
 +    }
 +}
 +
@@ -433,6 +480,8 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +    node: ServoLayoutNode<'dom>,
 +    style: ServoArc<ComputedValues>,
 +    writing_mode: WritingMode,
++    /// Whether the search for an anchor has seen a node that is new or was hidden.
++    has_nodes_without_box: Cell<bool>,
 +}
 +
 +type TextRects = OnceCell<FxHashMap<OpaqueNode, LayoutRect>>;
@@ -472,6 +521,7 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +            node,
 +            style,
 +            writing_mode,
++            has_nodes_without_box: Default::default(),
 +        })
 +    }
 +
@@ -509,15 +559,17 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +        region: &LayoutRect,
 +    ) -> Option<ServoLayoutNode<'dom>> {
 +        let mut candidate = None;
++        let mut is_in_container = self.node.is_document();
 +        for ancestor in inclusive_ancestors(node) {
 +            if ancestor == self.node {
-+                return self.examine(candidate?, region, &TextRects::new());
++                is_in_container = true;
++                break;
 +            }
 +            let Some(style) = computed_style(ancestor) else {
 +                // Shadow roots have no style.
 +                continue;
 +            };
-+            if is_excluded(&style) {
++            if is_excluded(&style) || self.is_scrolled(ancestor) {
 +                return None;
 +            }
 +            if candidate.is_none() && !style.get_box().display.is_contents() {
@@ -531,7 +583,9 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +                candidate = is_block.then_some(ancestor);
 +            }
 +        }
-+        None
++        candidate
++            .filter(|_| is_in_container)
++            .and_then(|candidate| self.examine(candidate, region, &TextRects::new()))
 +    }
 +
 +    /// <https://drafts.csswg.org/css-scroll-anchoring/#candidate-examination-algorithm>
@@ -548,7 +602,12 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +            return (!matches!(visibility(rect, region), Visibility::Clipped)).then_some(node);
 +        }
 +
-+        let style = computed_style(node)?;
++        let Some(style) = computed_style(node) else {
++            if node.as_element().is_some() {
++                self.has_nodes_without_box.set(true);
++            }
++            return None;
++        };
 +        if is_excluded(&style) {
 +            return None;
 +        }
@@ -557,29 +616,39 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +        }
 +
 +        let text_rects = TextRects::new();
-+        let (is_inline_box, is_scroll_container) =
++        let (is_inline_box, overflow) =
 +            self.stacking_context_tree
 +                .with_box_fragments(node, |fragments| {
 +                    let fragment = fragments.iter().find_map(Fragment::retrieve_box_fragment)?;
-+                    let flags = fragment.base.flags;
 +                    Some((
 +                        fragment.with_style().is_inline_box(),
-+                        style.establishes_scroll_container(flags),
++                        style.effective_overflow(fragment.base.flags),
 +                    ))
 +                })?;
 +        if is_inline_box {
 +            return self.examine_children(node, region, &text_rects);
 +        }
 +
-+        match visibility(&self.bounding_rect(node, &style)?, region) {
++        let rect = self.bounding_rect(node, &style)?;
++        match visibility(&rect, region) {
 +            Visibility::Clipped => None,
 +            Visibility::Full => Some(node),
-+            // The contents of another scroll container move when that one scrolls.
-+            Visibility::Partial if is_scroll_container => Some(node),
-+            Visibility::Partial => self
-+                .examine_children(node, region, &text_rects)
-+                .or_else(|| self.examine_absolute_descendants(node, region))
-+                .or(Some(node)),
++            // This container has an anchor of its own.
++            Visibility::Partial if self.is_scrolled(node) => Some(node),
++            Visibility::Partial => {
++                let mut region = *region;
++                if overflow.x != Overflow::Visible {
++                    region.min.x = region.min.x.max(rect.min.x);
++                    region.max.x = region.max.x.min(rect.max.x);
++                }
++                if overflow.y != Overflow::Visible {
++                    region.min.y = region.min.y.max(rect.min.y);
++                    region.max.y = region.max.y.min(rect.max.y);
++                }
++                self.examine_children(node, &region, &text_rects)
++                    .or_else(|| self.examine_absolute_descendants(node, &region))
++                    .or(Some(node))
++            },
 +        }
 +    }
 +
@@ -634,7 +703,7 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +            let Some(style) = computed_style(child) else {
 +                continue;
 +            };
-+            if is_excluded(&style) {
++            if is_excluded(&style) || self.is_scrolled(child) {
 +                continue;
 +            }
 +            if candidates.remove(&child.opaque()) &&
@@ -690,15 +759,31 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +            })
 +    }
 +
++    /// The scroll containers in between have to be unscrolled for this to be where the
++    /// rectangle is. That way the result doesn't depend on their offsets.
 +    fn rect_in_contents(
 +        &self,
 +        spatial_node_id: ScrollTreeNodeId,
-+        rect: LayoutRect,
++        mut rect: LayoutRect,
 +    ) -> Option<LayoutRect> {
 +        let scroll_tree = &self.stacking_context_tree.paint_info.scroll_tree;
-+        let (scroll_node_id, rect) =
-+            rect_in_nearest_scroll_node(scroll_tree, spatial_node_id, rect)?;
-+        (scroll_node_id == self.scroll_node_id).then_some(rect)
++        let mut node_id = spatial_node_id;
++        loop {
++            (node_id, rect) = rect_in_nearest_scroll_node(scroll_tree, node_id, rect)?;
++            if node_id == self.scroll_node_id {
++                return Some(rect);
++            }
++            node_id = scroll_tree.get_node(node_id).parent?;
++        }
++    }
++
++    fn is_scrolled(&self, node: ServoLayoutNode<'dom>) -> bool {
++        let id = combine_id_with_fragment_type(node.opaque().id(), FragmentType::FragmentBody);
++        let id = ExternalScrollId(id, self.info.external_id.1);
++        let scroll_tree = &self.stacking_context_tree.paint_info.scroll_tree;
++        scroll_tree
++            .scroll_offset(id)
++            .is_some_and(|offset| offset != LayoutVector2D::zero())
 +    }
 +
 +    fn border_box(&self, node: ServoLayoutNode<'dom>) -> Option<LayoutRect> {
@@ -841,7 +926,7 @@ index 0000000000000000000000000000000000000000..fefce2c00c8184eed88c43545414e4bd
 +}
 +
 +fn visibility(rect: &LayoutRect, region: &LayoutRect) -> Visibility {
-+    if !rect.intersects(region) {
++    if rect.is_empty() || !rect.intersects(region) {
 +        Visibility::Clipped
 +    } else if region.contains_box(rect) {
 +        Visibility::Full
@@ -934,7 +1019,7 @@ index f24c52f13b8f13f5162e19fb3594f8f62bc6e185..c869b8f72d8910f09960b60909b3d6ac
      mut node_id: ScrollTreeNodeId,
      mut rect: LayoutRect,
 diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
-index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70a384cd62 100644
+index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..b447db2d69e4a34b67770ed818341f2e24aa35a0 100644
 --- a/components/layout/layout_impl.rs
 +++ b/components/layout/layout_impl.rs
 @@ -115,8 +115,8 @@ use crate::context::{
@@ -974,7 +1059,7 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
              .scroll_tree
              .set_all_scroll_offsets(scroll_states);
 +        for id in offsets.keys() {
-+            self.scroll_anchoring_state.borrow_mut().clear_anchor(*id);
++            self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
 +        }
  
          // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
@@ -1007,7 +1092,7 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
                      &mut *self.pending_container_timing_records.borrow_mut(),
                  ),
 -                resnapped_scroll_nodes: self.resnapped_scroll_nodes.take(),
-+                moved_scroll_nodes: self.moved_scroll_nodes.take(),
++                moved_scroll_nodes: self.take_moved_scroll_nodes(&reflow_request.reflow_goal),
                  ..Default::default()
              })
          } else {
@@ -1064,10 +1149,24 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
                          if let Some(offset) = tree.paint_info.scroll_tree.scroll_offset(*id) {
                              scroll_offsets.insert(*id, offset);
                          }
-@@ -2568,6 +2592,69 @@ impl LayoutThread {
+@@ -2568,6 +2592,83 @@ impl LayoutThread {
          ran_layout
      }
  
++    fn take_moved_scroll_nodes(&self, reflow_goal: &ReflowGoal) -> Vec<ExternalScrollId> {
++        let stacking_context_tree = self.stacking_context_tree.borrow();
++        let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
++            return self.moved_scroll_nodes.take();
++        };
++        self.scroll_anchoring_state
++            .borrow_mut()
++            .take_moved_scroll_nodes(
++                &mut self.moved_scroll_nodes.borrow_mut(),
++                &stacking_context_tree.paint_info.scroll_tree,
++                matches!(reflow_goal, ReflowGoal::UpdateTheRendering),
++            )
++    }
++
 +    /// Remember what the user sees in each scroll container, as long as the fragments are those
 +    /// from before the changes that this reflow is for.
 +    /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-selection-algorithm>
@@ -1134,7 +1233,7 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
      fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
          if !ReflowPhases::necessary(&reflow_request.reflow_goal)
              .contains(ReflowPhases::StackingContextTreeConstruction)
-@@ -2668,22 +2755,45 @@ impl LayoutThread {
+@@ -2668,22 +2769,45 @@ impl LayoutThread {
              &mut new_stacking_context_tree.paint_info.scroll_tree,
          );
  
@@ -1167,7 +1266,7 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
          );
 -        self.resnapped_scroll_nodes_for_paint
 +        for id in &moved_scroll_nodes {
-+            self.scroll_anchoring_state.borrow_mut().clear_anchor(*id);
++            self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
 +        }
 +        for id in anchored_scroll_nodes {
 +            if !moved_scroll_nodes.contains(&id) {
@@ -1186,7 +1285,7 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
  
          if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
              new_stacking_context_tree
-@@ -2844,7 +2954,7 @@ impl LayoutThread {
+@@ -2844,7 +2968,7 @@ impl LayoutThread {
              &stacking_context_tree.paint_info,
              built_display_list,
          );
@@ -1195,13 +1294,13 @@ index c72c4abb3e9120d0514ee63e2835aff1db2eb8d6..fed24154611b6a9ad4f09c1b8bda2b70
              if let Some(offset) = stacking_context_tree
                  .paint_info
                  .scroll_tree
-@@ -2888,6 +2998,9 @@ impl LayoutThread {
+@@ -2888,6 +3012,9 @@ impl LayoutThread {
                  ScrollType::Script,
              )
          {
 +            self.scroll_anchoring_state
 +                .borrow_mut()
-+                .clear_anchor(external_scroll_id);
++                .note_scroll(external_scroll_id);
              self.paint_api.scroll_node_by_delta(
                  self.webview_id,
                  self.id.into(),
