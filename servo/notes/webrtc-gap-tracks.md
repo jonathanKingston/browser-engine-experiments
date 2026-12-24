@@ -256,7 +256,7 @@ Seven step 3 pages still fail:
 
 ## Step 4: transports, DTMF and statistics
 
-Eight entries. Each follows the one before it, and the first follows `rtcparameters`:
+Eight entries. Each follows the one before it, and the first follows `rtcicecandidateerror`. They were measured one by one directly after `rtcparameters`:
 
 | Entry | What it adds | Pages | Assertions | Timeouts |
 | --- | --- | ---: | ---: | ---: |
@@ -278,6 +278,15 @@ These are the same 430 pages with 3,933 assertions, after stage 1504, on libwebr
 * **Added lines:** 1,760, of which 250 are tests, where 1,500 to 2,500 were expected.
 
 The rows up to `rtctransportstats` were measured before the last correction to `rtcmediatransports`, which tracks the ICE credentials of all transports, so that `restartIce()` waits for each. The last row includes everything.
+
+**Rebased since:** the entries now follow `rtciceservers` and `rtcicecandidateerror`, which add [STUN and TURN](webrtc-gap-stun-turn.md). Only imports, the statistics of candidates and tests had to be merged. Every entry was built again, but only the ends were measured, with [their own comparison](../results/controls/rtcjitterbuffertarget-libwebrtc-rebased.json.gz):
+
+| Build with libwebrtc | Pages | Assertions | Timeouts |
+| --- | ---: | ---: | ---: |
+| `rtcicecandidateerror` | 189 | 2,446 / 3,933 | 44 |
+| All eight entries | 212 | 2,577 / 3,933 | 47 |
+
+No page or assertion is lost. One of the 23 pages is `enumerateDevices-with-navigation.https.html`, which [times out now and then](#step-3-codecs-and-parameters). Another is a part of `idlharness.https.window.html`, which needs both groups of entries.
 
 Four assertions depend on timing, so the totals move by one or two: “Validate selected candidate pair”, “iceConnectionState can go to checking without explictly calling addIceCandidate”, “RTCIceTransport.role should not change when the answerer initiates an ICE restart” and, in `protocol/candidate-exchange.https.html`, “Adding callee -> caller candidates from end-of-candidates gives a connection”. Each passed on some of these builds and failed on others.
 
@@ -308,7 +317,7 @@ These step 4 pages still fail:
 | `protocol/additional-codecs.html` | H.264. |
 | `protocol/unknown-media-types-negotiation.html` | Sections with an unknown media type, which libwebrtc does not check or reuse as the page wants. |
 
-`components/webrtc` has four new tests, for libwebrtc only: bundled sections that move to one transport, a rollback that forgets new transports, the bundle policies, and statistics with several transports. All 57 tests pass with `rtc`. With libwebrtc 71 of 77 pass, and the six that fail are [the known ones](webrtc-libwebrtc.md). Outside WPT, pages tried transports through bundling, rollback, stopping and closing, a restart of only one of two transports, strange tones and durations, jitter targets from 5e-324 to 1e308, and all of it on closed connections.
+`components/webrtc` has four new tests, for libwebrtc only: bundled sections that move to one transport, a rollback that forgets new transports, the bundle policies, and statistics with several transports. All 57 tests pass with `rtc`. With libwebrtc 78 of 84 pass after the rebase, and the six that fail are [the known ones](webrtc-libwebrtc.md). Outside WPT, pages tried transports through bundling, rollback, stopping and closing, a restart of only one of two transports, strange tones and durations, jitter targets from 5e-324 to 1e308, and all of it on closed connections.
 
 ## What the later areas need
 
