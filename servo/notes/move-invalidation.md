@@ -51,7 +51,7 @@ After the child is unlinked, the old parent goes through the same selector step 
 
 ## WPT
 
-Both comparisons are from macOS arm64.
+Both comparisons are from macOS arm64, on the series through `timerclear`, stage 1605. The series has since grown to stage 1756. The entries apply there, `hasdependencies` with new context lines only, but haven't been built there.
 
 | Entry | Pages | Pass before | Pass after | Assertions that changed |
 |---|---:|---:|---:|---:|
@@ -62,7 +62,7 @@ The first covers `dom/nodes/moveBefore`, `css/selectors`, `css/css-values/tree-c
 
 ## Changes from script
 
-FUZZ
+`scripts/servo_fuzz.py --relayout` compares a page after its script with a layout from scratch. For this run its steps that insert an element already in the page used `moveBefore()`. 100 pages each of the kinds `layout`, `mathml`, `dom` and `mixed` ran on `timerclear` and on a build with `movechildren`, `hasdependencies` and the six MathML entries. Three pages were stale before and one after, the same in three repeats. That one, `layout-57`, is 2 px too short on both builds, and wasn't traced.
 
 ## Not fixed
 
