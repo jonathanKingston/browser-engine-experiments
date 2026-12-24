@@ -1,0 +1,1 @@
+**useragentgecko**: the default user agent now carries `Gecko/20100101` before the `Servo/` token, as Firefox's does. Discourse takes an agent with neither a Gecko nor a WebKit token for a crawler and serves it a page without scripts. A user agent set with `-u` or by the embedder is never changed, and the preference `compat_user_agent_gecko_token_enabled` turns the token off.

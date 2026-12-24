@@ -1,1 +1,0 @@
-**Count the first redirect of a navigation once.** The navigation listed its first URL twice. `redirectCount` was one too high, and the limit came after 19 redirects where Fetch allows 20. [The count](notes/navigation-redirect-limit.md#the-first-redirect-counted-twice).
