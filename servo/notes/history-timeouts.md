@@ -98,7 +98,7 @@ The state lives in the constellation, in memory only, and goes away with its his
 
 ## Pages that need the old document
 
-The full run of stage 1724, `topanchormode`, lost three pages that passed at stage 1504, in all seven runs on each build:
+The full run of stage 1756, `topanchormode`, lost three pages that passed at stage 1504. They fail in all four repeats too, and pass in all four at stage 1504:
 
 - `websockets/unload-a-document/002.html?default`
 - `websockets/unload-a-document/004.html?default`
