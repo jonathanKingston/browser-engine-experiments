@@ -1,1 +1,0 @@
-**Let a scrollable `<body>` report its own scrolling area in quirks mode.** `scrollWidth` and `scrollHeight` gave the viewport even when the body was potentially scrollable. Drop when upstream Servo checks it.

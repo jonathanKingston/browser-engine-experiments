@@ -575,6 +575,19 @@ def combined_run(found, browsers, groups):
             "file": f"{REPOSITORY}servo/results/combined/{servo_combined.REPORT}"}, gained, lost
 
 
+def recurring_crashes(rows, latest):
+    """Return the stage the saved crash list was last examined at, and each page with what that found.
+
+    The list names the stage in its `STAGE_observation` and `STAGE_evidence` columns.
+    """
+    examined = [name.removesuffix("_observation") for name in (rows[0] if rows else ()) if name.endswith("_observation")]
+    if len(examined) != 1:
+        raise ValueError("The recurring crash list needs one observation column")
+    stage = examined[0]
+    return stage, [{"url": row["url"], "nightly": row["nightly"], "examined": row[stage], "latest": latest[row["url"]],
+                    "observation": row[f"{stage}_observation"], "evidence": row[f"{stage}_evidence"]} for row in rows]
+
+
 def build():
     servo, browsers = reference()
     index = stages()
@@ -701,7 +714,7 @@ def build():
         })
 
     with (RESULTS / "recurring.csv").open() as stream:
-        recurring = [{**row, "latest": latest_rows[row["url"]]} for row in csv.DictReader(stream)]
+        examined, recurring = recurring_crashes(list(csv.DictReader(stream)), latest_rows)
     crashes = [{"url": test, "nightly": servo[test], "estimate": landed[test],
                 "browsers": [product for product in PRODUCTS if test in browsers[product]]}
                for test in sorted(latest_rows) if latest_rows[test] == "CRASH"]
@@ -812,7 +825,8 @@ def build():
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
-        "crashes": crashes, "recurring": recurring, "blitz": blitz,
+        "crashes": crashes, "recurring": recurring,
+        "recurring_stage": {"name": examined, "stage": index[examined]}, "blitz": blitz,
         "media": {**media, "number": index[media["stage"]]},
         "webgl": webgl,
     }
