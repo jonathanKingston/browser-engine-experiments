@@ -78,11 +78,11 @@ class ServoWptTest(unittest.TestCase):
 
 
 class RunInfoTest(unittest.TestCase):
-    def start(self, *extra, ipv6=True, running=0, error=None):
+    def start(self, *extra, binary="base", ipv6=True, running=0, error=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
-                "out/servo/target/release/base": "#!/bin/sh\n", "urls.txt": "/a.html\n",
+                f"out/servo/target/release/{binary}": "#!/bin/sh\n", "urls.txt": "/a.html\n",
                 "wpt/tools/localpaths.py": "", "wpt/wptrunner/__init__.py": "",
                 "wpt/tools/webtransport/h3/webtransport_h3_server.py":
                     "async def _connect_to_server(host, port):\n    pass\n",
@@ -97,7 +97,7 @@ class RunInfoTest(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
-            (root / "out/servo/target/release/base").chmod(0o755)
+            (root / "out/servo/target/release" / binary).chmod(0o755)
             done = subprocess.run(
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
                  str(running),
@@ -115,6 +115,12 @@ class RunInfoTest(unittest.TestCase):
         expected = {"product": "servo", "revision": PINS["wpt"]}
         self.assertEqual(self.start()[0], expected)
         self.assertEqual(self.start("--harness", "h2flow")[0], {**expected, "harness": "h2flow"})
+
+    def test_a_libwebrtc_build_is_kept_apart(self):
+        info, _, options = self.start("--webrtc", "libwebrtc", binary="base-libwebrtc")
+        self.assertEqual(info["webrtc"], "libwebrtc")
+        self.assertTrue(options[options.index("--binary") + 1].endswith("/base-libwebrtc"))
+        self.assertEqual(options[options.index("--browser-version") + 1], "base")
 
     def test_a_multiprocess_run_needs_content_processes(self):
         self.assertTrue(self.start("--multiprocess", running=2)[0]["multiprocess"])

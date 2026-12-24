@@ -114,6 +114,7 @@ def panics(log):
 
 def main():
     # wptrunner workers put a different setup.py on sys.path.
+    from replay_servo import WEBRTC, binary_name
     from servo_score import PINS, source_pins
     from setup import check_wpt
 
@@ -131,6 +132,8 @@ def main():
     parser.add_argument("--processes", type=int)
     parser.add_argument("--multiprocess", action="store_true",
                         help="run pages in content processes, and keep the browser's output beside the report")
+    parser.add_argument("--webrtc", choices=WEBRTC, default="rtc",
+                        help="WebRTC backend of the build to run")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--urls", type=Path)
     group.add_argument("--shard", type=int, choices=range(1, 7))
@@ -143,9 +146,9 @@ def main():
     else:
         wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
-    binary = engine / "target/release" / args.stage
+    binary = engine / "target/release" / binary_name(args.stage, args.webrtc)
     if not binary.is_file():
-        parser.error(f"Build {args.stage} first")
+        parser.error(f"Build {binary.name} first")
     log = args.report.resolve().with_suffix(".log")
     for path in [args.report, *([log] if args.multiprocess else [])]:
         if path.exists():
@@ -206,6 +209,8 @@ def main():
             info["harness"] = args.harness
         if args.multiprocess:
             info["multiprocess"] = True
+        if args.webrtc != "rtc":
+            info["webrtc"] = args.webrtc
         return info
 
     wpttest.get_run_info = pinned_run_info

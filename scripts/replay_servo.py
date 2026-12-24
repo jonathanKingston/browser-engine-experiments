@@ -13,6 +13,7 @@ from servo_score import DATA, PINS, REBASES, pins_for_revision, previous_pins, s
 from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
+WEBRTC = ("rtc", "libwebrtc")
 HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
 
 
@@ -211,7 +212,11 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
+def binary_name(stage, webrtc="rtc"):
+    return stage if webrtc == "rtc" else f"{stage}-{webrtc}"
+
+
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False, webrtc="rtc"):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
@@ -226,15 +231,17 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
                         "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
         env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
                    PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    # Servo uses rtc unless this feature is on.
+    features = ["--features", webrtc] if webrtc != "rtc" else []
     with local_sources(out, crates, pins) as config:
         if lint:
-            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
+            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack, *features,
                             "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
             return
-        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
+        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, *features, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     target = engine / "target/release"
-    binary = target / (name + "-optimized" if optimized else name)
+    binary = target / (binary_name(name, webrtc) + ("-optimized" if optimized else ""))
     shutil.copy2(target / "servoshell", binary)
     print(binary)
 
@@ -258,6 +265,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
+    parser.add_argument("--webrtc", choices=WEBRTC, default="rtc",
+                        help="WebRTC backend to build. libwebrtc saves STAGE-libwebrtc")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -267,9 +276,10 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history)
     if args.lint:
-        build(out, stage, args.jobs, pins, args.media_stack, lint=True)
+        build(out, stage, args.jobs, pins, args.media_stack, lint=True, webrtc=args.webrtc)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized,
+              webrtc=args.webrtc)
 
 
 if __name__ == "__main__":

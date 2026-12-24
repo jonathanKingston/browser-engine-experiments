@@ -24,12 +24,12 @@ class FullRunTests(unittest.TestCase):
         pins.start()
         self.addCleanup(pins.stop)
 
-    def reports(self, name, count=2, os="mac"):
+    def reports(self, name, count=2, os="mac", **extra):
         paths = []
         for i in range(6):
             path = self.folder / f"{name}-{i}.json"
             info = dict(product="servo", browser_version=name, revision=PINS["wpt"],
-                        processor="aarch64", os=os, os_version="27", debug=False)
+                        processor="aarch64", os=os, os_version="27", debug=False, **extra)
             sub = {"name": "repeated", "status": "PASS"}
             row = {"test": f"/{i}", "status": "OK", "subtests": [sub] * (count if i == 1 else 2)}
             path.write_text(json.dumps({"run_info": info, "results": [row]}))
@@ -63,6 +63,18 @@ class FullRunTests(unittest.TestCase):
         index.write_text(json.dumps(records))
         with self.assertRaisesRegex(ValueError, "parent"):
             list(local_runs(self.folder))
+
+    def test_the_webrtc_backend_can_change_between_runs(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors", webrtc="libwebrtc"), self.folder)
+        platforms = [platform for _, platform, _ in local_runs(self.folder)]
+        self.assertEqual([p.get("webrtc") for p in platforms], [None, "libwebrtc"])
+        shards = self.reports("gridaxes", webrtc="libwebrtc")
+        report = json.loads(shards[0].read_text())
+        del report["run_info"]["webrtc"]
+        shards[0].write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "platforms"):
+            record("gridaxes", shards, self.folder)
 
     def test_reject_wrong_shards_or_stage(self):
         parts = self.reports("base")

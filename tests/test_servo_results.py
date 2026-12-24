@@ -210,6 +210,7 @@ class ServoResultsTests(unittest.TestCase):
 
         def check_build(args, **kwargs):
             self.assertIn("--locked", args)
+            self.assertEqual("libwebrtc" in args[:args.index("--")], webrtc == "libwebrtc")
             self.assertEqual(kwargs["env"].get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), level)
             config = (out / "stylo.toml").read_text()
             for key, directory in keys.items():
@@ -219,12 +220,12 @@ class ServoResultsTests(unittest.TestCase):
             raise RuntimeError("stopped build")
 
         # A quick build lowers the optimization level. An optimized one leaves Servo's settings alone.
-        for optimized, level in ((False, "1"), (True, None)):
+        for optimized, level, webrtc in ((False, "1", "rtc"), (True, None, "libwebrtc")):
             with patch("replay_servo.source_pins", return_value={"nested": keys}), \
                     patch("replay_servo.subprocess.run", side_effect=check_build), \
                     patch.dict("os.environ", clear=True):
                 with self.assertRaisesRegex(RuntimeError, "stopped build"):
-                    build(out, "nested", 1, optimized=optimized)
+                    build(out, "nested", 1, optimized=optimized, webrtc=webrtc)
             self.assertEqual(lock.read_bytes(), original)
 
     def test_resume_with_new_dependency(self):
