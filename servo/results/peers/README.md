@@ -1,6 +1,6 @@
 # Which WPTs does Servo miss that other engines pass?
 
-On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `svgimagesize` misses **8,998** of them. All three browsers pass **5,320** of those misses.
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `quirksbodyscroll` misses **6,734** of them. All three browsers pass **3,589** of those misses.
 
 The [complete local runs](../full) use macOS arm64, experimental features and dummy media. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
@@ -24,6 +24,7 @@ The [complete local runs](../full) use macOS arm64, experimental features and du
 | Local [mapcontext](../full/mapcontext.json.xz) | 100,999 / 128,648 (78.51%) | 97,682 / 109,684 (89.06%) | 85,362 / 92,701 (92.08%) |
 | Local [hoverretarget](../full/hoverretarget.json.xz) | 101,339 / 128,648 (78.77%) | 97,938 / 109,684 (89.29%) | 85,552 / 92,701 (92.29%) |
 | Local [svgimagesize](../full/svgimagesize.json.xz) | 104,767 / 128,648 (81.44%) | 100,686 / 109,684 (91.80%) | 87,381 / 92,701 (94.26%) |
+| Local [quirksbodyscroll](../full/quirksbodyscroll.json.xz) | 107,312 / 128,648 (83.42%) | 102,950 / 109,684 (93.86%) | 89,112 / 92,701 (96.13%) |
 
 ## Firefox and Safari
 
@@ -46,6 +47,7 @@ The first set contains URLs that both Firefox and Safari pass, regardless of Chr
 | Local [mapcontext](../full/mapcontext.json.xz) | 86,319 / 94,029 (91.80%) | 99,004 / 112,894 (87.70%) | 7,710 | 13,890 |
 | Local [hoverretarget](../full/hoverretarget.json.xz) | 86,514 / 94,029 (92.01%) | 99,300 / 112,894 (87.96%) | 7,515 | 13,594 |
 | Local [svgimagesize](../full/svgimagesize.json.xz) | 88,432 / 94,029 (94.05%) | 102,174 / 112,894 (90.50%) | 5,597 | 10,720 |
+| Local [quirksbodyscroll](../full/quirksbodyscroll.json.xz) | 90,200 / 94,029 (95.93%) | 104,594 / 112,894 (92.65%) | 3,829 | 8,300 |
 
 To replay the latest local gaps, use `python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. Use `--missing either` for the larger set, with the common gaps first. Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).
 
@@ -55,35 +57,35 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 
 | Only these peers pass | URLs | Local Servo passes | Local Servo misses |
 |---|---:|---:|---:|
-| Chrome, Firefox, Safari | 92,701 | 87,381 | 5,320 |
-| Chrome, Firefox | 13,172 | 10,852 | 2,320 |
-| Chrome, Safari | 2,483 | 1,402 | 1,081 |
-| Firefox, Safari | 1,328 | 1,051 | 277 |
+| Chrome, Firefox, Safari | 92,701 | 89,112 | 3,589 |
+| Chrome, Firefox | 13,172 | 11,192 | 1,980 |
+| Chrome, Safari | 2,483 | 1,558 | 925 |
+| Firefox, Safari | 1,328 | 1,088 | 240 |
 
 ## Largest gaps by test directory
 
 | Area | At least two pass | Servo misses | Of those, all three pass |
 |---|---:|---:|---:|
 | `css/css-view-transitions` | 430 | 399 | 365 |
-| `html/semantics` | 2,466 | 391 | 239 |
-| `webdriver/tests` | 469 | 338 | 3 |
-| `html/canvas` | 3,277 | 234 | 110 |
-| `css/CSS2` | 6,263 | 227 | 167 |
-| `third_party/test262` | 52,542 | 183 | 10 |
-| `css/css-anchor-position` | 502 | 169 | 123 |
-| `html/browsers` | 680 | 163 | 66 |
+| `webdriver/tests` | 469 | 339 | 3 |
+| `html/semantics` | 2,466 | 246 | 145 |
+| `html/canvas` | 3,277 | 194 | 89 |
+| `third_party/test262` | 52,542 | 182 | 9 |
 | `webcodecs` | 232 | 161 | 72 |
-| `css/css-text` | 1,629 | 136 | 77 |
-| `css/css-text-decor` | 303 | 135 | 35 |
-| `css/filter-effects` | 411 | 133 | 81 |
-| `css/css-scroll-snap` | 159 | 127 | 102 |
-| `css/css-grid` | 1,665 | 123 | 79 |
-| `css/css-masking` | 560 | 120 | 74 |
-| `css/css-writing-modes` | 1,231 | 119 | 91 |
-| `css/css-transforms` | 926 | 116 | 103 |
-| `html/cross-origin-opener-policy` | 128 | 113 | 83 |
-| `webrtc` | 148 | 113 | 100 |
-| `css/css-fonts` | 490 | 106 | 78 |
+| `css/filter-effects` | 411 | 132 | 80 |
+| `css/css-text-decor` | 303 | 131 | 31 |
+| `css/css-text` | 1,629 | 129 | 73 |
+| `html/cross-origin-opener-policy` | 128 | 112 | 83 |
+| `webrtc` | 148 | 109 | 96 |
+| `html/browsers` | 680 | 106 | 48 |
+| `html/syntax` | 399 | 101 | 64 |
+| `webvtt/rendering` | 92 | 91 | 33 |
+| `css/css-sizing` | 736 | 90 | 71 |
+| `webaudio/the-audio-api` | 280 | 90 | 55 |
+| `html/rendering` | 460 | 85 | 62 |
+| `css/css-overflow` | 494 | 84 | 41 |
+| `css/css-grid` | 1,665 | 81 | 56 |
+| `css/css-writing-modes` | 1,231 | 79 | 57 |
 
 See [every area with a URL that two peers pass](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
 

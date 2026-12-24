@@ -1,0 +1,1 @@
+**Move a radical with its aligned content.** `align-content` on a `<msqrt>` or `<mroot>` taller than its content moved the base and left the surd and overbar at the top. The offset was applied to a fraction's bar only. It now moves the radical's two paint rectangles as well. See [the notes](notes/mathml-paint-fixes.md).
