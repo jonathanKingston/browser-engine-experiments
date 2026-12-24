@@ -219,17 +219,17 @@ Five step 2 pages still fail:
 
 ## Step 3: codecs and parameters
 
-`rtcparameters` adds `getCapabilities()` and `getParameters()` to senders and receivers, `setParameters()`, `setCodecPreferences()`, and the `sendEncodings` of `addTransceiver()`. The same 430 pages after stage 1504, on libwebrtc with the preference on:
+`rtcparameters` adds `getCapabilities()` and `getParameters()` to senders and receivers, `setParameters()`, `setCodecPreferences()`, and the `sendEncodings` of `addTransceiver()`. The same 430 pages after stage 1504, on libwebrtc with the preference on, with [the saved comparison](../results/controls/rtcparameters-libwebrtc.json.gz):
 
 | Build with libwebrtc | Pages | Assertions | Timeouts |
 | --- | ---: | ---: | ---: |
 | `rtclocaltracks` | 168 | 2,247 / 3,933 | 40 |
 | `rtcparameters` | 190 | 2,445 / 3,933 | 44 |
 
-* **Gained:** 22 pages, and none is lost or crashes. Of the 27 pages of step 3, 20 pass now, where 15 to 22 were expected. This is from one run.
+* **Gained:** 22 pages, and none is lost or crashes. Of the 27 pages of step 3, 20 pass now, where 15 to 22 were expected. A second run had the same totals.
 * **Timeouts:** four more simulcast pages time out, because they now get as far as waiting for video.
 * **Lost:** one assertion, in `protocol/simulcast-answer.html`. It passed because `setParameters()` did nothing. libwebrtc offers a disabled encoding as `~rid`, which the test does not allow.
-* **Added lines:** 1,930, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
+* **Added lines:** 1,931, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
 
 The default build, with `rtc` and the preference off, has not been measured yet.
 
