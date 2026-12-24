@@ -1,0 +1,1 @@
+**Partition service workers by storage key.** Registrations, workers and clients belong to the origin and, for a cross-site frame, the top-level site. The constellation decides the key, except for the fetch of a navigation or worker script. See the [notes](notes/storage-partitioning.md).

@@ -1,0 +1,254 @@
+Subject: [PATCH] webrender: Sample an unscaled image without interpolation
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+diff --git a/webrender/Cargo.toml b/webrender/Cargo.toml
+index 888c0de20b9cb7b9a5e3aaf0151eb14c59ed94c2..f4369a222a5b41942393bb6f27598c37edc6aa16 100644
+--- a/webrender/Cargo.toml
++++ b/webrender/Cargo.toml
+@@ -25,7 +25,8 @@ debugger = ["hyper", "hyper-util", "http-body-util", "tokio", "serde_json", "url
+ [build-dependencies]
+ build-parallel = "0.1.2"
+ glslopt = "0.1.14"
+-webrender_build = { workspace = true }
++# Use the registry crates that Servo uses, here and below, so that their types match.
++webrender_build = "0.70"
+ 
+ [dependencies]
+ bincode = "1.0"
+@@ -44,10 +45,10 @@ rayon = "1"
+ ron = { optional = true, version = "0.12.0" }
+ serde = { optional = true, version = "1.0", features = ["serde_derive"] }
+ smallvec = "1"
+-api = { workspace = true }
+-webrender_build = { workspace = true }
+-malloc_size_of = { workspace = true }
+-glyph_rasterizer = { workspace = true, default-features = false }
++api = { version = "0.70", package = "webrender_api" }
++webrender_build = "0.70"
++malloc_size_of = { version = "0.2.2", package = "wr_malloc_size_of" }
++glyph_rasterizer = { version = "0.70.1", package = "wr_glyph_rasterizer", default-features = false }
+ svg_fmt = "0.4"
+ tracy-rs = "0.1.2"
+ derive_more = { version = "2", features = ["add_assign"] }
+@@ -56,7 +57,7 @@ glean = { workspace = true, optional = true }
+ firefox-on-glean = { version = "0.1.0", optional = true }
+ swgl = { workspace = true, optional = true }
+ topological-sort = "0.1"
+-peek-poke = { version = "0.3", path = "../peek-poke" }
++peek-poke = "0.3"
+ allocator-api2 = { version = "0.2.18", features = ["alloc", "serde"] }
+ zeitstempel = "0.2.0"
+ hyper = { version = "1", optional = true, features = ["server", "http1"] }
+diff --git a/webrender/src/frame_builder.rs b/webrender/src/frame_builder.rs
+index e038e7cab334619eea1941b233a2b602ca0fd21a..b3db41e5930461968d4a5ca35e4c8558f1259707 100644
+--- a/webrender/src/frame_builder.rs
++++ b/webrender/src/frame_builder.rs
+@@ -72,6 +72,7 @@ pub struct FrameBuilderConfig {
+     pub low_quality_pinch_zoom: bool,
+     pub max_shared_surface_size: i32,
+     pub enable_dithering: bool,
++    pub sample_unscaled_images_nearest: bool,
+ }
+ 
+ /// A set of default / global resources that are re-built each frame.
+diff --git a/webrender/src/prepare.rs b/webrender/src/prepare.rs
+index dc2392ce7ef4b7b73ea51be91196c640003edcd5..b227b5e60c11277cb63ea85503c0bc0e05873fa9 100644
+--- a/webrender/src/prepare.rs
++++ b/webrender/src/prepare.rs
+@@ -1099,7 +1099,9 @@ fn prepare_interned_prim_for_render(
+ 
+             // For SWGL, evaluating the gradient is faster than reading from the texture cache.
+             let mut should_cache = !frame_context.fb_config.is_software
+-                && frame_state.resource_cache.texture_cache.allocated_color_bytes() < 10_000_000;
++                && frame_state.resource_cache.texture_cache.allocated_color_bytes(
++                    frame_context.fb_config.sample_unscaled_images_nearest,
++                ) < 10_000_000;
+             if should_cache {
+                 let surface = &frame_state.surfaces[pic_context.surface_index.0];
+                 let clipped_surface_rect = surface.get_surface_rect(
+@@ -1236,7 +1238,9 @@ fn prepare_interned_prim_for_render(
+             // while avoiding this much boilerplate for each primitive that uses
+             // caching.
+             let mut should_cache = frame_context.fb_config.is_software
+-                && frame_state.resource_cache.texture_cache.allocated_color_bytes() < 30_000_000;
++                && frame_state.resource_cache.texture_cache.allocated_color_bytes(
++                    frame_context.fb_config.sample_unscaled_images_nearest,
++                ) < 30_000_000;
+             if should_cache {
+                 let surface = &frame_state.surfaces[pic_context.surface_index.0];
+                 let clipped_surface_rect = surface.get_surface_rect(
+diff --git a/webrender/src/prim_store/image.rs b/webrender/src/prim_store/image.rs
+index debadff30fb8464c07e9b9aff9db22d77da3b1ac..06864f93f3067a8af6e481b11663a44a0165ae4a 100644
+--- a/webrender/src/prim_store/image.rs
++++ b/webrender/src/prim_store/image.rs
+@@ -544,7 +544,7 @@ pub fn prepare_image_quads(
+         .intersection(&prim_rect)
+         .unwrap();
+ 
+-    let request = ImageRequest {
++    let mut request = ImageRequest {
+         key: image_data.key,
+         rendering: image_data.image_rendering,
+         tile: None,
+@@ -559,15 +559,31 @@ pub fn prepare_image_quads(
+     match image_properties.tiling {
+         // Non-tiled (most common) path.
+         None => {
++            let effective_stretch_size = image_data.stretch_size.resolve(prim_rect);
++            let prim_rect = image_properties.adjustment.map_local_rect(&prim_rect);
++            let stretch_size = image_properties.adjustment.map_stretch_size(effective_stretch_size);
++
++            if frame_context.fb_config.sample_unscaled_images_nearest
++                && request.rendering == ImageRendering::Auto
++                && image_properties.external_image.is_none()
++                && covers_one_pixel_per_texel(
++                    quad_transform,
++                    &prim_rect,
++                    stretch_size,
++                    image_data.tile_spacing,
++                    image_properties.descriptor.size,
++                )
++            {
++                // Every sample falls on the middle of a texel. Interpolating can then only
++                // add the rounding error of the sample position to the result.
++                request.rendering = ImageRendering::Pixelated;
++            }
++
+             let size = frame_state.resource_cache.request_image(
+                 request,
+                 &mut frame_state.frame_gpu_data.f32,
+             );
+ 
+-            let effective_stretch_size = image_data.stretch_size.resolve(prim_rect);
+-            let prim_rect = image_properties.adjustment.map_local_rect(&prim_rect);
+-            let stretch_size = image_properties.adjustment.map_stretch_size(effective_stretch_size);
+-
+             let mut src_task_id = frame_state.rg_builder.add().init(
+                 RenderTask::new_image(size, request, false)
+             );
+@@ -715,6 +731,43 @@ pub fn prepare_image_quads(
+     }
+ }
+ 
++/// Whether an image drawn at `rect`, and repeated there every `stretch_size` plus `spacing`,
++/// puts each texel of its `size` on exactly one device pixel.
++fn covers_one_pixel_per_texel(
++    transform: &QuadTransformState,
++    rect: &LayoutRect,
++    stretch_size: LayoutSize,
++    spacing: LayoutSize,
++    size: DeviceIntSize,
++) -> bool {
++    // An 8-bit result cannot show a sample that is within 1/512 of a texel from the middle
++    // of that texel. Each of the three checks below allows a third of that.
++    const TOLERANCE: f32 = 1.0 / 1536.0;
++
++    let Some(transform) = transform.as_2d_scale_offset() else {
++        return false;
++    };
++
++    let origin: DevicePoint = transform.map_point(&rect.min);
++    let length: DeviceSize = transform.map_size(&rect.size());
++    let stretch: DeviceSize = transform.map_size(&stretch_size);
++    let period: DeviceSize = transform.map_size(&(stretch_size + spacing));
++
++    let aligned = |value: f32, tolerance: f32| (value - value.round()).abs() <= tolerance;
++    let axis = |origin: f32, length: f32, stretch: f32, period: f32, texels: i32| {
++        // The error of one repetition adds up over all of them.
++        let repetitions = (length / period).max(1.0);
++
++        texels > 0
++            && aligned(origin, TOLERANCE)
++            && (stretch - texels as f32).abs() <= TOLERANCE
++            && aligned(period, TOLERANCE / repetitions)
++    };
++
++    axis(origin.x, length.width, stretch.width, period.width, size.width)
++        && axis(origin.y, length.height, stretch.height, period.height, size.height)
++}
++
+ fn edge_flags_for_tile_spacing(tile_spacing: &LayoutSize) -> EdgeMask {
+     let mut flags = EdgeMask::empty();
+ 
+diff --git a/webrender/src/renderer/init.rs b/webrender/src/renderer/init.rs
+index ff1ae8a7b465a7dd4bb78ec4468473a42f15fbae..6b19b3707dd84883e55bb3a1ff9db76f42a82573 100644
+--- a/webrender/src/renderer/init.rs
++++ b/webrender/src/renderer/init.rs
+@@ -123,6 +123,9 @@ pub struct WebRenderOptions {
+     pub use_optimized_shaders: bool,
+     pub enable_aa: bool,
+     pub enable_dithering: bool,
++    /// Sample an image without interpolation when each of its texels covers exactly
++    /// one device pixel.
++    pub sample_unscaled_images_nearest: bool,
+     pub max_recorded_profiles: usize,
+     pub precache_flags: ShaderPrecacheFlags,
+     /// Enable sub-pixel anti-aliasing if a fast implementation is available.
+@@ -229,6 +232,7 @@ impl Default for WebRenderOptions {
+             use_optimized_shaders: false,
+             enable_aa: true,
+             enable_dithering: false,
++            sample_unscaled_images_nearest: false,
+             debug_flags: DebugFlags::empty(),
+             max_recorded_profiles: 0,
+             precache_flags: ShaderPrecacheFlags::empty(),
+@@ -558,6 +562,7 @@ pub fn create_webrender_instance(
+         low_quality_pinch_zoom: options.low_quality_pinch_zoom,
+         max_shared_surface_size: options.max_shared_surface_size,
+         enable_dithering: options.enable_dithering,
++        sample_unscaled_images_nearest: options.sample_unscaled_images_nearest,
+     };
+     info!("WR {:?}", config);
+ 
+@@ -654,7 +659,14 @@ pub fn create_webrender_instance(
+         .as_ref()
+         .map(|handler| handler.create_similar());
+ 
+-    let texture_cache_config = options.texture_cache_config.clone();
++    let mut texture_cache_config = options.texture_cache_config.clone();
++    if options.sample_unscaled_images_nearest {
++        // Most images are unscaled. Give the textures that hold them the room of the
++        // linear ones.
++        texture_cache_config.color8_nearest_texture_size = texture_cache_config
++            .color8_nearest_texture_size
++            .max(texture_cache_config.color8_linear_texture_size);
++    }
+     let mut picture_tile_size = options.picture_tile_size.unwrap_or(crate::tile_cache::TILE_SIZE_DEFAULT);
+     // Clamp the picture tile size to reasonable values.
+     picture_tile_size.width = picture_tile_size.width.max(128).min(4096);
+diff --git a/webrender/src/scene.rs b/webrender/src/scene.rs
+index 184375499cc57ef2867ee2658692dbba82133154..2cce112b4954976245921fe8b78305c21a846ce8 100644
+--- a/webrender/src/scene.rs
++++ b/webrender/src/scene.rs
+@@ -323,6 +323,7 @@ impl BuiltScene {
+                 low_quality_pinch_zoom: false,
+                 max_shared_surface_size: 2048,
+                 enable_dithering: false,
++                sample_unscaled_images_nearest: false,
+             },
+         }
+     }
+diff --git a/webrender/src/texture_cache.rs b/webrender/src/texture_cache.rs
+index e14c26bd31905835d341537d825d14b9bc69ee9d..c9f9f782748fa97ef3dee53c0b36761c4f3db73b 100644
+--- a/webrender/src/texture_cache.rs
++++ b/webrender/src/texture_cache.rs
+@@ -1578,8 +1578,14 @@ impl TextureCache {
+         self.lru_cache.size_of(ops)
+     }
+ 
+-    pub fn allocated_color_bytes(&self) -> usize {
+-        self.bytes_allocated[BudgetType::SharedColor8Linear as usize]
++    /// `with_nearest` adds the textures that are sampled without interpolation, for when
++    /// unscaled images are kept there.
++    pub fn allocated_color_bytes(&self, with_nearest: bool) -> usize {
++        let mut bytes = self.bytes_allocated[BudgetType::SharedColor8Linear as usize];
++        if with_nearest {
++            bytes += self.bytes_allocated[BudgetType::SharedColor8Nearest as usize];
++        }
++        bytes
+     }
+ }
+ 
