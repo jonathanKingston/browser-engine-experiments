@@ -1,1 +1,0 @@
-**Restyle the siblings of a `:has()` anchor at the top of a shadow tree.** With `.a:has(.x) + .b` in a shadow root, a change to `.x` left `.b` alone when `.a` was a direct child of the root, because such a child has no parent element to restyle from. The restyle now starts from the host, as the test for `of S` already did.

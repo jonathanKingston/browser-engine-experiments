@@ -1,1 +1,0 @@
-**Fire `popstate` for every traversal within a document.** Going back to the first entry of a reloaded document fired nothing, so routers kept showing the old page. The new document does not know the state id of its own entry, and the check for a changed id took both for the same entry. [Causes and measurements](notes/library-trial.md#first-patches).

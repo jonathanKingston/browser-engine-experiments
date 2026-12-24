@@ -2,7 +2,7 @@
 
 The [Blitz coverage run](coverage/full.json.gz) passed 4,105 URLs that [Servo nightly](../../servo/results/reference.tsv.gz) missed on WPT `c154e12b61`. Chrome Stable and Safari Stable both passed 2,267 of these. Each query variant counts separately. This selection favors Blitz by design.
 
-Servo passed **1,955 / 2,267 (86.24%)** at `quirksbodyscroll`, the latest build to test the whole selection. The [run history](../../servo/README.md#blitz-overlap) covers changes to the Servo revision, workers and test order. See [full-suite scores](../../servo/results/progress.md) for overall support.
+Servo passed **1,957 / 2,267 (86.33%)** at `timerclear`, the latest build to test the whole selection. The [run history](../../servo/README.md#blitz-overlap) covers changes to the Servo revision, workers and test order. See [full-suite scores](../../servo/results/progress.md) for overall support.
 
 ## Complete runs and subsequent focused tests
 
@@ -21,16 +21,17 @@ The [original comparison](../../servo/results/blitz-overlap.csv) is the starting
 | `hoverretarget` | 2,267 | 8 | 0 | 1,574 / 2,267 (69.43%) |
 | `svgimagesize` | 2,267 | 228 | 0 | 1,802 / 2,267 (79.49%) |
 | `quirksbodyscroll` | 2,267 | 153 | 0 | 1,955 / 2,267 (86.24%) |
+| `timerclear` | 2,267 | 2 | 0 | 1,957 / 2,267 (86.33%) |
 
 ## Remaining by area
 
-The last observation of each URL leaves **312 remaining**. The last column counts those where Firefox Stable also passes.
+The last observation of each URL leaves **310 remaining**. The last column counts those where Firefox Stable also passes.
 
 | Area | `tryorder` | `sanitizerdeclarative` | Last observed | Remaining | Also Firefox |
 |---|---:|---:|---:|---:|---:|
-| All | 909 / 2,267 (40.10%) | 1,058 / 2,267 (46.67%) | 1,955 / 2,267 (86.24%) | 312 | 282 |
+| All | 909 / 2,267 (40.10%) | 1,058 / 2,267 (46.67%) | 1,957 / 2,267 (86.33%) | 310 | 280 |
 | css/filter-effects | 0 / 44 (0.00%) | 1 / 44 (2.27%) | 6 / 44 (13.64%) | 38 | 37 |
-| css/css-sizing | 42 / 80 (52.50%) | 42 / 80 (52.50%) | 53 / 80 (66.25%) | 27 | 27 |
+| css/css-sizing | 42 / 80 (52.50%) | 42 / 80 (52.50%) | 54 / 80 (67.50%) | 26 | 26 |
 | css/css-flexbox | 34 / 91 (37.36%) | 34 / 91 (37.36%) | 69 / 91 (75.82%) | 22 | 19 |
 | html/rendering | 3 / 27 (11.11%) | 3 / 27 (11.11%) | 5 / 27 (18.52%) | 22 | 18 |
 | css/css-contain | 104 / 130 (80.00%) | 106 / 130 (81.54%) | 115 / 130 (88.46%) | 15 | 15 |
@@ -40,9 +41,9 @@ The last observation of each URL leaves **312 remaining**. The last column count
 | css/css-tables | 1 / 17 (5.88%) | 1 / 17 (5.88%) | 4 / 17 (23.53%) | 13 | 9 |
 | css/css-pseudo | 4 / 13 (30.77%) | 4 / 13 (30.77%) | 4 / 13 (30.77%) | 9 | 8 |
 | css/css-backgrounds | 0 / 82 (0.00%) | 0 / 82 (0.00%) | 74 / 82 (90.24%) | 8 | 6 |
-| css/css-writing-modes | 187 / 209 (89.47%) | 187 / 209 (89.47%) | 202 / 209 (96.65%) | 7 | 7 |
 | css/css-grid | 208 / 236 (88.14%) | 208 / 236 (88.14%) | 230 / 236 (97.46%) | 6 | 5 |
 | css/css-transforms | 0 / 98 (0.00%) | 0 / 98 (0.00%) | 92 / 98 (93.88%) | 6 | 6 |
+| css/css-writing-modes | 187 / 209 (89.47%) | 187 / 209 (89.47%) | 203 / 209 (97.13%) | 6 | 6 |
 | html/semantics | 12 / 27 (44.44%) | 12 / 27 (44.44%) | 21 / 27 (77.78%) | 6 | 6 |
 | css/css-text-decor | 2 / 7 (28.57%) | 2 / 7 (28.57%) | 2 / 7 (28.57%) | 5 | 4 |
 | css/selectors | 2 / 13 (15.38%) | 2 / 13 (15.38%) | 8 / 13 (61.54%) | 5 | 5 |

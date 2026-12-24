@@ -1,1 +1,0 @@
-**Break a line before an isolated or embedded inline box.** The bidi control characters of the box are not in any text segment, so a break found in front of them was lost. `aaaa <bdi>bbbb</bdi>` never wrapped. The break now belongs to the segment that follows. Upstream Servo has the same bug at the pin. Drop when upstream keeps these breaks.

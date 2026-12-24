@@ -1,1 +1,0 @@
-**Ignore a link's style sheet if the link left while it was parsed.** Servo checks that a `<link>` is still in the document when its download ends, then parses the sheet on another thread. A link removed during that time still added its sheet, which kept styling the page. Check again after parsing. Drop when upstream Servo does this.
