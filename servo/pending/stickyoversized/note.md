@@ -1,1 +1,0 @@
-**Keep the start inset of sticky boxes that are larger than their view.** If a box and both of its insets don't fit in the scrollport, the specification [reduces the inset at the end edge](https://drafts.csswg.org/css-position/#stickypos-insets), which depends on the writing mode of the containing block. Drop when upstream does the same.

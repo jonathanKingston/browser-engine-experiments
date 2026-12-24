@@ -1,0 +1,1 @@
+**Don't parse a style sheet again when nothing changed.** Setting `textContent` to the empty string on an empty `style` element discarded rules from `insertRule()`. Drop when upstream runs the children changed steps only for changes.

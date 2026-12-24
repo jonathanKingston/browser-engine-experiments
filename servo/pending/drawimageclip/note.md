@@ -1,1 +1,0 @@
-**Move the `drawImage()` destination when the source is clipped.** If the source rectangle started outside the image, the result had the right size but was drawn at the wrong position. The unpatched pin has the same bug. Drop when upstream Servo fixes it.

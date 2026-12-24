@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -90,6 +90,19 @@ This [pending patch](../pending/siblinginvalidation/note.md) restyles only the d
 * **What is left:** Backbone still takes about 10% longer than unpatched Servo, and jQuery about 13%. These include `formvalidity` and `svgstyle`, which this patch doesn't touch.
 * The machine, build settings and Speedometer version are [the same kind](#how-it-was-measured) as before, in a random browser order each round. [The rounds](../bench/compare/siblinginvalidation) are saved.
 
+## `layoutimageload`
+
+Stage 1532 lays out some documents once more before their `load` event. This moves work out of the timed step of `TodoMVC-Preact-Complex-DOM`, so **the better time of that suite is not a speed-up**. The two Preact suites were timed with and without the patch on 24 December 2026, for 30 rounds. The build was stage 1504 with the 39 patches that later landed as stages 1523 to 1561.
+
+| Suite | Suite time | Whole run | Noise, whole run |
+|---|---|---|---|
+| `TodoMVC-Preact-Complex-DOM` | 0.833 (0.813–0.853) | 1.015 (1.004–1.027) | 1.009 (0.996–1.021) |
+| `TodoMVC-Preact` | 0.993 (0.970–1.016) | 0.997 (0.984–1.011) | 1.015 (0.997–1.034) |
+
+* **Whole run** is the time until the page reports its results. The patch makes it at most slightly longer.
+* **Noise** compares two copies of the build without the patch.
+* The machine and flags are [the same kind](#how-it-was-measured) as before. The times for each round are not saved, and the other suites weren't timed.
+
 ## Four fixes together
 
 Stage 1562, `columnflexswitch`, was timed with and without four pending patches on 24 December 2026: [`linkparse`](../pending/linkparse/note.md), [`sheetorder`](../pending/sheetorder/note.md), [`siblinginvalidation`](../pending/siblinginvalidation/note.md) and [`neverinvalid`](../pending/neverinvalid/note.md). The affected suites ran for 16 rounds and the rest for five.
@@ -121,10 +134,80 @@ The first table has the time Speedometer reports. The second has the whole run, 
 | All 32, geometric mean | 1.138 (1.091–1.188) | 0.938 (0.935–0.942) | 1.068 (1.024–1.114) |
 
 * **Against the earlier 1.149:** that was stage 1504 with `siblinginvalidation` alone, in other rounds. Part of the difference comes from `layoutimageload`, stage 1532, which makes Preact's suite time look better by moving a layout to before `load`. It doesn't shorten the whole run. Leaving Preact out gives 1.114 (1.090–1.138) for the other 31.
-* **`Editor-CodeMirror` is a newer slowdown.** It takes 1.553 (1.480–1.635) of the unpatched time. It took 0.972 at stage 1143 and about 1.6 at stage 1504, so a stage between those causes it. These patches don't. Nobody has traced it.
-* **`React-Stockcharts-SVG`** takes 2.131 (1.994–2.284). Panning and zooming are the slow steps. It is in the figures for all 32, but not in the 31 at the top of this note.
-* **WebComponents** still takes 38% longer over the whole run, though only 8% longer in suite time. That is loading, and it isn't explained.
+* **`Editor-CodeMirror`** takes 1.553 (1.480–1.635) of the unpatched time, but unpatched Servo fails in this suite and skips most of the work. [It isn't a slowdown](#editor-codemirror-cant-be-compared). Leaving it out of the same five rounds gives these means for the other 31:
+
+    | 31 suites, without CodeMirror | 1562 against unpatched | With the fixes, against 1562 | With the fixes, against unpatched |
+    |---|---|---|---|
+    | Suite time | 1.120 (1.104–1.134) | 0.981 (0.964–0.996) | 1.098 (1.072–1.125) |
+    | Whole run | 1.137 (1.088–1.189) | 0.938 (0.934–0.942) | 1.066 (1.020–1.115) |
+    | Whole run, also without Perf-Dashboard | 1.189 (1.172–1.208) | 0.933 (0.925–0.940) | 1.109 (1.084–1.131) |
+
+* **The means for the whole run are too low.** In two of the five rounds unpatched Servo stalled in `Perf-Dashboard`, for 84 and 163 seconds instead of about four. Its suite times were normal. Leaving out only that suite gives 1.188 (1.172–1.207), 0.933 (0.926–0.940) and 1.109 (1.085–1.133) for the other 31. Use these for the whole run. The stall wasn't traced.
+
+* **`React-Stockcharts-SVG`** takes 2.131 (1.994–2.284). [Panning and zooming](#react-stockcharts-svg) are the slow steps. It is in the figures for all 32, but not in the 31 at the top of this note.
+* **WebComponents** still takes 38% longer over the whole run, though only 8% longer in suite time. That is [loading](#webcomponents-loading).
 * The method is [the same](#how-it-was-measured), in a random browser order each round. No run failed. [The rounds](../bench/compare/combinedfixes) are saved.
+
+## Three more suites
+
+These were traced on 24 December 2026, on the same machine as the four fixes. Each run started a fresh browser. The ratios are of medians over the iterations of a run, so they don't match the tables above exactly.
+
+### `Editor-CodeMirror` can't be compared
+
+In unpatched Servo, `Range.getClientRects()` on part of a text node returns rectangles of zero width. CodeMirror divides by that width, throws in both timed steps, and never shows the long document. Stage 1321, `rangerects`, fixed the rectangles. The editor now shows 71 lines and 293 elements, as in Chromium.
+
+An override of `getClientRects` in the page confirmed it, in eight runs of 12 iterations each:
+
+| Comparison | Suite time |
+|---|---|
+| 1562 against unpatched | 1.545 (1.489–1.595) |
+| 1562 with zero-width rectangles, which brings the error back, against unpatched | 1.026 (0.995–1.053) |
+| 1562 against unpatched with working rectangles, so that both do the work | 0.967 (0.951–0.984) |
+
+No other suite reported an error of its own in unpatched Servo, in one iteration of each.
+
+One difference from Chromium remains. For one unbroken line of text, `getClientRects()` returns a rectangle for each word, where Chromium returns one. CodeMirror reads only the first, and works out a character width of 1.19 pixels instead of 8.
+
+### `React-Stockcharts-SVG`
+
+Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. Stage 351, `svgmutation`, is part of the cause. With that stage's extra invalidation switched off, an iteration serialises 17 times instead of 27 and takes 0.797 (0.788–0.806) of the time. What causes the other repeats wasn't traced.
+
+A trial build kept the serialising until the next rendering update. It cut 27 serialisations in an iteration to 4. Five runs of six iterations gave:
+
+| Comparison | Suite time |
+|---|---|
+| 1562 against unpatched | 2.393 (2.370–2.418) |
+| Trial against 1562 | 0.574 (0.562–0.583) |
+| Trial against unpatched | 1.373 (1.350–1.395) |
+
+Some of the last figure is the redrawing that unpatched Servo leaves out. The rest wasn't split up.
+
+[`svgserializelate`](../pending/svgserializelate/note.md) is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
+
+| Suite | Rounds × iterations | Suite time |
+|---|---|---|
+| `React-Stockcharts-SVG` | 5 × 6 | 0.578 (0.566–0.588) |
+| `React-Stockcharts-SVG`, again | 7 × 6 | 0.590 (0.556–0.640) |
+| `Charts-observable-plot` | 5 × 5 | 0.992 (0.980–1.003) |
+| `TodoMVC-Backbone` | 7 × 5 | 1.008 (0.991–1.025) |
+| `TodoMVC-jQuery` | 7 × 2 | 0.978 (0.966–0.990) |
+
+The patch shouldn't affect the two TodoMVC suites, so the jQuery figure is probably noise.
+
+### WebComponents loading
+
+No single stage explains it. In ten runs of eight iterations, the median time from starting to load the page to the end of the last step was:
+
+| Build | Against unpatched |
+|---|---|
+| 1299 | 1.521 (1.501–1.542) |
+| 1299 with the seven suspects off | 1.129 (1.109–1.150) |
+| 1562 | 1.612 (1.587–1.634) |
+| 1562 with the four fixes | 1.240 (1.219–1.266) |
+
+One profile of each build has the script thread busy for 182 ms while loading in unpatched Servo, and 269 ms in 1562 with the fixes. The difference is spread out: styling 17 ms, stacking contexts 16, serialising SVG about 14, layout 11, the box tree 8, display lists 6, parsing 5 and other work 10.
+
+Two layouts now run just before `load`, for web fonts (1022 `fontloadevent`) and for images (1532 `layoutimageload`). Skipping both gives 0.995 (0.979–1.012) of the whole run, so they only move work. Keeping SVG serialising until the next rendering update gives 0.991 (0.980–1.004).
 
 ## `svgdisplay` has no fix
 
