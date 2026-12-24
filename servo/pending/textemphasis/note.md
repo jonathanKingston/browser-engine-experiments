@@ -1,0 +1,1 @@
+**Draw emphasis marks with `text-emphasis`.** Set a half-size mark beside each character, and make the line taller if `line-height` is less than the text and its marks need. It uses the experimental preference `layout_css_text_emphasis_enabled`. [Placement, results and what still fails](notes/text-emphasis.md).

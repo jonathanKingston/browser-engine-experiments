@@ -1,1 +1,0 @@
-**Add and remove adopted stylesheets one at a time.** Assigning a list calls back for each sheet, and every call rebuilt the whole set. Append a new sheet at the end, or remove one that appears once, without touching the others. Duplicates still rebuild the set, because the last copy decides the order. Drop when upstream Servo stops rebuilding.
