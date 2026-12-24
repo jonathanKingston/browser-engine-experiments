@@ -50,7 +50,9 @@ I reduced one of the 18 pages to a `hidden="until-found"` box with ten descendan
 
 The build before the entry is already wrong here in every row, so the scrollable area of a skipping box was not reliable after incremental layout before this entry. The entry is right in one row where the old build is wrong, and wrong by a different amount in another. The rectangles of the box and of all its descendants are the same in both builds and match a layout from scratch. After the next frame both builds agree with each other and with a layout from scratch.
 
-I did not find the cause. It is not the positioned children and not the script-set `contain-intrinsic-size`: the difference stays when either is removed. This is open, and `content-visibility-check.py` does not yet compare scroll sizes with a layout from scratch at every step.
+The fragment trees show where the number comes from. In the tree after the entry, one child of the box (a `position: sticky` `<div>` that script appended) carries a cached scrollable overflow of `[0, 236.28, 240×33]` while its own rectangle is at `y = 203.28`: 33px lower, which is one appended sibling. The tree from scratch has no cached value on that fragment and derives it from the rectangle. So a fragment that layout reused kept the scrollable overflow it had at an earlier position. That is the kind of error the build before the entry also has here; the entry reuses and rebuilds fragments at different moments, so the stale amount differs.
+
+I did not look for where the cached overflow should be cleared when a reused fragment moves. That is open and is not specific to skipped contents. `content-visibility-check.py` does not yet compare scroll sizes with a layout from scratch at every step, which is how this went unnoticed in the build before.
 
 ## Timings
 
