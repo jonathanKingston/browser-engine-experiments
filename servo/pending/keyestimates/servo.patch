@@ -1,0 +1,131 @@
+diff --git a/components/script/dom/indexeddb/idbdatabase.rs b/components/script/dom/indexeddb/idbdatabase.rs
+index e1956d9533bcc098104d91f5f272ea8b36ef67fe..b5b78727d3d242a3e87ddde7abb82f633a5be715 100644
+--- a/components/script/dom/indexeddb/idbdatabase.rs
++++ b/components/script/dom/indexeddb/idbdatabase.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::collections::HashMap;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -43,6 +44,10 @@ pub struct IDBDatabase {
+     object_store_names: DomRefCell<Vec<TracedDOMString>>,
+     /// <https://w3c.github.io/IndexedDB/#database-upgrade-transaction>
+     upgrade_transaction: MutNullableDom<IDBTransaction>,
++    /// For each object store, the newest unfinished transaction of this connection that
++    /// generated keys, and the number it expects the key generator to reach. The database only
++    /// knows the number that is committed, which is behind while such a transaction waits.
++    key_generator_estimates: DomRefCell<HashMap<String, (u64, i64)>>,
+ 
+     #[no_trace]
+     id: Uuid,
+@@ -68,6 +73,7 @@ impl IDBDatabase {
+                 object_store_names.into_iter().map(Into::into).collect(),
+             ),
+             upgrade_transaction: Default::default(),
++            key_generator_estimates: Default::default(),
+             close_pending: Cell::new(false),
+         }
+     }
+@@ -152,6 +158,43 @@ impl IDBDatabase {
+         self.object_store_names.borrow().contains(name)
+     }
+ 
++    /// The number that the unfinished transactions of this connection expect the key generator
++    /// of an object store to reach.
++    pub(crate) fn key_generator_estimate(&self, object_store_name: &str) -> Option<i64> {
++        self.key_generator_estimates
++            .borrow()
++            .get(object_store_name)
++            .map(|(_, number)| *number)
++    }
++
++    pub(crate) fn note_key_generator_estimate(
++        &self,
++        object_store_name: &str,
++        transaction: u64,
++        number: i64,
++    ) {
++        let mut estimates = self.key_generator_estimates.borrow_mut();
++        let estimate = estimates
++            .entry(object_store_name.into())
++            .or_insert((transaction, number));
++        *estimate = (estimate.0.max(transaction), estimate.1.max(number));
++    }
++
++    /// A committed transaction leaves its numbers with the database, unless a later one is
++    /// still counting. An aborted one makes the estimates for its object stores worthless.
++    pub(crate) fn forget_key_generator_estimates(
++        &self,
++        transaction: u64,
++        aborted_object_stores: Option<&[String]>,
++    ) {
++        self.key_generator_estimates
++            .borrow_mut()
++            .retain(|name, estimate| {
++                estimate.0 != transaction &&
++                    !aborted_object_stores.is_some_and(|names| names.contains(name))
++            });
++    }
++
+     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-version>
+     pub(crate) fn version(&self) -> u64 {
+         // The version getter steps are to return this’s version.
+diff --git a/components/script/dom/indexeddb/idbobjectstore.rs b/components/script/dom/indexeddb/idbobjectstore.rs
+index 5ee03a456e780ffb357516dd9c7e4cb993f79920..c9b2e72576dcc7e47c4c7788162ecaaee81161ee 100644
+--- a/components/script/dom/indexeddb/idbobjectstore.rs
++++ b/components/script/dom/indexeddb/idbobjectstore.rs
+@@ -569,6 +569,13 @@ impl IDBObjectStore {
+         )?;
+         if let Some(next_number) = next_number {
+             self.key_generator_current_number.set(Some(next_number));
++            // A later transaction is created before this record is stored.
++            let name: String = self.name.borrow().clone().into();
++            self.transaction.get_db().note_key_generator_estimate(
++                &name,
++                self.transaction.get_serial_number(),
++                next_number,
++            );
+         }
+         // Step 13. Return the result (an IDBRequest) of running asynchronously execute a request
+         // with handle and operation.
+diff --git a/components/script/dom/indexeddb/idbtransaction.rs b/components/script/dom/indexeddb/idbtransaction.rs
+index 91f3fc2377fbf4766db307df31c4827c0d6c6596..a7eabbaacd9baecbd419747cdb28ec899874ebb7 100644
+--- a/components/script/dom/indexeddb/idbtransaction.rs
++++ b/components/script/dom/indexeddb/idbtransaction.rs
+@@ -545,6 +545,9 @@ impl IDBTransaction {
+         self.active.set(false);
+         self.abort_initiated.set(true);
+         self.error.set(error);
++        let object_store_names: Vec<String> = self.store_handles.borrow().keys().cloned().collect();
++        self.db
++            .forget_key_generator_estimates(self.serial_number, Some(&object_store_names));
+ 
+         // Step 6. In request order, including operations the backend has
+         // not started and those whose result tasks are still queued.
+@@ -693,6 +696,7 @@ impl IDBTransaction {
+                 // https://w3c.github.io/IndexedDB/#commit-transaction
+                 // Step 5.2: Set transaction’s state to finished.
+                 this.finished.set(true);
++                this.db.forget_key_generator_estimates(this.serial_number, None);
+                 let global = this.global();
+                 let event = Event::new(
+                     cx,
+@@ -829,7 +833,14 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
+             return Ok(DomRoot::from_ref(store));
+         }
+ 
+-        let parameters = self.object_store_parameters(&name);
++        let mut parameters = self.object_store_parameters(&name);
++        // An earlier transaction of this connection can still have records to store. Their
++        // keys are not in the number that the database reported.
++        if let Some((_, _, Some(number))) = parameters.as_mut() &&
++            let Some(estimate) = self.db.key_generator_estimate(&*name.str())
++        {
++            *number = (*number).max(estimate);
++        }
+         let store = IDBObjectStore::new(
+             cx,
+             &self.global(),

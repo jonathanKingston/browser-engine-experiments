@@ -1,0 +1,1 @@
+**Map `xml:space` to `white-space-collapse` only.** The rule set the `white-space` shorthand, so an SVG root with `xml:space="preserve"` also reported `text-wrap-mode: nowrap` and passed it to HTML in a `foreignObject`. Set only the collapse longhand and keep the rule with the other SVG rules in the user-agent sheet.
