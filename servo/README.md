@@ -2140,7 +2140,7 @@ The command's work is judged afterwards, whatever it reports:
 * The saved patches apply after the refreshed series.
 * No more later stages fail than before.
 * `rustfmt` accepts the changed lines, with the check and settings of `scripts/check_patch_format.py`.
-* `./mach check` passes with the checked-out Stylo. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency. The command can run the same check as `./check`. The series is checked once before the stage is applied, and a failure there stops the run.
+* `./mach check` passes with the checked-out Stylo and prints no compiler warning. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency, which took under two minutes on an 18-core Mac. The command can run the same check as `./check`. The series is checked once before the stage is applied, and a failure there stops the run.
 
 `--no-check` skips the type check on a machine that cannot build Servo. Nothing then compiles the work before it is saved, so build it before trusting it. In one trial without the check, a local model's resolution of `orthogonal` passed every other gate while calling `ConstraintSpace::new` with an argument missing.
 

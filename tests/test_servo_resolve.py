@@ -217,6 +217,16 @@ class ResolveTests(Fixture):
         self.assertEqual(entered, [(self.checkout, [], "both")] * 4)
         self.assertEqual(saved, ["same.patch"])
         self.assertIn("./mach check --media-stack dummy -- --locked --config ../stylo.toml", CHECK)
+        # The real script fails on an error, and on a warning that still compiles.
+        mach = self.checkout / "servo/mach"
+        for body, output in (("exit 0", ""),
+                             ("echo 'warning: value assigned is never read'", "```\nwarning: value "
+                              "assigned is never read\nA compiler warning counts as a failure.\n```"),
+                             ("echo 'error[E0061]' >&2; exit 101", "```\nerror[E0061]\n```")):
+            mach.write_text(f"#!/bin/sh\n{body}\n")
+            mach.chmod(0o755)
+            self.assertEqual(servo_resolve.type_check(self.checkout), output)
+        mach.unlink()
 
 
 if __name__ == "__main__":
