@@ -10,15 +10,16 @@ The event has to run after the constellation asks the document to unload and bef
 
 | Page | Pin | Stage 1504 | `reloadedframes` | `timerclear` |
 |---|---:|---:|---:|---:|
-| Frame with timers always due, moving between sites | RATE_A |
-| The same with `--multiprocess` | RATE_B |
-| Timer set in `pagehide`, one site, as in `unload/004.html` | RATE_C |
+| Frame with timers always due, moving between sites | 10/10 | 10/10 | 10/10 | 0/10 |
+| The same with `--multiprocess` | 10/10 | 10/10 | 10/10 | 0/10 |
+| Timer set in `pagehide`, one site, as in `unload/004.html` | 0/8 | 8/8 | 8/8 | 0/8 |
+| Timers always due, no `unload` listener, moving between sites | 0/5 | 0/5 | 5/5 | not run |
 
-Each cell counts the runs that panicked. RUNS_TEXT
+Each cell counts the runs that panicked. The two-site runs last up to 100 navigations, and those that panicked did so within about 50. The `pagehide` runs last 45 seconds, over 3,000 navigations each; those that panicked took 110 to 1,440.
 
-The last row is why it was seen in `004.html`. The pin throttles the frame before it fires `pagehide`, which delays a timer set there to one second. `navpagehide` fires `pagehide` earlier, so the timer is due as the document unloads. Kernel probes on both builds show this order.
+The third row is why it was seen in `004.html`. The pin throttles the frame before it fires `pagehide`, which delays a timer set there to one second. `navpagehide` fires `pagehide` earlier, so the timer is due as the document unloads. Kernel probes on both builds show this order.
 
-RELOADED_TEXT
+The pending `reloadedframes` stack also clears the timers of reloaded frames that have no `unload` listener, so ordinary frames can panic too. The bug isn't ours, but these two changes make it easier to hit.
 
 ## The rest of the batch
 
@@ -38,4 +39,4 @@ With the fix, function, string, interval, abort and XHR timers no longer run aft
 
 2,841 pages ran on both builds: timers, navigation and history, frames, `document.open()`, workers, XHR, EventSource, abort, geolocation, `scheduler` and the Navigation API. Neither run had a crash. Eight pages differed. In eight more runs of each on both builds, seven varied on both and one stayed the same, so no change comes from the patch. The saved comparison leaves the seven out. The other 2,834 are identical.
 
-Two tests are in `tests/wpt/mozilla/tests/mozilla`. `timers-cleared-in-callback.html` always fails without the fix. `timers-cleared-while-due-crash.html` depends on timing. TEST_TEXT
+Two tests are in `tests/wpt/mozilla/tests/mozilla`. `timers-cleared-in-callback.html` covers the batch. `timers-cleared-while-due-crash.html` covers the panic and depends on timing. In five runs each, both failed every time at stage 1504 and passed every time with the fix.
