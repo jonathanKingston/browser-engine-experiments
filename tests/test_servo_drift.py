@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from replay_servo import CRATES, prepare
+from replay_servo import CRATES, locked_crate, prepare
 from servo_drift import (
     changed, changed_urls, expectation_changes, fetch, locked, materialize, render, replay,
     save_resolved, saved_rows, toolchain, write_series,
@@ -114,6 +114,42 @@ class DriftTests(Fixture):
         for file, raw in self.patches.items():
             self.assertEqual((self.series / file).read_bytes(), raw)
         self.assertFalse((self.series / "conflict").exists())
+
+    def test_patched_crate_moves_with_the_target(self):
+        source = self.sources / "taffy"
+        source.mkdir()
+        git(source, "init", "-q")
+        write(source, {"lib": "".join(LINES), "rustfmt.toml": ""})
+        self.pins["taffy"] = commit(source, "pin")
+        write(source, {"lib": edited(6, "ours")})
+        diff = git(source, "diff", "--cached", "--full-index").encode() + b"\n"
+        # The first two stages do not patch the crate, so they record no tree for it.
+        stages = self.pins["patches"]
+        stages[2]["files"]["taffy"] = "patches/both-taffy.patch"
+        self.patches["patches/both-taffy.patch"] = b"Subject: [PATCH] taffy: both\n\n" + diff
+        commit(source, "both")
+        for stage in stages[2:]:
+            stage["trees"]["taffy"] = git(source, "rev-parse", "HEAD^{tree}")
+        git(source, "checkout", "-q", "-b", "upstream", self.pins["taffy"])
+        write(source, {"lib": edited(4, "theirs")})
+        self.head["taffy"] = commit(source, "upstream")
+        self.repos["taffy"] = self.directory / "taffy"
+        fetch(self.repos["taffy"], source, self.pins["taffy"], self.head["taffy"])
+        materialize(self.repos, self.pins, self.work, self.patches.__getitem__)
+
+        results = self.replay(self.head)
+        self.assertEqual(results[2]["result"], "merged")
+        target = {"revision": self.head["taffy"], "version": "99.0.0", "checksum": "0" * 64}
+        kept = write_series(self.series, self.repos, self.pins, self.head, results,
+                            self.patches.__getitem__, crates={"taffy": target})
+        pins = json.loads((self.series / "pins.json").read_text())
+        self.assertEqual((kept, pins["taffy"]), (3, self.head["taffy"]))
+        self.assertNotIn("taffy", pins["patches"][1]["trees"])
+        self.assertEqual(pins["patches"][2]["trees"], results[2]["trees"])
+        crate = locked_crate("taffy", pins)
+        self.assertEqual((crate.version, crate.checksum), ("99.0.0", "0" * 64))
+        self.assertEqual(crate.package, CRATES["taffy"].package)
+        self.assertEqual(locked_crate("taffy", self.pins), CRATES["taffy"])
 
     def test_series_merges_or_reports_each_conflict(self):
         results = self.replay(self.head)

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from replay_servo import CRATES, SOURCES
+from replay_servo import CRATES, SOURCES, locked_crate
 from servo_index import label, pairs, patched_files, patched_paths, test_urls, url_index
 from servo_score import DATA, PINS, reference
 from setup import WPT, git
@@ -24,7 +24,8 @@ POSITIONS = re.compile(rb"^(index [0-9a-f]+\.\.[0-9a-f]+|@@ -\d+(,\d+)? \+\d+(,\
 MARKERS = re.compile(rb"^\+(<<<<<<<|>>>>>>>) ", re.M)
 ROWS = 30
 # A rebase in progress: target.json names the Servo and WPT revisions, and
-# patches holds the stages resolved against them.
+# patches holds the stages resolved against them. If Servo moved to another
+# version of a patched crate, target.json also has its revision, version and checksum.
 REBASE = DATA / "rebase"
 
 
@@ -78,7 +79,7 @@ def locked(lock, crates):
         raise ValueError("Unexpected locked Stylo crates")
     moved = {}
     for key in crates:
-        crate = CRATES[key]
+        crate = locked_crate(key)
         if lock.count(crate.header() + crate.source()) != 1:
             name = re.escape(crate.package.encode())
             moved[key] = [version.decode() for version in
@@ -89,6 +90,11 @@ def locked(lock, crates):
 def run(repo, *args, index=None, data=None):
     env = {**os.environ, "GIT_INDEX_FILE": str(index.resolve())} if index else None
     return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True, env=env)
+
+
+def pinned_tree(repo, pins, stage, name):
+    """The tree of a stage. A crate has none before the first stage that patches it."""
+    return stage["trees"].get(name) or tree(repo, pins[name])
 
 
 def tree(repo, revision):
@@ -112,7 +118,7 @@ def materialize(repos, pins, work, read=read_patch):
     stages = pins["patches"]
     work.mkdir(parents=True, exist_ok=True)
     for name, repo in repos.items():
-        wanted = "".join(stage["trees"][name] + "\n" for stage in stages).encode()
+        wanted = "".join(pinned_tree(repo, pins, stage, name) + "\n" for stage in stages).encode()
         if b" missing" not in run(repo, "cat-file", "--batch-check", data=wanted).stdout:
             continue
         index = work / f"{name}.index"
@@ -120,7 +126,7 @@ def materialize(repos, pins, work, read=read_patch):
         run(repo, "read-tree", tree(repo, pins[name]), index=index)
         for stage in stages:
             if name in stage["files"] and apply(
-                    repo, index, read(stage["files"][name])) != stage["trees"][name]:
+                    repo, index, read(stage["files"][name])) != pinned_tree(repo, pins, stage, name):
                 raise ValueError(f"The series does not apply to its own pins at {stage['name']}")
 
 
@@ -151,12 +157,13 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
     for position, stage in enumerate(stages):
         entry = {"name": stage["name"], "result": "clean"}
         patches = {name: read(file) for name, file in stage["files"].items()}
-        failures = [f"{name}: {CRATES[name].package} {CRATES[name].version} is no longer locked"
+        failures = [f"{name}: {CRATES[name].package} {locked_crate(name).version} is no longer locked"
                     for name in patches if name in moved]
         after = {}
         landed = []
         for name in [] if failures else [name for name in repos if name in patches]:
-            repo, base, target = repos[name], pinned[name], stage["trees"][name]
+            repo, base = repos[name], pinned[name]
+            target = pinned_tree(repo, pins, stage, name)
             replacement = resolved / Path(stage["files"][name]).name if resolved else None
             if replacement and replacement.exists():
                 entry["result"] = "resolved"
@@ -197,12 +204,12 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
                 entry.update(result="landed", files=landed)
             trees = {**trees, **after}
             entry["trees"] = trees
-        pinned = {name: stage["trees"][name] for name in repos}
+        pinned = {name: pinned_tree(repo, pins, stage, name) for name, repo in repos.items()}
         results.append(entry)
     return results
 
 
-def write_series(series, repos, pins, revisions, results, read=read_patch):
+def write_series(series, repos, pins, revisions, results, read=read_patch, crates=None):
     """Save the stages before the first conflict or landed stage, on the new revisions.
 
     Each patch keeps its header, with the credits and license notices. A stage
@@ -229,8 +236,12 @@ def write_series(series, repos, pins, revisions, results, read=read_patch):
         for name, file in files.items():
             save(series, file, name, entry["trees"])
         trees = entry["trees"]
-        kept.append({**stage, "files": files, "trees": {**stage["trees"], **trees}})
+        kept.append({**stage, "files": files, "trees": {
+            **stage["trees"], **{name: trees[name] for name in stage["trees"].keys() & trees}}})
     refreshed = {**pins, **{name: revisions[name] for name in repos}, "patches": kept}
+    if crates:
+        refreshed["crates"] = {name: {key: crate[key] for key in ("version", "checksum")}
+                               for name, crate in crates.items()}
     (series / "pins.json").write_text(json.dumps(refreshed, indent=2) + "\n")
     return len(kept)
 
@@ -242,7 +253,7 @@ def save_resolved(checkout, stage, directory, read=read_patch):
     patch with no diff.
     """
     patches = {}
-    for name in SOURCES.keys() & stage["files"].keys():
+    for name in stage["files"]:
         repo, file = checkout / name, stage["files"][name]
         with tempfile.TemporaryDirectory() as work:
             # Stage new and removed files too, without touching the checkout's index.
@@ -289,20 +300,35 @@ def saved_rows(found, index):
             for url, change in found if url in index]
 
 
-def survey(out, revisions, resolved=None):
-    """Compare the pins with the given upstream revisions and collect the report."""
+def survey(out, revisions, resolved=None, targets=None):
+    """Compare the pins with the given upstream revisions and collect the report.
+
+    `targets` has the new version of each patched crate that moves with Servo.
+    """
+    targets = targets or {}
     stages = PINS["patches"]
     servo, stylo, wpt = out / "servo", out / "stylo", out / "wpt"
     fetch(servo, SOURCES["servo"], PINS["servo"], revisions["servo"])
     crates = sorted({repo for stage in stages for repo in stage["files"]} & CRATES.keys())
-    revisions["stylo"], moved = locked(show(servo, revisions["servo"], "Cargo.lock"), crates)
+    # Some stages add the crate that they patch, so Servo does not lock it on either side.
+    _, added = locked(show(servo, PINS["servo"], "Cargo.lock"), crates)
+    lock = show(servo, revisions["servo"], "Cargo.lock")
+    revisions["stylo"], moved = locked(lock, crates)
+    moved = {key: versions for key, versions in moved.items() if key not in added}
     fetch(stylo, SOURCES["stylo"], PINS["stylo"], revisions["stylo"])
     fetch(wpt, WPT, PINS["wpt"], revisions["wpt"], trees=True)
 
     repos = {"servo": servo, "stylo": stylo}
+    for key, target in targets.items():
+        crate = CRATES[key]._replace(version=target["version"], checksum=target["checksum"])
+        if lock.count(crate.header() + crate.source()) != 1:
+            raise ValueError(f"Servo does not lock {crate.package} {crate.version}")
+        repos[key], revisions[key] = out / key, target["revision"]
+        fetch(repos[key], crate.repo, PINS[key], revisions[key])
+        moved.pop(key, None)
     materialize(repos, PINS, out / "index")
     results = replay(repos, PINS, revisions, out / "index", moved, resolved)
-    kept = write_series(out / "series", repos, PINS, revisions, results)
+    kept = write_series(out / "series", repos, PINS, revisions, results, crates=targets)
 
     changes = {name: changed(repo, PINS[name], revisions[name])
                for name, repo in {**repos, "wpt": wpt}.items()}
@@ -319,7 +345,7 @@ def survey(out, revisions, resolved=None):
         "upstream": revisions,
         "files": {name: len(paths) for name, paths in changes.items()},
         "toolchain": [toolchain(servo, PINS["servo"]), toolchain(servo, revisions["servo"])],
-        "crates": {key: {"pinned": CRATES[key].version, "upstream": versions,
+        "crates": {key: {"pinned": locked_crate(key).version, "upstream": versions,
                          "stages": sum(key in stage["files"] for stage in stages)}
                    for key, versions in moved.items()},
         "stages": [{"position": position, **{key: value for key, value in entry.items()
@@ -428,11 +454,13 @@ def main():
                              "patches of the stage that stopped the last run")
     args = parser.parse_args()
     out = args.out.resolve()
+    targets = {}
     if args.rebase:
         if args.servo or args.wpt or args.resolved:
             parser.error("--rebase takes its revisions and patches from servo/rebase")
         target = rebase_target()
         args.servo, args.wpt, args.resolved = target["servo"], target["wpt"], REBASE / "patches"
+        targets = target.get("crates", {})
     if args.save:
         if not args.resolved:
             parser.error("--save needs --rebase or --resolved")
@@ -444,7 +472,7 @@ def main():
         print(f"Saved {', '.join(saved)} for {stage['name']}.\n")
     revisions = {name: getattr(args, name) or upstream(SOURCES.get(name, WPT), branch)
                  for name, branch in BRANCHES.items()}
-    report, affected = survey(out, revisions, args.resolved and args.resolved.resolve())
+    report, affected = survey(out, revisions, args.resolved and args.resolved.resolve(), targets)
     (out / "drift.json").write_text(json.dumps(report, indent=1) + "\n")
     (out / "affected.txt").write_text("".join(url + "\n" for url in affected))
     print(render(report, affected, len(PINS["patches"])), end="")

@@ -75,6 +75,13 @@ CRATES = {
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
 }
+
+
+def locked_crate(key, pins=PINS):
+    """The crate at the version that these pins lock. A rebase target can move it."""
+    return CRATES[key]._replace(**pins.get("crates", {}).get(key, {}))
+
+
 STYLO = {
     "selectors": "selectors",
     "servo_arc": "servo_arc",
@@ -181,7 +188,7 @@ def local_lock(lock, crates=(), pins=PINS):
     if lock.count(source) != len(STYLO):
         raise ValueError("Unexpected locked Stylo crates")
     for key in crates:
-        crate = CRATES[key]
+        crate = locked_crate(key, pins)
         package = crate.header() + crate.source()
         if lock.count(package) != 1:
             raise ValueError(f"Unexpected locked {crate.package} crate")
