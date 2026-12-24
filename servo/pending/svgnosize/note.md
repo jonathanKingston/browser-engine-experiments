@@ -1,1 +1,0 @@
-**Lay out SVG images without a size in their viewport.** An image without a `viewBox` was drawn at 300 by 150 pixels and stretched, which turned circles into ellipses. Parse it again for the size it is drawn at, so its percentages use that size. Drop when upstream Servo passes the viewport to usvg.

@@ -1,1 +1,0 @@
-**Size columns of flex items from their flex base sizes.** An automatic height is the sum of the hypothetical sizes, as in other engines, and a wrapping container takes the longest line. Drop when upstream Servo matches.
