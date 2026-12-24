@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from replay_servo import CRATES, SOURCES
+from replay_servo import CRATES, SOURCES, locked_crate
 from servo_index import label, pairs, patched_files, patched_paths, test_urls, url_index
 from servo_score import DATA, PINS, reference
 from setup import WPT, git
@@ -79,7 +79,7 @@ def locked(lock, crates):
         raise ValueError("Unexpected locked Stylo crates")
     moved = {}
     for key in crates:
-        crate = CRATES[key]
+        crate = locked_crate(key)
         if lock.count(crate.header() + crate.source()) != 1:
             name = re.escape(crate.package.encode())
             moved[key] = [version.decode() for version in
@@ -157,7 +157,7 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
     for position, stage in enumerate(stages):
         entry = {"name": stage["name"], "result": "clean"}
         patches = {name: read(file) for name, file in stage["files"].items()}
-        failures = [f"{name}: {CRATES[name].package} {CRATES[name].version} is no longer locked"
+        failures = [f"{name}: {CRATES[name].package} {locked_crate(name).version} is no longer locked"
                     for name in patches if name in moved]
         after = {}
         landed = []
@@ -345,7 +345,7 @@ def survey(out, revisions, resolved=None, targets=None):
         "upstream": revisions,
         "files": {name: len(paths) for name, paths in changes.items()},
         "toolchain": [toolchain(servo, PINS["servo"]), toolchain(servo, revisions["servo"])],
-        "crates": {key: {"pinned": CRATES[key].version, "upstream": versions,
+        "crates": {key: {"pinned": locked_crate(key).version, "upstream": versions,
                          "stages": sum(key in stage["files"] for stage in stages)}
                    for key, versions in moved.items()},
         "stages": [{"position": position, **{key: value for key, value in entry.items()
