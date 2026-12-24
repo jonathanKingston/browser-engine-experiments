@@ -20,10 +20,11 @@ Upstream now does the whole job of these stages. Their patches are empty.
 
 ## Pages that lost something
 
-We ran the 13,843 pages that either side could change on both patched builds. These losses repeat:
+We ran the 13,843 pages that `affected.txt` lists on both patched builds, on Linux. The [full run on macOS](https://github.com/jonathanKingston/browser-engine-experiments/pull/595#issuecomment-8037395263) covers all 128,648 pages. It passes 108,121, up from 108,092, with 43 gained and 14 lost. These losses repeat:
 
 * `clip-path-shape-circle-001.svg`, `-002.svg` and `-005.svg` differ from their references in 18 pixels on the edge of the circle. `resvg` 0.51 clips a layer where the canvas ends.
 * `table-attribute.html` passes 28 of its 58 checks, down from 52. Upstream now maps `align` on a table's parts to `-moz-left`, `-moz-center` and `-moz-right`, and expects these failures.
+* `preconnect-in-early-hints.h2.window.html` wants a connection that takes no time. Servo doesn't act on early hints. It passed because both times were taken before the request was sent, and now they are real. Unpatched Servo loses it too. `affected.txt` doesn't list this page.
 
 Up to 45 of the 146 WebSocket pages over HTTP/2 time out when they all run together. The old build timed out on 41. A page that timed out passes on its own.
 
