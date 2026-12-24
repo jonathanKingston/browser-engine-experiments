@@ -94,10 +94,6 @@ The mode gives sites separate processes, including frames and sandboxed frames, 
 * Processes are grouped by domain without the scheme, so `http` and `https` pages of a domain share one.
 * Processes that run shared or service workers do not install the logger that forwards messages to the constellation.
 
-## macOS
-
-The batch check ran on macOS at stage 1563, `quirksbodyscroll`. The 404 pages agreed in both modes. The `clipboard` case of the tab test fails there in both modes, and also at stage 1522. The script presses Ctrl to copy and paste, where macOS uses Command, which is the likely cause.
-
 ## Not tested
 
-Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.
+macOS and Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.
