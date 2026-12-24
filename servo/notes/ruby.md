@@ -33,3 +33,5 @@ Five tests get worse:
 ## Checks
 
 Pages made random ruby trees and applied random script changes to them, such as new text, moved elements and other styles. They compared the boxes and text with a fresh layout of the same tree. Some of the pages used `::first-line`, `::first-letter` or `text-wrap: balance`. None of about 50,000 trees differed or crashed. Leaving out one style change on purpose made the page report differences.
+
+`servo/bench/ruby-caret.html` moves the caret out of annotations. Outside a `ruby`, the anonymous ruby box also holds the annotations, and it used to become its own parent. Looking for the paragraph around the caret then never ended.
