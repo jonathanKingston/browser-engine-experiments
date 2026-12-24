@@ -168,6 +168,8 @@ No other suite reported an error of its own in unpatched Servo, in one iteration
 
 One difference from Chromium remains. For one unbroken line of text, `getClientRects()` returns a rectangle for each word, where Chromium returns one. CodeMirror reads only the first, and works out a character width of 1.19 pixels instead of 8.
 
+Stage 1588, `rangetextrects`, fixes that. In stage 1605 the line has one rectangle, and the character width is 8 pixels.
+
 ### `React-Stockcharts-SVG`
 
 Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. Stage 351, `svgmutation`, is part of the cause. With that stage's extra invalidation switched off, an iteration serialises 17 times instead of 27 and takes 0.797 (0.788–0.806) of the time. What causes the other repeats wasn't traced.
@@ -193,6 +195,10 @@ Some of the last figure is the redrawing that unpatched Servo leaves out. The re
 | `TodoMVC-jQuery` | 7 × 2 | 0.978 (0.966–0.990) |
 
 The patch shouldn't affect the two TodoMVC suites, so the jQuery figure is probably noise.
+
+On stage 1605 the gain is the same: 0.580 (0.550–0.609) in five rounds of six iterations.
+
+[`svg-changes.py`](../bench/svg-changes.py) compares inline SVG in two builds after changes from script. It loads named cases and pages of random changes, and compares what script measured and the final pictures. Some seeds, such as 1, 10 and 33, give two different pictures without the patch as well. The script repeats a page that differs and reports those as unstable.
 
 ### WebComponents loading
 

@@ -1,0 +1,1 @@
+**Report a violation when the default policy throws.** If the default Trusted Types policy threw for a `javascript:` URL, the exception reached the script that navigated, and no violation was reported.

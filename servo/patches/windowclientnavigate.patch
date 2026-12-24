@@ -1,0 +1,674 @@
+diff --git a/components/config/compat/compat_window_client_navigate_error_enabled.md b/components/config/compat/compat_window_client_navigate_error_enabled.md
+new file mode 100644
+--- /dev/null
++++ b/components/config/compat/compat_window_client_navigate_error_enabled.md
+@@ -0,0 +1,2 @@
++Reject the promise of `WindowClient.navigate()` for a URL that the client cannot show, such as a
++`file:` URL or mixed content. The specification navigates it to an error page.
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index f7183a8853527692a3593b552e3f7d09c889ac20..ed7dc4bf3c3f1d92f43bf957f1cf45f0a7adbe54 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -219,6 +219,20 @@ struct PendingApprovalNavigation {
+     target_snapshot_params: TargetSnapshotParams,
+ }
+ 
++/// A navigation started by <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>.
++struct ServiceWorkerClientNavigation {
++    /// The document that navigates.
++    pipeline_id: PipelineId,
++    browsing_context_id: BrowsingContextId,
++    /// The origin of the service worker.
++    origin: ImmutableOrigin,
++    query: ServiceWorkerClientQuery,
++    /// Whether the document has run the navigate algorithm.
++    is_started: bool,
++    /// Whether the document has asked to load another one since.
++    is_loading: bool,
++}
++
+ type PendingApprovalNavigations = FxHashMap<PipelineId, PendingApprovalNavigation>;
+ 
+ #[derive(Debug)]
+@@ -480,6 +494,9 @@ pub struct Constellation<STF, SWF> {
+     pending_service_worker_client_queries:
+         Vec<(PipelineId, ImmutableOrigin, ServiceWorkerClientQuery)>,
+ 
++    /// The navigations that service workers have started and wait for.
++    service_worker_client_navigations: Vec<ServiceWorkerClientNavigation>,
++
+     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
+     shared_worker_managers: HashMap<
+         (ImmutableOrigin, bool),
+@@ -785,6 +802,7 @@ where
+                     service_worker_client_query_sender,
+                     service_worker_client_query_receiver,
+                     pending_service_worker_client_queries: Vec::new(),
++                    service_worker_client_navigations: Vec::new(),
+                     shared_worker_owner_activity: Default::default(),
+                     shared_worker_has_loading_document: false,
+                     namespace_receiver,
+@@ -2007,6 +2025,12 @@ where
+                 }
+                 self.handle_activate_document_msg(webview_id, source_pipeline_id);
+                 self.answer_pending_service_worker_client_queries(source_pipeline_id);
++                if let Some(pipeline) = self.pipelines.get(&source_pipeline_id) {
++                    self.finish_service_worker_client_navigations(pipeline.browsing_context_id);
++                }
++            },
++            ScriptToConstellationMessage::NavigatedServiceWorkerClient(is_navigated) => {
++                self.handle_navigated_service_worker_client(source_pipeline_id, is_navigated);
+             },
+             // Update pipeline url after redirections
+             ScriptToConstellationMessage::SetFinalUrl(final_url) => {
+@@ -3193,6 +3217,10 @@ where
+         mut query: ServiceWorkerClientQuery,
+     ) {
+         match &mut query {
++            ServiceWorkerClientQuery::Navigate { client_id, url, .. } => {
++                let (client_id, url) = (*client_id, url.clone());
++                return self.navigate_service_worker_client(origin, query, client_id, url);
++            },
+             ServiceWorkerClientQuery::EvictInactive(client_id) => {
+                 return self.evict_inactive_service_worker_client(&origin, *client_id);
+             },
+@@ -3255,6 +3283,128 @@ where
+         }
+     }
+ 
++    /// The part of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate> that finds
++    /// the document of the client.
++    fn navigate_service_worker_client(
++        &mut self,
++        origin: ImmutableOrigin,
++        query: ServiceWorkerClientQuery,
++        client_id: ServiceWorkerClientId,
++        url: ServoUrl,
++    ) {
++        let pipeline = self
++            .pipelines_of_service_worker_clients(&origin)
++            .find(|pipeline| {
++                pipeline
++                    .service_worker_client
++                    .as_ref()
++                    .is_some_and(|client| client.id == client_id) &&
++                    self.get_activity(pipeline.id) == DocumentActivity::FullyActive
++            });
++        let Some(pipeline) = pipeline else {
++            return self.answer_service_worker_client_navigation(&origin, query, None);
++        };
++        let pipeline_id = pipeline.id;
++        let navigation = ServiceWorkerClientNavigation {
++            pipeline_id,
++            browsing_context_id: pipeline.browsing_context_id,
++            origin,
++            query,
++            is_started: false,
++            is_loading: false,
++        };
++        let message = ScriptThreadMessage::NavigateServiceWorkerClient(pipeline_id, url);
++        let result = pipeline.event_loop.send(message);
++        self.service_worker_client_navigations.push(navigation);
++        if let Err(error) = result {
++            self.handle_send_error(pipeline_id, error);
++        }
++    }
++
++    /// Script has run the navigate algorithm for a service worker. Unless that loads a document
++    /// which the worker waits for, the navigation is done.
++    fn handle_navigated_service_worker_client(
++        &mut self,
++        pipeline_id: PipelineId,
++        is_navigated: bool,
++    ) {
++        let Some(index) = self
++            .service_worker_client_navigations
++            .iter()
++            .position(|navigation| navigation.pipeline_id == pipeline_id && !navigation.is_started)
++        else {
++            return;
++        };
++        let navigation = &mut self.service_worker_client_navigations[index];
++        navigation.is_started = true;
++        let waits_for_document = matches!(
++            navigation.query,
++            ServiceWorkerClientQuery::Navigate {
++                wait_for_document: true,
++                ..
++            }
++        );
++        if is_navigated && navigation.is_loading && waits_for_document {
++            return;
++        }
++        let navigation = self.service_worker_client_navigations.remove(index);
++        let browsing_context_id = is_navigated.then_some(navigation.browsing_context_id);
++        self.answer_service_worker_client_navigation(
++            &navigation.origin,
++            navigation.query,
++            browsing_context_id,
++        );
++    }
++
++    /// Answer the service workers that wait for a navigation of a browsing context, which has
++    /// another document now or keeps the one it has.
++    fn finish_service_worker_client_navigations(&mut self, browsing_context_id: BrowsingContextId) {
++        let navigations: Vec<_> = self
++            .service_worker_client_navigations
++            .extract_if(.., |navigation| {
++                navigation.is_loading && navigation.browsing_context_id == browsing_context_id
++            })
++            .collect();
++        for navigation in navigations {
++            self.answer_service_worker_client_navigation(
++                &navigation.origin,
++                navigation.query,
++                Some(browsing_context_id),
++            );
++        }
++    }
++
++    /// Answer with the client in a browsing context after its navigation, if that has the origin
++    /// of the worker. Without a document in the browsing context, the navigation has failed.
++    fn answer_service_worker_client_navigation(
++        &self,
++        origin: &ImmutableOrigin,
++        mut query: ServiceWorkerClientQuery,
++        browsing_context_id: Option<BrowsingContextId>,
++    ) {
++        let pipeline = browsing_context_id
++            .and_then(|id| self.browsing_contexts.get(&id))
++            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id));
++        if pipeline.is_none() &&
++            let ServiceWorkerClientQuery::Navigate { is_refused, .. } = &mut query
++        {
++            *is_refused = true;
++        }
++        let client_id = pipeline
++            .and_then(|pipeline| pipeline.service_worker_client.as_ref())
++            .map(|client| client.id);
++        let clients = self
++            .service_worker_clients(origin)
++            .into_iter()
++            .filter(|info| Some(info.client.id) == client_id)
++            .collect();
++        if let Some(manager) = self.sw_managers.get(origin) &&
++            let Err(error) = manager.send(ServiceWorkerMsg::Clients(query, clients))
++        {
++            warn!("Failed to send clients to a service worker manager: {error}");
++        }
++    }
++
+     /// The pipelines of an origin that have a service worker client, even if they are not active.
+     fn pipelines_of_service_worker_clients(
+         &self,
+@@ -3927,6 +4077,22 @@ where
+         }
+ 
+         self.answer_pending_service_worker_client_queries(pipeline_id);
++        for navigation in &mut self.service_worker_client_navigations {
++            // The document that was asked to navigate cannot answer any more.
++            navigation.is_loading |= navigation.pipeline_id == pipeline_id;
++        }
++        let is_navigating = self
++            .webviews
++            .get(&pipeline.webview_id)
++            .is_some_and(|webview| {
++                webview
++                    .pending_changes
++                    .iter()
++                    .any(|change| change.browsing_context_id == pipeline.browsing_context_id)
++            });
++        if !is_navigating {
++            self.finish_service_worker_client_navigations(pipeline.browsing_context_id);
++        }
+ 
+         // Let the embedding layer release resources it is holding on this pipeline's behalf.
+         self.constellation_to_embedder_proxy
+@@ -5093,6 +5259,9 @@ where
+         history_handling: NavigationHistoryBehavior,
+         target_snapshot_params: TargetSnapshotParams,
+     ) {
++        for navigation in &mut self.service_worker_client_navigations {
++            navigation.is_loading |= navigation.pipeline_id == source_id;
++        }
+         let mut pending = PendingApprovalNavigation {
+             waiting_for_previous_reply: false,
+             load_data,
+@@ -5169,6 +5338,9 @@ where
+                             WebDriverLoadStatus::NavigationStop,
+                         );
+                     }
++                    if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
++                        self.finish_service_worker_client_navigations(pipeline.browsing_context_id);
++                    }
+                     // If the navigation is refused, and this concerns an iframe,
+                     // we need to take it out of it's "delaying-load-events-mode".
+                     // https://html.spec.whatwg.org/multipage/#delaying-load-events-mode
+@@ -5371,6 +5543,7 @@ where
+             self.handle_subframe_load_finished(new_pipeline_id, true, false);
+         }
+         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
++        self.finish_service_worker_client_navigations(change.browsing_context_id);
+ 
+         if is_top_level && !self.webview_is_navigating(webview_id) {
+             self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 4c73803fb9391766095b79d95c9aa26c525715d2..69236a85f6a3c1d6facaecc5cc07be2d1cf7dfe8 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -196,6 +196,7 @@ mod from_script {
+                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),
+                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
+                 Self::ActivateDocument(..) => target!("ActivateDocument"),
++                Self::NavigatedServiceWorkerClient(..) => target!("NavigatedServiceWorkerClient"),
+                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+                 Self::SetIsPopup => target!("SetIsPopup"),
+                 Self::LogEntry(..) => target!("LogEntry"),
+diff --git a/components/script/dom/serviceworker/client.rs b/components/script/dom/serviceworker/client.rs
+index e2bef935626154af17f5d10a651c60dac147c801..57b422104e5a87e380d4f00610f2955f9e3b27df 100644
+--- a/components/script/dom/serviceworker/client.rs
++++ b/components/script/dom/serviceworker/client.rs
+@@ -10,7 +10,7 @@ use script_bindings::error::ErrorResult;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
+ use servo_base::generic_channel::GenericSender;
+-use servo_base::id::ServiceWorkerId;
++use servo_base::id::{ServiceWorkerClientId, ServiceWorkerId};
+ use servo_constellation_traits::{
+     ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerClientType,
+     ServiceWorkerMsg, ServiceWorkerWindowClientState,
+@@ -69,6 +69,10 @@ impl Client {
+         )
+     }
+ 
++    pub(crate) fn id(&self) -> ServiceWorkerClientId {
++        self.info.client.id
++    }
++
+     /// The state of the client if it is a window, from when this object was created.
+     pub(crate) fn window_state(&self) -> Option<&ServiceWorkerWindowClientState> {
+         self.info.window_state.as_ref()
+diff --git a/components/script/dom/serviceworker/clients.rs b/components/script/dom/serviceworker/clients.rs
+index d033b87e80a14e4f4a5514bf3d8cf3630b4f8e38..159d075944e5546adfa73f8a4f7081d3a23f99e4 100644
+--- a/components/script/dom/serviceworker/clients.rs
++++ b/components/script/dom/serviceworker/clients.rs
+@@ -6,7 +6,7 @@ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use js::jsval::JSVal;
++use js::jsval::{JSVal, NullValue};
+ use js::realm::CurrentRealm;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+@@ -57,7 +57,7 @@ impl Clients {
+ 
+     /// Send a query, which gets the id of the worker and that of the promise,
+     /// to the service worker manager. The answer settles the promise.
+-    fn send_query(
++    pub(crate) fn send_query(
+         &self,
+         promise: &RootedPromise,
+         query: impl FnOnce(ServiceWorkerId, u64) -> ServiceWorkerClientQuery,
+@@ -156,6 +156,37 @@ impl Clients {
+             promise.reject_error(cx, Error::InvalidState(None));
+         }
+     }
++
++    /// The end of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
++    pub(crate) fn handle_navigated_client(
++        &self,
++        cx: &mut JSContext,
++        promise_id: u64,
++        result: Result<Option<ServiceWorkerClientInfo>, ()>,
++    ) {
++        let Some(promise) = self.take_pending_promise(cx, promise_id) else {
++            return;
++        };
++        match result {
++            Ok(Some(info)) => {
++                // Step 7.9.2: Let windowClient be the result of running Create Window Client.
++                let global = self.global();
++                let client = global
++                    .downcast::<ServiceWorkerGlobalScope>()
++                    .expect("Clients is only exposed to service workers")
++                    .create_client(cx, info);
++                // Step 7.9.3: Resolve promise with windowClient.
++                promise.resolve_native(cx, &*client);
++            },
++            // Step 7.9.1: If the origin is not the same as the service worker's origin, resolve
++            // promise with null.
++            Ok(None) => promise.resolve_native(cx, &NullValue()),
++            Err(()) => promise.reject_error(
++                cx,
++                Error::Type(c"The client cannot be navigated to the URL".to_owned()),
++            ),
++        }
++    }
+ }
+ 
+ impl ClientsMethods<crate::DomTypeHolder> for Clients {
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 1c734ebf19326c93ec93ccab4e4fa94b51abc2a6..f3b9e15f81a7a82909adddfc5234efa6537f5398 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -611,6 +611,27 @@ impl ServiceWorkerManager {
+                         .find(|(id, _)| id.to_string() == *client_id)
+                         .map(|(_, pipeline_id)| *pipeline_id);
+                 }
++                if let ServiceWorkerClientQuery::Navigate {
++                    worker_id,
++                    client_id,
++                    wait_for_document,
++                    is_refused,
++                    ..
++                } = &mut query
++                {
++                    // Step 4 of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
++                    if self.active_worker_of_client(*client_id) != Some(*worker_id) {
++                        *is_refused = true;
++                        self.handle_clients(query, Vec::new());
++                        return true;
++                    }
++                    // The fetch of the new document waits for an "activate" event that is still
++                    // being handled, so that event must not wait for the document in turn.
++                    *wait_for_document = self
++                        .workers
++                        .get(worker_id)
++                        .is_none_or(|worker| worker.info.state != ServiceWorkerState::Activating);
++                }
+                 // Note: this waits for nothing. The constellation sends the answer as a message,
+                 // which arrives after any message that a client has sent before.
+                 if self.client_query_sender.send(query).is_err() {
+@@ -1072,6 +1093,23 @@ impl ServiceWorkerManager {
+                         .send_message(ServiceWorkerScriptMsg::ClaimedClients(promise_id, claimed));
+                 }
+             },
++            ServiceWorkerClientQuery::Navigate {
++                worker_id,
++                promise_id,
++                is_refused,
++                ..
++            } => {
++                let client = clients.into_iter().next();
++                if let Some(info) = &client {
++                    self.add_client(&info.client);
++                }
++                if let Some(worker) = self.workers.get(&worker_id) {
++                    worker.send_message(ServiceWorkerScriptMsg::NavigatedClient(
++                        promise_id,
++                        if is_refused { Err(()) } else { Ok(client) },
++                    ));
++                }
++            },
+         }
+     }
+ 
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index c2f87e9c91fa57f953cd6b581b09428ea62e2de0..85c42ee360b3ef3eecbee592d27465d00d6bfd81 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -121,6 +121,9 @@ pub(crate) enum ServiceWorkerScriptMsg {
+     /// The answer to `clients.claim()`, along with the id of its promise:
+     /// whether the worker was allowed to do that.
+     ClaimedClients(u64, bool),
++    /// The answer to `client.navigate()`, along with the id of its promise: the new client if it
++    /// has the origin of the worker, or an error if the client could not be navigated.
++    NavigatedClient(u64, Result<Option<ServiceWorkerClientInfo>, ()>),
+     /// Apply a change to the service worker objects of this global.
+     Update(ServiceWorkerUpdate),
+     /// Message common to all workers
+@@ -800,6 +803,10 @@ impl ServiceWorkerGlobalScope {
+                 self.Clients(cx)
+                     .handle_claimed_clients(cx, promise_id, claimed);
+             },
++            NavigatedClient(promise_id, result) => {
++                self.Clients(cx)
++                    .handle_navigated_client(cx, promise_id, result);
++            },
+             Update(update) => {
+                 self.upcast::<GlobalScope>()
+                     .handle_service_worker_update(cx, update);
+diff --git a/components/script/dom/serviceworker/windowclient.rs b/components/script/dom/serviceworker/windowclient.rs
+index 30eefc3bb22dc6539e9857643ad9530c43242d66..46b306e9f977177772fe451d6c04c9b9b9c8c01e 100644
+--- a/components/script/dom/serviceworker/windowclient.rs
++++ b/components/script/dom/serviceworker/windowclient.rs
+@@ -11,13 +11,18 @@ use script_bindings::root::DomRoot;
+ use script_bindings::str::USVString;
+ use servo_base::generic_channel::GenericSender;
+ use servo_base::id::ServiceWorkerId;
+-use servo_constellation_traits::{ServiceWorkerClientInfo, ServiceWorkerMsg};
++use servo_constellation_traits::{
++    ServiceWorkerClientInfo, ServiceWorkerClientQuery, ServiceWorkerMsg,
++};
+ 
++use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
+ use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::client::Client;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ 
+ #[dom_struct]
+ pub(crate) struct WindowClient {
+@@ -70,12 +75,49 @@ impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
+-    fn Navigate(&self, cx: &mut JSContext, _url: USVString) -> RootedPromise {
+-        // TODO: Implement
+-        // Note: a promise that is never settled could keep an "activate" event alive for ever,
+-        // and with it all fetches.
+-        let promise = Promise::new(cx, &self.global());
+-        promise.reject_error(cx, Error::NotSupported(None));
++    fn Navigate(&self, cx: &mut JSContext, url: USVString) -> RootedPromise {
++        let global = self.global();
++        // Step 6: Let promise be a new promise.
++        let promise = Promise::new(cx, &global);
++
++        // Step 1: Let url be the result of parsing url with this’s relevant settings object’s
++        // API base URL.
++        // Step 2: If url is failure, return a promise rejected with a TypeError.
++        // Step 3: If url is about:blank, return a promise rejected with a TypeError.
++        let url = match global.api_base_url().join(&url) {
++            Ok(url) if !url.matches_about_blank() => url,
++            _ => {
++                promise.reject_error(
++                    cx,
++                    Error::Type(c"The client cannot be navigated to the URL".to_owned()),
++                );
++                return promise;
++            },
++        };
++
++        // Step 4: If this’s associated service worker client’s active service worker is not this’s
++        // relevant global object’s service worker, return a promise rejected with a TypeError.
++        // Note: the service worker manager checks this.
++        // Step 7: Queue a task to run the following steps on this’s associated service worker
++        // client’s responsible event loop.
++        // Note: this goes there by way of the constellation.
++        let client_id = self.client.id();
++        global
++            .downcast::<ServiceWorkerGlobalScope>()
++            .expect("WindowClient is only exposed to service workers")
++            .Clients(cx)
++            .send_query(&promise, |worker_id, promise_id| {
++                ServiceWorkerClientQuery::Navigate {
++                    worker_id,
++                    promise_id,
++                    client_id,
++                    url,
++                    wait_for_document: true,
++                    is_refused: false,
++                }
++            });
++
++        // Step 8: Return promise.
+         promise
+     }
+ }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index d75e3ab0a0d4d836e9f42dbc4c17ae29c9db6e3f..4493bd33c12e5ab3b811f13109daa7ac414a3c4c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -68,7 +68,9 @@ use net_traits::fetch::fetch_controller::FetchController;
+ use net_traits::fetch::headers::get_structured_field_value;
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
+ use net_traits::pub_domains::is_same_site;
+-use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
++use net_traits::request::{
++    InsecureRequestsPolicy, Referrer, RequestId, UpgradeInsecureNavigations,
++};
+ use net_traits::response::ResponseInit;
+ use net_traits::service_workers::ServiceWorkerController;
+ use net_traits::{
+@@ -178,7 +180,9 @@ use crate::messaging::{
+     ScriptThreadReceivers, ScriptThreadSenders,
+ };
+ use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
+-use crate::navigation::{InProgressLoad, NavigationListener, navigate_for_remote_document};
++use crate::navigation::{
++    InProgressLoad, NavigationListener, navigate, navigate_for_remote_document,
++};
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
+ use crate::runtime::script_runtime::{
+@@ -2102,6 +2106,9 @@ impl ScriptThread {
+                 history_handling,
+                 target_snapshot_params,
+             ),
++            ScriptThreadMessage::NavigateServiceWorkerClient(pipeline_id, url) => {
++                self.handle_navigate_service_worker_client(cx, pipeline_id, url)
++            },
+             ScriptThreadMessage::UnloadDocument(pipeline_id, discard_browsing_context) => {
+                 self.handle_unload_document(cx, pipeline_id, discard_browsing_context)
+             },
+@@ -4597,6 +4604,41 @@ impl ScriptThread {
+             .handle_accessibility_action(action_request);
+     }
+ 
++    /// The part of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
++    /// that runs on the event loop of the client.
++    fn handle_navigate_service_worker_client(
++        &self,
++        cx: &mut JSContext,
++        pipeline_id: PipelineId,
++        url: ServoUrl,
++    ) {
++        // Note: if the document is gone, then the constellation will hear about that too.
++        let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
++            return;
++        };
++        let document = window.Document();
++        // Step 7.2: If browsingContext’s associated document is not fully active, queue a task to
++        // reject promise with a TypeError.
++        let can_navigate =
++            document.is_fully_active() && !is_service_worker_navigation_refused(&document, &url);
++        if can_navigate {
++            // Step 7.3: HandleNavigate: Navigate browsingContext to url, using browsingContext’s
++            // associated document, with exceptionsEnabled true.
++            let mut realm = enter_auto_realm(cx, &*window);
++            let load_data = window.load_data_for_document(url, pipeline_id);
++            navigate(
++                &mut realm,
++                &window,
++                NavigationHistoryBehavior::Auto,
++                false,
++                load_data,
++            );
++        }
++        window.send_to_constellation(ScriptToConstellationMessage::NavigatedServiceWorkerClient(
++            can_navigate,
++        ));
++    }
++
+     /// Handle a "navigate an iframe" message from the constellation.
+     fn handle_navigate_iframe(
+         &self,
+@@ -5641,6 +5683,24 @@ impl Drop for ScriptThread {
+     }
+ }
+ 
++/// Whether `WindowClient.navigate()` fails for a URL that the client cannot show. The
++/// specification navigates to an error page instead.
++fn is_service_worker_navigation_refused(document: &Document, url: &ServoUrl) -> bool {
++    if !compat!(compat_window_client_navigate_error_enabled) {
++        return false;
++    }
++    match url.scheme() {
++        "https" | "blob" | "data" => false,
++        // This would be blocked as mixed content.
++        "http" => {
++            document.has_trustworthy_ancestor_origin() &&
++                !url.is_potentially_trustworthy() &&
++                document.insecure_requests_policy() == InsecureRequestsPolicy::DoNotUpgrade
++        },
++        _ => true,
++    }
++}
++
+ /// The active service worker of a document that was not fetched over HTTP.
+ /// <https://w3c.github.io/ServiceWorker/#control-and-use-window-client>
+ fn inherited_service_worker_controller(
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index df0165f41b66882b8d8ac7ee6d9f2f5ae3f95da2..aa792f7d537b71e56a289b5954e1eea26c09af8d 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -81,6 +81,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateFromRemoteDocument(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
++                ScriptThreadMessage::NavigateServiceWorkerClient(id, ..) => Some(*id),
+                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
+                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
+                 ScriptThreadMessage::ReportCspViolations(id, ..) |
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 5d2151b25532a87b5da4a14f8618872bcd04fe98..98be257fd94a375de802dfef9f1e5b852b740b2a 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -406,6 +406,19 @@ pub enum ServiceWorkerClientQuery {
+         /// The clients that are not fully active, set by the constellation.
+         inactive_clients: Vec<ServiceWorkerClient>,
+     },
++    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
++    Navigate {
++        worker_id: ServiceWorkerId,
++        /// Identifies the promise in the global of the worker.
++        promise_id: u64,
++        client_id: ServiceWorkerClientId,
++        url: ServoUrl,
++        /// Whether to answer once the new document is active, rather than when the navigation
++        /// has started. Set by the service worker manager.
++        wait_for_document: bool,
++        /// Whether the client could not be navigated. Set by the manager or the constellation.
++        is_refused: bool,
++    },
+     /// Discard the document of a client if it is only kept for the session history.
+     /// This has no answer.
+     EvictInactive(ServiceWorkerClientId),
+@@ -1242,6 +1255,9 @@ pub enum ScriptToConstellationMessage {
+     /// Mark a new document as active, and tell which service worker client it is.
+     /// There is none if the document cannot use service workers.
+     ActivateDocument(Option<ServiceWorkerClient>),
++    /// The answer to `ScriptThreadMessage::NavigateServiceWorkerClient`: whether the document
++    /// could be navigated. If that loads a new document, `LoadUrl` was sent before.
++    NavigatedServiceWorkerClient(bool),
+     /// Update the pipeline Url, which can change after redirections.
+     SetFinalUrl(ServoUrl),
+     /// The `WebView` that this message comes from was opened as a popup.
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 4d228f6fc76fcb09274bdd672cf4ee67152afca6..6866a3a649ae52df083ccf81ae7f4be91dbb6790 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -228,6 +228,9 @@ pub enum ScriptThreadMessage {
+         NavigationHistoryBehavior,
+         TargetSnapshotParams,
+     ),
++    /// Navigate a document to a URL on behalf of a service worker.
++    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
++    NavigateServiceWorkerClient(PipelineId, ServoUrl),
+     /// Post a message to a given window.
+     PostMessage {
+         /// The target of the message.

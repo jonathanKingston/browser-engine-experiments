@@ -1,1 +1,0 @@
-**Ignore paths in policies for the response of a service worker.** A worker can answer with a response from another URL. Blocking it by its path would tell the page where a redirect ended. Origins still count. `compat_csp_worker_response_path_enabled` turns this off.

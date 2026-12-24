@@ -73,6 +73,14 @@ The unpatched pin has no `content-visibility`, so it lays the page out as if it 
 
 The issue measured 1.0 ms for the `hidden` relayout in Chrome and 0.8 ms in Firefox. The build is still 20 times theirs, because the hidden contents are still styled and built into boxes.
 
+## Refit on stage 1756
+
+`skippedlayout` was measured on the series through `columnflexswitch`. By 1756 `topanchormode` it no longer applied: three hunks had moved, and `HTMLSelectElement` had gained a caller of `resolved_style_query`, which this entry changes to take the node. The entry was refitted and measured again there, with the same pages and scripts.
+
+- WPT, the same 2,198 pages: 1,796 pass before and 1,798 after, no page or subtest lost. The same two pages are gained.
+- `content-visibility-check.py`, 300 pages with 3,166 skipping boxes: every page ends OK on both builds and none differs from its own layout from scratch. 21 pages differ between the builds, close to the rate of the 18 in 240 above. I did not sort those 21 again by what differs.
+- `hidden` relayout 67.1 → 1.63 ms (40.1, interval 35–42.5), text change 10.5 → 1.73 ms, build 278 → 247 ms, peak memory 403 → 314 MB. `visible` and `auto` are unchanged. 10 paired rounds, in [`skippedauto/mb.jsonl.gz`](../bench/compare/skippedauto/mb.jsonl.gz) with builds `head` and `skippedlayout`.
+
 ## `content-visibility: auto`: `skippedauto`
 
 An element with `content-visibility: auto` skips its contents while they are not [relevant to the user](https://drafts.csswg.org/css-contain-2/#relevant-to-the-user): not close to the viewport, not focused, not selected and not in the top layer. Script already worked that out once per rendering update, for the `contentvisibilityautostatechange` event. Layout ignored it.
@@ -102,35 +110,38 @@ An element with `content-visibility: auto` skips its contents while they are not
 
 ### Checks
 
-- WPT, 2,198 pages in `css/css-contain`, `css/css-sizing/contain-intrinsic-size`, `intersection-observer` and the other directories that the `skippedlayout` comparison used, with `skippedlayout` before: 1,796 pass before and 1,803 after, no page or subtest lost. Gained: `content-visibility-048`, `-072`, `-size-containment-001`, `-vs-scrollIntoView-002`, `-with-top-layer-006`, `-with-popover-top-layer-006`, and `contain-intrinsic-size/auto-003` and `auto-012`.
+- WPT, the 2,198 pages of the `skippedlayout` comparison, with `skippedlayout` before, on the series through 1756 `topanchormode`: 1,798 pass before and 1,806 after, no page or subtest lost. Gained: `content-visibility-048`, `-072`, `-size-containment-001`, `-vs-scrollIntoView-002`, `-with-top-layer-006`, `-with-popover-top-layer-006`, `contain-intrinsic-size/auto-003` and `auto-012`, and `css-view-transitions/content-visibility-auto-shared-element.html`.
 - [`content-visibility-check.py --auto`](../bench/content-visibility-check.py) on 300 fuzz pages (`layout`, `mixed` and `dom`, seeds 20 to 119): 3,069 `auto` boxes over 12,564 steps. Every page ends OK on both builds, and no page differs from its own layout from scratch. 202 pages differ between the builds, which they must: boxes that are far from the viewport now have their contained size.
-- The same script without `--auto` on 90 pages: 5 pages differ between the builds, each one a page whose own styles use `auto`. One page differs from its own fresh layout on both builds alike (`dom` 218, a MathML element).
-- `scripts/servo_fuzz.py --relayout`, 450 pages: all OK. The fuzzer and the check script waited a frame while the root had `display: none`. That frame drops every element from the set, so the layout from scratch started with everything skipped while the layout before it had relevant boxes. Both now leave that frame out on a page with an `auto` element. With the frame the fuzzer reported a stale layout on at least 11 of the 450 pages on this build, and on one (`dom` 100) on `skippedlayout`.
+- The same script without `--auto` on 90 pages, on the builds through `timerclear`: 5 pages differ between the builds, each one a page whose own styles use `auto`. One page differs from its own fresh layout on both builds alike (`dom` 218, a MathML element).
+- `scripts/servo_fuzz.py --relayout`, 450 pages: 449 OK. `dom` 100 reports a stale layout in 2 of 5 runs, as it does on `skippedlayout` and in 1 of 4 runs on the series without either entry, so it is not from these entries. The fuzzer and the check script waited a frame while the root had `display: none`. That frame drops every element from the set, so the layout from scratch started with everything skipped while the layout before it had relevant boxes. Both now leave that frame out on a page with an `auto` element. With the frame the fuzzer reported a stale layout on at least 11 of the 450 pages on this build.
 
 ### Timings
 
-Same machine and page as above, `skippedlayout` against `skippedauto`, both on the series through `timerclear`. Medians in ms over 10 paired rounds, from [`skippedauto/mb.jsonl.gz`](../bench/compare/skippedauto/mb.jsonl.gz).
+Same machine and page as above, on the series through 1756 `topanchormode`. Medians in ms over 10 paired rounds of the three builds, from [`skippedauto/mb.jsonl.gz`](../bench/compare/skippedauto/mb.jsonl.gz).
 
 | Mode | Metric | skippedlayout | skippedauto | Ratio (95% interval) |
 |---|---|---:|---:|---:|
-| `auto` | relayout after a width change | 67.2 | 1.71 | 38.7 (36.7–41.7) |
-| `auto` | text change in a section off screen | 11.2 | 1.81 | 6.2 (5.97–6.73) |
-| `auto` | build (`innerHTML` and layout) | 298 | 237 | 1.22 (1.16–1.32) |
-| `auto` | peak memory, MB | 435 | 318 | 1.37 (1.34–1.38) |
-| `auto` | scroll frame, median | 13 | 13 | 1 (0.98–1.2) |
-| `hidden` | relayout after a width change | 1.61 | 1.56 | 1.03 (0.96–1.1) |
-| `hidden` | build | 222 | 223 | 1 (0.9–1.05) |
-| `visible` | relayout after a width change | 69.5 | 70 | 0.97 (0.93–1.03) |
-| `visible` | build | 290 | 289 | 0.98 (0.95–1.05) |
+| `auto` | relayout after a width change | 71.1 | 2.03 | 33.2 (30.1–41.2) |
+| `auto` | text change in a section off screen | 11.2 | 2.03 | 5.45 (4.66–6.16) |
+| `auto` | build (`innerHTML` and layout) | 311 | 254 | 1.18 (1.09–1.35) |
+| `auto` | peak memory, MB | 478 | 338 | 1.42 (1.4–1.43) |
+| `auto` | scroll frame, median | 14.6 | 14.1 | 1 (0.93–1.23) |
+| `hidden` | relayout after a width change | 1.63 | 1.6 | 1.03 (0.97–1.15) |
+| `hidden` | build | 247 | 252 | 0.94 (0.89–1.05) |
+| `visible` | relayout after a width change | 70.8 | 68.2 | 1.01 (0.97–1.08) |
+| `visible` | build | 297 | 307 | 0.99 (0.91–1.09) |
+
+On the series through `timerclear`, where the entry was first measured, the `auto` relayout went from 67.2 to 1.71 ms (38.7, interval 36.7–41.7).
 
 ### Limits
 
 - Each relevance update asks for the bounding box of every `auto` element. That is one query an element in each rendering update, as before this entry.
 - A grid or flex container sizes a skipped `auto` item through the same contained size as a `hidden` one. No fuzz page with explicit grid tracks differed, but the fuzzer makes few of them.
 - What `skippedlayout` still lays out, such as a scroll container, is laid out for `auto` too.
+- The queries that view transitions and anchor positioning make (`view_transition_elements_query`, `anchored_style_query`) reflow without forcing skipped contents. They arrived with stages 1700 to 1756 and no page in these checks reaches them inside skipped contents.
 
 ## Still open in #107
 
 - The style traversal still enters skipped contents, and box construction still builds them. That is the remaining cost of the build, which is still about 20 times that of Chrome and Firefox for both `hidden` and `auto`. Stopping the traversal needs a change in Stylo, and every forced query then has to style and build the contents first.
 - A scroll container that skips its contents still lays them out.
-- The pending `checkvisibility` entry leaves step 5 of `checkVisibility()` as a TODO, because nothing was skipped for `auto` when it was written. With `contentVisibilityAuto: true` it should now return false under an `auto` ancestor that `Document::content_relevancy` has as not relevant. Whichever of the two entries lands second adds that.
+- `checkvisibility`, now in the series, leaves step 5 of `checkVisibility()` as a TODO, because nothing was skipped for `auto` when it was written. With `contentVisibilityAuto: true` it should now return false under an `auto` ancestor that `Document::content_relevancy` has as not relevant. That is a small entry after `skippedauto`.
