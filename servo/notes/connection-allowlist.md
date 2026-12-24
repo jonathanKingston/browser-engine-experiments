@@ -4,13 +4,13 @@ A page can send [`Connection-Allowlist`](https://wicg.github.io/connection-allow
 
 ## Size
 
-The core is about 340 lines, a third of them tests, in two patches. `inertlinks` and `errorpageicon` fix older bugs that the checks showed. The rest of the proposal is left out for now:
+The core is about 340 lines, a third of them tests, in three patches. `inertlinks` and `errorpageicon` fix older bugs that the checks showed. The rest of the proposal is left out for now:
 
 * **Reports.** `Connection-Allowlist-Report-Only` and `report-to` block nothing, so Servo ignores them. Reports need a new body type, a message from the network thread, and the source document of a navigation.
 * **WebRTC.** The proposal blocks it unless the header has `webrtc=allow`. Servo does not block it yet. **With `dom_webrtc_enabled`, a page can still connect past its list.** Remote candidates can come from the session description as well as `addIceCandidate()`, so the block belongs at the media backend.
 * **History.** The proposal checks a history traversal against the page being left. Servo usually has the old document and connects to nothing. If it dropped the document, it reloads it with the policies of the page that first opened it.
 * **Navigation preload.** The test pages also check the request against the service worker's own list. The proposal does not mention it, so Servo only checks the list of the page that navigates.
-* **Navigation by a service worker.** `WindowClient.navigate()` always fails at stage 1504. The pending `windowclientnavigate` makes it work, and it uses the list of the page that navigates. **With both patches, a service worker can still use it to get past its own list.** That check needs the code of both, so it follows as `connectionallowlistclient`. Until then `service-worker-navigation` fails. `framedestination` changes the destination of frame navigations in the same function as `connectionallowlistnavigation`, and has to keep the allowlists.
+* **Redirects of a navigation by a service worker.** The proposal checks the URL passed to `WindowClient.navigate()` against the worker's list. If that URL redirects, only the list of the page that navigates can block it.
 * **`iframe` requirements.** No browser passes the pages for the `connectionAllowlist` attribute.
 * Payments, web authentication, speculation rules, early hints and FedCM, which Servo does not have.
 
@@ -40,9 +40,13 @@ After a top-level page loads, Servo asks its server for `/favicon.ico` if the pa
 
 A middle click and the first `about:blank` page of a new window had no policies from the page that opened them. They now have all of them, as HTML says. Otherwise a page could open an empty window and connect from there.
 
+## `connectionallowlistclient`
+
+`windowclientnavigate` made `WindowClient.navigate()` work, with the policies of the page that it navigates. A service worker could therefore send a page without a list of its own to a URL outside the worker's list. The call now also checks the worker's list, and rejects with a `SecurityError` before the navigation starts, as the proposal says.
+
 ## Checked by hand
 
-Small pages on a local server made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
+Small pages on a local server made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. For `WindowClient.navigate()`, the pages combined lists in the worker, in the page and in both, with and without redirects, in frames and in top-level windows. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
 
 ## Measurements
 
@@ -52,9 +56,11 @@ Six pages outside that directory lost their pass, and five more lost a test or t
 
 * `beacon-basic`, `inheritance/history`, `unloading-documents/005`, `the-history-interface/001`, `iframe-loading-lazy-reload-navigation-reload` and `download-referrerpolicy` have results that change from run to run on both builds, in 12 runs of each.
 * `huge-fetch.any.sharedworker`, `unregister` and `static-router-subresource` only fail in a longer run. In four runs of 430 pages on each build, the first two failed at random on both. `static-router-subresource` failed once, with these patches, and the similar `static-router-multiple-caches` failed once, without them. In both, the page got responses as if its service worker had no routes.
-* `navigation-api/focus-reset/autofocus` and `fetch-waits-for-activate` passed all 16 further runs of each build, so their one failure is not explained.
+* `navigation-api/focus-reset/autofocus` and `fetch-waits-for-activate` passed all 16 further runs of each build. `autofocus` later failed now and then on two other builds. The one failure of `fetch-waits-for-activate` is not explained.
 
 With the preference off, the page of subresource requests sends the same requests as before.
+
+`connectionallowlistclient` was measured apart from the others, on 820 pages for service workers, navigation and this feature. Both builds had the entries through `partitionedcaches` and the four patches above. `service-worker-navigation` passes with it and half fails without it. Passing pages still went from 651 to 648, as five others lost their pass and `window-open-popup` gained one. In repeated runs, `navigation-unload-same-origin-fragment`, `same-document-traversal-cross-document-traversal` and `autofocus` also fail without the patch, as `unregister` did in the runs above. `iframe-src-204-pushState-replaceState` never failed again in 15 runs of each build. None of the five calls the function that changed.
 
 These pages under `connection-allowlist` still fail:
 
