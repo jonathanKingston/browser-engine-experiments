@@ -1,0 +1,1597 @@
+Subject: [PATCH] servo: Tell the cookie store who asks
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 93abbd743b9a830c2bab83762c2141ef647b05fd..83d76ecc4537fed1023ec585324cb704319eacc8 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2641,7 +2641,10 @@ where
+         let origin = self
+             .pipeline_origin(parent_id)
+             .unwrap_or_else(|| parent.opaque_origin.clone());
+-        AncestorSites::for_child_of(&origin, parent.ancestor_sites.as_ref())
++        Some(AncestorSites::for_child_of(
++            &origin,
++            parent.ancestor_sites.as_ref(),
++        ))
+     }
+ 
+     /// The storage key of the document in a pipeline, or of a service worker that sends its
+diff --git a/components/net/cookie.rs b/components/net/cookie.rs
+index 2d490216f04b35a5878b2c78692e905d9b4ccc40..c1563569ac375e65aa1880349c55e78a493f11ec 100644
+--- a/components/net/cookie.rs
++++ b/components/net/cookie.rs
+@@ -12,6 +12,7 @@ use std::time::SystemTime;
+ use cookie::Cookie;
+ use log::{Level, debug, log_enabled};
+ use malloc_size_of_derive::MallocSizeOf;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::pub_domains::is_pub_domain;
+ use net_traits::{CookieSource, ends_with_ignore_ascii_case};
+ use nom::branch::alt;
+@@ -339,7 +340,12 @@ impl ServoCookie {
+     }
+ 
+     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
+-    pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
++    pub fn appropriate_for_url(
++        &self,
++        url: &ServoUrl,
++        source: CookieSource,
++        _context: &CookieContext,
++    ) -> bool {
+         if log_enabled!(Level::Debug) {
+             debug!(
+                 " === SENT COOKIE : {} {} {:?} {:?}",
+diff --git a/components/net/cookie_storage.rs b/components/net/cookie_storage.rs
+index 7163ee5ba387046d34974ce9e2a057864e6aeab0..ab2d14f001939c541ed039194ff1888be441b8b6 100644
+--- a/components/net/cookie_storage.rs
++++ b/components/net/cookie_storage.rs
+@@ -16,6 +16,7 @@ use hyper_serde::Serde;
+ use itertools::Itertools;
+ use log::{info, warn};
+ use malloc_size_of_derive::MallocSizeOf;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::pub_domains::reg_suffix;
+ use net_traits::{
+     CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CookieSource, SiteDescriptor,
+@@ -33,7 +34,15 @@ pub struct CookieStorage {
+     cookies_map: HashMap<String, Vec<ServoCookie>>,
+     max_per_host: usize,
+     #[serde(skip)]
+-    listeners: HashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>,
++    listeners: HashMap<CookieStoreId, CookieListener>,
++}
++
++/// A `CookieStore` that waits for changes to the cookies of its URL.
++#[derive(Clone, Debug, MallocSizeOf)]
++struct CookieListener {
++    url: ServoUrl,
++    context: CookieContext,
++    callback: GenericCallback<CookieAsyncResponse>,
+ }
+ 
+ struct ServoCookieChange {
+@@ -61,9 +70,17 @@ impl CookieStorage {
+         &mut self,
+         store_id: CookieStoreId,
+         url: ServoUrl,
++        context: CookieContext,
+         callback: GenericCallback<CookieAsyncResponse>,
+     ) {
+-        self.listeners.insert(store_id, (url, callback));
++        self.listeners.insert(
++            store_id,
++            CookieListener {
++                url,
++                context,
++                callback,
++            },
++        );
+     }
+ 
+     pub fn remove_listener(&mut self, store_id: CookieStoreId) {
+@@ -71,11 +88,15 @@ impl CookieStorage {
+     }
+ 
+     pub fn send_response(&self, store_id: CookieStoreId, data: CookieData) {
+-        let Some((_, callback)) = self.listeners.get(&store_id) else {
++        let Some(listener) = self.listeners.get(&store_id) else {
+             warn!("Async cookie request made for store id that is non-existent {store_id:?}");
+             return;
+         };
+-        if callback.send(CookieAsyncResponse { data }).is_err() {
++        if listener
++            .callback
++            .send(CookieAsyncResponse { data })
++            .is_err()
++        {
+             warn!("Unable to send cookie response to script thread");
+         }
+     }
+@@ -83,10 +104,10 @@ impl CookieStorage {
+     /// <https://cookiestore.spec.whatwg.org/#process-cookie-changes>
+     fn process_cookie_changes(&self, changes: &[ServoCookieChange]) {
+         // 1. For every Window window, run the following steps:
+-        for (url, callback) in self.listeners.values() {
++        for listener in self.listeners.values() {
+             // 1.1. Let url be window’s relevant settings object’s creation URL.
+             // 1.2. Let changes be the observable changes for url.
+-            let changes = observable_changes(url, changes);
++            let changes = observable_changes(&listener.url, &listener.context, changes);
+ 
+             // 1.3. If changes is empty, then continue.
+             if changes.is_empty() {
+@@ -97,7 +118,8 @@ impl CookieStorage {
+             // change event named "change" with changes at window’s CookieStore.
+             //
+             // This is implemented in CookieListener::handle.
+-            if callback
++            if listener
++                .callback
+                 .send(CookieAsyncResponse {
+                     data: CookieData::Change(changes),
+                 })
+@@ -224,7 +246,13 @@ impl CookieStorage {
+     }
+ 
+     // http://tools.ietf.org/html/rfc6265#section-5.3
+-    pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
++    pub fn push(
++        &mut self,
++        mut cookie: ServoCookie,
++        url: &ServoUrl,
++        source: CookieSource,
++        _context: &CookieContext,
++    ) {
+         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
+         if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+             return;
+@@ -356,9 +384,14 @@ impl CookieStorage {
+     }
+ 
+     // http://tools.ietf.org/html/rfc6265#section-5.4
+-    pub fn cookies_for_url(&mut self, url: &ServoUrl, source: CookieSource) -> Option<String> {
++    pub fn cookies_for_url(
++        &mut self,
++        url: &ServoUrl,
++        source: CookieSource,
++        context: &CookieContext,
++    ) -> Option<String> {
+         // Let cookie-list be the set of cookies from the cookie store
+-        let cookie_list = self.cookies_data_for_url(url, source);
++        let cookie_list = self.cookies_data_for_url(url, source, context);
+ 
+         let reducer = |acc: String, cookie: Cookie<'static>| -> String {
+             // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
+@@ -386,9 +419,14 @@ impl CookieStorage {
+     }
+ 
+     /// <https://cookiestore.spec.whatwg.org/#query-cookies>
+-    pub fn query_cookies(&mut self, url: &ServoUrl, name: Option<String>) -> Vec<Cookie<'static>> {
++    pub fn query_cookies(
++        &mut self,
++        url: &ServoUrl,
++        name: Option<String>,
++        context: &CookieContext,
++    ) -> Vec<Cookie<'static>> {
+         // 1. Retrieve cookie-list given request-uri and "non-HTTP" source
+-        let cookie_list = self.cookies_data_for_url(url, CookieSource::NonHTTP);
++        let cookie_list = self.cookies_data_for_url(url, CookieSource::NonHTTP, context);
+ 
+         // 3. For each cookie in cookie-list, run these steps:
+         // 3.2. If name is given, then run these steps:
+@@ -410,13 +448,14 @@ impl CookieStorage {
+         &'a mut self,
+         url: &'a ServoUrl,
+         source: CookieSource,
++        context: &'a CookieContext,
+     ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
+         let domain = reg_host(url.host_str().unwrap_or(""));
+         let cookies = self.cookies_map.entry(domain).or_default();
+ 
+         cookies
+             .iter_mut()
+-            .filter(move |c| c.appropriate_for_url(url, source))
++            .filter(move |c| c.appropriate_for_url(url, source, context))
+             .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
+                 // The user agent SHOULD sort the cookie-list
+                 CookieStorage::cookie_comparator(a, b)
+@@ -438,7 +477,11 @@ impl CookieStorage {
+ }
+ 
+ /// <https://cookiestore.spec.whatwg.org/#observable-changes>
+-fn observable_changes(url: &ServoUrl, changes: &[ServoCookieChange]) -> Vec<CookieChange> {
++fn observable_changes(
++    url: &ServoUrl,
++    context: &CookieContext,
++    changes: &[ServoCookieChange],
++) -> Vec<CookieChange> {
+     // > The observable changes for url are the set of cookie changes to cookies in a cookie store
+     // > which meet the requirements in step 1 of Cookies § Retrieval Algorithm’s steps to compute
+     // > the "cookie-string from a given cookie store" with url as request-uri, for a "non-HTTP" API.
+@@ -447,7 +490,7 @@ fn observable_changes(url: &ServoUrl, changes: &[ServoCookieChange]) -> Vec<Cook
+         .filter(|change| {
+             change
+                 .cookie
+-                .appropriate_for_url(url, CookieSource::NonHTTP)
++                .appropriate_for_url(url, CookieSource::NonHTTP, context)
+         })
+         .map(|change| CookieChange {
+             cookie: Serde(change.cookie.cookie.clone()),
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index f8ae7fa3bce6727f92695f98788e67b0d8cfe682..35b72be8fb6958564ff6fa1d5872fd7d1588fd64 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -42,6 +42,7 @@ use ipc_channel::router::ROUTER;
+ use log::{debug, error, info, log_enabled, warn};
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::cross_origin_resource_policy::{
+     CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
+ };
+@@ -355,29 +356,36 @@ pub fn determine_requests_referrer(
+ 
+ fn set_request_cookies(
+     url: &ServoUrl,
++    cookie_context: &CookieContext,
+     headers: &mut HeaderMap,
+     cookie_jar: &RwLock<CookieStorage>,
+ ) {
+     let mut cookie_jar = cookie_jar.write();
+     cookie_jar.remove_expired_cookies_for_url(url);
+-    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP) &&
++    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP, cookie_context) &&
+         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
+     {
+         headers.insert(header::COOKIE, cookie_list_header_value);
+     }
+ }
+ 
+-fn set_cookie_for_url(cookie_jar: &RwLock<CookieStorage>, request: &ServoUrl, cookie_val: &str) {
++fn set_cookie_for_url(
++    cookie_jar: &RwLock<CookieStorage>,
++    request: &ServoUrl,
++    cookie_context: &CookieContext,
++    cookie_val: &str,
++) {
+     let mut cookie_jar = cookie_jar.write();
+     let source = CookieSource::HTTP;
+ 
+     if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) {
+-        cookie_jar.push(cookie, request, source);
++        cookie_jar.push(cookie, request, source, cookie_context);
+     }
+ }
+ 
+ fn set_cookies_from_headers(
+     url: &ServoUrl,
++    cookie_context: &CookieContext,
+     headers: &HeaderMap,
+     cookie_jar: &RwLock<CookieStorage>,
+ ) {
+@@ -387,7 +395,7 @@ fn set_cookies_from_headers(
+             continue;
+         }
+         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
+-            set_cookie_for_url(cookie_jar, url, cookie_str);
++            set_cookie_for_url(cookie_jar, url, cookie_context, cookie_str);
+         }
+     }
+ }
+@@ -1652,6 +1660,7 @@ async fn http_network_or_cache_fetch(
+         // XXXManishearth http_loader has block_cookies: support content blocking here too
+         set_request_cookies(
+             &current_url,
++            &http_request.cookie_context(),
+             &mut http_request.headers,
+             &context.state.cookie_jar,
+         );
+@@ -2467,7 +2476,12 @@ async fn http_network_fetch(
+     // TODO this step isn't possible yet
+     // Step 15
+     if credentials_flag {
+-        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
++        set_cookies_from_headers(
++            &url,
++            &request.cookie_context(),
++            &response.headers,
++            &context.state.cookie_jar,
++        );
+         // <https://w3c.github.io/webappsec-clear-site-data/#fetch-integration>
+         // Note: a response from a service worker does not get here, so it cannot clear anything.
+         clear_site_data(request, &response.headers, context).await;
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 0e6b9c4ab72dffe7b9fb277feb1550d280fe88e4..bf0621053a70f917900e34370d630385aa0e9ca5 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -18,6 +18,7 @@ use hyper_serde::Serde;
+ use log::{debug, trace};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
++use net_traits::cookie_context::CookieContext;
+ use net_traits::filemanager_thread::{FileRegistry, FileTokenCheck};
+ use net_traits::pub_domains::public_suffix_list_size_of;
+ use net_traits::request::{
+@@ -602,32 +603,41 @@ impl ResourceChannelManager {
+                     protocols,
+                 )
+             },
+-            CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
++            CoreResourceMsg::SetCookieForUrl(request, cookie, source, cookie_context, sender) => {
+                 self.resource_manager.set_cookie_for_url(
+                     &request,
+                     cookie.into_inner().to_owned(),
+                     source,
++                    &cookie_context,
+                     http_state,
+                 );
+                 if let Some(sender) = sender {
+                     let _ = sender.send(());
+                 }
+             },
+-            CoreResourceMsg::SetCookiesForUrl(request, cookies, source) => {
++            CoreResourceMsg::SetCookiesForUrl(request, cookies, source, cookie_context) => {
+                 for cookie in cookies {
+                     self.resource_manager.set_cookie_for_url(
+                         &request,
+                         cookie.into_inner(),
+                         source,
++                        &cookie_context,
+                         http_state,
+                     );
+                 }
+             },
+-            CoreResourceMsg::SetCookieForUrlAsync(cookie_store_id, url, cookie, source) => {
++            CoreResourceMsg::SetCookieForUrlAsync(
++                cookie_store_id,
++                url,
++                cookie,
++                source,
++                cookie_context,
++            ) => {
+                 self.resource_manager.set_cookie_for_url(
+                     &url,
+                     cookie.into_inner().to_owned(),
+                     source,
++                    &cookie_context,
+                     http_state,
+                 );
+                 http_state
+@@ -635,35 +645,45 @@ impl ResourceChannelManager {
+                     .read()
+                     .send_response(cookie_store_id, CookieData::Set(Ok(())));
+             },
+-            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
++            CoreResourceMsg::GetCookieStringForUrl(url, consumer, source, cookie_context) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+                 cookie_jar.remove_expired_cookies_for_url(&url);
+-                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source));
++                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source, &cookie_context));
+             },
+-            CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
++            CoreResourceMsg::GetCookiesForUrl(url, consumer, source, cookie_context) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+                 cookie_jar.remove_expired_cookies_for_url(&url);
+                 let cookies = cookie_jar
+-                    .cookies_data_for_url(&url, source)
++                    .cookies_data_for_url(&url, source, &cookie_context)
+                     .map(Serde)
+                     .collect();
+                 consumer.send_or_ignore(cookies);
+             },
+-            CoreResourceMsg::GetCookieDataForUrlAsync(cookie_store_id, url, name) => {
++            CoreResourceMsg::GetCookieDataForUrlAsync(
++                cookie_store_id,
++                url,
++                name,
++                cookie_context,
++            ) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+                 cookie_jar.remove_expired_cookies_for_url(&url);
+                 let cookie = cookie_jar
+-                    .query_cookies(&url, name)
++                    .query_cookies(&url, name, &cookie_context)
+                     .into_iter()
+                     .map(Serde)
+                     .next();
+                 cookie_jar.send_response(cookie_store_id, CookieData::Get(cookie));
+             },
+-            CoreResourceMsg::GetAllCookieDataForUrlAsync(cookie_store_id, url, name) => {
++            CoreResourceMsg::GetAllCookieDataForUrlAsync(
++                cookie_store_id,
++                url,
++                name,
++                cookie_context,
++            ) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+                 cookie_jar.remove_expired_cookies_for_url(&url);
+                 let cookies = cookie_jar
+-                    .query_cookies(&url, name)
++                    .query_cookies(&url, name, &cookie_context)
+                     .into_iter()
+                     .map(Serde)
+                     .collect();
+@@ -672,8 +692,9 @@ impl ResourceChannelManager {
+             CoreResourceMsg::EmbedderGetCookiesForUrl(operation_id, url, source) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+                 cookie_jar.remove_expired_cookies_for_url(&url);
+-                let cookies: Vec<Cookie<'static>> =
+-                    cookie_jar.cookies_data_for_url(&url, source).collect();
++                let cookies: Vec<Cookie<'static>> = cookie_jar
++                    .cookies_data_for_url(&url, source, &CookieContext::top_level())
++                    .collect();
+                 http_state.embedder_proxy.send(
+                     NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
+                         operation_id,
+@@ -686,6 +707,7 @@ impl ResourceChannelManager {
+                     &url,
+                     cookie.into_inner(),
+                     source,
++                    &CookieContext::top_level(),
+                     http_state,
+                 );
+                 http_state
+@@ -710,11 +732,13 @@ impl ResourceChannelManager {
+                         operation_id,
+                     ));
+             },
+-            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, url) => {
+-                http_state
+-                    .cookie_jar
+-                    .write()
+-                    .add_listener(cookie_store_id, url, callback);
++            CoreResourceMsg::NewCookieListener(cookie_store_id, callback, url, cookie_context) => {
++                http_state.cookie_jar.write().add_listener(
++                    cookie_store_id,
++                    url,
++                    cookie_context,
++                    callback,
++                );
+             },
+             CoreResourceMsg::RemoveCookieListener(cookie_store_id) => {
+                 http_state
+@@ -892,11 +916,12 @@ impl CoreResourceManager {
+         request: &ServoUrl,
+         cookie: Cookie<'static>,
+         source: CookieSource,
++        cookie_context: &CookieContext,
+         http_state: &Arc<HttpState>,
+     ) {
+         if let Some(cookie) = ServoCookie::new_wrapped(cookie, request, source) {
+             let mut cookie_jar = http_state.cookie_jar.write();
+-            cookie_jar.push(cookie, request, source)
++            cookie_jar.push(cookie, request, source, cookie_context)
+         }
+     }
+ 
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 7234c4c471ca31f390461a9a98056cdbc8826ca2..73bce051102aad4aeecee10a832077349e8183a7 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -902,6 +902,7 @@ fn navigation_preload_request(
+     // Note: the navigation request creates the reserved client. Without one, the response to
+     // the preload request does not reveal where it redirects to.
+     preload_request.reserved_client_id = None;
++    preload_request.is_navigation_preload = true;
+     hide_earlier_redirects(&mut preload_request);
+     Some(preload_request)
+ }
+@@ -1144,9 +1145,10 @@ pub(crate) async fn clear_site_data(
+             .client
+             .as_ref()
+             .and_then(|client| match &client.origin {
+-                Origin::Origin(origin) => {
+-                    AncestorSites::for_child_of(origin, client.ancestor_sites.as_ref())
+-                },
++                Origin::Origin(origin) => Some(AncestorSites::for_child_of(
++                    origin,
++                    client.ancestor_sites.as_ref(),
++                )),
+                 Origin::Client => None,
+             });
+         client_ancestor_sites.as_ref()
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index ae89cf33fb8e285f7d54812749cf0e20f7af3782..284a53ad4215c8e116c6bce553cc706eb9cda311 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
+ use net::cookie::ServoCookie;
+ use net::cookie_storage::CookieStorage;
+ use net_traits::CookieSource;
++use net_traits::cookie_context::CookieContext;
+ use servo_url::ServoUrl;
+ use time::macros::datetime;
+ 
+@@ -233,7 +234,7 @@ fn add_cookie_to_storage(storage: &mut CookieStorage, url: &ServoUrl, cookie_str
+     let source = CookieSource::HTTP;
+     let cookie = cookie::Cookie::parse(cookie_str.to_owned()).unwrap();
+     let cookie = ServoCookie::new_wrapped(cookie, url, source).unwrap();
+-    storage.push(cookie, url, source);
++    storage.push(cookie, url, source, &CookieContext::top_level());
+ }
+ 
+ fn assert_ip_cookie_bucket_collision_eviction(ip_a: &str, ip_b: &str) {
+@@ -250,7 +251,9 @@ fn assert_ip_cookie_bucket_collision_eviction(ip_a: &str, ip_b: &str) {
+         add_cookie_to_storage(&mut storage, &ip_b, &format!("b{i}=val{i}"));
+     }
+ 
+-    let cookies_a = storage.cookies_for_url(&ip_a, source).unwrap();
++    let cookies_a = storage
++        .cookies_for_url(&ip_a, source, &CookieContext::top_level())
++        .unwrap();
+     assert_eq!(cookies_a.split("; ").count(), 3);
+     for i in 1..=3 {
+         assert!(cookies_a.contains(&format!("a{i}=val{i}")));
+@@ -280,7 +283,7 @@ fn test_insecure_cookies_cannot_evict_secure_cookie() {
+ 
+     for bare_cookie in cookies {
+         let cookie = ServoCookie::new_wrapped(bare_cookie, &secure_url, source).unwrap();
+-        storage.push(cookie, &secure_url, source);
++        storage.push(cookie, &secure_url, source, &CookieContext::top_level());
+     }
+ 
+     let insecure_url = ServoUrl::parse("http://home.example.org:8888/cookie-parser?0001").unwrap();
+@@ -300,7 +303,9 @@ fn test_insecure_cookies_cannot_evict_secure_cookie() {
+ 
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&secure_url, source).unwrap(),
++        storage
++            .cookies_for_url(&secure_url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo=bar; foo2=bar"
+     );
+ 
+@@ -308,7 +313,9 @@ fn test_insecure_cookies_cannot_evict_secure_cookie() {
+         ServoUrl::parse("https://home.example.org:8888/foo/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo3=bar; foo4=value; foo=bar; foo2=bar"
+     );
+ 
+@@ -316,7 +323,9 @@ fn test_insecure_cookies_cannot_evict_secure_cookie() {
+         ServoUrl::parse("https://home.example.org:8888/foo/bar/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo4=bar; foo3=bar; foo4=value; foo=bar; foo2=bar"
+     );
+ }
+@@ -335,7 +344,7 @@ fn test_secure_cookies_eviction() {
+ 
+     for bare_cookie in cookies {
+         let cookie = ServoCookie::new_wrapped(bare_cookie, &url, source).unwrap();
+-        storage.push(cookie, &url, source);
++        storage.push(cookie, &url, source, &CookieContext::top_level());
+     }
+ 
+     add_cookie_to_storage(&mut storage, &url, "foo=value; Domain=home.example.org");
+@@ -344,13 +353,20 @@ fn test_secure_cookies_eviction() {
+     add_cookie_to_storage(&mut storage, &url, "foo4=value; Path=/foo");
+ 
+     let source = CookieSource::HTTP;
+-    assert_eq!(storage.cookies_for_url(&url, source).unwrap(), "foo2=value");
++    assert_eq!(
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
++        "foo2=value"
++    );
+ 
+     let url =
+         ServoUrl::parse("https://home.example.org:8888/foo/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo3=bar; foo4=value; foo2=value"
+     );
+ 
+@@ -358,7 +374,9 @@ fn test_secure_cookies_eviction() {
+         ServoUrl::parse("https://home.example.org:8888/foo/bar/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo4=bar; foo3=value; foo3=bar; foo4=value; foo2=value"
+     );
+ }
+@@ -377,7 +395,7 @@ fn test_secure_cookies_eviction_non_http_source() {
+ 
+     for bare_cookie in cookies {
+         let cookie = ServoCookie::new_wrapped(bare_cookie, &url, source).unwrap();
+-        storage.push(cookie, &url, source);
++        storage.push(cookie, &url, source, &CookieContext::top_level());
+     }
+ 
+     add_cookie_to_storage(&mut storage, &url, "foo=value; Domain=home.example.org");
+@@ -386,13 +404,20 @@ fn test_secure_cookies_eviction_non_http_source() {
+     add_cookie_to_storage(&mut storage, &url, "foo4=value; Path=/foo");
+ 
+     let source = CookieSource::HTTP;
+-    assert_eq!(storage.cookies_for_url(&url, source).unwrap(), "foo2=value");
++    assert_eq!(
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
++        "foo2=value"
++    );
+ 
+     let url =
+         ServoUrl::parse("https://home.example.org:8888/foo/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo3=bar; foo4=value; foo2=value"
+     );
+ 
+@@ -400,7 +425,9 @@ fn test_secure_cookies_eviction_non_http_source() {
+         ServoUrl::parse("https://home.example.org:8888/foo/bar/cookie-parser-result?0001").unwrap();
+     let source = CookieSource::HTTP;
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).unwrap(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .unwrap(),
+         "foo4=bar; foo3=value; foo3=bar; foo4=value; foo2=value"
+     );
+ }
+@@ -417,13 +444,13 @@ fn add_retrieve_cookies(
+     // Add all cookies to the store
+     for str_cookie in set_cookies {
+         let cookie = ServoCookie::from_cookie_string(str_cookie, &url, source).unwrap();
+-        storage.push(cookie, &url, source);
++        storage.push(cookie, &url, source, &CookieContext::top_level());
+     }
+ 
+     // Get cookies for the test location
+     let url = ServoUrl::parse(final_location).unwrap();
+     storage
+-        .cookies_for_url(&url, source)
++        .cookies_for_url(&url, source, &CookieContext::top_level())
+         .unwrap_or(String::new())
+ }
+ 
+@@ -561,14 +588,19 @@ fn test_clear_storage_for_url_expires_matching_cookies() {
+ 
+     add_cookie_to_storage(&mut storage, &url, "foo=bar");
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).as_deref(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .as_deref(),
+         Some("foo=bar")
+     );
+ 
+     storage.clear_storage(Some(&url));
+ 
+     storage.remove_expired_cookies_for_url(&url);
+-    assert_eq!(storage.cookies_for_url(&url, source), None);
++    assert_eq!(
++        storage.cookies_for_url(&url, source, &CookieContext::top_level()),
++        None
++    );
+ }
+ 
+ #[test]
+@@ -584,8 +616,14 @@ fn test_clear_storage_without_url_clears_everything() {
+     storage.clear_storage(None);
+ 
+     assert!(storage.cookie_site_descriptors().is_empty());
+-    assert_eq!(storage.cookies_for_url(&url, source), None);
+-    assert_eq!(storage.cookies_for_url(&other_url, source), None);
++    assert_eq!(
++        storage.cookies_for_url(&url, source, &CookieContext::top_level()),
++        None
++    );
++    assert_eq!(
++        storage.cookies_for_url(&other_url, source, &CookieContext::top_level()),
++        None
++    );
+ }
+ 
+ #[test]
+@@ -601,7 +639,9 @@ fn test_delete_cookie_with_name_expires_only_matching_cookie() {
+ 
+     storage.remove_expired_cookies_for_url(&url);
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).as_deref(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .as_deref(),
+         Some("baz=qux")
+     );
+ }
+@@ -619,9 +659,14 @@ fn test_delete_cookie_with_name_does_not_affect_other_domains() {
+     storage.delete_cookie_with_name(&url, "foo".to_owned());
+ 
+     storage.remove_all_expired_cookies();
+-    assert_eq!(storage.cookies_for_url(&url, source), None);
+     assert_eq!(
+-        storage.cookies_for_url(&other_url, source).as_deref(),
++        storage.cookies_for_url(&url, source, &CookieContext::top_level()),
++        None
++    );
++    assert_eq!(
++        storage
++            .cookies_for_url(&other_url, source, &CookieContext::top_level())
++            .as_deref(),
+         Some("foo=bar")
+     );
+ }
+@@ -638,7 +683,9 @@ fn test_expired_cookie_removes_existing_cookie_without_being_stored() {
+ 
+     // The existing cookie is removed right away, without waiting for expired cookies to be evicted.
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).as_deref(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .as_deref(),
+         Some("baz=qux")
+     );
+ }
+@@ -656,7 +703,10 @@ fn test_expired_cookie_is_not_stored() {
+         "baz=qux; expires=Sun, 18-Apr-2000 21:06:29 GMT",
+     );
+ 
+-    assert_eq!(storage.cookies_for_url(&url, source), None);
++    assert_eq!(
++        storage.cookies_for_url(&url, source, &CookieContext::top_level()),
++        None
++    );
+ }
+ 
+ #[test]
+@@ -672,7 +722,9 @@ fn test_expired_cookie_does_not_evict_cookie_when_storage_is_full() {
+ 
+     storage.remove_expired_cookies_for_url(&url);
+     assert_eq!(
+-        storage.cookies_for_url(&url, source).as_deref(),
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .as_deref(),
+         Some("extra1=bar; extra2=bar; extra3=bar; extra4=bar; extra5=bar")
+     );
+ }
+diff --git a/components/net/tests/cookie_http_state.rs b/components/net/tests/cookie_http_state.rs
+index 20c1902754edc8b08fdbc07f55a76378fefe4631..4fc653e7e77b507873c2b6a18fc9d790b84247d3 100644
+--- a/components/net/tests/cookie_http_state.rs
++++ b/components/net/tests/cookie_http_state.rs
+@@ -5,6 +5,7 @@
+ use net::cookie::ServoCookie;
+ use net::cookie_storage::CookieStorage;
+ use net_traits::CookieSource;
++use net_traits::cookie_context::CookieContext;
+ use servo_url::ServoUrl;
+ 
+ fn run(set_location: &str, set_cookies: &[&str], final_location: &str) -> String {
+@@ -15,14 +16,14 @@ fn run(set_location: &str, set_cookies: &[&str], final_location: &str) -> String
+     // Add all cookies to the store
+     for str_cookie in set_cookies {
+         if let Some(cookie) = ServoCookie::from_cookie_string(str_cookie, &url, source) {
+-            storage.push(cookie, &url, source);
++            storage.push(cookie, &url, source, &CookieContext::top_level());
+         }
+     }
+ 
+     // Get cookies for the test location
+     let url = ServoUrl::parse(final_location).unwrap();
+     storage
+-        .cookies_for_url(&url, source)
++        .cookies_for_url(&url, source, &CookieContext::top_level())
+         .unwrap_or(String::new())
+ }
+ 
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 312d68bbc181f13a68c384427d683311bdb61fff..58c6829e6edc69550a0b29f482cd45d5bf04d881 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -41,6 +41,7 @@ use net::resource_thread::AuthCacheEntry;
+ use net::test::DECODER_BUFFER_SIZE;
+ use net::test_util::make_frame_body;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::http_status::HttpStatus;
+ use net_traits::request::{
+     BackpressureMode, BodyChunkRequest, BodyChunkResponse, BodySource, CredentialsMode,
+@@ -69,7 +70,7 @@ fn assert_cookie_for_domain(
+ ) {
+     let mut cookie_jar = cookie_jar.write();
+     let url = ServoUrl::parse(&*domain).unwrap();
+-    let cookies = cookie_jar.cookies_for_url(&url, CookieSource::HTTP);
++    let cookies = cookie_jar.cookies_for_url(&url, CookieSource::HTTP, &CookieContext::top_level());
+     assert_eq!(cookies.as_ref().map(|c| &**c), cookie);
+ }
+ 
+@@ -910,7 +911,12 @@ fn test_load_sets_requests_cookies_header_for_url_by_getting_cookies_from_the_re
+             CookieSource::HTTP,
+         )
+         .unwrap();
+-        cookie_jar.push(cookie, &url, CookieSource::HTTP);
++        cookie_jar.push(
++            cookie,
++            &url,
++            CookieSource::HTTP,
++            &CookieContext::top_level(),
++        );
+     }
+ 
+     let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+@@ -960,7 +966,12 @@ fn test_load_sends_cookie_if_nonhttp() {
+             CookieSource::NonHTTP,
+         )
+         .unwrap();
+-        cookie_jar.push(cookie, &url, CookieSource::HTTP);
++        cookie_jar.push(
++            cookie,
++            &url,
++            CookieSource::HTTP,
++            &CookieContext::top_level(),
++        );
+     }
+ 
+     let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+@@ -1035,7 +1046,7 @@ fn test_cookie_set_with_httponly_should_not_be_available_using_getcookiesforurl(
+     let mut cookie_jar = context.state.cookie_jar.write();
+     assert!(
+         cookie_jar
+-            .cookies_for_url(&url, CookieSource::NonHTTP)
++            .cookies_for_url(&url, CookieSource::NonHTTP, &CookieContext::top_level())
+             .is_none()
+     );
+ }
+@@ -1486,7 +1497,12 @@ fn test_redirect_from_x_to_y_provides_y_cookies_from_y() {
+         )
+         .unwrap();
+ 
+-        cookie_jar.push(cookie_x, &url_x, CookieSource::HTTP);
++        cookie_jar.push(
++            cookie_x,
++            &url_x,
++            CookieSource::HTTP,
++            &CookieContext::top_level(),
++        );
+ 
+         let cookie_y = ServoCookie::new_wrapped(
+             CookiePair::new("mozillaIs".to_owned(), "theBest".to_owned()),
+@@ -1494,7 +1510,12 @@ fn test_redirect_from_x_to_y_provides_y_cookies_from_y() {
+             CookieSource::HTTP,
+         )
+         .unwrap();
+-        cookie_jar.push(cookie_y, &url_y, CookieSource::HTTP);
++        cookie_jar.push(
++            cookie_y,
++            &url_y,
++            CookieSource::HTTP,
++            &CookieContext::top_level(),
++        );
+     }
+ 
+     let request = RequestBuilder::new(
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index a7d9ac54fed4b054952a83cd4db66817da58677f..062c21f4e4a96acd51b6d4b7416009c050bc9233 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -15,6 +15,7 @@ use ipc_channel::ipc;
+ use net::fetch::methods::CancellationListener;
+ use net::service_workers::ServiceWorkers;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+     BodySource, CredentialsMode, Destination, InsecureRequestsPolicy, Origin, RedirectMode,
+@@ -834,15 +835,55 @@ fn test_worker_is_controlled_by_match_for_last_url() {
+ #[test]
+ fn test_worker_script_is_matched_by_storage_key() {
+     let origin = ServoUrl::parse("https://127.0.0.1:2/").unwrap().origin();
+-    let in_page_of = |origin| AncestorSites::for_child_of(&origin, None);
++    let in_page_of = |origin| Some(AncestorSites::for_child_of(&origin, None));
+     let same_site = in_page_of(origin.clone());
+-    assert!(same_site.is_some());
+     assert!(worker_script_is_handled(origin.clone(), same_site, false));
+     // The registration belongs to pages of its own site.
+     let cross_site = in_page_of(url("/").origin());
+     assert!(!worker_script_is_handled(origin, cross_site, false));
+ }
+ 
++/// A navigation preload request has no reserved client, and neither has the first request of an
++/// `<object>`.
++#[test]
++fn test_cookie_context_without_reserved_client() {
++    let origin = url("/").origin();
++    let ancestors = Some(AncestorSites::for_child_of(
++        &ServoUrl::parse("https://top.example/").unwrap().origin(),
++        None,
++    ));
++    for ancestors in [None, ancestors] {
++        let mut client = controlled_client(origin.clone(), published_registration().id);
++        client.ancestor_sites = ancestors.clone();
++        let mut request = RequestBuilder::new(
++            Some(TEST_WEBVIEW_ID),
++            UrlWithBlobClaim::from_url_without_having_claimed_blob(url("/")),
++            Referrer::NoReferrer,
++        )
++        .destination(Destination::IFrame)
++        .mode(RequestMode::Navigate)
++        .origin(origin.clone())
++        .client(client)
++        .build();
++
++        // `<object>`, `<embed>` and service workers fetch with their own client.
++        assert_eq!(
++            request.cookie_context(),
++            CookieContext::with_ancestors(Some(AncestorSites::for_child_of(
++                &origin,
++                ancestors.as_ref()
++            )))
++        );
++        // A navigation preload request is for the new document.
++        request.is_navigation_preload = true;
++        request.reserved_client_ancestor_sites = ancestors.clone();
++        assert_eq!(
++            request.cookie_context(),
++            CookieContext::with_ancestors(ancestors)
++        );
++    }
++}
++
+ /// Whether a client whose embedder policy is "credentialless" gets a cross-origin opaque
+ /// response without CORP from its service worker.
+ fn credentialless_client_gets_response(request_includes_credentials: bool) -> bool {
+@@ -1177,13 +1218,13 @@ fn test_clear_site_data_header_only_clears_its_partition() {
+     assert!(clears_from(|origin| (origin, None)));
+     assert!(clears_from(|origin| {
+         let ancestor_sites = AncestorSites::for_child_of(&origin, None);
+-        (origin, ancestor_sites)
++        (origin, Some(ancestor_sites))
+     }));
+     // A page of another site, and a frame of the site in it.
+     assert!(!clears_from(|_| (url("/").origin(), None)));
+     assert!(!clears_from(|origin| {
+         let ancestor_sites = AncestorSites::for_child_of(&url("/").origin(), None);
+-        (origin, ancestor_sites)
++        (origin, Some(ancestor_sites))
+     }));
+ 
+     // A navigation in a page of another site.
+@@ -1201,8 +1242,8 @@ fn test_clear_site_data_header_only_clears_its_partition() {
+         })
+     };
+     assert!(clears_reserved(None));
+-    assert!(!clears_reserved(AncestorSites::for_child_of(
++    assert!(!clears_reserved(Some(AncestorSites::for_child_of(
+         &url("/").origin(),
+         None
+-    )));
++    ))));
+ }
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 01d3f29aac08f25063f239eeb79dea32bfb86b2b..60321a7438517bd074b2421e5f423e152192ca73 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -31,7 +31,8 @@ use hyper::ext::Protocol;
+ use hyper::upgrade::Upgraded;
+ use hyper_util::rt::TokioIo;
+ use log::{debug, trace, warn};
+-use net_traits::request::{RequestBuilder, RequestMode};
++use net_traits::cookie_context::CookieContext;
++use net_traits::request::{RequestBuilder, RequestClient, RequestMode};
+ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
+ use parking_lot::Mutex;
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+@@ -113,7 +114,14 @@ pub fn create_handshake_request(
+ 
+     let mut cookie_jar = http_state.cookie_jar.write();
+     cookie_jar.remove_expired_cookies_for_url(&request.url);
+-    if let Some(cookie_list) = cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP) {
++    let cookie_context = request
++        .client
++        .as_ref()
++        .map(RequestClient::cookie_context)
++        .unwrap_or_else(CookieContext::top_level);
++    if let Some(cookie_list) =
++        cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP, &cookie_context)
++    {
+         headers.insert("Cookie", HeaderValue::from_str(&cookie_list)?);
+     }
+ 
+@@ -134,6 +142,7 @@ fn process_ws_response(
+     http_state: &HttpState,
+     response: &Response,
+     resource_url: &ServoUrl,
++    cookie_context: &CookieContext,
+     protocols: &[String],
+ ) -> Result<Option<String>, Error> {
+     trace!("processing websocket http response for {}", resource_url);
+@@ -159,7 +168,7 @@ fn process_ws_response(
+             let Some(cookie) =
+                 ServoCookie::from_cookie_string(s, resource_url, CookieSource::HTTP)
+         {
+-            jar.push(cookie, resource_url, CookieSource::HTTP);
++            jar.push(cookie, resource_url, CookieSource::HTTP, cookie_context);
+         }
+     }
+ 
+@@ -485,7 +494,13 @@ pub(crate) async fn start_websocket(
+         result = connection => result?,
+     };
+ 
+-    let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;
++    let protocol_in_use = process_ws_response(
++        &http_state,
++        &response,
++        &url,
++        &client.cookie_context(),
++        protocols,
++    )?;
+ 
+     if !initiated_close.load(Ordering::SeqCst) {
+         if resource_event_sender
+diff --git a/components/script/browsing_context.rs b/components/script/browsing_context.rs
+index b9b738545baeed7f843378e4589b513dea0829ce..c2ab99da48c90b63d0a82a4461222144936f70a1 100644
+--- a/components/script/browsing_context.rs
++++ b/components/script/browsing_context.rs
+@@ -159,7 +159,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+         );
+         window
+             .as_global_scope()
+-            .set_ancestor_sites(embedder.and_then(|embedder| {
++            .set_ancestor_sites(embedder.map(|embedder| {
+                 let document = embedder.owner_document();
+                 AncestorSites::for_child_of(
+                     document.origin().immutable(),
+diff --git a/components/script/dom/cookiestore/cookiestore.rs b/components/script/dom/cookiestore/cookiestore.rs
+index 19f570d5d22951d598ae1e41d7d04466dfdf7f3b..b01d9b3acf7b72481a022340b0d9e0fe6e039295 100644
+--- a/components/script/dom/cookiestore/cookiestore.rs
++++ b/components/script/dom/cookiestore/cookiestore.rs
+@@ -216,6 +216,7 @@ impl CookieStore {
+                 self.droppable.store_id,
+                 callback,
+                 global_url,
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -314,6 +315,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 self.droppable.store_id,
+                 creation_url,
+                 Some(name),
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -403,6 +405,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 self.droppable.store_id,
+                 final_url,
+                 options.name.clone().map(|val| CookieStore::normalize(&val)),
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -452,6 +455,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                     self.droppable.store_id,
+                     creation_url,
+                     Some(name),
++                    self.global().cookie_context(),
+                 ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -534,6 +538,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                     self.droppable.store_id,
+                     final_url,
+                     options.name.clone().map(|val| CookieStore::normalize(&val)),
++                    self.global().cookie_context(),
+                 ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -600,6 +605,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 creation_url.clone(),
+                 Serde(cookie),
+                 NonHTTP,
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -658,6 +664,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 creation_url.clone(),
+                 Serde(cookie),
+                 NonHTTP,
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -719,6 +726,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 creation_url.clone(),
+                 Serde(cookie),
+                 NonHTTP,
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+@@ -775,6 +783,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+                 creation_url.clone(),
+                 Serde(cookie),
+                 NonHTTP,
++                self.global().cookie_context(),
+             ));
+         if res.is_err() {
+             error!("Failed to send cookiestore message to resource threads");
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index eaf033c092343e16a500a65da7d44876591cbb7e..6351ad09b76c8c3996345f19a0e4ec01cdf9175a 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -8452,7 +8452,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             .window
+             .as_global_scope()
+             .resource_threads()
+-            .send(GetCookieStringForUrl(url, tx, NonHTTP));
++            .send(GetCookieStringForUrl(
++                url,
++                tx,
++                NonHTTP,
++                self.window.as_global_scope().cookie_context(),
++            ));
+         let cookies = rx.recv().unwrap();
+         Ok(cookies.map_or(DOMString::new(), DOMString::from))
+     }
+@@ -8481,7 +8486,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             .window
+             .as_global_scope()
+             .resource_threads()
+-            .send(SetCookiesForUrl(self.url(), cookies, NonHTTP));
++            .send(SetCookiesForUrl(
++                self.url(),
++                cookies,
++                NonHTTP,
++                self.window.as_global_scope().cookie_context(),
++            ));
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 2c824b9f79c69261915baa1cfeae017f2e0ebd79..7aae68c5bf372a01b25ac494d87b663b4882591a 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -36,6 +36,7 @@ use js::rust::{
+ };
+ use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
+ use net_traits::blob_url_store::BlobBuf;
++use net_traits::cookie_context::CookieContext;
+ use net_traits::filemanager_thread::{
+     FileManagerResult, FileManagerThreadMsg, ReadFileProgress, RelativePos,
+ };
+@@ -2783,6 +2784,11 @@ impl GlobalScope {
+         self.ancestor_sites.get()
+     }
+ 
++    /// The context for the cookies that script in this global can use.
++    pub(crate) fn cookie_context(&self) -> CookieContext {
++        CookieContext::with_ancestors(self.ancestor_sites().cloned())
++    }
++
+     /// Set the ancestors of a window that has just been created. They never change.
+     pub(crate) fn set_ancestor_sites(&self, ancestor_sites: Option<AncestorSites>) {
+         if let Some(ancestor_sites) = ancestor_sites {
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index f2e9f8b7c0f36ee3bc009e704a9d428b670b3769..18bca9ec8caeffe66a342566e4374f7e804ff22b 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -1456,11 +1456,13 @@ pub(crate) fn handle_get_cookies(
+                 Some(document) => {
+                     let url = document.url();
+                     let (sender, receiver) = generic_channel::channel().unwrap();
+-                    let _ = document
+-                        .window()
+-                        .as_global_scope()
+-                        .resource_threads()
+-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
++                    let global = document.window().as_global_scope();
++                    let _ = global.resource_threads().send(GetCookiesForUrl(
++                        url,
++                        sender,
++                        NonHTTP,
++                        global.cookie_context(),
++                    ));
+                     Ok(receiver.recv().unwrap())
+                 },
+                 None => Ok(Vec::new()),
+@@ -1483,11 +1485,13 @@ pub(crate) fn handle_get_cookie(
+                 Some(document) => {
+                     let url = document.url();
+                     let (sender, receiver) = generic_channel::channel().unwrap();
+-                    let _ = document
+-                        .window()
+-                        .as_global_scope()
+-                        .resource_threads()
+-                        .send(GetCookiesForUrl(url, sender, NonHTTP));
++                    let global = document.window().as_global_scope();
++                    let _ = global.resource_threads().send(GetCookiesForUrl(
++                        url,
++                        sender,
++                        NonHTTP,
++                        global.cookie_context(),
++                    ));
+                     let cookies = receiver.recv().unwrap();
+                     Ok(cookies
+                         .into_iter()
+@@ -1529,22 +1533,28 @@ pub(crate) fn handle_add_cookie(
+             // cookie-averse Document object, return error with error code invalid cookie domain.
+             (true, _) => Err(ErrorStatus::InvalidCookieDomain),
+             (false, Some(ref domain)) if url.host_str().is_some_and(|host| host == domain) => {
+-                let _ = document
+-                    .window()
+-                    .as_global_scope()
+-                    .resource_threads()
+-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
++                let global = document.window().as_global_scope();
++                let _ = global.resource_threads().send(SetCookieForUrl(
++                    url,
++                    Serde(cookie),
++                    method,
++                    global.cookie_context(),
++                    None,
++                ));
+                 Ok(())
+             },
+             // If cookie domain is not equal to session's current browsing context's
+             // active document's domain, return error with error code invalid cookie domain.
+             (false, Some(_)) => Err(ErrorStatus::InvalidCookieDomain),
+             (false, None) => {
+-                let _ = document
+-                    .window()
+-                    .as_global_scope()
+-                    .resource_threads()
+-                    .send(SetCookieForUrl(url, Serde(cookie), method, None));
++                let global = document.window().as_global_scope();
++                let _ = global.resource_threads().send(SetCookieForUrl(
++                    url,
++                    Serde(cookie),
++                    method,
++                    global.cookie_context(),
++                    None,
++                ));
+                 Ok(())
+             },
+         })
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 3873b773f6628991655652c4ed04c72950853ec3..36b6f0550f46ead6a6bf7efac5c945ddf0e85af3 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -318,6 +318,7 @@ impl InProgressLoad {
+                 .clone(),
+             has_trustworthy_ancestor_origin: self.load_data.has_trustworthy_ancestor_origin,
+             network_partition_key: None,
++            // Only the reserved client matters for a navigation.
+             ancestor_sites: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+diff --git a/components/shared/net/cookie_context.rs b/components/shared/net/cookie_context.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83ae66cc1c69cde6d6f497919633594d00aaf05b
+--- /dev/null
++++ b/components/shared/net/cookie_context.rs
+@@ -0,0 +1,39 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use malloc_size_of_derive::MallocSizeOf;
++use serde::{Deserialize, Serialize};
++use servo_url::ServoUrl;
++
++use crate::storage_key::AncestorSites;
++
++/// What the cookie store has to know about a request or a caller, other than its URL.
++///
++/// Script fills this in, so a compromised content process can claim to be in any context.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub struct CookieContext {
++    /// The ancestors that a document at the URL has or would have. `None` at the top level.
++    ancestor_sites: Option<AncestorSites>,
++}
++
++impl CookieContext {
++    /// The context of a top-level document, or of the embedder. This is not a `Default`, so that
++    /// a caller that has a document does not get this by accident.
++    pub fn top_level() -> Self {
++        Self::with_ancestors(None)
++    }
++
++    /// The context of a document with these ancestors, of its workers, and of the navigation that
++    /// loads it.
++    pub fn with_ancestors(ancestor_sites: Option<AncestorSites>) -> Self {
++        Self { ancestor_sites }
++    }
++
++    /// Whether the cookies of `url` are used in a third-party context.
++    pub fn is_third_party(&self, url: &ServoUrl) -> bool {
++        self.ancestor_sites
++            .as_ref()
++            .is_some_and(|ancestor_sites| ancestor_sites.is_third_party(&url.origin()))
++    }
++}
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index ee56fe9e4eaf089afce6c0e09fd26e42976ce419..228d0ed3a359d8e0acc1efbaf117c0575e31b086 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -45,6 +45,7 @@ use crate::response::RedirectTaint;
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+ pub struct CookieOperationId(pub u64);
+ 
++use crate::cookie_context::CookieContext;
+ use crate::fetch::headers::determine_nosniff;
+ use crate::filemanager_thread::FileManagerThreadMsg;
+ use crate::http_status::HttpStatus;
+@@ -58,6 +59,7 @@ use crate::webtransport::{
+ };
+ 
+ pub mod blob_url_store;
++pub mod cookie_context;
+ pub mod cross_origin_resource_policy;
+ pub mod fetch;
+ pub mod filemanager_thread;
+@@ -661,9 +663,12 @@ impl ResourceThreads {
+ 
+     pub fn cookies_for_url(&self, url: ServoUrl, source: CookieSource) -> Vec<Cookie<'static>> {
+         let (sender, receiver) = generic_channel::channel().unwrap();
+-        let _ = self
+-            .core_thread
+-            .send(CoreResourceMsg::GetCookiesForUrl(url, sender, source));
++        let _ = self.core_thread.send(CoreResourceMsg::GetCookiesForUrl(
++            url,
++            sender,
++            source,
++            CookieContext::top_level(),
++        ));
+         receiver
+             .recv()
+             .unwrap()
+@@ -685,6 +690,7 @@ impl ResourceThreads {
+             url,
+             Serde(cookie),
+             source,
++            CookieContext::top_level(),
+             None,
+         ));
+     }
+@@ -700,6 +706,7 @@ impl ResourceThreads {
+             url,
+             Serde(cookie),
+             source,
++            CookieContext::top_level(),
+             Some(sender),
+         ));
+         let _ = receiver.recv();
+@@ -832,24 +839,37 @@ pub enum CoreResourceMsg {
+         ServoUrl,
+         Serde<Cookie<'static>>,
+         CookieSource,
++        CookieContext,
+         Option<GenericSender<()>>,
+     ),
+     /// Store a set of cookies for a given originating URL
+-    SetCookiesForUrl(ServoUrl, Vec<Serde<Cookie<'static>>>, CookieSource),
++    SetCookiesForUrl(
++        ServoUrl,
++        Vec<Serde<Cookie<'static>>>,
++        CookieSource,
++        CookieContext,
++    ),
+     SetCookieForUrlAsync(
+         CookieStoreId,
+         ServoUrl,
+         Serde<Cookie<'static>>,
+         CookieSource,
++        CookieContext,
+     ),
+     /// Retrieve the stored cookies as a header string for a given URL.
+-    GetCookieStringForUrl(ServoUrl, GenericSender<Option<String>>, CookieSource),
++    GetCookieStringForUrl(
++        ServoUrl,
++        GenericSender<Option<String>>,
++        CookieSource,
++        CookieContext,
++    ),
+     /// Retrieve the stored cookies as a vector for the given URL.
+     /// The response is sent via the provided sender.
+     GetCookiesForUrl(
+         ServoUrl,
+         GenericSender<Vec<Serde<Cookie<'static>>>>,
+         CookieSource,
++        CookieContext,
+     ),
+     /// Retrieve cookies for a URL for embedder. The response is
+     /// sent via [`NetToEmbedderMsg::EmbedderGetCookiesForUrlResponse`].
+@@ -866,8 +886,8 @@ pub enum CoreResourceMsg {
+     EmbedderClearCookies(CookieOperationId),
+     /// Clear session cookies on behalf of the embedder. The response is sent via NetToEmbedderMsg.
+     EmbedderClearSessionCookies(CookieOperationId),
+-    GetCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>),
+-    GetAllCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>),
++    GetCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, CookieContext),
++    GetAllCookieDataForUrlAsync(CookieStoreId, ServoUrl, Option<String>, CookieContext),
+     DeleteCookiesForSites(Vec<String>, GenericSender<()>),
+     /// This currently is used by unit tests and WebDriver only.
+     /// When url is `None`, this clears cookies across all origins.
+@@ -879,6 +899,7 @@ pub enum CoreResourceMsg {
+         CookieStoreId,
+         GenericCallback<CookieAsyncResponse>,
+         ServoUrl,
++        CookieContext,
+     ),
+     RemoveCookieListener(CookieStoreId),
+     ListCookies(GenericSender<Vec<SiteDescriptor>>),
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 941082ee40ef869df9cc416bba18d9b681ab5e59..9b586e85aa1d69d350f4d0591145d626cb7f4c46 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -24,6 +24,7 @@ use uuid::Uuid;
+ 
+ use crate::ReferrerPolicy;
+ use crate::blob_url_store::UrlWithBlobClaim;
++use crate::cookie_context::CookieContext;
+ use crate::policy_container::{PolicyContainer, RequestPolicyContainer};
+ use crate::pub_domains::{Site, is_same_site};
+ use crate::resource_fetch_timing::ResourceTimingType;
+@@ -282,7 +283,7 @@ pub struct RequestClient {
+     pub has_trustworthy_ancestor_origin: bool,
+     /// <https://fetch.spec.whatwg.org/#determining-the-network-partition-key>
+     pub network_partition_key: NetworkPartitionKey,
+-    /// What its ancestors contribute to its storage key.
++    /// The sites of the ancestors of this client. `None` if it is at the top level.
+     pub ancestor_sites: Option<AncestorSites>,
+     /// The id of this client, if it is controlled by a service worker.
+     pub service_worker_client_id: Option<ServiceWorkerClientId>,
+@@ -295,6 +296,17 @@ pub struct RequestClient {
+ }
+ 
+ impl RequestClient {
++    /// The context for the cookies of the requests of this client.
++    pub fn cookie_context(&self) -> CookieContext {
++        let Origin::Origin(ref origin) = self.origin else {
++            unreachable!("Settings' origin is never a \"client\"");
++        };
++        CookieContext::with_ancestors(Some(AncestorSites::for_child_of(
++            origin,
++            self.ancestor_sites.as_ref(),
++        )))
++    }
++
+     /// <https://w3c.github.io/webappsec-mixed-content/#categorize-settings-object>
+     pub fn prohibits_mixed_security_contexts(&self) -> bool {
+         let Origin::Origin(ref origin) = self.origin else {
+@@ -970,6 +982,9 @@ pub struct Request {
+     /// Servo internal: the navigation request that net gave to a service worker, if this is a copy
+     /// of it that script did not change. Net then restores the origin and the URL list.
+     pub service_worker_navigation_id: Option<RequestId>,
++    /// Servo internal: whether this is a navigation preload request. It has no reserved client, but
++    /// it is for the document of the navigation request that it is a copy of.
++    pub is_navigation_preload: bool,
+     /// What the ancestors of the reserved client contribute to its storage key.
+     pub reserved_client_ancestor_sites: Option<AncestorSites>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+@@ -1056,6 +1071,7 @@ impl Request {
+             container_client: None,
+             reserved_client_id: None,
+             service_worker_navigation_id: None,
++            is_navigation_preload: false,
+             reserved_client_ancestor_sites: None,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+             keep_alive: false,
+@@ -1133,6 +1149,24 @@ impl Request {
+         self.url_list.last_mut().unwrap()
+     }
+ 
++    /// The context for the cookies of this request. It goes with the current URL, and so can lead
++    /// to another result after a redirect.
++    pub fn cookie_context(&self) -> CookieContext {
++        // The ancestors of the document that a navigation creates are not those of its client,
++        // which is what started it. Note: `<object>` and `<embed>` first fetch their resource for
++        // the document that they are in, without a reserved client. A service worker that passes
++        // on a navigation request has the ancestors of the new document itself.
++        if self.mode == RequestMode::Navigate &&
++            (self.reserved_client_id.is_some() || self.is_navigation_preload)
++        {
++            return CookieContext::with_ancestors(self.reserved_client_ancestor_sites.clone());
++        }
++        self.client
++            .as_ref()
++            .map(RequestClient::cookie_context)
++            .unwrap_or_else(CookieContext::top_level)
++    }
++
+     /// <https://fetch.spec.whatwg.org/#navigation-request>
+     pub fn is_navigation_request(&self) -> bool {
+         matches!(
+diff --git a/components/shared/net/storage_key.rs b/components/shared/net/storage_key.rs
+index 02e693e72904434dd47a238b68165e98c7206704..ced38b30286c958e8f43082fd265b374dc36736f 100644
+--- a/components/shared/net/storage_key.rs
++++ b/components/shared/net/storage_key.rs
+@@ -24,16 +24,9 @@ pub struct AncestorSites {
+ 
+ impl AncestorSites {
+     /// The ancestors of a child, given the origin of its parent and the ancestors of the parent.
+-    /// `None` if storage is not partitioned.
+-    pub fn for_child_of(
+-        origin: &ImmutableOrigin,
+-        ancestors: Option<&AncestorSites>,
+-    ) -> Option<Self> {
+-        if !pref!(compat_storage_partitioning_enabled) {
+-            return None;
+-        }
++    pub fn for_child_of(origin: &ImmutableOrigin, ancestors: Option<&AncestorSites>) -> Self {
+         let site = Site::from_origin(origin);
+-        Some(match ancestors {
++        match ancestors {
+             Some(ancestors) => Self {
+                 are_same_site: ancestors.are_same_site && ancestors.top_level_site == site,
+                 top_level_site: ancestors.top_level_site.clone(),
+@@ -42,7 +35,17 @@ impl AncestorSites {
+                 top_level_site: site,
+                 are_same_site: true,
+             },
+-        })
++        }
++    }
++
++    pub fn top_level_site(&self) -> &Site {
++        &self.top_level_site
++    }
++
++    /// Whether a document of the given origin with these ancestors is in a third-party context:
++    /// it or one of its ancestors does not have the site of the top-level document.
++    pub fn is_third_party(&self, origin: &ImmutableOrigin) -> bool {
++        !self.are_same_site || self.top_level_site != Site::from_origin(origin)
+     }
+ }
+ 
+@@ -84,7 +87,7 @@ impl StorageKey {
+         // Step 4. Return key.
+         let partition = ancestors
+             .filter(|ancestors| {
+-                !ancestors.are_same_site || ancestors.top_level_site != Site::from_origin(&origin)
++                pref!(compat_storage_partitioning_enabled) && ancestors.is_third_party(&origin)
+             })
+             .map(|ancestors| ancestors.top_level_site.clone());
+         Some(StorageKey { origin, partition })
+diff --git a/components/shared/net/tests/storage_key.rs b/components/shared/net/tests/storage_key.rs
+index d9b56b76949d3f7a79602025896ce1b940d23815..ac0811689f60f4b2b1bffd031573b02acf1b3fba 100644
+--- a/components/shared/net/tests/storage_key.rs
++++ b/components/shared/net/tests/storage_key.rs
+@@ -14,7 +14,7 @@ fn origin(url: &str) -> ImmutableOrigin {
+ fn key_in(origins: &[ImmutableOrigin]) -> Option<StorageKey> {
+     let (last, parents) = origins.split_last().unwrap();
+     let ancestors = parents.iter().fold(None, |ancestors, parent| {
+-        AncestorSites::for_child_of(parent, ancestors.as_ref())
++        Some(AncestorSites::for_child_of(parent, ancestors.as_ref()))
+     });
+     StorageKey::with_ancestors(last.clone(), ancestors.as_ref())
+ }
+diff --git a/components/storage/tests/cache_storage.rs b/components/storage/tests/cache_storage.rs
+index 9d1583d9f24c2be647507142c8910ca75e3e4e95..e5da378f1474fa1966ee8134945ebfa89e86a217 100644
+--- a/components/storage/tests/cache_storage.rs
++++ b/components/storage/tests/cache_storage.rs
+@@ -126,7 +126,7 @@ fn test_caches_of_an_origin_are_partitioned() {
+     let top_level = AncestorSites::for_child_of(&origin("https://top.test"), None);
+     let unpartitioned = storage_key("https://first.test");
+     let partitioned =
+-        StorageKey::with_ancestors(origin("https://first.test"), top_level.as_ref()).unwrap();
++        StorageKey::with_ancestors(origin("https://first.test"), Some(&top_level)).unwrap();
+ 
+     threads.open(&unpartitioned, "a");
+     assert!(threads.names(&partitioned).is_empty());
