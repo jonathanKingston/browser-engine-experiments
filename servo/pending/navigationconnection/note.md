@@ -1,0 +1,1 @@
+**Keep the connection times of a document in a frame of another origin.** The failed timing check removed when the connection started and ended, but not when it was secured. A page may see its own connection.

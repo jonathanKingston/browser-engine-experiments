@@ -28,6 +28,7 @@ import servo_modes
 import servo_pageload
 import servo_privacy
 import servo_releases
+import servo_sanitizer
 import servo_screenreader
 import servo_site_reports
 import servo_sites
@@ -366,6 +367,29 @@ def release_measure(saved):
     return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
 
 
+def sanitizer_measure(saved, index):
+    """Give the memory errors that AddressSanitizer reports at the newest stage with such a build.
+
+    ThreadSanitizer's reports stay in the note. Whether a race shows depends on timing, so their count is no score.
+    """
+    builds = saved["builds"]
+    stage = max((name[:-5] for name in builds if name.endswith("-asan") and index.get(name[:-5])), key=index.get)
+
+    def found(build):
+        return len(builds[build]["reports"]), sum(builds[build]["pages"].values())
+
+    errors, pages = found(f"{stage}-asan")
+    note = f"Distinct AddressSanitizer reports on {pages:,} fuzz and WPT pages at stage {index[stage]:,}."
+    if "base-asan" in builds:
+        note += " Unpatched Servo had {} on {:,} pages.".format(*found("base-asan"))
+    if f"{stage}-tsan" in builds:
+        races, raced = found(f"{stage}-tsan")
+        unpatched = " and {} for unpatched Servo".format(found("base-tsan")[0]) if "base-tsan" in builds else ""
+        note += (f" ThreadSanitizer reported {races} distinct problems on {raced:,} pages{unpatched}."
+                 " Whether a race shows depends on timing.")
+    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note}
+
+
 def screenreader_measure(saved):
     """Count the checks that reach the platform's accessibility interface with Servo's tree on, beside Chrome's."""
     return {"passed": saved["series"]["passed"], "urls": saved["series"]["total"],
@@ -678,6 +702,7 @@ def build():
                                        [patch["name"] for patch in PINS["patches"]]),
         "privacy": privacy_measure(json.loads(servo_privacy.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
+        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index),
         "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
         "tls": tls_measure(servo_tls.load()),
