@@ -1,0 +1,158 @@
+Subject: [PATCH] layout: Keep the scroll offsets of hidden scroll containers
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index cd30b1d3cd0f5d992c813529950c3ed283574648..94c48d8bd726789b22d6def469aa41b66c584a90 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -26,18 +26,20 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
+ use icu_locale_core::subtags::Language;
+ use layout_api::{
+     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
+-    ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags, HitTestResult,
+-    IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
+-    NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
+-    ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
++    ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, FragmentType, HitTestFlags,
++    HitTestResult, IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory,
++    LayoutNode, NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal,
++    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+     ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent,
+     ScrollSnapPreferences, ScrollTimelineGeometry, SnapshotAreas, TextSegmentQuery,
+-    TrustedNodeAddress, ViewTransitionElement, with_layout_state,
++    TrustedNodeAddress, ViewTransitionElement, combine_id_with_fragment_type, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use net_traits::image_cache::{ImageCache, ImageCacheRequest};
+-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
++use paint_api::display_list::{
++    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType,
++};
+ use paint_api::{CrossProcessPaintApi, ImageUpdate};
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::mem::{Report, ReportKind};
+@@ -343,6 +345,11 @@ pub struct LayoutThread {
+     /// The [`StackingContextTree`] cached from previous layouts.
+     stacking_context_tree: RefCell<Option<StackingContextTree>>,
+ 
++    /// The scroll containers of the last [`StackingContextTree`], without an offset, and nodes
++    /// that were scroll containers before, with the offset that they had. Nodes that leave the
++    /// document are removed.
++    known_scroll_containers: RefCell<FxHashMap<ExternalScrollId, Option<LayoutVector2D>>>,
++
+     /// What the scroll containers are snapped to.
+     scroll_snap_state: RefCell<ScrollSnapState>,
+ 
+@@ -1206,6 +1213,20 @@ impl Layout for LayoutThread {
+             .and_then(|tree| tree.paint_info.scroll_tree.scroll_offset(id))
+     }
+ 
++    fn forget_scroll_offsets(&self, node: OpaqueNode) {
++        let mut known_scroll_containers = self.known_scroll_containers.borrow_mut();
++        for fragment_type in [
++            FragmentType::FragmentBody,
++            FragmentType::BeforePseudoContent,
++            FragmentType::AfterPseudoContent,
++        ] {
++            known_scroll_containers.remove(&ExternalScrollId(
++                combine_id_with_fragment_type(node.id(), fragment_type),
++                self.id.into(),
++            ));
++        }
++    }
++
+     fn script_scroll_offsets(
+         &self,
+         id: ExternalScrollId,
+@@ -1398,6 +1419,7 @@ impl LayoutThread {
+             box_tree: Default::default(),
+             fragment_tree: Default::default(),
+             stacking_context_tree: Default::default(),
++            known_scroll_containers: Default::default(),
+             scroll_snap_state: Default::default(),
+             resnapped_scroll_nodes: Default::default(),
+             resnapped_scroll_nodes_for_paint: Default::default(),
+@@ -2361,6 +2383,41 @@ impl LayoutThread {
+         )
+     }
+ 
++    /// Keep the offsets of nodes that are no longer scroll containers, for example because of
++    /// `display: none`, and give them back to the ones that are again.
++    fn restore_scroll_offsets(
++        &self,
++        old_scroll_offsets: Option<&FxHashMap<ExternalScrollId, LayoutVector2D>>,
++        scroll_tree: &mut ScrollTree,
++    ) {
++        let mut known_scroll_containers = self.known_scroll_containers.borrow_mut();
++        for (id, offset) in old_scroll_offsets.into_iter().flatten() {
++            // A node that has left the document is missing here.
++            if let Some(known_offset) = known_scroll_containers.get_mut(id) {
++                *known_offset = Some(*offset);
++            }
++        }
++
++        let scroll_offsets = scroll_tree.scroll_offsets();
++        let mut restored = FxHashMap::default();
++        known_scroll_containers.retain(|id, offset| {
++            let Some(offset) = offset.filter(|offset| *offset != LayoutVector2D::zero()) else {
++                return false;
++            };
++            if !scroll_offsets.contains_key(id) {
++                return true;
++            }
++            if !old_scroll_offsets.is_some_and(|offsets| offsets.contains_key(id)) {
++                restored.insert(*id, offset);
++            }
++            false
++        });
++        known_scroll_containers.extend(scroll_offsets.into_keys().map(|id| (id, None)));
++        if !restored.is_empty() {
++            scroll_tree.set_all_scroll_offsets(&restored);
++        }
++    }
++
+     #[servo_tracing::instrument(name = "Stacking Context Tree Construction", skip_all)]
+     fn build_stacking_context_tree(
+         &self,
+@@ -2404,6 +2461,10 @@ impl LayoutThread {
+                 .scroll_tree
+                 .set_all_scroll_offsets(old_scroll_offsets);
+         }
++        self.restore_scroll_offsets(
++            old_scroll_offsets.as_ref(),
++            &mut new_stacking_context_tree.paint_info.scroll_tree,
++        );
+ 
+         let resnapped_scroll_nodes = self.scroll_snap_state.borrow_mut().resnap(
+             stacking_context_tree
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 14c10a9c217db5f4e697b021524796d4c3ade3ae..72d26b4e8093e0327b265a40a024ac700b528166 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -6533,6 +6533,11 @@ impl VirtualMethods for Element {
+ 
+         self.fullscreen_removing_steps(cx);
+ 
++        self.owner_document_unrooted(cx.no_gc())
++            .window()
++            .layout()
++            .forget_scroll_offsets(self.upcast::<Node>().to_opaque());
++
+         self.unregister_current_id_and_name_attribute(cx);
+ 
+         if element_had_focus_within &&
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index ef3cadebdddff6f8ac897d92be244d9d7fddbb32..d6833d2f1ce475fdd0893746ed0695654819ceed 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -493,6 +493,10 @@ pub trait Layout {
+     /// not exist in the tree.
+     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
+ 
++    /// Forget the scroll offsets of a node that leaves the document. Other nodes keep theirs
++    /// while they have no scroll container, and get them back with their next one.
++    fn forget_scroll_offsets(&self, node: OpaqueNode);
++
+     /// Compute both endpoints of a script scroll in one scroll-tree lookup.
+     fn script_scroll_offsets(
+         &self,
