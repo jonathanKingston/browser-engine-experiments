@@ -108,6 +108,8 @@ PROPS = {
     "word-break": "normal break-all keep-all break-word".split(),
     "overflow-wrap": "normal anywhere break-word".split(),
     "line-break": "auto anywhere strict loose".split(),
+    "hyphens": "none manual auto".split(),
+    "hyphenate-character": "auto 'xy' '' '\\5d0'".split(),
     "wrap-inside": "auto avoid".split(),
     "text-align": "start end center justify left match-parent".split(),
     "text-transform": "uppercase lowercase capitalize full-width math-auto none".split(),
