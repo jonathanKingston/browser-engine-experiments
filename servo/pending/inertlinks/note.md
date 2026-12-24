@@ -1,1 +1,0 @@
-**Fetch links only in documents with a browsing context.** Markup parsed by `DOMParser`, `innerHTML` or `<template>` started its `prefetch`, `preload`, `modulepreload` and icon links, outside the page's Content Security Policy. [Causes and measurements](notes/connection-allowlist.md).
