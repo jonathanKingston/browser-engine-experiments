@@ -1,1 +1,0 @@
-**Give capitalized digraphs their titlecase form.** `text-transform: capitalize` turns `Ǆ` into `ǅ`, as in other browsers. CSS Text only changes lowercase letters, so `compat_titlecase_digraphs_enabled` turns this off. Drop when upstream Servo does the same, or the page changes.

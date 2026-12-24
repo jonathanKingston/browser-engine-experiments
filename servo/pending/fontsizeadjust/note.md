@@ -1,1 +1,0 @@
-**Support `font-size-adjust`.** Scale each font so the chosen metric matches the requested ratio, including fallback fonts. The property is behind `layout_css_font_size_adjust_enabled`. Drop when upstream Servo has the property.
