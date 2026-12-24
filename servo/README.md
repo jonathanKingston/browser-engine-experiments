@@ -1793,7 +1793,7 @@ Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/resul
 | Full run, `svgroot` | 1,041 / 2,267 (45.92%) | 1,226 | 154 | 3 |
 | Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
 
-The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
+The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md). The [progress report](../blitz/results/servo.md) continues this table through the newest full run, so `blitz_overlap.py --check` fails after a full run until the report is written again.
 
 ### Timing and layout
 
@@ -2231,6 +2231,8 @@ python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
 python3 scripts/servo_peers.py
 python3 scripts/servo_peers.py --check
+python3 scripts/blitz_overlap.py
+python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
 
