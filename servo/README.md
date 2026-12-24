@@ -2596,6 +2596,53 @@ The full run has 74 new timeouts. Only `location-ancestor-origins.sub.html` pass
 
 All 164 new errors repeated in both pairs, and none of those pages passed before. The pairs link 96 to `rtcenable` and 37 to `largestpaint`. In 36 pages of soft navigation tests a callback reads `droppedEntriesCount` from an argument that Servo does not pass. Another 19 are WebCodecs pages, which the dummy media backend cannot encode. The full score uses the original outcomes throughout.
 
+## Full run through stage 1561
+
+The [quirksbodyscroll report](results/full/quirksbodyscroll.json.xz) records 107,312 passes out of 128,648 URLs (83.42%), a net gain of 2,545 over stage 1210. The Chrome and Safari priority group rose from 88,783 to 90,670 of 95,184 (95.26%). Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The run had a pause of five minutes between the first two shards. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 107,312 | 2,578 | 33 | 21,336 |
+| Both Firefox and Safari | 94,029 | 90,200 | 1,778 | 10 | 3,829 |
+| Either Firefox or Safari | 112,894 | 104,594 | 2,441 | 21 | 8,300 |
+| Firefox | 109,281 | 102,386 | 2,266 | 15 | 6,895 |
+| Safari | 97,642 | 92,408 | 1,953 | 16 | 5,234 |
+| Both Chrome and Safari | 95,184 | 90,670 | 1,903 | 16 | 4,514 |
+
+The comparison spans 351 stages. The largest gains are 203 pages in `css/CSS2`, 175 in `css/css-anchor-position`, 160 in `html/semantics`, 126 in `css/css-scroll-snap` and 109 in `html/browsers`. Across all URLs, 10,914 assertions gained a pass and 73 lost one. The full run includes 1,226 timeouts, down from 1,360, 1,555 errors, down from 1,779, and 319 skips.
+
+Two URLs are recorded as `CRASH`. `multiple-append-mutated-in-unload.https.html` also was at stage 1210. `adoption-agency-pagehide-reentrant-write.html` is new. In neither does the browser crash. [The driver waits for a page that never finishes loading](notes/removed-frame-unload.md).
+
+### Lost pages
+
+We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six workers. 27 of them passed every round at stage 1210 and failed every round at the other three. So the last 57 stages lost none of them. An asterisk marks pages that Chrome and Safari both pass.
+
+| Stages | Lost pages | Cause |
+|---|---|---|
+| `linestartspace` | `block-in-inline-nested-001`\*, `block-in-inline-remove-005`\* and its two references\*, `remove-from-split-inline-5-ref`\*, `split-inner-inline-1`\* | An older bug that now shows, see below. |
+| `navigationcorp` | Five variants of `anonymous-iframe/embedding.tentative`, two of them\* | [They expect `<iframe credentialless>`](notes/pending-assertion-losses.md), which Servo ignores. |
+| `floatnegativemargin`, `firstline` | `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` | [Known losses](notes/css2-focus.md) |
+| `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
+| `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
+| `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
+| `visibilityhandler` | `adoption-agency-pagehide-reentrant-write`\* | See above. |
+| `emptyselect` | `contain-layout-select-001` | It hides the arrow with `appearance`, which Servo doesn't support. |
+| `locationhandling` | `scripted_click_location_assign_during_load` | It expects a scripted click to add a history entry, which the specification doesn't do. |
+| `forceloadattop` | `scrollIntoView-stuck` | Lost in that pair. The cause was not looked at. |
+| `fullscreenpolicy` | `document-fullscreen-enabled-removing-allowfullscreen` | It expects a frame with the old rules, see stage 1474. |
+| Probably `inlineblockarea` | `perform_actions/pointer_origin` | It points at an inline link around a block. That stage changed the area of such a link. |
+| Not isolated | `multicol-span-all-016`\*, `colr-glyph-composition` | |
+
+Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests put the space inside nested inline boxes and render the same as before.
+
+The other six pages are not repeatable losses. `zh-Big5-late` passed all 24 runs. The other five, `mousemove-between`, `text-transform-upperlower-103`, `redirect-keepalive.https.any`, `the-history-interface/001` and `image-animation-paused-exact-frame`, passed and failed on builds of the same stage.
+
+### Paired repeats, timeouts and errors
+
+We also reran all 107 URLs with a lost page, a lost assertion or a new severe status. The [first pair](results/batches/svgimagesize-quirksbodyscroll.json.gz) lost 28 of the 33 pages again. The [second pair](results/batches/svgimagesize-quirksbodyscroll-repeat2.json.gz), which ran stage 1561 first, lost 29, and also lost `same-document-traversal-cross-document-traversal.html`. Of the 73 lost assertions, 35 and 36 repeated.
+
+The full run has 56 new timeouts. Only `redirect-keepalive.https.any.html` passed before, and it is unstable. 53 and 52 of the 56 repeated, as did eight of the nine new errors. None of the pages with new errors passed before.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
