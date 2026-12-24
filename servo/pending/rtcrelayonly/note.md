@@ -1,1 +1,0 @@
-**Follow `iceTransportPolicy`.** `relay` was ignored, so the peers connected directly. There are no TURN servers yet, so such a connection has no candidates and fails. A changed policy replaces the ICE credentials with the next offer.

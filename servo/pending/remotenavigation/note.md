@@ -1,1 +1,0 @@
-**Navigate windows in other event loops from `open()`, links and forms.** They did nothing when another event loop had the target's document. They now use the message that `remotelocation` added for `Location`, which checks the sandbox. The [history notes](notes/history-timeouts.md) list the pages and causes for this group of nine.

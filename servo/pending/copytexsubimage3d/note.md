@@ -1,1 +1,0 @@
-**Add copyTexSubImage3D.** It reads the read framebuffer and refuses to copy a layer onto itself. It does not refuse a multisampled read framebuffer, because Servo doesn't record the sample count. Results are in [the WebGL 3D texture note](notes/webgl-3d-textures.md). Drop when upstream Servo implements it.
