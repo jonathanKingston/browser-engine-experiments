@@ -1,0 +1,1 @@
+**Put the Navigation API behind `dom_navigation_api_enabled`.** The preference is off by default and on with experimental features, which the WPT runner uses. A router that finds `window.navigation` stops using the History API, and the API still has [limits](notes/navigation-api.md).
