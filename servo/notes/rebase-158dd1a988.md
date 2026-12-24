@@ -27,6 +27,10 @@ We ran the 13,843 pages that either side could change on both patched builds. Th
 
 Up to 45 of the 146 WebSocket pages over HTTP/2 time out when they all run together. The old build timed out on 41. A page that timed out passes on its own.
 
+The `resvg` tests give the same result before and after the move. With our patches, 12 of the 1,829 pictures differ from the ones `resvg` saved, and they are the same 12.
+
+After the measurement, we formatted one condition in `element.rs` and passed the resolvers in a `usvg` test. Neither changes the program.
+
 ## Checked and kept
 
 Upstream touched the area of these stages, but doesn't have what they do.
