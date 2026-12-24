@@ -6,7 +6,7 @@ Servo draws an inline `<svg>` from a serialized copy. For a `use` element that r
 
 ## What was wrong
 
-**`xlink:href`.** Only an unprefixed `href` was looked up, so `<use xlink:href="#id">` drew nothing unless the element was in the same `<svg>`. With both attributes, the XML serializer of stage 1756 wrote `href` twice. That is not well formed, so none of the SVG was drawn. The unpatched Servo pin does the same: it has the same lookup and the same serializer. `svgusexlink` gives the `use` element in the image the one reference that applies, `href` before `xlink:href` as [SVG 2 says](https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs), written as `href`. It also takes out an attribute named `xlink:href` in no namespace, which `setAttribute("xlink:href", …)` makes and which is not a reference. The XML would read its name as a prefix.
+**`xlink:href`.** Only an unprefixed `href` was looked up, so `<use xlink:href="#id">` drew nothing unless the element was in the same `<svg>`. With both attributes, the XML serializer of stage 1756 wrote `href` twice. That is not well formed, so none of the SVG was drawn. The unpatched Servo pin does the same on the same cases, with the same lookup and the same two `href` attributes, so the series did not cause this. `svgusexlink` gives the `use` element in the image the one reference that applies, `href` before `xlink:href` as [SVG 2 says](https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs), written as `href`. It also takes out an attribute named `xlink:href` in no namespace, which `setAttribute("xlink:href", …)` makes and which is not a reference. The XML would read its name as a prefix.
 
 The result does not depend on how the serializer writes prefixes. The pending `xmlserialization` entry changes that.
 
@@ -31,10 +31,13 @@ The cases are `href`, `xlink:href`, both in either order, an empty or dangling `
 | Build | Cases that pass |
 |---|---:|
 | Chromium 159 | 56 |
+| Unpatched Servo pin `875075355c` | 15 |
 | Stage 1756, `topanchormode` | 18 |
 | With `svgusexlink` | 41 |
 | With `svgusetarget` | 54 |
 | With `svgusecycle` | 56 |
+
+The pin fails three more cases than stage 1756. It has no `href` property on the `use` element, and does not draw again after `href` is set, changed or removed.
 
 [`svg-use-paint.chromium.png`](../bench/svg-use-paint.chromium.png) is Chromium's picture of the first page. `--chromium` takes it again and holds Chromium to the same checks.
 
