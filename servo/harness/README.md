@@ -75,4 +75,16 @@ wpt=.runs/servo-wpt-release
 
 With `--through base`, which adds only the test, it fails and the other 11 pass.
 
-Reftests that send actions have the same gap. This patch leaves them alone. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.
+On Linux at stage 1504, `svgcsstransform`, all 2,236 crashtests ran twice on each runner with four processes. Passes rose from 2,188 to 2,190 both times and nothing was lost. Both runners recorded the same two crashes. The gains differ between rounds because the order decides which page inherits an ID:
+
+| Page | Pinned runner, rounds 1 and 2 | `releaseactions`, both rounds |
+|---|---|---|
+| `moveBefore-range-iframe-crash.html` | `TIMEOUT`, `TIMEOUT` | `PASS` |
+| `multiple-pickers-crash.html` | `TIMEOUT`, `PASS` | `PASS` |
+| `scroll-marker-focus-scroll-crash.html` | `PASS`, `TIMEOUT` | `PASS` |
+
+The 32 crashtests that use testdriver, run in one process, went from 23 passes to 25. `scroll-marker-in-display-none-column-crash.html` was the second gain there. `moveBefore-range-iframe-crash.html` sends only pointer input, so its ID doesn't conflict. It passes alone and times out straight after `moveBefore-legend-input-crash.html`, which leaves the mouse button pressed.
+
+Two [page pairs](../notes/webdriver-input-sources.md#reused-ids-between-crashtests) show the effect with and without the Servo fix.
+
+Reftests that send actions have the same gap. This patch leaves them alone. It also applies on top of `h2flow`, but `--harness` takes one patch at a time. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.
