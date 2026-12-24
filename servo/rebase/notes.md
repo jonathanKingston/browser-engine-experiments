@@ -18,7 +18,12 @@ Recheck a replaced box with size containment whose writing mode is orthogonal to
 
 Upstream had refactored containing-block stretch sizing, aspect-ratio and intrinsic-size handling, and the style-recalculation entry point, so the original orthogonal hunks no longer matched the current helpers and signatures. The resolution kept those upstream helpers, adapted the orthogonal logic to swap content and padding-border sizes into the parent axes and clear baselines, used the viewport size in the box's own writing mode as the fallback through the new stretch and content-size paths, excluded native widgets from orthogonal treatment, and threaded the device-change flag through style recalculation to invalidate affected orthogonal contributions. Please recheck floats, nested orthogonal blocks, and existing native widgets, especially shrink-to-fit and intrinsic sizing and viewport-change invalidation, before removing the viewport fallback.
 
-Resolved by `glimmer_1_5` through `servo_resolve.py --chat` in one attempt and 5.4 minutes, with the type check on. Nothing has built it or run its saved comparison yet.
+Resolved by `glimmer_1_5` through `servo_resolve.py --chat` in one attempt and 5.4 minutes, with the type check on. The build workflow then built it and ran its saved comparison on 1,332 URLs, with `sizing` before it. It keeps 314 of the 321 saved page gains and falls short on 8 pages:
+
+* Six pages that the stage gained at the old pin still fail: `ch-units-vrl-003.html`, `ch-units-vrl-004.html`, `sideways-lr-main-axis.html`, `sizing-orthog-vlr-in-htb-019.xht`, `sizing-orthog-vrl-in-htb-019.xht` and `sizing-percentages-replaced-orthogonal-001.html`, all in `css/css-writing-modes`.
+* Two pages that pass before the stage fail after it: `float-rgt-orthog-htb-in-vlr-003.xht` and `float-rgt-orthog-htb-in-vrl-003.xht`.
+
+The cause is not found. Upstream now takes the containing block's writing mode in the functions where the stage swaps sizes by hand, so a size swapped twice is the first thing to check. The four pages that the saved comparison loses are lost here too, and `text-combine-upright-sideways-002.html` already passes before the stage.
 
 Resolved by a model that was shown each conflict and each compiler message in turn. It reported:
 
