@@ -56,6 +56,8 @@ The page probe, 100 calls on a grid over the viewport, in ms, over 3 rounds:
 
 The cost still grows with the number of children of the boxes that contain the point, because each child is asked in turn. `inv-hit.html` puts every paragraph in one box, which is why it gains less than the specifications do.
 
+The unpatched pin has the same full walk, so no stage in between fixed this. Paired with `head` the same way (pin first in each round), one call on 20,000 `<p>` takes 28.1 ms on the pin and 36.3 ms on `head` (ratio 0.80, interval 0.76–0.82, 6 rounds), and the probe on the ECMA-262 page 6,670 ms against 7,920 ms (0.84, 0.82–0.86, 3 rounds). The second build of a round runs slower here whichever it is, so part of that gap is the order. The rounds are in `base-inv.jsonl.gz` and `base-pages.jsonl.gz`.
+
 In those three rounds the other probes on the ECMA-262 page looked 4% to 9% slower. The second build of each round ran slower, whichever it was: with the order reversed, over 6 rounds, relayout is 483 ms against 489 ms (ratio 0.99, interval 0.97–1.01), the font restyle 1,310 against 1,290 (1.00, 0.99–1.04) and `querySelectorAll` 1.39 against 1.34 (1.03, 1.01–1.05).
 
 Each box fragment grows by 24 bytes. Peak memory on the ECMA-262 page went from 906 MB to 913 MB (ratio 0.99, interval 0.97–1.00).
