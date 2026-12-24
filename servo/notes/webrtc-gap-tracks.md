@@ -229,7 +229,7 @@ Five step 2 pages still fail:
 * **Gained:** 22 pages, and none is lost or crashes. Of the 27 pages of step 3, 20 pass now, where 15 to 22 were expected. A second run had the same totals.
 * **Timeouts:** four more simulcast pages time out, because they now get as far as waiting for video.
 * **Lost:** one assertion, in `protocol/simulcast-answer.html`. It passed because `setParameters()` did nothing. libwebrtc offers a disabled encoding as `~rid`, which the test does not allow.
-* **Added lines:** 1,931, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
+* **Added lines:** 1,932, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
 
 The default build, with `rtc` and the preference off, has not been measured yet.
 
