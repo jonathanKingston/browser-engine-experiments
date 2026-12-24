@@ -1,1 +1,0 @@
-**Clamp table spans that are too big for the integer parser.** A span above 2³² counts as the largest allowed span, not as 1. Setting a span from script keeps the number in the attribute and clamps only what layout sees.

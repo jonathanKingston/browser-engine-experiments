@@ -1,1 +1,0 @@
-**Load frames and popups again on traversal.** Discard the document of a frame, or of a page with an opener, when it is navigated away from, unless frames inside it have history entries. A traversal that has to load is now the ongoing navigation in a frame too.

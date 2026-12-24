@@ -1,0 +1,1 @@
+**Keep `PerformanceObserverInit` in one WebIDL file.** `eventtiming` extends the dictionary from `PerformanceEventTiming.webidl`. The bindings generator reads the files in the order that the file system lists them, and its parser fails when a partial dictionary comes before the dictionary itself. That broke the build on macOS. The generated bindings do not change.

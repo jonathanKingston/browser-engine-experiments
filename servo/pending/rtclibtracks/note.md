@@ -1,0 +1,1 @@
+**Turn on WebRTC tracks in the experimental features when built with libwebrtc.** Only that backend negotiates transceivers, so `dom_webrtc_transceiver_enabled` joins the preferences of `--enable-experimental-web-platform-features` in builds with the `libwebrtc` feature. The default build does not change. See [the default](notes/webrtc-libwebrtc-platforms.md#default).

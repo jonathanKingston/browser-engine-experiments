@@ -1,1 +1,0 @@
-**Choose an option of a closed `<select>` with the keyboard.** The arrow, page, Home and End keys and typing part of a label now change the selection. Space, Enter, F4 and Alt with an arrow key open the menu. Choosing an option, here or in the menu, now also updates `:valid` and `<selectedcontent>`.

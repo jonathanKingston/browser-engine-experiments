@@ -4,12 +4,9 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 
 ## Recommendation
 
-**Keep `rtc` as the default for now.** Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64 once these are done:
+**Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64.** The whole browser builds on both, and no page is lost on either. [The switch](#default) is prepared, but `rtc` is still the default.
 
-1. The whole browser builds with it on a Mac, and a pair of WPT runs there loses nothing. Only the WebRTC crate has been built and tested on macOS so far.
-2. The notices of the archive are in `license.html`.
-
-It cannot be the default on every platform Servo supports. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. Before codecs are linked, [the patent position of H.264 and H.265](#licenses) needs a decision that this page cannot make.
+It cannot be the default on every platform Servo supports. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. H.264 and H.265 stay out until someone decides on [their patent position](#licenses), which this page cannot do.
 
 | Cost | `rtc` | libwebrtc |
 | --- | --- | --- |
@@ -17,7 +14,8 @@ It cannot be the default on every platform Servo supports. There is no archive f
 | Download for each clean build | None | 156 to 272 MB |
 | Space for the unpacked archive | None | 0.7 GB on Linux x86_64, 1.2 GB on macOS arm64 |
 | Compiler | Rust | On Linux also clang 21.1 or later. On macOS, Xcode |
-| Release binary, Linux x86_64 | 259.8 MB | 266.1 MB, more with codecs |
+| Release binary, Linux x86_64 | 265.5 MB | 281.7 MB, with codecs |
+| Release binary, macOS arm64, without debug information | 224.0 MB | 234.5 MB, with codecs |
 | Notices | From Cargo | Also those of the archive, by hand |
 | Updates | Cargo | New checksums, and a rebuild of the shim against headers without a stable interface |
 | Trust | Source on crates.io | Binaries built by LiveKit’s CI, with checksums but no signatures |
@@ -30,7 +28,7 @@ All 11 digests are on GitHub’s release page. The nine that Servo could use wer
 | --- | ---: | ---: | --- | --- |
 | `linux-x64` | 156 | 86 | Its own | Built and tested |
 | `linux-arm64` | 172 | 65 | Its own | Shim compiled, not linked or run |
-| `mac-arm64` | 272 | 721 | The system’s | Crate built and tested |
+| `mac-arm64` | 272 | 721 | The system’s | Built and tested |
 | `mac-x64` | 229 | 514 | The system’s | Read only |
 | `win-x64` | 114 | 89 | MSVC | Does not fit |
 | `win-arm64` | 113 | 78 | MSVC | Does not fit, read only |
@@ -79,14 +77,14 @@ The Android archives are built with NDK 30, and Servo’s CI uses NDK 29. They c
 
 This is a reading of the files, not legal advice.
 
-**Notices.** Each archive has a `LICENSE.md` of about 200 KB, which differs between targets. A distributed build must include the notices of what it links. `cargo about` only sees crates, so `license.html` would miss all of them. Adding the whole file is the simple choice. Two things to know:
+**Notices.** Each archive has a `LICENSE.md` of about 200 KB, which differs between targets. A distributed build must include the notices of what it links. `cargo about` only sees crates, so `license.html` misses all of them. `rtclibnotices` therefore adds the whole file of the archive that was linked to `servo:license`, in builds with the feature. Two things to know:
 
 * It lists FFmpeg under the texts of the GPL, versions 2 and 3, because LiveKit joins every license file of a project. The FFmpeg inside the libraries for Linux x86_64, macOS arm64 and Windows x86_64 says “LGPL version 2.1 or later” of itself.
 * It omits WebRTC’s `PATENTS` file, and the characters in it are escaped for HTML.
 
 Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv, libc++ and libc++abi, going by its symbols. All of these have permissive licenses.
 
-**Codecs.** The current shim links none. The test binary has no symbols of FFmpeg, OpenH264, libvpx, libaom, dav1d or Opus. The archives contain them, so this changes when tracks and media need codecs:
+**Codecs.** `rtctransceivers` links Opus, G.711, G.722, libvpx, libaom and dav1d. The browsers for Linux x86_64 and macOS arm64 have no symbols of OpenH264 or of FFmpeg’s decoders. The archives contain both:
 
 | | Linux | macOS | Windows | Android |
 | --- | --- | --- | --- | --- |
@@ -97,7 +95,37 @@ Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv
 
 * **FFmpeg.** Linked statically, the LGPL asks for its notice, its source, and a way to relink with a changed copy. An open source Servo can meet that. A closed product that embeds Servo would have more to do.
 * **H.264 and H.265 patents.** The licenses above give no rights to the patent pools. WebRTC’s `PATENTS` covers Google’s own patents only. Cisco is known to pay for the OpenH264 binaries that it distributes itself, which these are not. Its terms could not be read from here, so check them.
-* **What to do.** Give the factories only Opus, G.711, VP8, VP9 and AV1, so that the linker leaves out FFmpeg and OpenH264, and check the symbols in CI. Ask upstream or a lawyer before adding H.264. Two WPT pages need H.264 or H.265 profiles.
+* **What we do.** The factories leave out H.264 and H.265, so the linker leaves out FFmpeg and OpenH264. CI does not check the symbols yet. Ask upstream or a lawyer before adding H.264. Two WPT pages need H.264 or H.265 profiles.
+
+## Default
+
+Build with `replay_servo.py --webrtc libwebrtc`, which adds the Cargo feature and saves the binary as `STAGE-libwebrtc`. Run it with `servo_wpt.py --webrtc libwebrtc`. The report records the backend, so a pair or a full run can't mix the two. A full run may follow one with the other backend.
+
+In these builds, `rtclibtracks` adds `dom_webrtc_transceiver_enabled` to the experimental features that the scored runs use. With `rtc`, a transceiver is never negotiated, so it stays off there.
+
+Both backends at the end of the pending WebRTC entries, after stage 1504, on the same 571 WebRTC, capture and recording pages and others that the entries change, with [the saved comparison](../results/controls/rtclibnotices-rtc-libwebrtc.json.gz):
+
+| Build, Linux x86_64 | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtc` | 198 / 571 | 2,876 / 4,993 | 17 | 0 |
+| libwebrtc | 262 / 571 | 3,444 / 5,067 | 42 | 0 |
+
+The same pages on macOS 15 arm64, on a GitHub runner, later and with `rtcparameters` as well, with [their own comparison](../results/controls/rtclibnotices-rtc-libwebrtc-macos.json.gz):
+
+| Build, macOS arm64 | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtc` | 198 / 571 | 2,920 / 5,011 | 17 | 0 |
+| libwebrtc | 286 / 571 | 3,782 / 5,367 | 47 | 0 |
+
+Of the 271 pages under `webrtc/`, `rtc` passes 66 on both systems, and libwebrtc 128 on Linux and 152 on macOS. Of the 178 there that Chrome and Safari both pass, `rtc` passes 50, and libwebrtc 102 and 118. The difference between the two systems for libwebrtc is mostly `rtcparameters`, so it does not compare them.
+
+The details are for Linux unless they name macOS:
+
+* **Repeated:** a second libwebrtc run passed `protocol/handover-datachannel.html` too, and lost nothing.
+* **Lost:** no page, and nine assertions. Six check that wrong `sendEncodings` throw, and passed because `addTransceiver()` was missing. Two no longer run, because their pages now wait for media in an earlier test. The last is in `RTCDataChannel-worker-GC.html`, which [passes at random](webrtc-data-channels.md) with either backend.
+* **On macOS:** `rtc` passes the same 198 pages as on Linux. libwebrtc loses no page and three assertions. Two are those that no longer run, and one checks that a wrong `encodingComplexity` throws, which is not there yet.
+* **Timeouts:** 31 more pages time out, because they get further and then wait for media or for what later steps add. Six no longer do.
+* **The default build** does not change. It gave the same results before and after the two entries, except for `enumerateDevices-with-navigation.https.html`, which passes in some runs only.
 
 ## CI
 
@@ -124,7 +152,7 @@ It would catch a patch that breaks the shim, the driver or their tests. It would
 
 ## Not checked
 
-* The whole browser on macOS, any WPT page there, and how much the release binary grows.
+* A full run with libwebrtc on macOS.
 * Linking and running on Linux arm64 and macOS x86_64.
 * A build with GStreamer.
 * Whether the archives can be reproduced from LiveKit’s scripts.

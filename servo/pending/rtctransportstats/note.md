@@ -1,0 +1,1 @@
+**Put every WebRTC transport in the statistics, on libwebrtc:** `getStats()` has the transport, candidates, pairs and certificates of each media section that is not bundled, instead of only the first. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

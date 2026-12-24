@@ -24,12 +24,12 @@ class FullRunTests(unittest.TestCase):
         pins.start()
         self.addCleanup(pins.stop)
 
-    def reports(self, name, count=2, os="mac"):
+    def reports(self, name, count=2, os="mac", **extra):
         paths = []
         for i in range(6):
             path = self.folder / f"{name}-{i}.json"
             info = dict(product="servo", browser_version=name, revision=PINS["wpt"],
-                        processor="aarch64", os=os, os_version="27", debug=False)
+                        processor="aarch64", os=os, os_version="27", debug=False, **extra)
             sub = {"name": "repeated", "status": "PASS"}
             row = {"test": f"/{i}", "status": "OK", "subtests": [sub] * (count if i == 1 else 2)}
             path.write_text(json.dumps({"run_info": info, "results": [row]}))
@@ -63,6 +63,18 @@ class FullRunTests(unittest.TestCase):
         index.write_text(json.dumps(records))
         with self.assertRaisesRegex(ValueError, "parent"):
             list(local_runs(self.folder))
+
+    def test_the_webrtc_backend_can_change_between_runs(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors", webrtc="libwebrtc"), self.folder)
+        platforms = [platform for _, platform, _ in local_runs(self.folder)]
+        self.assertEqual([p.get("webrtc") for p in platforms], [None, "libwebrtc"])
+        shards = self.reports("gridaxes", webrtc="libwebrtc")
+        report = json.loads(shards[0].read_text())
+        del report["run_info"]["webrtc"]
+        shards[0].write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "platforms"):
+            record("gridaxes", shards, self.folder)
 
     def test_an_archive_must_name_the_pinned_sources(self):
         record("base", self.reports("base"), self.folder)
@@ -121,6 +133,20 @@ class ServoRebaseTests(unittest.TestCase):
                     self.assertNotEqual(original[repo], tree)
                     with self.assertRaisesRegex(ValueError, "formatted"):
                         recorded_sources(name, {**pins, repo: "unrelated"}, digest)
+
+    def test_measured_trees_stand_beside_the_pinned_ones(self):
+        from servo_score import DATA, PREVIOUS, full_sources
+        readme = (DATA / "README.md").read_text()
+        sources = full_sources()
+        measured = {name: entry["measured"] for name, entry in PREVIOUS["formatted_sources"].items() if "measured" in entry}
+        # The runs whose README section names a tree that the result file does not.
+        self.assertEqual(set(measured), {"canvasmath", "svgsubpixels"})
+        for name, trees in measured.items():
+            for repo, tree in trees.items():
+                with self.subTest(name=name, repo=repo):
+                    self.assertRegex(tree, "^[0-9a-f]{40}$")
+                    self.assertIn(f"`{tree}`", readme)
+                    self.assertNotEqual(tree, sources[name][repo])
 
     def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
         from servo_score import PREVIOUS, first_rebase_pins, full_sources, previous_pins, source_pins

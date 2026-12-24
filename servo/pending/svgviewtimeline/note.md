@@ -1,0 +1,1 @@
+**Attach view timelines to elements inside an SVG.** A `view()`, named or `ViewTimeline` timeline of a shape was never active, and neither was `scroll(nearest)`. A shape now uses its stroke bounding box and the scroll container of the outer `<svg>`. Firefox and the specification include the shape's own position, which Chromium and WebKit leave out. Text still has no timeline.

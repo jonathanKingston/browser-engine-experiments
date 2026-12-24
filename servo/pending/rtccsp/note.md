@@ -1,1 +1,0 @@
-**Enforce the `webrtc` directive of the Content Security Policy.** `webrtc 'block'` prohibits all candidates, so nothing uses the network and the connection fails. Patch `content-security-policy` with the check.

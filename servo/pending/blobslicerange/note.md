@@ -1,1 +1,0 @@
-**Resolve the offsets of a slice of a slice against the outer slice.** `slice()` added both pairs of offsets. The result could reach past the end of the first slice, and negative offsets counted from the wrong end.

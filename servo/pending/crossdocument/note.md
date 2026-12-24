@@ -1,1 +1,0 @@
-**Run view transitions between documents.** When the old and new pages both have `@view-transition { navigation: auto }`, capture the old page after `pageswap` and start the transition in the new page at `pagereveal`. Both documents must be in the same script thread. [What is covered and what still fails](notes/view-transitions.md).

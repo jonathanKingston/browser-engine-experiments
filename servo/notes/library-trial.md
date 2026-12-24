@@ -124,7 +124,7 @@ Then the gaps that nobody has claimed, starting with those that break navigation
 8. **`adoptedStyleSheets`.** Done by `adoptedstylesheets` (#432) in `servo/pending`. Page: `adopted-stylesheets`.
 9. **Number and range inputs with the keyboard.** Patched by `numberkeys` and `rangekeys`. Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
 10. **Closed `<select>` with the keyboard.** Patched by `selectkeys`. Pages: `select-type-letters`, `select-arrow-key`, `select-choice-is-valid`. Needs a WPT page.
-11. **Positions and hit testing of shapes inside `<svg>`.** Probably the largest item here. Pages: `svg-shape-rect`, `svg-shape-hit`.
+11. **Positions and hit testing of shapes inside `<svg>`.** Patched by the [eight entries](#shapes-inside-svg) that end in `svgintersection`. Pages: `svg-shape-rect`, `svg-shape-hit`.
 
 Then the gaps that one library or test suite showed:
 
@@ -216,6 +216,41 @@ We compared 95 cases with Chromium. 80 match exactly, up from 16. Some of the ot
 List boxes, with `multiple` or a `size` above one, do not take keys yet. The embedder handles the keys of an open menu.
 
 `rangetextrects` was refitted to stage 1504. Its first rebase did not compile. A text cursor after the last box of its text now has a rectangle, for example after white space that has collapsed. On a blank line in `<pre>` that is the end of the line before, where Chromium returns nothing. On 614 pages for ranges, selection and CSSOM View, 472 passed before and 475 after. The gains are `getBoundingClientRect-newline.html`, `range-bounding-client-rect-with-nested-text.html` and `anchor-scroll-js-expose.html`. The last one also passed in eight later runs without the patch, so do not count it. One assertion is lost, in `getBoundingClientRect-shy.html`. It passed because the old rectangle covered the whole word, which happened to have the expected width. Servo’s text fragments leave out the hyphen.
+
+## Shapes inside SVG
+
+Eight entries cover item 11. They are one batch, built on `mediarecorder` (1,522 stages): `svgclientrects`, `svgoverflow`, `svgpointerevents`, `svghit`, `svgcliphit`, `svgpointin`, `svgusecontents` and `svgintersection`.
+
+Servo draws an inline SVG as one picture, so the elements inside it have styles but no boxes. Script now works out a shape’s position, and which shape is under a point, when something asks for it. Nothing is stored, so there is nothing to clear when the page changes.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| WPT pages passed, of 5,801 for SVG, transforms, CSSOM View, masking, pointer events and intersection observers | 4,502 | 4,537 |
+| React steps, of 41 | 35 | 36 |
+| Vue steps, of 38 | 34 | 35 |
+| Svelte steps, of 38 | 33 | 34 |
+| Angular steps, of 38 | 33 | 34 |
+| jQuery steps, of 34 | 27 | 28 |
+| Reduced pages, of 27 | 9 | 11 |
+
+`svg-geometry` now passes in every app. In WPT, 819 more assertions pass and none are lost. `a.target-dynamic-update.html` failed before and now times out: it gets as far as clicking a link drawn by `<use>`.
+
+We also compared 11 pages with Chromium at 5,929 points each. Six match at every point. The other five differ at 499 points in all: 388 for `clip-path: circle()`, and the rest along edges. In 300 random SVGs that a script then changed, no position or hit differed from a fresh copy of the page.
+
+`Charts-observable-plot`, `React-Stockcharts-SVG` and `TodoMVC-JavaScript-ES5-Complex-DOM` in Speedometer took the same time before and after, within the spread of five runs. A hit test looks at every element of the SVG under the point. With 10,000 circles it takes about 4 ms in a quick build, and with 10,000 stroked rectangles about 7 ms.
+
+These still differ from Chromium:
+
+* Text in an SVG has no rectangle and can’t be hit, because script can’t measure it.
+* The content of `foreignObject` isn’t laid out, so only its own box can be hit.
+* A shape drawn by `<use>` keeps the paint of the original element. A `fill` or `stroke` that it should inherit from the `<use>` doesn’t change where it can be hit.
+* A click on a link that is drawn by `<use>` doesn’t follow it. Links outside `<use>` work.
+* A `clip-path` with a basic shape, such as `circle()`, isn’t drawn on elements inside an SVG and doesn’t clip hits either.
+* `vector-effect: non-scaling-stroke` isn’t drawn, so hits use the scaled stroke.
+* A shape without a width, height or radius has an empty rectangle at the origin of its coordinates. `getBBox()` returns zeros for it, which is what WPT expects. Chromium keeps its position.
+* A shape can’t be hit in the padding of the outer `<svg>`, where Servo doesn’t draw it.
+* Chromium limits enormous coordinates to about 33 million pixels. Servo doesn’t.
+* WebDriver refuses to click an `<a>` or `<g>` inside an SVG. It can click the shapes in them.
 
 ## Run it again
 
