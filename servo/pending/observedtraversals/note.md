@@ -1,0 +1,1 @@
+**Fire `navigate` for traversals that the document did not start.** Back and forward from the browser, from another frame, or over several frames changed the entry with no event, and left an intercepted navigation and `navigation.transition` in place. The event cannot be cancelled, and `userInitiated` is true for the browser's buttons.
