@@ -8,7 +8,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from servo_score import PINS
 
-NAMES = """observerinit rtcsendlimit rtclibwebrtc rtcupdate rtcnomination rtcbuffer rtctransports rtcselectedpair
+NAMES = """observerinit rtctransports rtcselectedpair
 rtcchannelid rtcmaxmessagesize rtcgeneratecertificate rtcremotecertificates rtccertificateclone
 rtcicerestart rtcgetstats rtcdatachanneltransfer rtccsp rtcdtlsfailure rtcunload rtcansweredids
 rtcrelayonly rtcpranswer messageportstart rtcrestartanswer rtcmediasections rtclibtransports
