@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. No stage after 1299 has been timed.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [The latest timings](#siblinginvalidation) compare stage 1504 with a fix for the largest.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -74,6 +74,21 @@ A build of stage 1299, `opfssync`, had a temporary switch for each of seven susp
 * **`siblingsubtree`** restyles every descendant of a sibling when a child is added or removed. The styling is what costs time: leaving out only the forced rebuild of the boxes saves nothing.
 * **Not explained:** most of the slowdown in Lit, WebComponents and Nuxt remains with all seven off.
 * The times for each round are not saved in this repository.
+
+## `siblinginvalidation`
+
+This [pending patch](../pending/siblinginvalidation/note.md) restyles only the descendants that a sibling change can affect. Stage 1504, `svgcsstransform`, was timed with and without it on 24 December 2026.
+
+| Suite | Rounds | With the patch, against 1504 | 1504 against unpatched | With the patch, against unpatched |
+|---|---:|---|---|---|
+| `TodoMVC-Backbone-Complex-DOM` | 16 | 0.619 (0.601–0.638) | 1.772 (1.702–1.845) | 1.096 (1.056–1.137) |
+| `TodoMVC-jQuery-Complex-DOM` | 16 | 0.934 (0.896–0.973) | 1.205 (1.170–1.245) | 1.126 (1.078–1.174) |
+| All 32, geometric mean | 5 | 0.987 (0.978–0.996) | 1.163 (1.149–1.179) | 1.149 (1.141–1.155) |
+
+* **Other suites:** none is measurably slower. In five rounds `Charts-observable-plot` took 1.028 (1.007–1.047) of its time. It and six more suites then ran for 16 rounds. Their ratios were 0.978 to 1.006, and every interval includes 1.
+* **The selector:** `.filter-group>div>div>:first-child label` causes the Backbone cost. Removing that rule alone from Speedometer's stylesheet has about the same effect as the patch.
+* **What is left:** Backbone still takes about 10% longer than unpatched Servo, and jQuery about 13%. These include `formvalidity` and `svgstyle`, which this patch doesn't touch.
+* The machine, build settings and Speedometer version are [the same kind](#how-it-was-measured) as before, in a random browser order each round. [The rounds](../bench/compare/siblinginvalidation) are saved.
 
 ## A suite that did not finish
 

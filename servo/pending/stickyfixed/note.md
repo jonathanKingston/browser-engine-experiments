@@ -1,0 +1,1 @@
+**Let boxes stick to the viewport inside of fixed boxes.** Nothing scrolls these boxes, but their insets still apply. WebRender doesn't know the viewport there, so layout works out the offset. Drop when upstream does the same.

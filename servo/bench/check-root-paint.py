@@ -3,6 +3,8 @@
 Save a viewport screenshot after the frames have loaded, at 800 by 600 CSS
 pixels with device scale 1 and no browser chrome. Run with one PNG for the
 table example, or two PNGs of the same filter page to compare all 16 tiles.
+root-filter-edges.chromium.png and root-filter-group.chromium.png beside this
+file are such screenshots from headless Chromium 159, to compare a build with.
 Requires Pillow, available in the WPT environment.
 """
 

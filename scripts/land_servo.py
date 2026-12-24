@@ -11,7 +11,7 @@ import tempfile
 
 from check_patch_format import check_series
 from parity import changes
-from replay_servo import CRATES, SOURCES, prepare, verify
+from replay_servo import CRATES, SOURCES, lint, prepare, verify
 from servo_dashboard import NOTE
 from servo_pending import FOCUSED, PENDING, STAGE, URLS, metadata, read_urls
 from servo_results import comparisons, load_pair, render, warn_replay
@@ -305,6 +305,17 @@ def pending(out, names, sources=None):
     return entries, plan(out, entries, sources, measured=False)[len(landed):]
 
 
+def materialize(out, trees, directory):
+    """Write the trees to worktrees, because the replay only resumes from landed stages."""
+    root = out / directory
+    for repo, tree in trees.items():
+        path = root / repo
+        if not path.exists():
+            git(out / repo, "worktree", "add", "--detach", "--no-checkout", path, "HEAD")
+        git(path, "read-tree", "--reset", "-u", tree)
+    return root
+
+
 def check(out, names, sources=None):
     """Try entries at the end of the series, measured or not, without landing them."""
     entries, stages = pending(out, names, sources)
@@ -316,6 +327,14 @@ def check(out, names, sources=None):
             failures += check_series(out / repo, PINS["patches"][-1]["trees"][repo], patches, repo == "servo")
     if failures:
         raise ValueError(f"New rustfmt differences in {failures} file changes")
+    return [entry["name"] for entry in entries]
+
+
+def check_rooting(out, names, jobs, sources=None):
+    """Lint the series with these entries on top, without landing them."""
+    entries, stages = pending(out, names, sources)
+    trees = (stages or PINS["patches"])[-1]["trees"]
+    lint(materialize(out, trees, "rooting"), trees, jobs)
     return [entry["name"] for entry in entries]
 
 
@@ -365,10 +384,15 @@ def main():
                         help="move this stage and all later ones to servo/pending")
     parser.add_argument("--check", action="store_true",
                         help="only check that the entries apply and are formatted, measured or not")
+    parser.add_argument("--lint", action="store_true",
+                        help="only run the rooting lint on the series with these entries, or on the series alone")
+    parser.add_argument("--jobs", type=int, default=12, help="parallel jobs for --lint")
     parser.add_argument("--out", type=Path, help="replay directory, at or before the end of the series")
     parser.add_argument("--sources", type=Path, help="read pins from local source clones")
     args = parser.parse_args()
-    if bool(args.park) == bool(args.names) or args.park and args.check:
+    if args.check and args.lint:
+        parser.error("Pass --check or --lint")
+    if bool(args.park) == bool(args.names or args.lint) or args.park and args.check:
         parser.error("Pass either --park STAGE or the entries to land or check")
     if args.park:
         if args.park not in [stage["name"] for stage in PINS["patches"]]:
@@ -382,6 +406,9 @@ def main():
     sources = args.sources.resolve() if args.sources else None
     if args.check:
         print("Checked", *check(out, args.names, sources))
+    elif args.lint:
+        print("Checked rooting in the series with",
+              *(check_rooting(out, args.names, args.jobs, sources) or ["no entries"]))
     else:
         print("Landed", *land(out, args.names, sources))
 

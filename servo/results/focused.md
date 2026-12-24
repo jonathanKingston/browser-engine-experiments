@@ -599,3 +599,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [textrunbounds](focused/textrunbounds.json.gz) on `textmetricsorder` (recorded trees) | 3,103 / 4,209 (73.72%) | 3,103 / 4,209 (73.72%) | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 0 |
 | [fieldsetdisplay](focused/fieldsetdisplay.json.gz) on `capturedeviceids` (recorded trees) | 2,550 / 3,641 (70.04%) | 2,556 / 3,641 (70.20%) | 6 | 0 | 5 | 0 | 11 | 0 | 0 | 0 |
 | [mediarecorder](focused/mediarecorder.json.gz) on `capturedeviceids` (recorded trees) | 742 / 2,161 (34.34%) | 815 / 2,161 (37.71%) | 73 | 0 | 54 | 0 | 582 | 0 | 0 | 0 |
+| [svgposter – quirksbodyscroll](focused/quirksbodyscroll.json.gz) | 24,136 / 31,064 (77.70%) | 24,464 / 31,064 (78.75%) | 330 | 2 | 279 | 1 | 1,474 | 2 | 0 | 0 |
