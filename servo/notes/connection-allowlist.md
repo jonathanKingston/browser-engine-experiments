@@ -44,9 +44,13 @@ A middle click and the first `about:blank` page of a new window had no policies 
 
 `windowclientnavigate` made `WindowClient.navigate()` work, with the policies of the page that it navigates. A service worker could therefore send a page without a list of its own to a URL outside the worker's list. The call now also checks the worker's list, and rejects with a `SecurityError` before the navigation starts, as the proposal says.
 
+## `openerpolicyreportallowlist`
+
+`openerpolicyreports` and `openerpolicyreportonly` send reports to an endpoint that a response names in its headers. The report can be about a page in another process, or one that never loads, so it was sent without any policies. A page could name an endpoint outside its own list and have the report delivered. The endpoint now keeps the allowlist of the response that named it, and the request for the report uses that list, also after a redirect. The lists of the opener and of the next page do not matter.
+
 ## Checked by hand
 
-[Small pages on a local server](../bench/connection-allowlist/README.md) made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. For `WindowClient.navigate()`, the pages combined lists in the worker, in the page and in both, with and without redirects, in frames and in top-level windows. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
+[Small pages on a local server](../bench/connection-allowlist/README.md) made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. For `WindowClient.navigate()`, the pages combined lists in the worker, in the page and in both, with and without redirects, in frames and in top-level windows. For opener policy reports, they combined enforced and report-only policies with a blocked, an allowed and a redirecting endpoint. Before the patch, the reports reached the blocked endpoints. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
 
 ## Measurements
 
@@ -61,6 +65,8 @@ Six pages outside that directory lost their pass, and five more lost a test or t
 With the preference off, the page of subresource requests sends the same requests as before.
 
 `connectionallowlistclient` was measured apart from the others, on 820 pages for service workers, navigation and this feature. Both builds had the entries through `partitionedcaches` and the four patches above. `service-worker-navigation` passes with it and half fails without it. Passing pages still went from 651 to 648, as five others lost their pass and `window-open-popup` gained one. In repeated runs, `navigation-unload-same-origin-fragment`, `same-document-traversal-cross-document-traversal` and `autofocus` also fail without the patch, as `unregister` did in the runs above. `iframe-src-204-pushState-replaceState` never failed again in 15 runs of each build. None of the five calls the function that changed.
+
+`openerpolicyreportallowlist` was measured apart too, on 562 pages for opener and embedder policies, windows, reports and this feature. Both builds had the opener policy patches and the four patches above. Every test has the same result on both, and 368 pages pass.
 
 These pages under `connection-allowlist` still fail:
 
