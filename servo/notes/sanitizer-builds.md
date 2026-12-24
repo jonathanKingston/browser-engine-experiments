@@ -24,7 +24,7 @@ This spike asked whether Servo with this series can run under AddressSanitizer a
 | Any other memory error | 0 | 0 |
 | Leaks at exit, one small page | 7 | 7 |
 
-I stopped the multiprocess sample early on the pin. The last 34 pages need the Cache API, which the pin lacks, and each waits a minute for it.
+The series ran 343 more WPT pages than the pin, 2,974 against 2,631. The list of 309 pages that crashed or timed out did not run on the pin, because the series had no report there to compare. The other 34 are the end of the multiprocess sample. I stopped it early on the pin, which lacks the Cache API that those pages need, and each waits a minute for it.
 
 Without the series, 97 of the 900 fuzz pages end in an ordinary Rust panic: 66 in `messageport.rs`, 26 in `idbtransaction.rs`, two in euclid, two in Vello and one in `document.rs`. With it, none do. A panic is a controlled stop, not a memory error, so the counts leave them out.
 
@@ -117,7 +117,7 @@ These come from the projects' own configuration on GitHub.
 
 * Web-platform-tests under ThreadSanitizer.
 * A full WPT run. These lists are under 3% of the 128,648 pages in the last one.
-* Pages that time out on the pin. The series had no report there to compare.
+* The list of pages that crashed or timed out, on the pin.
 * MemorySanitizer, which `mach` has no option for.
 * Code that is not built with the sanitizer: Mesa, fontconfig, FreeType from the system and the C library beyond the calls that the sanitizer intercepts. JIT code is not covered either.
 * Media. These builds use the dummy media backend, not GStreamer.
