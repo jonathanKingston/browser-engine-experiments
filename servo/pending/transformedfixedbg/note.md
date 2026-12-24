@@ -1,1 +1,0 @@
-**Scroll fixed backgrounds with transformed boxes.** `background-attachment: fixed` means `scroll` for a box with a transform on itself or an ancestor. The root is the exception. Drop when upstream Servo follows CSS Transforms.
