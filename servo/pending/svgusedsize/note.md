@@ -1,1 +1,1 @@
-**Return used sizes of SVG elements from `getComputedStyle()`.** `width` and `height` of `<rect>`, `<image>` and `<foreignObject>` were percentages, and `auto` for a `<foreignObject>` without a size.
+**Return used sizes of SVG elements from `getComputedStyle()`.** `width` and `height` of `<rect>`, `<image>` and `<foreignObject>` were percentages, and `auto` for a `<foreignObject>` without a size. Elements that are never drawn, such as those inside a `<pattern>`, keep their computed values.
