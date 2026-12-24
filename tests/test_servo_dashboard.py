@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, build, burndown, by_age, by_removal,
     devtools_measure, estimate,
-    first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
+    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
     multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
@@ -219,6 +219,22 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_flaky_check_gives_the_share_of_pages_that_differ_between_two_runs(self):
+        def build(name, sample, runs, **pages):
+            return {"build": name, "sample": sample, "runs": runs, "pages": pages}
+
+        saved = [build("base", 10000, 2, a=["PASS", "FAIL"]),
+                 build("old", 10000, 2, a=["PASS", "FAIL"], b=["OK", "TIMEOUT"], c=["OK", "ERROR"], d=["OK", "ERROR"]),
+                 # Over three runs each of these pages differs in two of the three pairs, so two pages on average.
+                 build("new", 10000, 3, a=["PASS", "FAIL", "FAIL"], b=["OK", "TIMEOUT", "OK"], c=["OK", "ERROR", "ERROR"]),
+                 {**build("159", 100000, 2, e=["PASS", "FAIL"]), "browser": {"product": "chrome"}},
+                 {**build("nightly", 100000, 2, e=["PASS", "FAIL"], f=["OK", "ERROR"], g=["OK", "ERROR"]), "browser": {"product": "servo"}}]
+        found = flaky_measure(saved, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual(found["value"], "0.02% of pages")
+        self.assertIn("a random sample of 10,000 at stage 7. The 95% interval is 0.005% to 0.073%.", found["note"])
+        self.assertIn("Unpatched Servo: 0.010%, 0.002% to 0.057%. The two intervals overlap.", found["note"])
+        self.assertTrue(found["note"].endswith("Runs on wpt.fyi: Chrome 0.001%, upstream Servo 0.003%."))
 
     def test_sanitizer_check_gives_the_memory_errors_of_the_newest_stage(self):
         def build(reports, **pages):
