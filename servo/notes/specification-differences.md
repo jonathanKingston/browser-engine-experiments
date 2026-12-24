@@ -124,6 +124,7 @@ Each preference was then turned off once, and changed these pages:
 | Stage | Specification | What the patch does | Why |
 |---|---|---|---|
 | 1181 `dragselection` and 1379 `dropevents` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): moving text into a text field inserts it at `drop`, and deletes the original after `dragend` | Deletes the original first, and does both before `dragend` | Chromium does, and the WPT pages in `html/editing/dnd/drop` expect `deleteByDrag` first. A preference would need a second way to move text |
+| `samesitecookies` | [Fetch](https://fetch.spec.whatwg.org/#determine-the-same-site-mode): withholds `Lax` cookies from every top-level navigation that another site starts, and `Strict` ones from every one with `GET` | Sends them as RFC 6265bis says | The two specifications disagree here. Other browsers and WPT follow RFC 6265bis, and by Fetch's steps, following a link from another site would look logged out |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
 
