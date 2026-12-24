@@ -4,26 +4,30 @@ The rate wanted is the share of WPT pages whose result changes between runs of t
 
 ## This series and unpatched Servo
 
-A random sample of 15,000 pages ran twice on one build of each on 24 December 2026:
+A random sample of 15,000 pages ran three times on one build of each on 24 December 2026:
 
-| Build | Changed in two runs | 95% interval | Without test262 | Only an assertion changed |
-|---|---:|---:|---:|---:|
-| Unpatched pin | 3 (0.020%) | 0.007%–0.059% | 0.034% | 3 |
-| Stage 1504, `svgcsstransform` | 5 (0.033%) | 0.014%–0.078% | 0.057% | 1 |
+| Build | Two runs differ | Changed in three runs | 95% interval of changed | Without test262 | Only an assertion changed |
+|---|---:|---:|---:|---:|---:|
+| Unpatched pin | 0.018% | 4 (0.027%) | 0.010%–0.069% | 0.045% | 5 |
+| Stage 1504, `svgcsstransform` | 0.027% | 6 (0.040%) | 0.018%–0.087% | 0.068% | 2 |
 
-The difference is within the error, so this doesn't show that the patches make results more or less stable. Both intervals include the 0.046% of pages that differ between two runs of upstream Servo on wpt.fyi.
+"Two runs differ" is the average over the three pairs. Single pairs gave one, three and four pages on the pin, and three, four and five at stage 1504.
+
+The difference is within the error, so this doesn't show that the patches make results more or less stable. On wpt.fyi, 0.046% of pages differ between two runs of upstream Servo. The error is too large to say that either build here is steadier than that.
 
 | Page | Unpatched pin | Stage 1504 |
 |---|---|---|
-| `html/semantics/forms/the-select-element/multiple-pickers-crash.html` | `PASS`, `CRASH` | `PASS`, `TIMEOUT` |
-| `html/browsers/browsing-the-web/navigating-across-documents/navigation-unload-same-origin-fragment.html` | `PASS`, `OK` | steady |
-| `webdriver/tests/classic/element_click/navigate.py` | `OK`, `TIMEOUT` | steady |
-| `event-timing/buffered-and-duration-threshold.html` | steady | `PASS`, `OK` |
-| `html/browsers/browsing-the-web/scroll-to-fragid/embedded-svg-document-fragment-does-not-scroll-parent.tentative.html` | steady | `PASS`, `OK` |
-| `html/browsers/browsing-the-web/unloading-documents/005.html` | steady | `TIMEOUT`, `OK` |
-| `pointerevents/compat/pointerevent_touch-action_two-finger_interaction.html` | steady | `TIMEOUT`, `OK` |
+| `html/semantics/forms/the-select-element/multiple-pickers-crash.html` | `PASS`, `CRASH`, `PASS` | `PASS`, `TIMEOUT`, `PASS` |
+| `html/browsers/browsing-the-web/navigating-across-documents/navigation-unload-same-origin-fragment.html` | `PASS`, `OK`, `PASS` | steady |
+| `html/user-activation/navigation-state-reset-sameorigin.html` | `OK`, `OK`, `TIMEOUT` | steady |
+| `webdriver/tests/classic/element_click/navigate.py` | `OK`, `TIMEOUT`, `OK` | steady |
+| `event-timing/buffered-and-duration-threshold.html` | steady | `PASS`, `OK`, `PASS` |
+| `html/browsers/browsing-the-web/scroll-to-fragid/embedded-svg-document-fragment-does-not-scroll-parent.tentative.html` | steady | `PASS`, `OK`, `OK` |
+| `html/browsers/browsing-the-web/unloading-documents/005.html` | steady | `TIMEOUT`, `OK`, `TIMEOUT` |
+| `html/syntax/speculative-parsing/expect-no-linked-resources/no-speculative-fetch.tentative.optional.html` | steady | `OK`, `OK`, `PASS` |
+| `pointerevents/compat/pointerevent_touch-action_two-finger_interaction.html` | steady | `TIMEOUT`, `OK`, `OK` |
 
-Eight pages are too few to say which directories flip most. The wpt.fyi runs below show that better.
+Nine pages are too few to say which directories flip most. The wpt.fyi runs below show that better.
 
 A second check ran 111 pages six times on each build. They had flipped in upstream Servo on wpt.fyi or in the saved macOS results, so this is not a rate. On the pin 19 changed status, and at stage 1504 17 did, 12 of them the same pages. Examples are `beacon/beacon-basic.https.window.html`, both `fetch/stale-while-revalidate` pages, `download-referrerpolicy.html` and `RTCRtpSender-maxFramerate.https.html`. Most of the 111 pages stayed steady here.
 
@@ -66,7 +70,7 @@ The rarer the flips, the more pages a rate needs:
 | 0.05% | 31,000 | 123,000 |
 | 0.1% | 15,000 | 61,000 |
 
-The suite has 128,648 pages. At about 0.03% for two runs, 15,000 pages give an order of magnitude. Two full runs would find about 40 pages, for an error near ±30%. More runs also help, because they find more pages, but the result is then only comparable with the same number of runs.
+The suite has 128,648 pages. At about 0.03% for two runs, 15,000 pages give an order of magnitude. Two full runs would find about 40 pages, for an error near ±30%. More runs of the same sample help less. The third run added one page on each build.
 
 The sample took 29 minutes a run at stage 1504 and 43 minutes on the pin, with four processes on four cores. At that speed a full run takes about four and six hours. A repeatable figure for the dashboard needs two full runs of one build on one machine, and four to compare with the wpt.fyi table.
 
@@ -99,5 +103,5 @@ python3 scripts/servo_flaky.py --sample 15000 > sample.txt
 # For each run, with --stage base for the unpatched pin
 .runs/servo-pair/servo/.venv/bin/python scripts/servo_wpt.py --out .runs/servo-pair --wpt .runs/servo-wpt-tests \
   --harness h2flow --stage svgcsstransform --urls sample.txt --report top-1.json --processes 4
-python3 scripts/servo_flaky.py --save svgcsstransform top-1.json top-2.json
+python3 scripts/servo_flaky.py --save svgcsstransform top-1.json top-2.json top-3.json
 ```

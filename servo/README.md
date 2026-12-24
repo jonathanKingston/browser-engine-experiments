@@ -546,7 +546,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 463. **Refresh text segments when line breaking changes.** Recompute segment boundaries when the line-break policy changes dynamically.
 464. **Propagate flex item baselines from the content box.** Include the final block offset when exposing a child baseline to its container.
 465. **Choose flex baselines in visual line order.** Use the lines at the flow edges when wrapping is reversed.
-466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group.
+466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group. The patch removes upstream's `TODO: check inline-axis is parallel to main axis, check no auto cross margins` and does only the second half, so the axis check is [still to do](#upstream-comments-that-stages-466-520-and-522-remove).
 467. **Measure flex baselines from the correct cross edge.** Convert the item’s block-relative distance to the container’s cross direction.
 468. **Align first and last flex baseline groups separately.** Calculate the extent of each group and keep its baseline relative to the line.
 469. **Expose Navigation API navigate and reload methods.** Keep method promises and the supplied info value alive until the matching navigation commits or fails.
@@ -600,9 +600,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 517. **Expose unresolved duration on document timelines.** Return the nullable duration defined for timelines without a fixed end.
 518. **Retain the animation identifier and supplied timeline.** Root the supplied timeline while reading script-controlled keyframe options.
 519. **Validate effect timing through the existing timing update path.** Use the same defaults, easing parser and range checks during construction and updates.
-520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value.
+520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value. The rewritten `GetComputedTiming` [loses upstream's quoted specification text](#upstream-comments-that-stages-466-520-and-522-remove).
 521. **Preserve nullable WebIDL union elements in native sequences.** Wrap the element type before constructing the native sequence type.
-522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames.
+522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames. The rewritten keyframe code [loses upstream's numbered specification steps](#upstream-comments-that-stages-466-520-and-522-remove).
 523. **Connect keyframe effects to targets and pseudo-elements.** Validate pseudo selectors when constructing or retargeting an effect.
 524. **Expose effect and iteration composite operations.** Retain the selected compositing modes across effect updates.
 525. **Copy keyframe effect timing and declarations.** Preserve specified CSS values when constructing an effect from an existing one.
@@ -2395,11 +2395,43 @@ Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred
 
 The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135.
 
-All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
+All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The result file names the trees pinned when it was saved, so [the historical pins](previous.json) keep the measured ones beside them, under `measured` in the `canvasmath` record. Those two trees are not in the repository and cannot be rebuilt from it. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
 
 The [paired rerun](results/batches/siblingsubtree-canvasmath-losses.json.gz) covered all 97 pages that lost a pass at either level or newly reported an error, timeout or crash. Fourteen of 28 page losses and 59 of 135 assertion losses repeated. Another 30 assertion losses appeared on the rerun. Thirteen previous crash reports cleared and eight new ones appeared, for nine total. Only the history traversal crash repeated among the eight new reports.
 
 Later focused checks recovered the file input and popover inside clamped lines, the flex baseline during font loading and two shape gradient cases. Dynamic MathML operator spacing and an SVG paragraph background still need corrections. The [support table](results/progress.md) keeps every original full result, including failures subsequently resolved in focused runs.
+
+No bisect over stages 394–531 was run for the fourteen page losses that repeated. This is what each page did in the later full runs, through `svgimagesize` at stage 1210. Thirteen pass there.
+
+| Page | After stage 531 | At stage 1210 |
+|---|---|---|
+| `mathml/presentation-markup/operators/mo-form-dynamic.html` | Fails at 531 and 638, passes from 819. Stage 448 kept an operator's inferred form in a box that stage 491 began to reuse. Stage 739 rebuilds such operators with their row. | PASS |
+| `css/css-overflow/line-clamp/line-clamp-034.html`, `line-clamp-037.html`, `line-clamp-form-fieldset-001.tentative.html`, `line-clamp-form-input-001.tentative.html`, `line-clamp-with-popover-001.html` | Fail at 531 only, pass from 638. | PASS |
+| `css/compositing/mix-blend-mode/mix-blend-mode-paragraph-background-image.html` | Fails at 531 and 638, passes from 819. Its SVG background has no dimensions and covered 2,178 of the tile's 10,000 pixels until the correction recorded with the checks through stage 823. | PASS |
+| `css/css-flexbox/flex-baseline-overflow-hidden.html` | A failing assertion at 531 only. The baseline was read while the font loaded. | PASS |
+| `css/css-shapes/shape-outside/shape-image/gradients/shape-outside-radial-gradient-003.html` and `-004.html` | A failing assertion at 531 only. | PASS |
+| `IndexedDB/idbtransaction-oncomplete.any.sharedworker.html` | A failing assertion at 531, 846 and 894, passes at 638, 819, 825 and 1210. Unstable. | PASS |
+| `html/semantics/forms/the-input-element/show-picker-does-not-focus.html` | ERROR at 531 and 819, passes at the other five. Unstable. | PASS |
+| `infrastructure/testdriver/click_iframe.html` | A failing assertion at 265, 531, 638 and 825, passes at 394, 819 and from 846. Unstable, and already so before stage 394. | PASS |
+| `intersection-observer/v2/delay-without-track-visibility.html` | Passes at 819 and 846 and fails one assertion at 531, 638, 825, 894 and 1210. Unstable. | OK, with "'delay' throttles the frequency of notifications without trackVisibility" failing |
+
+Each of the four unstable pages changed result at least twice across these runs. Three of them did so between `scrollsettle` and `containershorthand`, which are six stages apart. A page like that can lose its pass in two runs of one build pair without a patch in 394–531 being the cause, and a bisect would need repeats of each build to say more. The last one counts notifications against a timer.
+
+### Web Animations stages before the preference was on
+
+Stages 518–529, 535–545 and 552–557 are behind `dom_web_animations_enabled`. The runner used the standard preferences, which left it off until stage 691 added it to the experimental profile. So the focused pairs of those stages show no change, such as [`animationprogress`](results/focused/animationprogress.json.gz) at 6 / 50 before and after, and no saved pair has the feature on at both ends of them. The three [controls that force the preference](results/controls/historyobjects-cssdetachgroups-pref.json.gz) start at stage 566, after all of them.
+
+The [`scrollsettle` full run](results/full/scrollsettle.json.xz) at stage 819 is the first to measure these stages with the feature on. Between the full runs at 638 and 819, `web-animations` went from 35 to 169 of 209 URLs, `css/css-animations` from 121 to 189 of 220 and `css/css-transitions` from 86 to 129 of 151. The [1,278-page animation check](results/batches/svgeventoffsets-scrollsettle.json.gz) from stage 690 to 819 spans the switch. Both measure the stages together with everything else up to 819. What each of the earlier patches changes on its own was never measured.
+
+### Upstream comments that stages 466, 520 and 522 remove
+
+Three patches delete upstream comments that their change does not make wrong:
+
+- 466 removes `// TODO: check inline-axis is parallel to main axis, check no auto cross margins` from `components/layout/flexbox/layout.rs` and implements only the auto margin half.
+- 520 removes the quoted specification text in `AnimationEffect::GetComputedTiming`, and a `FIXME` about placeholder values.
+- 522 removes the numbered steps of the keyframe algorithms it rewrites, and the note that says where the implementation departs from them.
+
+They are not restored in place. A comment is part of the source tree, so putting one back changes the Servo tree hash of that stage and of every later one, more than a thousand in all. Each saved focused pair and full run is checked against those hashes. The only re-pin the reader accepts without a new measurement is a pair of trees that differ by formatting, and a comment is not formatting. Restore them when a patch is next rewritten for another reason, or when it is prepared for upstream. No later patch puts any of them back.
 
 ### History object restoration
 
@@ -2415,7 +2447,7 @@ The [matched repeat](results/batches/canvasmath-svgsubpixels.json.gz) covers 51 
 
 Two balanced text cases ignored clamping when a prefixed declaration was also present. Both recovered by stage 665. Two skew cases with invalid units recovered after the change to SVG transform parsing. A table caption check still depends on whether different boxes see the same font while Ahem loads. Its widths agree once fonts settle. Initial MathML spacing checks are also sensitive to font delivery on both sides of this comparison.
 
-All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`. Replay includes Rust formatting changes verified by comparing the formatted sources.
+All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`, kept under `measured` in the `svgsubpixels` record of [the historical pins](previous.json). Replay includes Rust formatting changes verified by comparing the formatted sources.
 
 ### Focused checks through stage 823
 
@@ -2563,6 +2595,53 @@ We also reran all 279 URLs with a lost page, a lost assertion or a new severe st
 The full run has 74 new timeouts. Only `location-ancestor-origins.sub.html` passed before, and it passed in both pairs. The other 73 timed out again in both. The focused pairs link 48 of the 74 to later stages, among them 18 to `rtcenable`, 10 to `serviceworkers`, seven to `largestpaint` and four to `visualviewport`. These features now exist, so pages that used to fail at once wait for something that is still missing.
 
 All 164 new errors repeated in both pairs, and none of those pages passed before. The pairs link 96 to `rtcenable` and 37 to `largestpaint`. In 36 pages of soft navigation tests a callback reads `droppedEntriesCount` from an argument that Servo does not pass. Another 19 are WebCodecs pages, which the dummy media backend cannot encode. The full score uses the original outcomes throughout.
+
+## Full run through stage 1561
+
+The [quirksbodyscroll report](results/full/quirksbodyscroll.json.xz) records 107,312 passes out of 128,648 URLs (83.42%), a net gain of 2,545 over stage 1210. The Chrome and Safari priority group rose from 88,783 to 90,670 of 95,184 (95.26%). Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The run had a pause of five minutes between the first two shards. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 107,312 | 2,578 | 33 | 21,336 |
+| Both Firefox and Safari | 94,029 | 90,200 | 1,778 | 10 | 3,829 |
+| Either Firefox or Safari | 112,894 | 104,594 | 2,441 | 21 | 8,300 |
+| Firefox | 109,281 | 102,386 | 2,266 | 15 | 6,895 |
+| Safari | 97,642 | 92,408 | 1,953 | 16 | 5,234 |
+| Both Chrome and Safari | 95,184 | 90,670 | 1,903 | 16 | 4,514 |
+
+The comparison spans 351 stages. The largest gains are 203 pages in `css/CSS2`, 175 in `css/css-anchor-position`, 160 in `html/semantics`, 126 in `css/css-scroll-snap` and 109 in `html/browsers`. Across all URLs, 10,914 assertions gained a pass and 73 lost one. The full run includes 1,226 timeouts, down from 1,360, 1,555 errors, down from 1,779, and 319 skips.
+
+Two URLs are recorded as `CRASH`. `multiple-append-mutated-in-unload.https.html` also was at stage 1210. `adoption-agency-pagehide-reentrant-write.html` is new. In neither does the browser crash. [The driver waits for a page that never finishes loading](notes/removed-frame-unload.md).
+
+### Lost pages
+
+We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six workers. 27 of them passed every round at stage 1210 and failed every round at the other three. So the last 57 stages lost none of them. An asterisk marks pages that Chrome and Safari both pass.
+
+| Stages | Lost pages | Cause |
+|---|---|---|
+| `linestartspace` | `block-in-inline-nested-001`\*, `block-in-inline-remove-005`\* and its two references\*, `remove-from-split-inline-5-ref`\*, `split-inner-inline-1`\* | An older bug that now shows, see below. |
+| `navigationcorp` | Five variants of `anonymous-iframe/embedding.tentative`, two of them\* | [They expect `<iframe credentialless>`](notes/pending-assertion-losses.md), which Servo ignores. |
+| `floatnegativemargin`, `firstline` | `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` | [Known losses](notes/css2-focus.md) |
+| `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
+| `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
+| `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
+| `visibilityhandler` | `adoption-agency-pagehide-reentrant-write`\* | See above. |
+| `emptyselect` | `contain-layout-select-001` | It hides the arrow with `appearance`, which Servo doesn't support. |
+| `locationhandling` | `scripted_click_location_assign_during_load` | It expects a scripted click to add a history entry, which the specification doesn't do. |
+| `forceloadattop` | `scrollIntoView-stuck` | Lost in that pair. The cause was not looked at. |
+| `fullscreenpolicy` | `document-fullscreen-enabled-removing-allowfullscreen` | It expects a frame with the old rules, see stage 1474. |
+| Probably `inlineblockarea` | `perform_actions/pointer_origin` | It points at an inline link around a block. That stage changed the area of such a link. |
+| Not isolated | `multicol-span-all-016`\*, `colr-glyph-composition` | |
+
+Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests put the space inside nested inline boxes and render the same as before.
+
+The other six pages are not repeatable losses. `zh-Big5-late` passed all 24 runs. The other five, `mousemove-between`, `text-transform-upperlower-103`, `redirect-keepalive.https.any`, `the-history-interface/001` and `image-animation-paused-exact-frame`, passed and failed on builds of the same stage.
+
+### Paired repeats, timeouts and errors
+
+We also reran all 107 URLs with a lost page, a lost assertion or a new severe status. The [first pair](results/batches/svgimagesize-quirksbodyscroll.json.gz) lost 28 of the 33 pages again. The [second pair](results/batches/svgimagesize-quirksbodyscroll-repeat2.json.gz), which ran stage 1561 first, lost 29, and also lost `same-document-traversal-cross-document-traversal.html`. Of the 73 lost assertions, 35 and 36 repeated.
+
+The full run has 56 new timeouts. Only `redirect-keepalive.https.any.html` passed before, and it is unstable. 53 and 52 of the 56 repeated, as did eight of the nine new errors. None of the pages with new errors passed before.
 
 ## Pending patches together
 

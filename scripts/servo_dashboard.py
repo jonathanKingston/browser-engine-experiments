@@ -556,6 +556,7 @@ def focused(index, priority, inventory):
             "priority_gains": delta["priority+"], "priority_losses": delta["priority-"],
             "sub_gains": delta["sub+"], "sub_losses": delta["sub-"],
             "left_crash": delta["crash-"], "new_crash": delta["crash+"],
+            "new_timeout": delta["timeout+"], "new_error": delta["error+"],
         })
         if record := measured[-1].get("recorded_sources"):
             rows[-1].update(measured_base=record["stages"][0], replay_base=previous)

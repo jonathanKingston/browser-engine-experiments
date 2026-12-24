@@ -134,6 +134,20 @@ class ServoRebaseTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "formatted"):
                         recorded_sources(name, {**pins, repo: "unrelated"}, digest)
 
+    def test_measured_trees_stand_beside_the_pinned_ones(self):
+        from servo_score import DATA, PREVIOUS, full_sources
+        readme = (DATA / "README.md").read_text()
+        sources = full_sources()
+        measured = {name: entry["measured"] for name, entry in PREVIOUS["formatted_sources"].items() if "measured" in entry}
+        # The runs whose README section names a tree that the result file does not.
+        self.assertEqual(set(measured), {"canvasmath", "svgsubpixels"})
+        for name, trees in measured.items():
+            for repo, tree in trees.items():
+                with self.subTest(name=name, repo=repo):
+                    self.assertRegex(tree, "^[0-9a-f]{40}$")
+                    self.assertIn(f"`{tree}`", readme)
+                    self.assertNotEqual(tree, sources[name][repo])
+
     def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
         from servo_score import PREVIOUS, first_rebase_pins, full_sources, previous_pins, source_pins
         historical = previous_pins()
