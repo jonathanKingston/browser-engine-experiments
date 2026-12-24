@@ -1,1 +1,0 @@
-**Support every value of `font-variant-caps`.** Turn on the features that each value names, with the fallbacks to small capitals and synthesis from CSS Fonts. The new values are behind `layout_css_font_variant_caps_all_values_enabled`. Drop when upstream Servo has them.

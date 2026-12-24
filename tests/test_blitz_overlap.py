@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -96,7 +98,18 @@ class BlitzOverlapTests(unittest.TestCase):
         count, before, after, browsers, nightly = overlap.snapshot()
         self.assertEqual((count, len(before), len(after)), (4105, 2267, 2267))
         self.assertEqual(sum("?" in url for url in after), 17)
-        report = overlap.render(count, before, after, browsers, nightly)
+        # The report ends at the newest full run, whichever that is.
+        latest = json.loads((overlap.FULL / "runs.json").read_text())[-1]["stage"]
+        report = overlap.render(count, before, after, browsers, nightly, overlap.report_through())
         self.assertIn("| `gridaxes` | 2,267 | 75 | 0 | 1,133 / 2,267 (49.98%) |", report)
-        self.assertIn("Servo passed **1,552 / 2,267 (68.46%)** at `scrollsettle`", report)
+        self.assertRegex(report, rf"Servo passed \*\*[\d,]+ / 2,267 \([\d.]+%\)\*\* at `{latest}`, the latest build")
         self.assertEqual(overlap.REPORT.read_text(), report)
+
+    def test_report_ends_at_the_newest_full_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = Path(directory) / "runs.json"
+            runs.write_text(json.dumps([{"stage": "base"}, {"stage": "one"}]))
+            with patch.object(overlap, "FULL", Path(directory)):
+                self.assertEqual(overlap.report_through(), "one")
+                runs.write_text(json.dumps([{"stage": "base"}, {"stage": "one"}, {"stage": "two"}]))
+                self.assertEqual(overlap.report_through(), "two")
