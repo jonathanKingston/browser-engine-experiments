@@ -1,0 +1,1 @@
+**Compress combined text with the narrow glyphs of its font.** Some fonts have half-width, third-width and quarter-width glyphs. Use them when two to four characters don't fit, so that their strokes stay as thick as the rest of the text. Drop when upstream uses them.
