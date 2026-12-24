@@ -1,0 +1,1 @@
+**Let boxes stick inside of transformed boxes.** Servo ignored `position: sticky` below any box with a transform or another reference frame, unless there was a scroll container in between. Drop when upstream does the same.

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from land_servo import check, land, ordered, park
+from land_servo import check, check_rooting, land, ordered, park
 from replay_interop import status_digest
 from replay_servo import prepare
 from servo_pending import entries
@@ -345,6 +345,25 @@ class LandTests(unittest.TestCase):
             land(self.out(), ["draft"], self.sources)
         with self.assertRaisesRegex(ValueError, "built on draft, which has not landed"):
             land(self.out(), ["later"], self.sources)
+        self.assertEqual(self.files(), before)
+
+    def test_rooting_is_checked_with_entries_but_not_landed(self):
+        self.append("draft", "servo", "one", "draft", measured=False)
+        self.append("later", "servo", "two", "later")
+        park("draft")
+        before = self.files()
+        linted = []
+
+        def lint(root, trees, jobs):
+            text = (root / "servo/file").read_text()
+            linted.append(("draft" in text, "later" in text, git(root / "servo", "write-tree") == trees["servo"]))
+
+        with patch("land_servo.lint", lint):
+            self.assertEqual(check_rooting(self.out(), ["later"], 1, self.sources), ["draft", "later"])
+            # Without a name, a used directory goes back to the end of the series.
+            self.assertEqual(check_rooting(self.out(), [], 1, self.sources), [])
+        self.assertEqual(linted, [(True, True, True), (False, False, True)])
+        self.assertEqual((self.out() / "servo/file").read_text(), TEXT)
         self.assertEqual(self.files(), before)
 
     def test_claimed_urls_are_checked_and_dropped_on_landing(self):

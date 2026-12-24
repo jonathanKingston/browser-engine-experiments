@@ -1,5 +1,6 @@
 from argparse import Namespace
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import servo_resolve
 from servo_resolve import (
     AGENT, CHECK, accept, ask, attempt, baseline, blocked, brief, command, conflicts, later_stages,
-    open_stage, stage_note, stopped, upstream_diff,
+    open_stage, record, stage_note, stopped, upstream_diff,
 )
 from setup import git
 from test_servo_drift import LINES, Fixture, edited
@@ -188,6 +189,30 @@ class ResolveTests(Fixture):
         self.assertEqual(command("other --flag")[0], "other --flag")
         with self.assertRaisesRegex(ValueError, "only change the default command"):
             command("other", model="glm")
+        # Asking a model directly needs no coding agent.
+        agent, env = command(model="glimmer_1_5", chat="http://127.0.0.1:8765")
+        self.assertEqual(agent, f"{sys.executable} {servo_resolve.ROOT}/scripts/"
+                                "servo_resolve_chat.py --url http://127.0.0.1:8765 "
+                                "--model glimmer_1_5")
+        self.assertEqual(env, dict(os.environ))
+        with self.assertRaisesRegex(ValueError, "--base-url is for Claude Code"):
+            command(server="http://localhost:1234", chat="http://127.0.0.1:8765")
+
+    def test_each_stop_leaves_a_line_of_numbers(self):
+        options = Namespace(agent="/opt/bin/agent --flag", chat=None, model=None, check=True)
+        record(self.directory, "same", options, [["`./check` fails:"], []], 754)
+        options = Namespace(agent="python3 chat.py", chat="http://127.0.0.1:1", model="glimmer",
+                            check=False)
+        record(self.directory, "next", options, [["A file in servo still has conflict markers."]],
+               30)
+        lines = [json.loads(line) for line in
+                 (self.directory / "trials.jsonl").read_text().splitlines()]
+        self.assertRegex(lines[0].pop("when"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(lines[0], {"stage": "same", "command": "agent", "model": None,
+                                    "type_check": True, "attempts": 2, "minutes": 12.6,
+                                    "failed": [["`./check` fails:"], []], "kept": True})
+        self.assertEqual([lines[1][key] for key in ("command", "model", "attempts", "kept")],
+                         ["chat", "glimmer", 1, False])
         # The command sees the environment it was given.
         script = f"{sys.executable} -c 'import os; raise SystemExit(int(os.environ[\"CODE\"]))'"
         self.assertEqual(ask(script, self.checkout, "brief", 1, {"CODE": "7"}),

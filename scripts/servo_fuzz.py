@@ -1,5 +1,6 @@
 """Fuzz servoshell with seeded pages aimed at the features in the Servo series."""
 import argparse
+import codecs
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,9 @@ import servo_sanitizer
 
 DONE = "FUZZ-DONE"
 DIFF = "FUZZ-DIFF"
+STALE = "stale layout"
+# A log is read up to this size. The first failure names the page.
+LOG_LIMIT = 64 << 20
 PAGE = """<!DOCTYPE html><meta charset=utf-8>
 <script>const $=i=>document.getElementById('e'+i),V=[];
 const T=f=>{try{let r=f();if(r&&r.catch)r.catch(()=>0)}catch(e){}};
@@ -203,7 +207,7 @@ class Gen:
             out[key] = self.pick(table[key])
         return out
 
-    def node(self, depth, space=None):
+    def node(self, depth, space=None, parent="html"):
         """Emit one element per line; the reducer removes lines."""
         r = self.r
         self.count += 1
@@ -215,6 +219,8 @@ class Gen:
         if space == "html" and self.kind in ("layout", "idb", "typed"):
             tags = [t for t in TAGS if t not in ("template", "object", "video", "iframe")]
         tag = self.pick(tags)
+        if space != "html" and parent == "html":
+            tag = space  # The parser only enters the namespace under this root.
         attrs = self.attrs({"html": HTML_ATTRS, "svg": SVG_ATTRS, "math": MATH_ATTRS}[space], 2 if space == "html" else 4)
         attrs.setdefault("class", f"c{r.randint(1, 5)}")
         style = self.css(5)
@@ -231,7 +237,7 @@ class Gen:
                     if self.count > 60:
                         break
                     child = space if space != "html" and tag not in ("foreignObject", "mtext", "annotation-xml") else "html"
-                    yield from self.node(depth - 1, child)
+                    yield from self.node(depth - 1, child, space)
                     if r.random() < .2:
                         yield self.pick(TEXT)
         if tag not in ("img", "br", "hr", "input"):
@@ -447,7 +453,10 @@ def render(page, relayout=False):
 
 
 def signature(text):
-    """Bucket on the first panic location, or the first in-tree frame for a signal or sanitizer report."""
+    """Bucket on the first panic location, or the first in-tree frame for a signal or sanitizer report.
+
+    A stale layout is named by the first element that moved.
+    """
     found = servo_sanitizer.reports(text)
     if found:
         return servo_sanitizer.name(found[0])
@@ -456,14 +465,17 @@ def signature(text):
         where = panic[3] or panic[4]
         message = panic[1] if panic[3] else panic[5]
         where = re.sub(r"^.*?/(?=(?:servo|stylo|taffy|csp|xml5ever|usvg|registry)/)", "", where)
-        return f"{where} | {re.sub(r'[0-9]+(?:[.][0-9]+)?|0x[0-9a-f]+', 'N', message)[:140]}"
+        return f"{where} | {re.sub(r'0x[0-9a-f]+|[0-9]+(?:[.][0-9]+)?', 'N', message)[:140]}"
     if "stack overflow" in text or "overflowed its stack" in text:
         return "stack overflow"
     if "Caught signal" in text:
-        frame = re.search(r"^\s*\d+:.*?((?:script|layout|style|taffy|paint|webrender|js|storage|canvas|servo)\w*::.*)$", text, re.M)
-        return f"{re.search(r'Caught signal.*', text)[0]} {frame[1][:140] if frame else ''}"
-    if DIFF in text:
-        return "stale layout"
+        frames = re.finditer(r"^\s*\d+:.*?((?:script|layout|style|taffy|paint|webrender|js|storage|canvas|servo)\w*::.*)$", text, re.M)
+        # The crash handler prints the stack from its own frames.
+        frame = next((f[1] for f in frames if not re.match(r"servoshell::(?:backtrace|crash_handler)\b", f[1])), "")
+        return f"{re.search(r'Caught signal.*', text)[0]} {frame[:140]}"
+    moved = re.search(rf"{DIFF} (\S+)", text)
+    if moved:
+        return f"{STALE} {moved[1]}"
     return None
 
 
@@ -491,52 +503,110 @@ def serve(html):
     return server
 
 
-def run(binary, html, timeout, prefs=()):
+class Tail:
+    """Read what a growing log has gained since the last poll, and remember which markers it showed."""
+    OVERLAP = 4096  # A marker can arrive in two writes.
+
+    def __init__(self, path):
+        self.file = path.open("rb")
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.kept = ""
+        self.asan = self.report = self.failed = self.done = False
+
+    def poll(self):
+        new = self.decoder.decode(self.file.read())
+        if new:
+            text = self.kept + new
+            self.kept = text[-self.OVERLAP:]
+            self.asan = self.asan or "ERROR: AddressSanitizer" in text
+            self.report = self.report or bool(servo_sanitizer.START.search(text))
+            self.failed = self.failed or bool(signature(text))
+            self.done = self.done or DONE in text
+        return new
+
+    def close(self):
+        self.file.close()
+
+
+stopping = threading.Event()
+
+
+def stop(number, frame):
+    """End the run on a signal. Each page then kills its browser and removes its directory."""
+    stopping.set()
+    raise SystemExit(128 + number)
+
+
+def run(binary, html, timeout):
     """Return (outcome, signature, log) for one page in a new browser process."""
+    if stopping.is_set():
+        raise SystemExit("stopped")
     with tempfile.TemporaryDirectory() as temp:
         log = Path(temp) / "log"
         server = serve(html)
         command = [str(binary), "--headless", "--hard-fail", "--temporary-storage",
                    "--enable-experimental-web-platform-features", "--config-dir", f"{temp}/config",
                    "--window-size", "800x600", "--pref=network_http_proxy_uri=",
-                   *(f"--pref={p}" for p in prefs), f"http://127.0.0.1:{server.server_port}/"]
+                   f"http://127.0.0.1:{server.server_port}/"]
         with log.open("wb") as out:
             process = subprocess.Popen(command, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
                                        env={**os.environ, "RUST_BACKTRACE": "1", **servo_sanitizer.environment(os.environ)})
-            outcome, end = "HANG", time.monotonic() + timeout
-            while time.monotonic() < end:
-                time.sleep(.05)
-                code = process.poll()
-                text = log.read_text(errors="replace")
-                if code is not None:
-                    outcome = f"EXIT {code}"
-                    break
-                # AddressSanitizer ends the browser after its report, but other threads run on until then.
-                # ThreadSanitizer lets the page finish.
-                if "ERROR: AddressSanitizer" in text or servo_sanitizer.reports(text) and DONE not in text:
-                    continue
-                if signature(text):
-                    outcome = "PANIC"
-                    time.sleep(.5)
-                    break
-                if DONE in text:
-                    outcome = "OK"
-                    time.sleep(.2)  # Catch a panic in the last paint or a worker.
-                    if "ERROR: AddressSanitizer" in log.read_text(errors="replace"):
-                        continue
-                    break
+            tail = Tail(log)
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            server.shutdown()
-            server.server_close()
-        text = log.read_text(errors="replace")
+                outcome, end = "HANG", time.monotonic() + timeout
+                while time.monotonic() < end and not stopping.is_set():
+                    time.sleep(.05)
+                    code = process.poll()
+                    tail.poll()
+                    if code is not None:
+                        outcome = f"EXIT {code}"
+                        break
+                    # AddressSanitizer ends the browser after its report, but other threads run on until then.
+                    # ThreadSanitizer lets the page finish.
+                    if tail.asan or tail.report and not tail.done:
+                        continue
+                    if tail.failed:
+                        outcome = "PANIC"
+                        time.sleep(.5)
+                        break
+                    if tail.done:
+                        outcome = "OK"
+                        time.sleep(.2)  # Catch a panic in the last paint or a worker.
+                        tail.poll()
+                        if tail.asan:
+                            continue
+                        break
+            finally:
+                tail.close()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                server.shutdown()
+                server.server_close()
+        with log.open("rb") as saved:
+            text = saved.read(LOG_LIMIT).decode(errors="replace")
+    if stopping.is_set():
+        raise SystemExit("stopped")
     found = signature(text)
     if found:
-        return "DIFF" if found == "stale layout" else "PANIC", found, text
+        return "DIFF" if found.startswith(STALE) else "PANIC", found, text
     return outcome, None if outcome == "OK" else outcome, text
+
+
+def parse(html):
+    """Return the lines of a page that render() wrote, so a saved page reduces as it was saved."""
+    relayout = RELAYOUT in html
+    script, rest = html[len(PAGE):].split("\n</script>\n<style>\n", 1)
+    css, body = rest.split("\n</style>\n<body>\n", 1)
+    script = script[len("<script type=module>\nawait F();\n"):script.rindex("\nL();await F();await F();")]
+    steps = []
+    for line in filter(None, script.replace("<\\/script", "</script").split("\n")):
+        if line.startswith("const D=[];"):
+            continue  # render() adds the database setup again.
+        steps.append("@frame" if line == "await F();" else line[len("T(()=>{"):-len("});")])
+    return {"css": css.split("\n") if css else [], "body": body[:-1].split("\n"), "steps": steps}, relayout
 
 
 def reduce(page, relayout, bad):
@@ -567,6 +637,15 @@ def reduce(page, relayout, bad):
     return page
 
 
+def read(path):
+    return path.read_text(encoding="utf-8", errors="surrogatepass")
+
+
+def write(path, text):
+    """Save a page or log as the browser was served it, whatever the locale."""
+    path.write_text(text, encoding="utf-8", errors="surrogatepass")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -580,21 +659,34 @@ def main():
     parser.add_argument("--relayout", action="store_true", help="also compare with a layout from scratch")
     parser.add_argument("--replay", nargs="+", type=Path, help="run saved pages instead of generating")
     args = parser.parse_args()
+    if args.jobs < 1 or args.timeout <= 0 or args.count < 0:
+        parser.error("--jobs must be at least 1, --timeout above 0 and --count 0 or more")
+    # A relative name without a directory would otherwise be looked up on PATH.
+    binary = args.binary.resolve()
+    if not binary.is_file():
+        parser.error(f"{args.binary} is not a file")
     args.out.mkdir(parents=True, exist_ok=True)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, stop)
 
     if args.replay:
         for path in args.replay:
-            print(path.name, *run(args.binary, path.read_text(errors="surrogatepass"), args.timeout)[:2], sep="\t", flush=True)
+            print(path.name, *run(binary, read(path), args.timeout)[:2], sep="\t", flush=True)
         return
     if args.reduce:
         def shrink(name):
-            kind, seed = name.split("-")
-            page = Gen(int(seed), kind).lines()
-            wanted = run(args.binary, render(page, args.relayout), args.timeout)[1]
+            saved = args.out / f"{name}.html"
+            if saved.is_file():
+                # The generator's tables can change after a page is saved.
+                page, relayout = parse(read(saved))
+            else:
+                kind, seed = name.split("-", 1)
+                page, relayout = Gen(int(seed), kind).lines(), args.relayout
+            wanted = run(binary, render(page, relayout), args.timeout)[1]
             if not wanted:
                 return f"{name}\tdid not reproduce"
-            page = reduce(page, args.relayout, lambda html: run(args.binary, html, args.timeout)[1] == wanted)
-            (args.out / f"{name}.min.html").write_text(render(page, args.relayout), errors="surrogatepass")
+            page = reduce(page, relayout, lambda html: run(binary, html, args.timeout)[1] == wanted)
+            write(args.out / f"{name}.min.html", render(page, relayout))
             return f"{name}\t{wanted}"
         with ThreadPoolExecutor(args.jobs) as pool:
             for line in pool.map(shrink, args.reduce):
@@ -603,16 +695,18 @@ def main():
 
     def one(job):
         seed, kind = job
+        if stopping.is_set():
+            raise SystemExit("stopped")
         html = render(Gen(seed, kind).lines(), args.relayout)
-        outcome, found, log = run(args.binary, html, args.timeout)
+        outcome, found, log = run(binary, html, args.timeout)
         if found:
-            (args.out / f"{kind}-{seed}.html").write_text(html, errors="surrogatepass")
-            (args.out / f"{kind}-{seed}.log").write_text(log)
+            write(args.out / f"{kind}-{seed}.html", html)
+            write(args.out / f"{kind}-{seed}.log", log)
         return {"kind": kind, "seed": seed, "outcome": outcome, "signature": found}
 
     jobs = [(seed, kind) for seed in range(args.start, args.start + args.count) for kind in args.kinds]
     buckets, examples = Counter(), {}
-    with ThreadPoolExecutor(args.jobs) as pool, (args.out / "runs.jsonl").open("a") as record:
+    with ThreadPoolExecutor(args.jobs) as pool, (args.out / "runs.jsonl").open("a", buffering=1) as record:
         for result in pool.map(one, jobs):
             record.write(json.dumps(result) + "\n")
             key = result["signature"] or "OK"

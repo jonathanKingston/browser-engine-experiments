@@ -46,7 +46,7 @@ A middle click and the first `about:blank` page of a new window had no policies 
 
 ## Checked by hand
 
-Small pages on a local server made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. For `WindowClient.navigate()`, the pages combined lists in the worker, in the page and in both, with and without redirects, in frames and in top-level windows. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
+[Small pages on a local server](../bench/connection-allowlist/README.md) made each kind of request, and a script compared the result with the server's log. A request that should be blocked must never appear there, and neither must any that the page did not plan. The second check is what found `errorpageicon`. For `WindowClient.navigate()`, the pages combined lists in the worker, in the page and in both, with and without redirects, in frames and in top-level windows. All of it ran in one process and with `--multiprocess`, except the middle click, which ran in one process.
 
 ## Measurements
 
