@@ -24,8 +24,11 @@ Each patch cites the specification text it follows. Tests marked with a file nam
 | 15–16 | Invalidate `:has()` for each new sibling and at each state change | Unit tests, 1 WPT page |
 | 17 | Add whole virtual clock jumps to `Date` | Unit test |
 | 18 | Style every nested `::first-letter` | Unit test, 1 WPT page |
-| 19 | Make boxes with layout or paint containment stacking contexts, so `content-visibility: hidden` also hides descendants with a `z-index` | Unit tests, 4 WPT pages |
-| 20 | Stop hit testing at a box that skips its contents | Unit test |
+| 19 | Leave `:modal` and `:popover-open` off a clone | Unit test |
+| 20 | Close a `method=dialog` form’s dialog from a click inside its button, a real click or Enter | Unit test |
+| 21 | Fire a cancelable `beforetoggle` when a `popovertarget` button changes a popover | Unit test, 1 WPT page |
+| 22 | Make boxes with layout or paint containment stacking contexts, so `content-visibility: hidden` also hides descendants with a `z-index` | Unit tests, 4 WPT pages |
+| 23 | Stop hit testing at a box that skips its contents | Unit test |
 
 Drop a patch when the one it corrects is dropped or upstream handles the same case.
 
@@ -35,7 +38,9 @@ Each step ran on the same [9,531 URLs](../focus/followups.txt.gz). Passes went f
 
 The final build also ran 20,007 URLs from the other CSS directories. It gained three pages and lost none, and no assertion changed. An earlier version of patch 11 lost three pages and 28 assertions here, because lines still exported their alphabetic baseline.
 
-Patches 19 onward ran on a wider list of [15,404 URLs](../focus/review.txt.gz). It adds the transform, flexbox, animation, container query, sizing, display, UI and HTML rendering directories to the list above. A different Linux x86-64 machine ran these steps with four Rayon threads, so its starting point of 10,264 passes is a new baseline. The same build passed 5,799 of the 9,531 URLs above there, with 516 skipped instead of 386. Passes went from 10,264 to 10,268. Four URLs gained a pass and none lost one. No assertion, timeout or crash changed.
+Patches 19 to 21 ran on another Linux x86-64 machine with four Rayon threads. The tree before them passes 5,799 of the same URLs there, with 45 timeouts and 516 skips, so compare these rows only with each other. Patch 21 gained `html/semantics/popovers/popover-invoker-reset.html` and one assertion in `popover-toggle-source.html`. Nothing else changed.
+
+Patches 22 onward ran on that machine against a wider list of [15,404 URLs](../focus/review.txt.gz). It adds the transform, flexbox, animation, container query, sizing, display, UI and HTML rendering directories to the list above. The tree before them passes 10,265 of these, with 56 timeouts and 570 skips. Passes went from 10,265 to 10,269. Patch 22 gained four pages in `css/css-contain/` and nothing else changed.
 
 Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in `css/CSS2/normal-flow/`. They expect an SVG without dimensions to fill its container. CSS 2 gives it 300 by 150. Chromium does the same, and none of the four [pinned browser lists](../README.md#scope) pass either test.
 
@@ -44,6 +49,7 @@ Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in 
 * Cells with different heights in an anonymous table row do not share the row’s height. Stretching every cell lost three `css/css-tables/` pages that all four browsers pass.
 * `document.getAnimations()` returns snapshots without the rest of the [Animation interface](https://drafts.csswg.org/web-animations-1/#the-animation-interface).
 * Modal dialogs and light dismiss leave popovers open.
+* A click that a label forwards to a `popovertarget` control changes the popover without `beforetoggle`.
 * `content-visibility` does not clip overflow until `overflow-clip-margin` applies.
 
 ## Reproduce

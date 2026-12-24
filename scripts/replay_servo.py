@@ -235,7 +235,21 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False, sanitizer=None):
+def lint(out, sources, jobs, pins=PINS, media_stack="dummy"):
+    """Check the current trees with crown, Servo's rooting lint."""
+    engine = out / "servo"
+    # The series patches crown, so use the version from these trees.
+    crown = out / "crown"
+    subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
+                    "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
+    env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
+               PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    with local_sources(out, [key for key in CRATES if key in sources], pins) as config:
+        subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
+                        "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
+
+
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
@@ -249,18 +263,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
         triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
         quick.update(sanitizer_compilers(out, triple))
     env = dict(os.environ, **quick)
-    if lint:
-        # The series patches crown, so use the version from this stage.
-        crown = out / "crown"
-        subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
-                        "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
-        env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
-                   PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
     with local_sources(out, crates, pins) as config:
-        if lint:
-            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
-                            "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
-            return
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
@@ -312,7 +315,7 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history, data)
     if args.lint:
-        build(out, stage, args.jobs, pins, args.media_stack, lint=True)
+        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack)
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer)
 

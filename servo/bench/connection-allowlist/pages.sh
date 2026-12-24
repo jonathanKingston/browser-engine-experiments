@@ -1,0 +1,1 @@
+cd $(dirname $0); for m in ${M:-subs kids misc navs}; do echo "== $m"; T=${T:-32} bash run.sh $1 "https://web-platform.test:9143/e.html?m=$m" --pref network_connection_allowlist_enabled=true "${@:2}" | head -1; python3 check_log.py; grep -i panick out.txt | head -3; cp log log.$m; done
