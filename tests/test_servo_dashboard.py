@@ -9,7 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, build, burndown, by_age, by_removal,
+    devtools_measure, estimate,
     first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
     multiprocess_measure, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
@@ -130,6 +131,20 @@ class DashboardTests(unittest.TestCase):
                  {"kind": "unmaintained", "builds": ["base", "patched"]}]
         self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
 
+    def test_benchmark_check_gives_the_series_score_beside_the_browsers_that_have_one(self):
+        def result(*runs):
+            return {"score": runs[len(runs) // 2] if runs else None, "runs": list(runs), "spread": 0.0858 if runs else None}
+
+        suite = {"date": "2026-12-23", "stage": "new", "machine": {"os": "Ubuntu 24.04"},
+                 "results": {"series": result(90.0, 93.5, 99.0), "base": result(), "chrome": result(170.0, 176.3, 180.0)}}
+        found = benchmark_measure({"jetstream": suite}, "jetstream", {"base": 0, "new": 7})
+        # Unpatched Servo stopped in a test, so it has no score to show.
+        self.assertEqual((found["score"], found["scores"]), (93.5, {"chrome": 176.3}))
+        self.assertEqual(found["note"], "Higher is better. The median of 3 complete runs at stage 7. The runs spread 8.6%. "
+                         "Ubuntu 24.04, 23 December 2026. Unpatched Servo has no score, because it does not finish every test.")
+        # A benchmark with no saved runs leaves its check without data.
+        self.assertEqual(benchmark_measure({"jetstream": suite}, "motionmark", {"new": 7}), {})
+
     def test_baseline_check_counts_the_widely_available_features_with_pages(self):
         features = {"grid": {"level": "high", "mapped": 2, "javascript": False, "tests": ["a", "b"]},
                     "flex": {"level": "high", "mapped": 1, "javascript": False, "tests": ["c"]},
@@ -204,24 +219,25 @@ class DashboardTests(unittest.TestCase):
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
 
-    def test_sanitizer_check_counts_reports_of_the_newest_stage_and_of_unpatched_servo(self):
+    def test_sanitizer_check_gives_the_memory_errors_of_the_newest_stage(self):
         def build(reports, **pages):
-            kinds = Counter(reports.values())
-            return {"pages": pages, "kinds": dict(kinds), "reports": {title: {"kind": kind} for title, kind in reports.items()}}
+            return {"pages": pages, "kinds": dict(Counter(reports.values())),
+                    "reports": {title: {"kind": kind} for title, kind in reports.items()}}
 
         builds = {"base-asan": build({}, fuzz=4, wpt=5), "base-tsan": build({"a": "data race"}, fuzz=2),
-                  "old-tsan": build({}, fuzz=2), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
+                  "old-asan": build({"e": "overflow", "f": "overflow"}, fuzz=4), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
                   "new-tsan": build({"a": "data race", "b": "data race", "c": "lock order"}, fuzz=2)}
         found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
-        self.assertEqual((found["count"], found["unpatched"]), (4, 1))
-        self.assertIn("stage 7 ", found["note"])
-        self.assertIn("AddressSanitizer found 1 (overflow 1) on 1,204 pages.", found["note"])
-        self.assertIn("ThreadSanitizer found 3 (data race 2, lock order 1) on 2 pages.", found["note"])
-        # A sanitizer that unpatched Servo was not built with has nothing to compare with.
-        del builds["base-asan"]
+        # The thread reports are in the note only, because their count changes with timing.
+        self.assertEqual(found["value"], "1 memory error")
+        self.assertIn("on 1,204 fuzz and WPT pages at stage 7. Unpatched Servo had 0 on 9 pages.", found["note"])
+        self.assertIn("ThreadSanitizer reported 3 distinct problems on 2 pages and 1 for unpatched Servo.", found["note"])
+        # A stage that only ThreadSanitizer ran on is not the newest with a memory count.
+        del builds["new-asan"]
         found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
-        self.assertEqual((found["count"], found["unpatched"]), (3, 1))
-        self.assertNotIn("AddressSanitizer", found["note"])
+        self.assertEqual(found["value"], "2 memory errors")
+        self.assertIn("on 4 fuzz and WPT pages at stage 3.", found["note"])
+        self.assertNotIn("ThreadSanitizer", found["note"])
 
     def test_webgl_suite_counts_pages_whose_runs_all_pass(self):
         rows = [{"url": "/_webgl/conformance/a.html", "chromium": "OK 2/2", "base": "OK 2/2", "old": "OK 2/2", "new": "OK 2/2"},

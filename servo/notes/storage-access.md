@@ -15,17 +15,11 @@ Servo stored a new permission state but never told the `PermissionStatus` object
 
 A state set through WebDriver reaches same-origin documents in the same script thread and their dedicated workers. It does not reach shared workers, service workers or other script threads. A new document still starts from the default state, because Servo has no permission store.
 
-## What Servo does with third-party cookies
+## Third-party cookies
 
-Servo sends and exposes the same cookies in every frame. `components/net/cookie.rs` has TODOs for `SameSite` and partitioning, and storage is keyed by origin alone. Nothing is withheld from a third-party frame. The pending [storage partitioning](storage-partitioning.md#storage-access-api) changes that for service workers and Cache Storage, but not for cookies.
+When `storageaccess` was measured, Servo sent and exposed the same cookies in every frame, so it treated every pair of sites as allowed: `hasStorageAccess()` returned true and `requestStorageAccess()` resolved. It rejects documents that are not fully active, insecure contexts, opaque origins and sandboxed frames without `allow-storage-access-by-user-activation`. Permissions Policy is missing from Servo, so that check is a TODO. The preference `dom_storage_access_enabled` was off by default and on in the experimental configuration. The pending `storageaccessdefault` turns it on by default.
 
-The [Storage Access specification](https://privacycg.github.io/storage-access/) covers this case. When the browser's settings allow unpartitioned cookies for a pair of sites, `hasStorageAccess()` returns true and `requestStorageAccess()` resolves. Neither consults the permission or user activation. `storageaccess` treats every pair of sites as allowed. It still rejects documents that are not fully active, insecure contexts, opaque origins and sandboxed frames without `allow-storage-access-by-user-activation`. Permissions Policy is missing from Servo, so that check is a TODO. The preference `dom_storage_access_enabled` is off by default and on in the experimental configuration.
-
-## Permission names in WebDriver
-
-The driver accepts the names in Servo's `PermissionName` enum and answers any other with `invalid argument`. `storage-access`, `local-network`, `loopback-network` and `background-fetch` are not in it. Accepting `storage-access` now would store a state that nothing reads, so it stays rejected. All 23 pages under `/storage-access-api/` that still time out set that permission, most of them from a frame that never reports the error. The driver itself answers at once.
-
-Making the permission mean something requires blocking or partitioning third-party cookies. That is a decision about Servo's defaults and is left open.
+[Third-party cookies](third-party-cookies.md) describes the pending entries that withhold them. They also add the `storage-access` permission, which WebDriver used to reject, and make both methods give real answers. With `network_third_party_cookie_blocking_enabled` off, the behaviour is the one described here.
 
 ## A promise that may never settle
 
@@ -33,4 +27,4 @@ Making the permission mean something requires blocking or partitioning third-par
 
 ## Local Network Access
 
-The pages under `/fetch/local-network-access/` need a separate feature: classifying the address of each connection, comparing it with the address space of the requesting document, and asking for permission before the request goes out. Servo has none of it. These entries do not change those pages. Eight of them still time out, and all of those need permission names that Servo does not have.
+The pages under `/fetch/local-network-access/` need a separate feature: classifying the address of each connection, comparing it with the address space of the requesting document, and asking for permission before the request goes out. Servo has none of it. These entries do not change those pages. Eight of them still time out, and all of those need permission names that Servo does not have, such as `local-network` and `loopback-network`.
