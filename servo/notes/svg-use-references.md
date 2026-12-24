@@ -69,4 +69,6 @@ A page with 3,000 `<svg>` elements that each refer to one shape and to one missi
 
 Style rules from outside an `<svg>` do not reach its shapes, whether they are drawn directly or through `use`. `<style>#t { fill: green }</style>` in the page leaves `<rect id="t" fill="red">` red, and Chromium draws it green. These entries do not change that.
 
+Other elements still get `href` twice from the serializer of stage 1756. A `linearGradient` with both `href` and `xlink:href` blanks its `<svg>`, and one with `xlink:href` alone works. The pending `xmlserialization` entry keeps the prefix, which should end that. These entries leave it alone.
+
 Drop `svgusexlink` and `svgusetarget` when upstream Servo paints inline SVG without serializing it.
