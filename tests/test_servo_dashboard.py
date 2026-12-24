@@ -12,9 +12,10 @@ from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, build, burndown, by_age, by_removal,
     devtools_measure, estimate,
     first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
-    multiprocess_measure, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
+    multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
+from servo_dashboard import TEMPLATE
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
 
@@ -292,6 +293,18 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("0 of 3,663 differ, on 404 pages at stage 1,300 (b). Its pages leave out the known differences. "
                       "4 of 21 tab test cases failed.", found["note"])
 
+    def test_crash_list_names_the_stage_it_was_examined_at(self):
+        rows = [{"url": "a.html", "nightly": "CRASH", "later": "TIMEOUT", "other": "PASS",
+                 "later_evidence": "log", "later_observation": "Hung"}]
+        self.assertEqual(recurring_crashes(rows, {"a.html": "PASS"}), ("later", [{
+            "url": "a.html", "nightly": "CRASH", "examined": "TIMEOUT", "latest": "PASS",
+            "observation": "Hung", "evidence": "log"}]))
+        with self.assertRaisesRegex(ValueError, "one observation"):
+            recurring_crashes([{"url": "a.html", "nightly": "CRASH"}], {})
+        # The page takes the stage from the data, so it shows another one without a change.
+        self.assertNotIn("svgroot", TEMPLATE.read_text().split('<details id="recurring">')[1].split("</details>")[0])
+        self.assertNotRegex(TEMPLATE.read_text(), r"r\.svgroot")
+
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
@@ -433,6 +446,8 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("fetch('data.json')", page)
             saved = json.loads((Path(folder) / "data.json").read_text())
             self.assertEqual(saved["runs"][-1]["passed"], latest["passed"])
+        self.assertEqual(data["recurring_stage"], {"name": "svgroot", "stage": 159})
+        self.assertEqual(set(data["recurring"][0]), {"url", "nightly", "examined", "latest", "observation", "evidence"})
 
 
 if __name__ == "__main__":
