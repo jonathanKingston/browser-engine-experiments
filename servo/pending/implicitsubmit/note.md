@@ -1,0 +1,1 @@
+**Report a form submitted with the Enter key as started by the user.** The click on the default button is trusted when it comes from a key press, and a form with no button is submitted the same way, so `navigateEvent.userInitiated` is true.
