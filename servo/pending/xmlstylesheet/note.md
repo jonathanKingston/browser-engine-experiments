@@ -1,1 +1,0 @@
-**Load `<?xml-stylesheet?>`.** SVG and XHTML files can link a CSS file this way. The node gets a `sheet`, blocks scripts while it loads, and follows changes to its data. Its `charset` is still ignored.

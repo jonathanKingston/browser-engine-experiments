@@ -1,1 +1,0 @@
-**Do not propagate text decorations to ruby annotations.** An underline around ruby [only applies to the bases](https://drafts.csswg.org/css-ruby-1/#ruby-text-decoration). Annotations can still have decorations of their own. Drop with `rubylayout`.

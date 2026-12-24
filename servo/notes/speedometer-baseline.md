@@ -184,7 +184,7 @@ A trial build kept the serialising until the next rendering update. It cut 27 se
 
 Some of the last figure is the redrawing that unpatched Servo leaves out. The rest wasn't split up.
 
-[`svgserializelate`](../pending/svgserializelate/note.md) is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
+Stage 1875, `svgserializelate`, is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
 
 | Suite | Rounds × iterations | Suite time |
 |---|---|---|

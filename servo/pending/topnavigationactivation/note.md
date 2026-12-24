@@ -1,1 +1,0 @@
-**Keep cross-origin frames from navigating the top without activation.** `top.location = url` in a frame that the user has not interacted with now throws, unless `url` is on the site of the top-level page. This differs from the specification, so `compat_top_navigation_activation_enabled` turns it off.

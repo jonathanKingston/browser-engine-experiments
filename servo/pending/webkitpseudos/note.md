@@ -1,1 +1,0 @@
-**Accept unknown `::-webkit-` pseudo-elements.** One of them in a selector list made the whole rule invalid. They match nothing, and `@supports` still reports them as unsupported. Drop when upstream Stylo does this for Servo.

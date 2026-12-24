@@ -1,1 +1,0 @@
-**Wait for a traversal that a precommit handler defers.** The queue of traversals moved on at once, so a second `history.back()` was worked out from the old position and went back one entry instead of two.

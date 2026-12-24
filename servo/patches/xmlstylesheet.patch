@@ -1,0 +1,1520 @@
+Subject: [PATCH] servo: Load `<?xml-stylesheet?>`
+
+diff --git a/components/script/css/stylesheet_loader.rs b/components/script/css/stylesheet_loader.rs
+index 2d78d4cbd23bf6d77dd568cea35630e467e18455..83ffc5aae2bcd0349a5aaef8e4e70cc4a809aba1 100644
+--- a/components/script/css/stylesheet_loader.rs
++++ b/components/script/css/stylesheet_loader.rs
+@@ -40,8 +40,9 @@ use crate::dom::element::Element;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmllinkelement::{HTMLLinkElement, RequestGenerationId};
+-use crate::dom::node::NodeTraits;
++use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::dom::processinginstruction::ProcessingInstruction;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::window::CSSErrorReporter;
+ use crate::event_loop::document_loader::LoadType;
+@@ -72,6 +73,9 @@ pub(crate) trait StylesheetOwner {
+     /// <https://html.spec.whatwg.org/multipage/#potentially-render-blocking>
+     fn potentially_render_blocking(&self) -> bool;
+ 
++    /// Whether the media that this owner's stylesheet is for match the environment.
++    fn media_matches_environment(&self) -> bool;
++
+     /// Which referrer policy should loads triggered by this owner follow
+     fn referrer_policy(&self, cx: &mut JSContext) -> ReferrerPolicy;
+ 
+@@ -86,8 +90,20 @@ pub(crate) trait StylesheetOwner {
+     fn set_origin_clean(&self, cx: &mut JSContext, origin_clean: bool);
+ }
+ 
++/// The generation of an owner that can start a new load before the last one has finished.
++fn request_generation_id_for_owner(owner_node: &Node) -> Option<RequestGenerationId> {
++    if let Some(link) = owner_node.downcast::<HTMLLinkElement>() {
++        return Some(link.get_request_generation_id());
++    }
++    owner_node
++        .downcast::<ProcessingInstruction>()
++        .map(ProcessingInstruction::get_request_generation_id)
++}
++
+ pub(crate) enum StylesheetContextSource {
+     LinkElement,
++    /// An `xml-stylesheet` processing instruction.
++    ProcessingInstruction,
+     Import(Arc<Locked<ImportRule>>),
+ }
+ 
+@@ -96,8 +112,8 @@ struct StylesheetContext {
+     /// The id associated with this [`StylesheetContext`]. This is used to uniquely identify
+     /// it in the `Document`'s script-blocking stylesheet set.
+     id: StylesheetContextId,
+-    /// The element that initiated the request.
+-    element: Trusted<Element>,
++    /// The element or processing instruction that initiated the request.
++    owner_node: Trusted<Node>,
+     source: StylesheetContextSource,
+     media: Arc<Locked<MediaList>>,
+     url: ServoUrl,
+@@ -108,7 +124,8 @@ struct StylesheetContext {
+     document: Trusted<Document>,
+     shadow_root: Option<Trusted<ShadowRoot>>,
+     origin_clean: bool,
+-    /// A token which must match the generation id of the `HTMLLinkElement` for it to load the stylesheet.
++    /// A token which must match the generation id of the `HTMLLinkElement` or
++    /// `ProcessingInstruction` for it to load the stylesheet.
+     /// This is ignored for style elements and imports.
+     request_generation_id: Option<RequestGenerationId>,
+     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
+@@ -191,8 +208,8 @@ impl StylesheetContext {
+         ))
+     }
+ 
+-    fn contributes_to_the_styling_processing_model(&self, element: &Element) -> bool {
+-        if !element.is_connected() {
++    fn contributes_to_the_styling_processing_model(&self, owner_node: &Node) -> bool {
++        if !owner_node.is_connected() {
+             return false;
+         }
+ 
+@@ -202,18 +219,22 @@ impl StylesheetContext {
+         //
+         // TODO(mrobinson): Shouldn't we also exit early if this is an import that was originally
+         // imported from a `<link>` element that has advanced a generation as well?
+-        if !matches!(&self.source, StylesheetContextSource::LinkElement) {
++        if matches!(&self.source, StylesheetContextSource::Import(_)) {
+             return true;
+         }
+-        let link = element.downcast::<HTMLLinkElement>().unwrap();
+-        self.request_generation_id
+-            .is_none_or(|generation| generation == link.get_request_generation_id())
++        self.is_from_current_generation(owner_node)
++    }
++
++    /// Whether the owner has not started another load since this one.
++    fn is_from_current_generation(&self, owner_node: &Node) -> bool {
++        self.request_generation_id.is_none() ||
++            self.request_generation_id == request_generation_id_for_owner(owner_node)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
+     fn contributes_a_script_blocking_style_sheet(
+         &self,
+-        element: &Element,
++        owner_node: &Node,
+         owner: &dyn StylesheetOwner,
+         document: &Document,
+     ) -> bool {
+@@ -221,15 +242,15 @@ impl StylesheetContext {
+         owner.parser_inserted()
+         // el is either a style element or a link element that was an external resource link that
+         // contributes to the styling processing model when the el was created by the parser.
+-        && element.downcast::<HTMLLinkElement>().is_none_or(|link|
+-            self.contributes_to_the_styling_processing_model(element)
++        && owner_node.downcast::<HTMLLinkElement>().is_none_or(|link|
++            self.contributes_to_the_styling_processing_model(owner_node)
+             // el's style sheet was enabled when the element was created by the parser.
+             && !link.is_effectively_disabled()
+         )
+         // el's media attribute's value matches the environment.
+-        && element.media_attribute_matches_media_environment()
++        && owner.media_matches_environment()
+         // The last time the event loop reached step 1, el's root was that Document.
+-        && *element.owner_document() == *document
++        && *owner_node.owner_document() == *document
+         // The user agent hasn't given up on loading that particular style sheet yet.
+         // A user agent may give up on loading a style sheet at any time.
+         //
+@@ -258,23 +279,23 @@ impl StylesheetContext {
+         stylesheet: Arc<Stylesheet>,
+         cx: &mut js::context::JSContext,
+     ) {
+-        let element = self.element.root();
++        let owner_node = self.owner_node.root();
+         let document = self.document.root();
+-        let owner = element
++        let owner = owner_node
+             .as_stylesheet_owner()
+-            .expect("Stylesheet not loaded by <style> or <link> element!");
++            .expect("Stylesheet not loaded by a node that can own one!");
+ 
+         match &self.source {
+             // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
+             StylesheetContextSource::LinkElement => {
+-                let link = element
++                let link = owner_node
+                     .downcast::<HTMLLinkElement>()
+                     .expect("Should be HTMLinkElement due to StylesheetContextSource");
+                 // For failed requests, we should bail out if it is from a previous generation.
+                 // Since we can reissue another failed request, which resets the pending load counter
+                 // in a link element. The link can also leave the document while its style sheet is
+                 // parsed on another thread.
+-                if !self.contributes_to_the_styling_processing_model(&element) {
++                if !self.contributes_to_the_styling_processing_model(&owner_node) {
+                     self.decrement_blockers_and_finish_load(&document, cx);
+                     return;
+                 }
+@@ -293,6 +314,19 @@ impl StylesheetContext {
+                 // That's why `set_stylesheet` also removes the previous stylesheet
+                 link.set_stylesheet(cx.no_gc(), stylesheet);
+             },
++            StylesheetContextSource::ProcessingInstruction => {
++                let instruction = owner_node
++                    .downcast::<ProcessingInstruction>()
++                    .expect("Should be a ProcessingInstruction due to StylesheetContextSource");
++                if !self.contributes_to_the_styling_processing_model(&owner_node) {
++                    self.decrement_blockers_and_finish_load(&document, cx);
++                    return;
++                }
++                if instruction.is_alternate() {
++                    stylesheet.set_disabled(true);
++                }
++                instruction.set_stylesheet(cx.no_gc(), stylesheet, self.url.clone());
++            },
+             StylesheetContextSource::Import(import_rule) => {
+                 let mut guard = document.style_shared_author_lock().write();
+                 import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
+@@ -312,14 +346,17 @@ impl StylesheetContext {
+ 
+         // Step 4.2. Fire an event named load at el.
+         // Step 5. Otherwise, fire an event named error at el.
+-        if let Some(any_failed) = owner.load_finished(success) {
++        // Processing instructions have no such events.
++        if let Some(any_failed) = owner.load_finished(success) &&
++            owner_node.is::<Element>()
++        {
+             // Only fire an event if we have no more pending events
+             // (in which case `owner.load_finished` would return None)
+             let event = match any_failed {
+                 true => atom!("error"),
+                 false => atom!("load"),
+             };
+-            element.upcast::<EventTarget>().fire_event(cx, event);
++            owner_node.upcast::<EventTarget>().fire_event(cx, event);
+         }
+         // Regardless if there are other pending events, we need to unblock
+         // rendering for this particular request and signal that the load has finished
+@@ -376,10 +413,10 @@ impl FetchResponseListener for StylesheetContext {
+             return;
+         };
+ 
+-        let element = self.element.root();
++        let owner_node = self.owner_node.root();
+ 
+         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:process-the-linked-resource
+-        if element.is::<HTMLLinkElement>() {
++        if owner_node.is::<HTMLLinkElement>() || owner_node.is::<ProcessingInstruction>() {
+             // Step 1. If the resource's Content-Type metadata is not text/css, then set success to false.
+             let is_css = MimeClassifier::is_css(
+                 &metadata.resource_content_type_metadata(LoadContext::Style, &self.data),
+@@ -401,7 +438,7 @@ impl FetchResponseListener for StylesheetContext {
+ 
+             // Step 2. If el no longer creates an external resource link that contributes to the styling processing model,
+             // or if, since the resource in question was fetched, it has become appropriate to fetch it again, then:
+-            if !self.contributes_to_the_styling_processing_model(&element) {
++            if !self.contributes_to_the_styling_processing_model(&owner_node) {
+                 // Step 2.1. Remove el from el's node document's script-blocking style sheet set.
+                 self.decrement_blockers_and_finish_load(&document, cx);
+                 // Step 2.2. Return.
+@@ -420,11 +457,13 @@ impl FetchResponseListener for StylesheetContext {
+         }
+ 
+         let loader = if pref!(dom_parallel_css_parsing_enabled) {
+-            ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader::new(&element))
++            ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader::new(&owner_node))
+         } else {
+-            ElementStylesheetLoader::Synchronous { element: &element }
++            ElementStylesheetLoader::Synchronous {
++                owner_node: &owner_node,
++            }
+         };
+-        loader.parse(self, &element, &document, cx);
++        loader.parse(self, &owner_node, &document, cx);
+     }
+ 
+     fn process_csp_violations(
+@@ -444,19 +483,22 @@ impl FetchResponseListener for StylesheetContext {
+ 
+ impl ResourceTimingListener for StylesheetContext {
+     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+-        let initiator_type = InitiatorType::LocalName(self.element.root().local_name().clone());
++        let initiator_type = match self.owner_node.root().downcast::<Element>() {
++            Some(element) => InitiatorType::LocalName(element.local_name().clone()),
++            None => InitiatorType::Other,
++        };
+         (initiator_type, self.url.clone())
+     }
+ }
+ 
+ pub(crate) enum ElementStylesheetLoader<'a> {
+-    Synchronous { element: &'a Element },
++    Synchronous { owner_node: &'a Node },
+     Asynchronous(AsynchronousStylesheetLoader),
+ }
+ 
+ impl<'a> ElementStylesheetLoader<'a> {
+-    pub(crate) fn new(element: &'a Element) -> Self {
+-        ElementStylesheetLoader::Synchronous { element }
++    pub(crate) fn new(owner_node: &'a Node) -> Self {
++        ElementStylesheetLoader::Synchronous { owner_node }
+     }
+ }
+ 
+@@ -469,8 +511,8 @@ impl ElementStylesheetLoader<'_> {
+     /// > 2. Otherwise, return the document's character encoding.
+     ///
+     /// TODO: For an `@import` rule this should be the encoding of the parent style sheet.
+-    fn environment_encoding(element: &Element, document: &Document) -> &'static Encoding {
+-        element
++    fn environment_encoding(owner_node: &Node, document: &Document) -> &'static Encoding {
++        owner_node
+             .downcast::<HTMLLinkElement>()
+             .and_then(|link| Encoding::for_label(link.Charset().str().as_bytes()))
+             .unwrap_or_else(|| document.encoding())
+@@ -478,7 +520,7 @@ impl ElementStylesheetLoader<'_> {
+ 
+     pub(crate) fn load_with_element(
+         cx: &mut JSContext,
+-        element: &Element,
++        owner_node: &Node,
+         source: StylesheetContextSource,
+         media: Arc<Locked<MediaList>>,
+         url: ServoUrl,
+@@ -486,16 +528,14 @@ impl ElementStylesheetLoader<'_> {
+         integrity_metadata: String,
+         cryptographic_nonce_metadata: String,
+     ) {
+-        let document = element.owner_document();
+-        let shadow_root = element
++        let document = owner_node.owner_document();
++        let shadow_root = owner_node
+             .containing_shadow_root()
+             .map(|shadow_root| Trusted::new(&*shadow_root));
+-        let generation = element
+-            .downcast::<HTMLLinkElement>()
+-            .map(HTMLLinkElement::get_request_generation_id);
++        let generation = request_generation_id_for_owner(owner_node);
+         let mut context = StylesheetContext {
+             id: StylesheetContextId::next(),
+-            element: Trusted::new(element),
++            owner_node: Trusted::new(owner_node),
+             source,
+             media,
+             url: url.clone(),
+@@ -507,12 +547,12 @@ impl ElementStylesheetLoader<'_> {
+             request_generation_id: generation,
+             is_script_blocking: false,
+             is_render_blocking: false,
+-            environment_encoding: Self::environment_encoding(element, &document),
++            environment_encoding: Self::environment_encoding(owner_node, &document),
+         };
+ 
+-        let owner = element
++        let owner = owner_node
+             .as_stylesheet_owner()
+-            .expect("Stylesheet not loaded by <style> or <link> element!");
++            .expect("Stylesheet not loaded by a node that can own one!");
+         let referrer_policy = owner.referrer_policy(cx);
+         owner.increment_pending_loads_count();
+ 
+@@ -521,14 +561,14 @@ impl ElementStylesheetLoader<'_> {
+ 
+         // If element contributes a script-blocking style sheet, append element to its node document's script-blocking style sheet set.
+         context.is_script_blocking =
+-            context.contributes_a_script_blocking_style_sheet(element, owner, &document);
++            context.contributes_a_script_blocking_style_sheet(owner_node, owner, &document);
+         if context.is_script_blocking {
+             document.add_script_blocking_stylesheet(context.id);
+         }
+ 
+         // If element's media attribute's value matches the environment and
+         // element is potentially render-blocking, then block rendering on element.
+-        context.is_render_blocking = element.media_attribute_matches_media_environment() &&
++        context.is_render_blocking = owner.media_matches_environment() &&
+             owner.potentially_render_blocking() &&
+             document.allows_adding_render_blocking_elements();
+         if context.is_render_blocking {
+@@ -536,7 +576,7 @@ impl ElementStylesheetLoader<'_> {
+         }
+ 
+         // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
+-        let global = element.global();
++        let global = owner_node.global();
+         let request = create_a_potential_cors_request(
+             Some(document.webview_id()),
+             url.clone(),
+@@ -556,13 +596,13 @@ impl ElementStylesheetLoader<'_> {
+     fn parse(
+         self,
+         listener: StylesheetContext,
+-        element: &Element,
++        owner_node: &Node,
+         document: &Document,
+         cx: &mut js::context::JSContext,
+     ) {
+         let shared_lock = document.style_shared_author_lock().clone();
+         let quirks_mode = document.quirks_mode();
+-        let window = element.owner_window();
++        let window = owner_node.owner_window();
+ 
+         match self {
+             ElementStylesheetLoader::Synchronous { .. } => {
+@@ -650,13 +690,13 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+         let source = StylesheetContextSource::Import(import_rule.clone());
+ 
+         match self {
+-            ElementStylesheetLoader::Synchronous { element } => {
++            ElementStylesheetLoader::Synchronous { owner_node } => {
+                 // TODO: https://github.com/servo/servo/issues/44685
+                 #[expect(unsafe_code)]
+                 let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
+                 Self::load_with_element(
+                     &mut cx,
+-                    element,
++                    owner_node,
+                     source,
+                     media,
+                     resolved_url.into(),
+@@ -666,14 +706,14 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+                 );
+             },
+             ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader {
+-                element,
++                owner_node,
+                 task_source,
+             }) => {
+-                let element = element.clone();
++                let owner_node = owner_node.clone();
+                 task_source.queue(task!(load_import_stylesheet_on_main_thread: move |cx| {
+                     Self::load_with_element(
+                         cx,
+-                        &element.root(),
++                        &owner_node.root(),
+                         source,
+                         media,
+                         resolved_url.into(),
+@@ -690,15 +730,15 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+ }
+ 
+ pub(crate) struct AsynchronousStylesheetLoader {
+-    element: Trusted<Element>,
++    owner_node: Trusted<Node>,
+     task_source: SendableTaskSource,
+ }
+ 
+ impl AsynchronousStylesheetLoader {
+-    pub(crate) fn new(element: &Element) -> Self {
+-        let window = element.owner_window();
++    pub(crate) fn new(owner_node: &Node) -> Self {
++        let window = owner_node.owner_window();
+         Self {
+-            element: Trusted::new(element),
++            owner_node: Trusted::new(owner_node),
+             task_source: window
+                 .as_global_scope()
+                 .task_manager()
+diff --git a/components/script/dom/characterdata/characterdata.rs b/components/script/dom/characterdata/characterdata.rs
+index 9b5ddcfbdf08475f1d7575644ef30807c97d1b7e..b2bbbeb3e1b01d0925655d3a1475f1e8364fdd6c 100644
+--- a/components/script/dom/characterdata/characterdata.rs
++++ b/components/script/dom/characterdata/characterdata.rs
+@@ -89,8 +89,7 @@ impl CharacterData {
+         node.dirty(cx.no_gc(), NodeDamage::Other);
+ 
+         // If this is a Text node, we might need to re-parse (say, if our parent
+-        // is a <style> element.) We don't need to if this is a Comment or
+-        // ProcessingInstruction.
++        // is a <style> element.) We don't need to if this is a Comment.
+         if self.is::<Text>() &&
+             let Some(parent_node) = node.GetParentNode()
+         {
+@@ -104,6 +103,10 @@ impl CharacterData {
+             // A `<style>` element makes a new sheet even when its text stays the same.
+             vtable_for(style.upcast()).children_changed(cx, &ChildrenMutation::ChangeText);
+         }
++
++        if let Some(instruction) = self.downcast::<ProcessingInstruction>() {
++            instruction.update_stylesheet(cx);
++        }
+     }
+ 
+     // Queue a MutationObserver record before changing the content.
+diff --git a/components/script/dom/characterdata/processinginstruction.rs b/components/script/dom/characterdata/processinginstruction.rs
+index b2ed674f9ef97802e531f8bd7b0b5f7d6c3946de..9286bffccc5a470731217fa2dcdbec3a3dc3655e 100644
+--- a/components/script/dom/characterdata/processinginstruction.rs
++++ b/components/script/dom/characterdata/processinginstruction.rs
+@@ -2,21 +2,57 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
++use js::context::{JSContext, NoGC};
++use net_traits::ReferrerPolicy;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
++use servo_arc::Arc;
++use servo_url::ServoUrl;
++use style::stylesheets::Stylesheet;
+ 
++use crate::css::stylesheet_loader::{
++    ElementStylesheetLoader, StylesheetContextSource, StylesheetOwner,
++};
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::xmlname::{is_valid_continuation, is_valid_start};
+ use crate::dom::characterdata::CharacterData;
++use crate::dom::css::cssstylesheet::CSSStyleSheet;
++use crate::dom::css::stylesheet::StyleSheet;
+ use crate::dom::document::Document;
+-use crate::dom::node::Node;
++use crate::dom::documentorshadowroot::StylesheetSource;
++use crate::dom::element::Element;
++use crate::dom::html::htmllinkelement::RequestGenerationId;
++use crate::dom::medialist::MediaList;
++use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
+ 
+ /// An HTML processing instruction node.
+ #[dom_struct]
+ pub(crate) struct ProcessingInstruction {
+     characterdata: CharacterData,
+     target: TracedDOMString,
++    #[conditional_malloc_size_of]
++    #[no_trace]
++    stylesheet: DomRefCell<Option<Arc<Stylesheet>>>,
++    cssom_stylesheet: MutNullableDom<CSSStyleSheet>,
++    /// The URL that the current stylesheet was requested from.
++    #[no_trace]
++    stylesheet_url: DomRefCell<Option<ServoUrl>>,
++    /// Whether the parser created this node, so that its stylesheet can block scripts.
++    parser_inserted: Cell<bool>,
++    /// The number of loads for the stylesheet and its imports that have not yet finished.
++    pending_loads: Cell<u32>,
++    /// Whether any of the loads have failed.
++    any_failed_load: Cell<bool>,
++    /// A monotonically increasing counter that keeps track of which stylesheet to apply.
++    request_generation_id: Cell<RequestGenerationId>,
+ }
+ 
+ impl ProcessingInstruction {
+@@ -28,6 +64,13 @@ impl ProcessingInstruction {
+         ProcessingInstruction {
+             characterdata: CharacterData::new_inherited(data, document),
+             target: target.traced(),
++            stylesheet: DomRefCell::new(None),
++            cssom_stylesheet: MutNullableDom::new(None),
++            stylesheet_url: DomRefCell::new(None),
++            parser_inserted: Cell::new(false),
++            pending_loads: Cell::new(0),
++            any_failed_load: Cell::new(false),
++            request_generation_id: Default::default(),
+         }
+     }
+ 
+@@ -49,6 +92,282 @@ impl ProcessingInstruction {
+     pub(crate) fn target(&self) -> &TracedDOMString {
+         &self.target
+     }
++
++    pub(crate) fn set_parser_inserted(&self) {
++        self.parser_inserted.set(true);
++    }
++
++    pub(crate) fn get_request_generation_id(&self) -> RequestGenerationId {
++        self.request_generation_id.get()
++    }
++
++    /// The value of a pseudo-attribute, if the data of this node is well-formed.
++    ///
++    /// <https://www.w3.org/TR/xml-stylesheet/#dt-pseudo-attribute>
++    fn pseudo_attribute(&self, name: &str) -> Option<String> {
++        parse_pseudo_attributes(&self.upcast::<CharacterData>().data())?
++            .into_iter()
++            .find_map(|(other, value)| (other == name).then_some(value))
++    }
++
++    pub(crate) fn title(&self) -> Option<String> {
++        self.pseudo_attribute("title")
++    }
++
++    /// Whether this is for an alternative stylesheet, which is disabled until it is chosen.
++    pub(crate) fn is_alternate(&self) -> bool {
++        self.pseudo_attribute("alternate").as_deref() == Some("yes") &&
++            self.title().is_some_and(|title| !title.is_empty())
++    }
++
++    /// Whether this node is a child of a document, before its document element.
++    fn is_in_prolog(&self) -> bool {
++        let node = self.upcast::<Node>();
++        node.GetParentNode()
++            .is_some_and(|parent| parent.is::<Document>()) &&
++            !node
++                .preceding_siblings()
++                .any(|sibling| sibling.is::<Element>())
++    }
++
++    /// Fetch the stylesheet that this node refers to, if any, in place of the current one.
++    ///
++    /// <https://drafts.csswg.org/cssom/#requirements-on-user-agents-implementing-the-xml-stylesheet-processing-instruction>
++    pub(crate) fn update_stylesheet(&self, cx: &mut JSContext) {
++        if &*self.target.str() != "xml-stylesheet" {
++            return;
++        }
++
++        self.remove_stylesheet(cx.no_gc());
++
++        let document = self.owner_document();
++        if !document.has_browsing_context() || !self.is_in_prolog() {
++            return;
++        }
++
++        if self.pseudo_attribute("type").is_some_and(|type_| {
++            let essence = type_.split(';').next().unwrap_or_default().trim();
++            !essence.is_empty() && !essence.eq_ignore_ascii_case("text/css")
++        }) {
++            return;
++        }
++
++        let Some(href) = self
++            .pseudo_attribute("href")
++            .filter(|href| !href.is_empty())
++        else {
++            return;
++        };
++        let Ok(url) = document.base_url().join(&href) else {
++            return;
++        };
++
++        let media = self.pseudo_attribute("media").unwrap_or_default();
++        let media = MediaList::parse_media_list(&media, document.window());
++        let media = Arc::new(document.style_shared_author_lock().wrap(media));
++
++        ElementStylesheetLoader::load_with_element(
++            cx,
++            self.upcast(),
++            StylesheetContextSource::ProcessingInstruction,
++            media,
++            url,
++            None,
++            String::new(),
++            String::new(),
++        );
++    }
++
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))] // The owner is already rooted.
++    fn remove_stylesheet(&self, no_gc: &NoGC) {
++        // Ignore the result of any load that has not finished.
++        self.request_generation_id
++            .set(self.request_generation_id.get().increment());
++        self.pending_loads.set(0);
++        self.any_failed_load.set(false);
++
++        if let Some(stylesheet) = self.stylesheet.safe_borrow_mut(no_gc).take() {
++            if let Some(cssom_stylesheet) = self.cssom_stylesheet.get() {
++                cssom_stylesheet.set_owner_node(None);
++            }
++            self.cssom_stylesheet.set(None);
++
++            let owner = self.stylesheet_list_owner();
++            owner.remove_stylesheet(
++                StylesheetSource::Node(Dom::from_ref(self.upcast())),
++                &stylesheet,
++            );
++            owner.invalidate_stylesheets(no_gc);
++        }
++    }
++
++    pub(crate) fn set_stylesheet(&self, no_gc: &NoGC, stylesheet: Arc<Stylesheet>, url: ServoUrl) {
++        *self.stylesheet_url.safe_borrow_mut(no_gc) = Some(url);
++        *self.stylesheet.safe_borrow_mut(no_gc) = Some(stylesheet.clone());
++        self.stylesheet_list_owner()
++            .add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
++    }
++
++    pub(crate) fn get_stylesheet(&self) -> Option<Arc<Stylesheet>> {
++        self.stylesheet.borrow().clone()
++    }
++
++    pub(crate) fn get_cssom_stylesheet(
++        &self,
++        cx: &mut JSContext,
++    ) -> Option<DomRoot<CSSStyleSheet>> {
++        self.get_stylesheet().map(|sheet| {
++            self.cssom_stylesheet.or_init(|| {
++                CSSStyleSheet::new(
++                    cx,
++                    &self.owner_window(),
++                    Some(self.upcast()),
++                    DOMString::from_static("text/css"),
++                    self.stylesheet_url
++                        .borrow()
++                        .as_ref()
++                        .map(|url| url.as_str().into()),
++                    sheet,
++                    None, // constructor_document
++                )
++            })
++        })
++    }
++}
++
++/// Parse the data of an `xml-stylesheet` processing instruction. Returns `None` if any part of it
++/// is not well-formed.
++///
++/// <https://www.w3.org/TR/xml-stylesheet/#NT-StyleSheetPI>
++fn parse_pseudo_attributes(data: &str) -> Option<Vec<(&str, String)>> {
++    let is_space = |character| matches!(character, ' ' | '\t' | '\r' | '\n');
++    let mut attributes: Vec<(&str, String)> = Vec::new();
++    let mut rest = data.trim_start_matches(is_space);
++    while !rest.is_empty() {
++        let name_length = rest
++            .find(|character| !is_valid_continuation(character))
++            .unwrap_or(rest.len());
++        let (name, after_name) = rest.split_at(name_length);
++        if !name.starts_with(is_valid_start) || attributes.iter().any(|(other, _)| *other == name) {
++            return None;
++        }
++
++        let value = after_name
++            .trim_start_matches(is_space)
++            .strip_prefix('=')?
++            .trim_start_matches(is_space);
++        let quote = value
++            .chars()
++            .next()
++            .filter(|quote| matches!(quote, '"' | '\''))?;
++        let (value, after_value) = value[1..].split_once(quote)?;
++        attributes.push((name, expand_references(value)?));
++
++        // There has to be white space between two pseudo-attributes.
++        rest = after_value.trim_start_matches(is_space);
++        if !rest.is_empty() && rest.len() == after_value.len() {
++            return None;
++        }
++    }
++    Some(attributes)
++}
++
++/// Replace the character references and predefined entities in a pseudo-attribute value.
++///
++/// <https://www.w3.org/TR/xml-stylesheet/#NT-PseudoAttValue>
++fn expand_references(value: &str) -> Option<String> {
++    if value.contains('<') {
++        return None;
++    }
++
++    let mut parts = value.split('&');
++    let mut result = parts.next().unwrap_or_default().to_owned();
++    for part in parts {
++        let (reference, text) = part.split_once(';')?;
++        let is_number = |digits: &str, radix| {
++            !digits.is_empty() && digits.chars().all(|digit| digit.is_digit(radix))
++        };
++        result.push(match reference {
++            "amp" => '&',
++            "lt" => '<',
++            "gt" => '>',
++            "quot" => '"',
++            "apos" => '\'',
++            _ => {
++                let number = reference.strip_prefix('#')?;
++                let (digits, radix) = match number.strip_prefix('x') {
++                    Some(digits) => (digits, 16),
++                    None => (number, 10),
++                };
++                if !is_number(digits, radix) {
++                    return None;
++                }
++                char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
++            },
++        });
++        result.push_str(text);
++    }
++    Some(result)
++}
++
++impl VirtualMethods for ProcessingInstruction {
++    fn super_type(&self) -> Option<&dyn VirtualMethods> {
++        Some(self.upcast::<Node>() as &dyn VirtualMethods)
++    }
++
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        if let Some(s) = self.super_type() {
++            s.bind_to_tree(cx, context);
++        }
++
++        self.update_stylesheet(cx);
++    }
++
++    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
++        if let Some(s) = self.super_type() {
++            s.unbind_from_tree(cx, context);
++        }
++
++        self.remove_stylesheet(cx.no_gc());
++    }
++}
++
++impl StylesheetOwner for ProcessingInstruction {
++    fn parser_inserted(&self) -> bool {
++        self.parser_inserted.get()
++    }
++
++    fn potentially_render_blocking(&self) -> bool {
++        self.parser_inserted()
++    }
++
++    fn media_matches_environment(&self) -> bool {
++        self.pseudo_attribute("media")
++            .is_none_or(|media| MediaList::matches_environment(&self.owner_document(), &media))
++    }
++
++    fn referrer_policy(&self, _: &mut JSContext) -> ReferrerPolicy {
++        ReferrerPolicy::EmptyString
++    }
++
++    fn increment_pending_loads_count(&self) {
++        self.pending_loads.set(self.pending_loads.get() + 1)
++    }
++
++    fn load_finished(&self, succeeded: bool) -> Option<bool> {
++        // An import can finish after the stylesheet that it belongs to was removed.
++        self.pending_loads
++            .set(self.pending_loads.get().saturating_sub(1));
++        self.any_failed_load
++            .set(self.any_failed_load.get() || !succeeded);
++        (self.pending_loads.get() == 0).then(|| self.any_failed_load.replace(false))
++    }
++
++    fn set_origin_clean(&self, cx: &mut JSContext, origin_clean: bool) {
++        if let Some(stylesheet) = self.get_cssom_stylesheet(cx) {
++            stylesheet.set_origin_clean(origin_clean);
++        }
++    }
+ }
+ 
+ impl ProcessingInstructionMethods<crate::DomTypeHolder> for ProcessingInstruction {
+@@ -56,4 +375,9 @@ impl ProcessingInstructionMethods<crate::DomTypeHolder> for ProcessingInstructio
+     fn Target(&self) -> DOMString {
+         self.target.clone().root()
+     }
++
++    /// <https://drafts.csswg.org/cssom/#dom-linkstyle-sheet>
++    fn GetSheet(&self, cx: &mut JSContext) -> Option<DomRoot<StyleSheet>> {
++        self.get_cssom_stylesheet(cx).map(DomRoot::upcast)
++    }
+ }
+diff --git a/components/script/dom/css/cssrulelist.rs b/components/script/dom/css/cssrulelist.rs
+index ecf274a44524abbf51358f4f5ad6710d1ecb8abf..a9585c9181b432b5582aa93292d966b393e644c9 100644
+--- a/components/script/dom/css/cssrulelist.rs
++++ b/components/script/dom/css/cssrulelist.rs
+@@ -141,7 +141,7 @@ impl CSSRuleList {
+         let owner = self.parent_stylesheet.owner_node();
+         let loader = owner
+             .as_ref()
+-            .map(|element| ElementStylesheetLoader::new(element));
++            .map(|node| ElementStylesheetLoader::new(node));
+         let allow_import_rules = if self.parent_stylesheet.is_constructed() {
+             AllowImportRules::No
+         } else {
+diff --git a/components/script/dom/css/cssstylesheet.rs b/components/script/dom/css/cssstylesheet.rs
+index ec7597133df0097fa5e20dc668a7a27b0ff4ed3a..be30d4d36b2e8363b53976eefefe65e4800a41ad 100644
+--- a/components/script/dom/css/cssstylesheet.rs
++++ b/components/script/dom/css/cssstylesheet.rs
+@@ -36,11 +36,10 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::document::Document;
+-use crate::dom::element::Element;
+ use crate::dom::element::style_element::StyleElement;
+ use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+ use crate::dom::medialist::MediaList;
+-use crate::dom::node::NodeTraits;
++use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::svg::svgstyleelement::SVGStyleElement;
+ use crate::dom::types::Promise;
+@@ -51,7 +50,7 @@ pub(crate) struct CSSStyleSheet {
+     stylesheet: StyleSheet,
+ 
+     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
+-    owner_node: MutNullableDom<Element>,
++    owner_node: MutNullableDom<Node>,
+ 
+     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
+     rule_list: MutNullableDom<CSSRuleList>,
+@@ -88,7 +87,7 @@ pub(crate) struct CSSStyleSheet {
+ 
+ impl CSSStyleSheet {
+     fn new_inherited(
+-        owner: Option<&Element>,
++        owner: Option<&Node>,
+         type_: DOMString,
+         href: Option<DOMString>,
+         stylesheet: Arc<StyleStyleSheet>,
+@@ -111,7 +110,7 @@ impl CSSStyleSheet {
+     pub(crate) fn new(
+         cx: &mut JSContext,
+         window: &Window,
+-        owner: Option<&Element>,
++        owner: Option<&Node>,
+         type_: DOMString,
+         href: Option<DOMString>,
+         stylesheet: Arc<StyleStyleSheet>,
+@@ -135,7 +134,7 @@ impl CSSStyleSheet {
+         cx: &mut JSContext,
+         window: &Window,
+         proto: Option<HandleObject>,
+-        owner: Option<&Element>,
++        owner: Option<&Node>,
+         type_: DOMString,
+         href: Option<DOMString>,
+         stylesheet: Arc<StyleStyleSheet>,
+@@ -198,7 +197,7 @@ impl CSSStyleSheet {
+             .origin
+     }
+ 
+-    pub(crate) fn owner_node(&self) -> Option<DomRoot<Element>> {
++    pub(crate) fn owner_node(&self) -> Option<DomRoot<Node>> {
+         self.owner_node.get()
+     }
+ 
+@@ -208,7 +207,7 @@ impl CSSStyleSheet {
+         }
+     }
+ 
+-    pub(crate) fn set_owner_node(&self, value: Option<&Element>) {
++    pub(crate) fn set_owner_node(&self, value: Option<&Node>) {
+         self.owner_node.set(value);
+     }
+ 
+diff --git a/components/script/dom/css/stylesheet.rs b/components/script/dom/css/stylesheet.rs
+index b6898aef1609fd0ca0df9ed7ccc571677ed5c228..6f9e01b3ab1bb8baf6311a95b843d9fef7a16859 100644
+--- a/components/script/dom/css/stylesheet.rs
++++ b/components/script/dom/css/stylesheet.rs
+@@ -9,13 +9,14 @@ use script_bindings::reflector::Reflector;
+ use xml5ever::local_name;
+ 
+ use super::cssstylesheet::CSSStyleSheet;
+-use crate::dom::Node;
+ use crate::dom::bindings::codegen::Bindings::StyleSheetBinding::StyleSheetMethods;
++use crate::dom::bindings::codegen::UnionTypes::ElementOrProcessingInstruction;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::Element;
+ use crate::dom::medialist::MediaList;
++use crate::dom::processinginstruction::ProcessingInstruction;
+ 
+ #[dom_struct]
+ pub(crate) struct StyleSheet {
+@@ -46,9 +47,13 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
+     }
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-ownernode>
+-    fn GetOwnerNode(&self) -> Option<DomRoot<Element>> {
+-        self.downcast::<CSSStyleSheet>()
+-            .and_then(|s| s.owner_node())
++    fn GetOwnerNode(&self) -> Option<ElementOrProcessingInstruction> {
++        let owner_node = self.downcast::<CSSStyleSheet>()?.owner_node()?;
++        match DomRoot::downcast::<Element>(owner_node.clone()) {
++            Some(element) => Some(ElementOrProcessingInstruction::Element(element)),
++            None => DomRoot::downcast(owner_node)
++                .map(ElementOrProcessingInstruction::ProcessingInstruction),
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-media>
+@@ -59,12 +64,17 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
+     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-title>
+     fn GetTitle(&self) -> Option<DOMString> {
+         let css_style_sheet = self.downcast::<CSSStyleSheet>()?;
+-        let owner_element = css_style_sheet.owner_node()?;
+-        if !owner_element.upcast::<Node>().is_in_a_document_tree() {
++        let owner_node = css_style_sheet.owner_node()?;
++        if !owner_node.is_in_a_document_tree() {
+             return None;
+         }
+ 
+-        let title_string = owner_element.get_attribute_string_value(&local_name!("title"))?;
++        let title_string = match owner_node.downcast::<ProcessingInstruction>() {
++            Some(instruction) => instruction.title()?,
++            None => owner_node
++                .downcast::<Element>()?
++                .get_attribute_string_value(&local_name!("title"))?,
++        };
+         if title_string.is_empty() {
+             return None;
+         }
+diff --git a/components/script/dom/css/stylesheetcontentscache.rs b/components/script/dom/css/stylesheetcontentscache.rs
+index 42c894d9397a8ba61032166305ff79365bc2dac0..a873b93f86db221533648d754e008ac92416588a 100644
+--- a/components/script/dom/css/stylesheetcontentscache.rs
++++ b/components/script/dom/css/stylesheetcontentscache.rs
+@@ -15,6 +15,7 @@ use style::stylesheets::{AllowImportRules, CssRule, Origin, StylesheetContents,
+ use stylo_atoms::Atom;
+ 
+ use crate::css::stylesheet_loader::ElementStylesheetLoader;
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::element::Element;
+ use crate::dom::node::NodeTraits;
+ 
+@@ -111,7 +112,7 @@ impl StylesheetContentsCache {
+                             url_data,
+                             Origin::Author,
+                             shared_lock,
+-                            Some(&ElementStylesheetLoader::new(element)),
++                            Some(&ElementStylesheetLoader::new(element.upcast())),
+                             Some(element.owner_window().css_error_reporter()),
+                             quirks_mode,
+                             AllowImportRules::Yes,
+diff --git a/components/script/dom/css/stylesheetlist.rs b/components/script/dom/css/stylesheetlist.rs
+index ecf79114fb7aafe6a24866ee2546a23108e77465..747ad7b6c101d8fdb552bbb4de45736e665fa975 100644
+--- a/components/script/dom/css/stylesheetlist.rs
++++ b/components/script/dom/css/stylesheetlist.rs
+@@ -15,7 +15,6 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::document::Document;
+ use crate::dom::documentorshadowroot::StylesheetSource;
+-use crate::dom::element::Element;
+ use crate::dom::node::Node;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::window::Window;
+@@ -61,7 +60,7 @@ impl StyleSheetListOwner {
+     pub(crate) fn add_owned_stylesheet(
+         &self,
+         no_gc: &NoGC,
+-        owner_node: &Element,
++        owner_node: &Node,
+         sheet: Arc<Stylesheet>,
+     ) {
+         match *self {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 801a498cd6b5b619e1f5ed48b851ea4b574fedc3..672e48c14863b73fcde6bb8f5cd49a739461c58c 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -7023,10 +7023,10 @@ impl Document {
+     pub(crate) fn add_owned_stylesheet(
+         &self,
+         no_gc: &NoGC,
+-        owner_node: &Element,
++        owner_node: &Node,
+         sheet: Arc<Stylesheet>,
+     ) {
+-        let owner = StylesheetSource::Element(Dom::from_ref(owner_node));
++        let owner = StylesheetSource::Node(Dom::from_ref(owner_node));
+         let insertion_point = {
+             let stylesheets = &*self.stylesheets.borrow();
+             DocumentOrShadowRoot::insertion_point_for_owned_stylesheet(
+diff --git a/components/script/dom/document/documentorshadowroot.rs b/components/script/dom/document/documentorshadowroot.rs
+index 412859683f736ac24843ca4980f8b51e61e1a140..5c8888d9c65c9ce9c91273125fe4a83b77ea231c 100644
+--- a/components/script/dom/document/documentorshadowroot.rs
++++ b/components/script/dom/document/documentorshadowroot.rs
+@@ -36,25 +36,25 @@ use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
+ use crate::dom::window::Window;
+ 
+ /// Stylesheet could be constructed by a CSSOM object CSSStylesheet or parsed
+-/// from HTML element such as `<style>` or `<link>`.
++/// from a node such as `<style>`, `<link>` or `<?xml-stylesheet?>`.
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) enum StylesheetSource {
+-    Element(Dom<Element>),
++    Node(Dom<Node>),
+     Constructed(Dom<CSSStyleSheet>),
+ }
+ 
+ impl StylesheetSource {
+     pub(crate) fn get_cssom_object(&self, cx: &mut JSContext) -> Option<DomRoot<CSSStyleSheet>> {
+         match self {
+-            StylesheetSource::Element(el) => el.upcast::<Node>().get_cssom_stylesheet(cx),
++            StylesheetSource::Node(node) => node.get_cssom_stylesheet(cx),
+             StylesheetSource::Constructed(ss) => Some(ss.as_rooted()),
+         }
+     }
+ 
+     pub(crate) fn is_a_valid_owner(&self) -> bool {
+         match self {
+-            StylesheetSource::Element(el) => el.as_stylesheet_owner().is_some(),
++            StylesheetSource::Node(node) => node.as_stylesheet_owner().is_some(),
+             StylesheetSource::Constructed(ss) => ss.is_constructed(),
+         }
+     }
+@@ -68,7 +68,7 @@ impl StylesheetSource {
+     /// <https://drafts.csswg.org/css-cascade-6/#scoped-styles>
+     pub(crate) fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
+         let owner = match self {
+-            StylesheetSource::Element(owner) => owner.upcast::<Node>(),
++            StylesheetSource::Node(owner) => owner,
+             StylesheetSource::Constructed(_) => return Some(ImplicitScopeRoot::Constructed),
+         };
+         let parent = owner.GetParentNode()?;
+@@ -93,8 +93,8 @@ pub(crate) struct ServoStylesheetInDocument {
+     #[no_trace]
+     pub(crate) sheet: Arc<Stylesheet>,
+     /// The object that owns this stylesheet. For constructed stylesheet, it would be the
+-    /// CSSOM object itself, and for stylesheet generated by an element, it would be the
+-    /// html element. This is used to get the CSSOM Stylesheet within a DocumentOrShadowDOM.
++    /// CSSOM object itself, and for stylesheet generated by a node, it would be
++    /// that node. This is used to get the CSSOM Stylesheet within a DocumentOrShadowDOM.
+     pub(crate) owner: StylesheetSource,
+     /// The root of any implicit scope in this stylesheet, found when it was added.
+     #[ignore_malloc_size_of = "Stylo"]
+@@ -366,15 +366,13 @@ impl DocumentOrShadowRoot {
+     /// elements are in tree order, followed by the constructed ones.
+     pub(crate) fn insertion_point_for_owned_stylesheet<'a>(
+         no_gc: &NoGC,
+-        owner_node: &Element,
++        owner_node: &Node,
+         count: usize,
+         get: impl Fn(usize) -> Option<&'a ServoStylesheetInDocument>,
+     ) -> Option<&'a ServoStylesheetInDocument> {
+         let goes_before = |index| {
+             get(index).is_some_and(|stylesheet| match &stylesheet.owner {
+-                StylesheetSource::Element(other_node) => owner_node
+-                    .upcast::<Node>()
+-                    .is_before(no_gc, other_node.upcast()),
++                StylesheetSource::Node(other_node) => owner_node.is_before(no_gc, other_node),
+                 // Non-constructed stylesheet should be ordered before the constructed ones.
+                 StylesheetSource::Constructed(_) => true,
+             })
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 9df251ad6b203473536ddf3eb190cc63ba0be20c..ad37504571de0dac91cd10a48e4d522dbc655d39 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -91,7 +91,6 @@ use stylo_atoms::Atom;
+ use stylo_dom::ElementState;
+ 
+ use crate::conversions::Convert;
+-use crate::css::stylesheet_loader::StylesheetOwner;
+ use crate::dom::accessors::AttrStrRef;
+ use crate::dom::activation::Activatable;
+ use crate::dom::animation::Animation;
+@@ -148,7 +147,6 @@ use crate::dom::document::Document;
+ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::textsearch::TextMatchPiece;
+ use crate::dom::documentfragment::DocumentFragment;
+-use crate::dom::documentorshadowroot::StylesheetSource;
+ use crate::dom::domrect::DOMRect;
+ use crate::dom::domrectlist::DOMRectList;
+ use crate::dom::domtokenlist::DOMTokenList;
+@@ -176,7 +174,6 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmllabelelement::HTMLLabelElement;
+ use crate::dom::html::htmllegendelement::HTMLLegendElement;
+ use crate::dom::html::htmllielement::HTMLLIElement;
+-use crate::dom::html::htmllinkelement::HTMLLinkElement;
+ use crate::dom::html::htmlmarqueeelement::HTMLMarqueeElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+@@ -186,7 +183,6 @@ use crate::dom::html::htmloptionelement::HTMLOptionElement;
+ use crate::dom::html::htmloutputelement::HTMLOutputElement;
+ use crate::dom::html::htmlselectelement::HTMLSelectElement;
+ use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
+-use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+ use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
+ use crate::dom::html::htmltablecolelement::HTMLTableColElement;
+ use crate::dom::html::htmltableelement::HTMLTableElement;
+@@ -220,7 +216,6 @@ use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+ use crate::dom::svg::svgaelement::SVGAElement;
+ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+ use crate::dom::svg::svgelement::SVGElement;
+-use crate::dom::svg::svgstyleelement::SVGStyleElement;
+ use crate::dom::text::Text;
+ use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
+ use crate::dom::validation::Validatable;
+@@ -6906,43 +6901,6 @@ impl Element {
+             })
+     }
+ 
+-    pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
+-        if let Some(s) = self.downcast::<HTMLStyleElement>() {
+-            return Some(s as &dyn StylesheetOwner);
+-        }
+-
+-        if let Some(s) = self.downcast::<SVGStyleElement>() {
+-            return Some(s as &dyn StylesheetOwner);
+-        }
+-
+-        if let Some(l) = self.downcast::<HTMLLinkElement>() {
+-            return Some(l as &dyn StylesheetOwner);
+-        }
+-
+-        None
+-    }
+-
+-    /// Remove this element's stylesheet from the list of the tree it is leaving. A move keeps the
+-    /// stylesheet itself, but can change its list, its cascade order and its implicit scope root.
+-    #[cfg_attr(crown, expect(crown::unrooted_must_root))] // The owner is already rooted.
+-    pub(crate) fn unregister_stylesheet_before_move(&self, no_gc: &NoGC) {
+-        if let Some(stylesheet) = self.upcast::<Node>().get_stylesheet() {
+-            let owner = self.stylesheet_list_owner();
+-            owner.remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self)), &stylesheet);
+-            owner.invalidate_stylesheets(no_gc);
+-        }
+-    }
+-
+-    /// Add the stylesheet to the tree this element has moved to.
+-    #[cfg_attr(crown, expect(crown::unrooted_must_root))] // The owner is already rooted.
+-    pub(crate) fn register_stylesheet_after_move(&self, no_gc: &NoGC) {
+-        if let Some(stylesheet) = self.upcast::<Node>().get_stylesheet() {
+-            let owner = self.stylesheet_list_owner();
+-            owner.add_owned_stylesheet(no_gc, self, stylesheet);
+-            owner.invalidate_stylesheets(no_gc);
+-        }
+-    }
+-
+     /// <https://html.spec.whatwg.org/multipage/#category-submit>
+     pub(crate) fn as_maybe_validatable(&self) -> Option<&dyn Validatable> {
+         match self.upcast::<Node>().type_id() {
+diff --git a/components/script/dom/element/style_element.rs b/components/script/dom/element/style_element.rs
+index 651db02ea5333556b7d8149a9a3f33d27696f202..bd7ec2201c03b5134598a3f813ffcd851ce3d310 100644
+--- a/components/script/dom/element/style_element.rs
++++ b/components/script/dom/element/style_element.rs
+@@ -236,13 +236,12 @@ pub(crate) trait StyleElement: DerivedFrom<Element> + DerivedFrom<Node> {
+     }
+ 
+     fn get_cssom_stylesheet(&self, cx: &mut JSContext) -> Option<DomRoot<CSSStyleSheet>> {
+-        let element = self.upcast::<Element>();
+         self.get_stylesheet().map(|sheet| {
+             self.style_block().cssom_stylesheet.or_init(|| {
+                 CSSStyleSheet::new(
+                     cx,
+                     &self.owner_window(),
+-                    Some(element),
++                    Some(self.upcast()),
+                     DOMString::from_static("text/css"),
+                     None,
+                     sheet,
+@@ -307,7 +306,7 @@ pub(crate) trait StyleElement: DerivedFrom<Element> + DerivedFrom<Node> {
+     fn unregister_stylesheet(&self, no_gc: &NoGC) {
+         if let Some(s) = self.style_block().stylesheet.safe_borrow_mut(no_gc).take() {
+             self.stylesheet_list_owner()
+-                .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
++                .remove_stylesheet(StylesheetSource::Node(Dom::from_ref(self.upcast())), &s);
+             self.stylesheet_list_owner().stylesheets_changed(no_gc);
+             let _ = self
+                 .style_block()
+@@ -405,6 +404,11 @@ impl<T: StyleElement> VirtualMethods for T {
+ }
+ 
+ impl<T: StyleElement> StylesheetOwner for T {
++    fn media_matches_environment(&self) -> bool {
++        self.upcast::<Element>()
++            .media_attribute_matches_media_environment()
++    }
++
+     fn increment_pending_loads_count(&self) {
+         let pending_loads = &self.style_block().pending_loads;
+         pending_loads.set(pending_loads.get() + 1)
+diff --git a/components/script/dom/html/document_metadata/htmllinkelement.rs b/components/script/dom/html/document_metadata/htmllinkelement.rs
+index e03bd5cbb627f488b60240275b1150e5f0eb14e2..31b43012642495a7b4006388b9e1576baac4e98b 100644
+--- a/components/script/dom/html/document_metadata/htmllinkelement.rs
++++ b/components/script/dom/html/document_metadata/htmllinkelement.rs
+@@ -63,11 +63,11 @@ use crate::scripting::fetching_options::ScriptFetchOptions;
+ use crate::scripting::script_module::fetch_a_modulepreload_module;
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+-#[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
++#[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf, PartialEq)]
+ pub(crate) struct RequestGenerationId(u32);
+ 
+ impl RequestGenerationId {
+-    fn increment(self) -> RequestGenerationId {
++    pub(crate) fn increment(self) -> RequestGenerationId {
+         RequestGenerationId(self.0 + 1)
+     }
+ }
+@@ -168,7 +168,7 @@ impl HTMLLinkElement {
+         if let Some(stylesheet) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+             let owner = self.stylesheet_list_owner();
+             owner.remove_stylesheet(
+-                StylesheetSource::Element(Dom::from_ref(self.upcast())),
++                StylesheetSource::Node(Dom::from_ref(self.upcast())),
+                 &stylesheet,
+             );
+             self.clean_stylesheet_ownership();
+@@ -187,7 +187,7 @@ impl HTMLLinkElement {
+             .replace(new_stylesheet.clone())
+         {
+             owner.remove_stylesheet(
+-                StylesheetSource::Element(Dom::from_ref(self.upcast())),
++                StylesheetSource::Node(Dom::from_ref(self.upcast())),
+                 &old_stylesheet,
+             );
+         }
+@@ -228,7 +228,7 @@ impl HTMLLinkElement {
+                 CSSStyleSheet::new(
+                     cx,
+                     &self.owner_window(),
+-                    Some(self.upcast::<Element>()),
++                    Some(self.upcast()),
+                     DOMString::from_static("text/css"),
+                     Some(self.Href().into()),
+                     sheet,
+@@ -1152,6 +1152,11 @@ impl HTMLLinkElement {
+ }
+ 
+ impl StylesheetOwner for HTMLLinkElement {
++    fn media_matches_environment(&self) -> bool {
++        self.upcast::<Element>()
++            .media_attribute_matches_media_environment()
++    }
++
+     fn increment_pending_loads_count(&self) {
+         self.pending_loads.set(self.pending_loads.get() + 1)
+     }
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 2e68858e5c49e96e0db20d7d483f172108af5c51..67c1c200d31fbc1c6ddf9b8d3285d3be1256cb00 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -60,6 +60,7 @@ use style_traits::CSSPixel;
+ use uuid::Uuid;
+ use xml5ever::local_name;
+ 
++use crate::css::stylesheet_loader::StylesheetOwner;
+ use crate::dom::ChildrenMutation;
+ use crate::dom::attr::Attr;
+ use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
+@@ -99,6 +100,7 @@ use crate::dom::customelementregistry::{
+ };
+ use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
+ use crate::dom::documentfragment::DocumentFragment;
++use crate::dom::documentorshadowroot::StylesheetSource;
+ use crate::dom::documenttype::DocumentType;
+ use crate::dom::element::style_element::StyleElement;
+ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
+@@ -412,10 +414,12 @@ impl Node {
+                     {
+                         shadow_root.register_slot(slot);
+                     }
++                    if parent_is_in_a_document_tree || parent_in_shadow_tree {
++                        node.register_stylesheet_after_move(cx.no_gc());
++                    }
+                     if let Some(element) = node.downcast::<Element>() {
+                         if parent_is_in_a_document_tree || parent_in_shadow_tree {
+                             element.register_current_id_and_name_attribute(cx);
+-                            element.register_stylesheet_after_move(cx.no_gc());
+                         }
+ 
+                         // Shadow-including descendants of this node's shadow root were marked as
+@@ -560,9 +564,11 @@ impl Node {
+ 
+             // Unregister the `id` and `name` attributes for this node. Note that they
+             // will be re-registered when added to the tree again.
+-            if node_was_in_tree && let Some(element) = node.downcast::<Element>() {
+-                element.unregister_current_id_and_name_attribute(cx);
+-                element.unregister_stylesheet_before_move(cx.no_gc());
++            if node_was_in_tree {
++                if let Some(element) = node.downcast::<Element>() {
++                    element.unregister_current_id_and_name_attribute(cx);
++                }
++                node.unregister_stylesheet_before_move(cx.no_gc());
+             }
+ 
+             // Make sure that we don't accidentally initialize the rare data for this node
+@@ -2484,6 +2490,47 @@ impl Node {
+         Ok(())
+     }
+ 
++    pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
++        if let Some(s) = self.downcast::<HTMLStyleElement>() {
++            return Some(s as &dyn StylesheetOwner);
++        }
++
++        if let Some(s) = self.downcast::<SVGStyleElement>() {
++            return Some(s as &dyn StylesheetOwner);
++        }
++
++        if let Some(l) = self.downcast::<HTMLLinkElement>() {
++            return Some(l as &dyn StylesheetOwner);
++        }
++
++        if let Some(instruction) = self.downcast::<ProcessingInstruction>() {
++            return Some(instruction as &dyn StylesheetOwner);
++        }
++
++        None
++    }
++
++    /// Remove this node's stylesheet from the list of the tree it is leaving. A move keeps the
++    /// stylesheet itself, but can change its list, its cascade order and its implicit scope root.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))] // The owner is already rooted.
++    pub(crate) fn unregister_stylesheet_before_move(&self, no_gc: &NoGC) {
++        if let Some(stylesheet) = self.get_stylesheet() {
++            let owner = self.stylesheet_list_owner();
++            owner.remove_stylesheet(StylesheetSource::Node(Dom::from_ref(self)), &stylesheet);
++            owner.invalidate_stylesheets(no_gc);
++        }
++    }
++
++    /// Add the stylesheet to the tree this node has moved to.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))] // The owner is already rooted.
++    pub(crate) fn register_stylesheet_after_move(&self, no_gc: &NoGC) {
++        if let Some(stylesheet) = self.get_stylesheet() {
++            let owner = self.stylesheet_list_owner();
++            owner.add_owned_stylesheet(no_gc, self, stylesheet);
++            owner.invalidate_stylesheets(no_gc);
++        }
++    }
++
+     pub(crate) fn get_cssom_stylesheet(
+         &self,
+         cx: &mut JSContext,
+@@ -2494,6 +2541,8 @@ impl Node {
+             node.get_cssom_stylesheet(cx)
+         } else if let Some(node) = self.downcast::<HTMLLinkElement>() {
+             node.get_cssom_stylesheet(cx)
++        } else if let Some(node) = self.downcast::<ProcessingInstruction>() {
++            node.get_cssom_stylesheet(cx)
+         } else {
+             None
+         }
+@@ -2506,6 +2555,8 @@ impl Node {
+             node.get_stylesheet()
+         } else if let Some(node) = self.downcast::<HTMLLinkElement>() {
+             node.get_stylesheet()
++        } else if let Some(node) = self.downcast::<ProcessingInstruction>() {
++            node.get_stylesheet()
+         } else {
+             None
+         }
+diff --git a/components/script/dom/node/virtualmethods.rs b/components/script/dom/node/virtualmethods.rs
+index 015219e434aac149fb42b9854fc966eb1b35ec9f..bfd725c19c8338f7625493ca546c0eece52f43e4 100644
+--- a/components/script/dom/node/virtualmethods.rs
++++ b/components/script/dom/node/virtualmethods.rs
+@@ -8,8 +8,8 @@ use script_bindings::root::DomRoot;
+ use style::attr::AttrValue;
+ 
+ use crate::dom::bindings::inheritance::{
+-    Castable, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, HTMLMediaElementTypeId,
+-    MathMLElementTypeId, NodeTypeId, SVGAnimationElementTypeId,
++    Castable, CharacterDataTypeId, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId,
++    HTMLMediaElementTypeId, MathMLElementTypeId, NodeTypeId, SVGAnimationElementTypeId,
+     SVGComponentTransferFunctionElementTypeId, SVGElementTypeId, SVGGeometryElementTypeId,
+     SVGGradientElementTypeId, SVGGraphicsElementTypeId, SVGTextContentElementTypeId,
+     SVGTextPositioningElementTypeId,
+@@ -74,6 +74,7 @@ use crate::dom::mathmlelement::MathMLElement;
+ use crate::dom::node::{
+     BindContext, ChildrenMutation, CloneChildrenFlag, MoveContext, Node, UnbindContext,
+ };
++use crate::dom::processinginstruction::ProcessingInstruction;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::svg::svgaelement::SVGAElement;
+ use crate::dom::svg::svganimateelement::SVGAnimateElement;
+@@ -646,6 +647,9 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
+         NodeTypeId::DocumentFragment(_) => {
+             node.downcast::<DocumentFragment>().unwrap() as &dyn VirtualMethods
+         },
++        NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) => {
++            node.downcast::<ProcessingInstruction>().unwrap() as &dyn VirtualMethods
++        },
+         _ => node as &dyn VirtualMethods,
+     }
+ }
+diff --git a/components/script/dom/servoparser/async_html.rs b/components/script/dom/servoparser/async_html.rs
+index 055f911858155254a4c41fba9a0052a33956b7a1..ef580d70299526b45362295e83ca961b39cb3c02 100644
+--- a/components/script/dom/servoparser/async_html.rs
++++ b/components/script/dom/servoparser/async_html.rs
+@@ -600,6 +600,7 @@ impl Tokenizer {
+                     DOMString::from(data),
+                     document,
+                 );
++                pi.set_parser_inserted();
+                 self.insert_node(node, Dom::from_ref(pi.upcast()));
+             },
+             ParseOperation::SetQuirksMode { mode } => {
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 5b574476884060517e11965a5d4eb1d861e50129..0d943870f9f69757882052320038ac1c42d22c0f 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -2190,6 +2190,7 @@ impl TreeSink for Sink {
+             DOMString::from(String::from(data)),
+             doc,
+         );
++        pi.set_parser_inserted();
+         Dom::from_ref(pi.upcast())
+     }
+ 
+diff --git a/components/script/dom/shadowroot/shadowroot.rs b/components/script/dom/shadowroot/shadowroot.rs
+index 47970038f47ba40f4f73a887cac03885fe32f019..7bbebd21b60ac5ad29e74fe27781c1cd823d30ad 100644
+--- a/components/script/dom/shadowroot/shadowroot.rs
++++ b/components/script/dom/shadowroot/shadowroot.rs
+@@ -231,7 +231,7 @@ impl ShadowRoot {
+     pub(crate) fn add_owned_stylesheet(
+         &self,
+         no_gc: &NoGC,
+-        owner_node: &Element,
++        owner_node: &Node,
+         sheet: Arc<Stylesheet>,
+     ) {
+         let stylesheets = &mut self.author_styles.borrow_mut().stylesheets;
+@@ -245,7 +245,7 @@ impl ShadowRoot {
+         .cloned();
+ 
+         DocumentOrShadowRoot::add_stylesheet(
+-            StylesheetSource::Element(Dom::from_ref(owner_node)),
++            StylesheetSource::Node(Dom::from_ref(owner_node)),
+             StylesheetSetRef::Author(stylesheets),
+             sheet,
+             insertion_point,
+diff --git a/components/script/event_loop/devtools.rs b/components/script/event_loop/devtools.rs
+index c36c3aef333e001c84a23fbd35ec1e9baa801ac8..4de24dc5dbc2270e29eaca33eb811cd93a730b6a 100644
+--- a/components/script/event_loop/devtools.rs
++++ b/components/script/event_loop/devtools.rs
+@@ -327,8 +327,10 @@ pub(crate) fn handle_get_stylesheet_text(
+             .stylesheet_at(cx, index as usize)?;
+ 
+         // For inline, Prefer the original "authored" source from the owner node (e.g., <style> tag).
+-        if let Some(node) = stylesheet.owner_node() {
+-            let text = node.upcast::<Node>().GetTextContent().unwrap_or_default();
++        if let Some(node) = stylesheet.owner_node() &&
++            node.is::<Element>()
++        {
++            let text = node.GetTextContent().unwrap_or_default();
+             if !text.is_empty() {
+                 return Some(String::from(text));
+             }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 41acdf841e427a529c592bb92c501cf1de9ab139..94de7cf93d80e316e14cd78d8b40dbd229c4191e 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2051,6 +2051,10 @@ DOMInterfaces = {
+     'cx': ['GetCoalescedEvents'],
+ },
+ 
++'ProcessingInstruction': {
++    'cx': ['GetSheet'],
++},
++
+ 'Promise': {
+     'spiderMonkeyInterface': True,
+     'additionalTraits': ["crate::interfaces::PromiseHelpers<Self>", "PartialEq"],
+diff --git a/components/script_bindings/webidls/ProcessingInstruction.webidl b/components/script_bindings/webidls/ProcessingInstruction.webidl
+index b3641badf1f89096425cf58bd5b5c52eda9cd02a..d7d200d9db46d2ffdbc8847c9be7418547cce7da 100644
+--- a/components/script_bindings/webidls/ProcessingInstruction.webidl
++++ b/components/script_bindings/webidls/ProcessingInstruction.webidl
+@@ -11,3 +11,6 @@ interface ProcessingInstruction : CharacterData {
+   [Constant]
+   readonly attribute DOMString target;
+ };
++
++// https://drafts.csswg.org/cssom/#the-linkstyle-interface
++ProcessingInstruction includes LinkStyle;
+diff --git a/components/script_bindings/webidls/StyleSheet.webidl b/components/script_bindings/webidls/StyleSheet.webidl
+index 7e0636cf7c0b40c85e6e6aa9ece0d14a19d53bd4..b5d4b65197f51706da51982de4cef24d5c317f60 100644
+--- a/components/script_bindings/webidls/StyleSheet.webidl
++++ b/components/script_bindings/webidls/StyleSheet.webidl
+@@ -8,7 +8,7 @@ interface StyleSheet {
+   readonly attribute DOMString type;
+   readonly attribute DOMString? href;
+ 
+-  readonly attribute Element? ownerNode;
++  readonly attribute (Element or ProcessingInstruction)? ownerNode;
+   // readonly attribute StyleSheet? parentStyleSheet;
+   readonly attribute DOMString? title;
+ 
