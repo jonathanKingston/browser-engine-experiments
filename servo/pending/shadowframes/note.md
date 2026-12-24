@@ -1,0 +1,1 @@
+**Leave frames in shadow trees out of the window's properties.** `window.length`, indexes and names only count frames in the document tree. The count for a window in another process still includes them.

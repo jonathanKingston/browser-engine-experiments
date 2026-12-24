@@ -1,6 +1,6 @@
 # Why the Acid2 and Acid3 pictures fail
 
-`acid/acid2/reftest.html` and `acid/acid3/test.html` compare a finished page with a reference picture. Both fail in every saved full run. Each has one cause, and neither comes from the patch series: Servo never matches `:visited`, and WebRender's smooth sampling of a repeated 2×2 image is off by one colour level on some pixels. Both are in the unpatched pin and in upstream Servo's own [expected results](https://github.com/servo/servo/blob/875075355c13ed501ee9018ed0ba992d526addb6/tests/wpt/meta/acid/acid3/test.html.ini). The pending entry [`unscaledimages`](../pending/unscaledimages) removes the Acid2 difference on Linux. [The fix](#the-fix) below says what it does and what is still unchecked.
+`acid/acid2/reftest.html` and `acid/acid3/test.html` compare a finished page with a reference picture. Both fail in every saved full run. Each has one cause, and neither comes from the patch series: Servo never matches `:visited`, and WebRender's smooth sampling of a repeated 2×2 image is off by one colour level on some pixels. Both are in the unpatched pin and in upstream Servo's own [expected results](https://github.com/servo/servo/blob/875075355c13ed501ee9018ed0ba992d526addb6/tests/wpt/meta/acid/acid3/test.html.ini). The pending entry [`unscaledimages`](../pending/unscaledimages) removes the Acid2 difference on Linux. [The fix](#the-fix) below says what it does and what is still unchecked. The entry after it, [`borderpixelcentres`](../pending/borderpixelcentres), removes a fault of [border corners](#border-corners) that the first one brought out.
 
 ## What was measured
 
@@ -68,7 +68,7 @@ Four things follow from keeping these images in the textures that are sampled wi
 - Those textures were made for the few small images that ask for `pixelated`. They are 512 pixels wide where the linear ones are 2,048, and WebRender starts to evict from a kind of texture when a third of one is in use. While the option is on they get the size of the linear ones, which is 16 MB for the first in place of 1 MB.
 - WebRender [stops caching linear gradients](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/src/prepare.rs#L1100-L1102) once its shared linear textures hold 10 MB, and counted only those textures. While the option is on both kinds count, so that the switch comes about where it did. It can still move: an image 513 to 1,024 pixels wide shares a linear texture, but gets a texture of its own when sampled without interpolation.
 - An image that one frame paints both scaled and unscaled is uploaded to both kinds of texture, and two shared textures in place of one can split a batch of draws. Neither was measured.
-- Everything else that WebRender caches takes another place in the linear textures. [One page](#the-page-that-lost-its-pass) depends on that place.
+- Everything else that WebRender caches takes another place in the linear textures. [One page](#the-page-that-lost-its-pass) depends on that place, until the next entry.
 
 A first version did neither of the first two. In a run of 5,625 pages four `gradient-powerless-hue` pages then failed that pass without the patch. They paint gradients and no image. Alone, each fails with and without the patch, and `gradient-powerless-hue-hsl.html` has 5,065 pixels one level off on both. That fits the switch: a cached gradient is copied from a texture as an image is, and one that is not cached is computed for each pixel, so these pages pass only once the process holds 10 MB. It was not traced further. With both changes, the sequence of 249 pages that reproduced the failure differs only in Acid2.
 
@@ -88,19 +88,60 @@ All on Linux x86_64 with Mesa's software renderer, `opfssync` against `unscaledi
 
 `background-size-042.html` paints a gradient inside a box whose side borders are black and whose top and bottom borders are transparent. One failing run has 79 pixels that differ and the other 40, each by one level, 127 against 128. All are on the diagonals of the top left and bottom right border corners, where black covers half a pixel. None is in the gradient, and the page has no image.
 
-WebRender [draws such a corner once](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/src/prim_store/borders.rs#L223) into a linear texture and then copies it from there with smooth sampling, so the corner has the fault of the eyes of Acid2: a rounding error in the sample position moves a pixel on the diagonal by one level, and the error depends on where in the texture the corner is. The patch does not touch this path. It moves images out of the linear textures, so the corners of this page land elsewhere.
+WebRender [draws such a corner once](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/src/prim_store/borders.rs#L223) into a place in a linear texture and then copies it from there. Which of the two levels a half-covered pixel gets depends on that place. The patch does not touch this path. It moves images out of the linear textures, so the corners of this page land elsewhere.
 
 - Screenshots of the page and of its reference taken alone are equal, and the same on both builds.
 - The 156 and 159 pages that ran before it in the same process were run again in that order in one process. The page passes on both builds after either list.
 - [A smaller page](../bench/border-corner.html) paints one such box after `?fill=N` other boxes. On `base`, 0 of the 40 diagonal pixels of its top left corner are the darker level after 2, 3, 4, 6, 7 or 8 other boxes, 1 after none, 1 or 5, and 26 after 21. Its top right corner has 40, or 37 after 5 or 6. `opfssync` and `unscaledimages` give the same counts as `base` for every N tried.
 
-So the result of this page already depends on what the process painted before it, on the unpatched pin too. A fix would treat a cached corner that is drawn at its own size as this patch treats an image. That is a second change, and it is not in this entry.
+So the result of this page already depends on what the process painted before it, on the unpatched pin too. The next entry removes that. See [Border corners](#border-corners).
 
 No Mac or GPU run was made. A GPU rounds a sample position differently from Mesa's software renderer, so the pixel counts above may not hold there. The change itself does not depend on the renderer: with nearest sampling the result no longer depends on how a position within 1/512 of a texel centre is rounded.
 
+## Border corners
+
+The pending entry [`borderpixelcentres`](../pending/borderpixelcentres) follows `unscaledimages`. It removes the fault that cost [`background-size-042.html`](#the-page-that-lost-its-pass) its pass. The fault is in the unpatched pin.
+
+### Why a corner varies
+
+WebRender draws each corner and edge of a border once, into a place in a cache texture, with [`cs_border_solid.glsl`](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/res/cs_border_solid.glsl#L133-L177) or [`cs_border_segment.glsl`](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/res/cs_border_segment.glsl#L344-L356). For each pixel the shader works out the distance to the line where the two sides of a corner meet, and to the curves of a rounded corner, and turns it into a share of the colour. It measures from `vPos`, a position that the renderer interpolates between the corners of the piece.
+
+Where two borders of the same width meet, that line runs through the middle of every pixel on the corner's diagonal. Each of those is half covered, which is 127.5 of 255. The interpolated position is not exactly the middle of the pixel. The rounding error is too small to show anywhere else, but here its sign decides between 127 and 128, and it depends on where in the texture the piece is drawn. That place depends on what the cache holds, so on what the process painted in the frames before.
+
+Measured with [`border-corner.py`](../bench/border-corner.py), which paints [a box](../bench/border-corner.html) with such corners after several numbers of other boxes:
+
+- On `unscaledimages`, as on `base`, the top left corner has 0, 1 or 26 of its 40 diagonal pixels at the darker level, depending on the number of other boxes. The top right has 37 or 40.
+- A trial kept such a corner where it is sampled without interpolation, as `unscaledimages` keeps an image, and changed nothing else. The box still depended on the other boxes, in 7 pixels where it had been 25. So the copy out of the cache is not what varies.
+- With the position corrected, all four corners have all 40 at the darker level after every number of other boxes. Adding the trial to that changed no pixel in nine cases that were compared, so the entry does not include it.
+
+### The border fix
+
+Both shaders now measure from `floor(vPos) + 0.5`. A piece is drawn on whole pixels of the texture: [its rectangle starts at the origin of its task](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/src/border.rs#L925-L927), and [the task starts on a whole pixel](https://github.com/servo/webrender/blob/d399b904fdce7bab553fb6514204790155a7fb07/webrender/src/render_target.rs#L522). So in the piece's own coordinates the middle of every pixel is a whole number and a half, and the rounding error is far less than half a pixel. The shader then gets what exact interpolation would have given it.
+
+This applies to every piece these two shaders draw: corners and edges, rounded or not, in each border style. It changes nothing about how a border should look, so it has no preference and is not listed as a [specification difference](specification-differences.md).
+
+### What the border fix was checked with
+
+All on Linux x86_64 with Mesa's software renderer, `unscaledimages` against `borderpixelcentres`:
+
+- `border-corner.py` paints 22 cases with both builds, each after 0, 1, 2, 5, 13, 21 and 28 other boxes. 18 are shown at the size WebRender draws them: four colours, rounded and elliptical corners, widths of 1 to 88 pixels, a box that is all border, dashed, dotted, double, groove and outset, moved by whole and by half pixels, scaled by two, half transparent, scrolled, and no border. On `unscaledimages` 10 of the 18 depend on the number of other boxes, in up to 159 pixels. On `borderpixelcentres` none does.
+- No pixel of any case differs between the builds by more than one level. Eight cases are the same on both.
+- Twelve changes from script give the picture of a fresh load.
+- The other four cases are stretched or turned when they are copied from the cache: scaled by 1.5, rotated, in perspective, and a border of 3,000 pixels, which WebRender draws smaller than it is shown. The rotated one still depends on the other boxes in 3 pixels and the one in perspective in 2, where they were 21 and 37. That was not traced. The copy is sampled smoothly there.
+- The saved comparison ran the 5,626 pages of `unscaledimages`, twice. `background-size-042.html` passes both times, where `unscaledimages` fails it both times. Acid2 passes both times and the Acid3 screenshots are the same files as before.
+- `border-image-repeat-space-9.html` also passes both times. It is not counted as a gain. It passed in one of the two runs of `unscaledimages` and in neither of `opfssync`. It paints an image border, which these shaders do not draw, and in two of the earlier runs the page and its reference had each other's screenshot. The saved comparison is against the run of `unscaledimages` in which it passed. No other page differs from that run.
+
+### What is left for borders
+
+- No Mac or GPU run was made. The corrected position does not depend on the renderer. Which level a half-covered pixel gets still rests on how the renderer rounds 127.5, which was not measured on a GPU.
+- WebRender's own reference tests were not run. The replay does not build `wrench`.
+- A copy that is stretched or turned still depends on its place in the cache, as above.
+- `border-image-repeat-space-9.html` still changes from run to run of one build. Its cause was not traced.
+- Gradients and the other things that WebRender draws into its cache were not looked at.
+
 ## Platforms
 
-The saved full runs are from macOS on aarch64 and keep only the status. [The Linux reports](../results/linux/README.md) include neither page. Three focused pairs recorded on Linux include the Acid3 picture, `fontconfigaliases`, `alternatefamilies` and `objectimageurl`, and it fails before and after in each. The pair of `unscaledimages` is the only one that includes Acid2.
+The saved full runs are from macOS on aarch64 and keep only the status. [The Linux reports](../results/linux/README.md) include neither page. Three focused pairs recorded on Linux include the Acid3 picture, `fontconfigaliases`, `alternatefamilies` and `objectimageurl`, and it fails before and after in each. The pairs of `unscaledimages` and `borderpixelcentres` are the only ones that include Acid2.
 
 No Mac picture was compared. The Acid3 cause is in selector matching and applies on every platform, though the count depends on the font. For Acid2, surfman gives headless Servo Mesa's software renderer on Linux and the GPU on macOS, so the count there may differ, with or without the fix. To check on a Mac, with `out` and `wpt` as in the [replay instructions](../README.md#replay-a-patch) and the stage to check in place of `svgimagesize`:
 

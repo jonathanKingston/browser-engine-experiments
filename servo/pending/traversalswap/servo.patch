@@ -1,0 +1,209 @@
+Subject: [PATCH] servo: Run view transitions when history restores a page
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index d8fdaf28401200bda23a25db2aa6d31aee1796c3..8c078dc94f65a79a4ed246a589c06ab2dfd67730 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -6098,7 +6098,11 @@ where
+                 },
+             };
+ 
+-        self.unload_document(old_pipeline_id, DiscardBrowsingContext::No);
++        self.unload_document(
++            old_pipeline_id,
++            DiscardBrowsingContext::No,
++            Some(new_pipeline_id),
++        );
+ 
+         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+             #[cfg(feature = "devtools")]
+@@ -6625,7 +6629,7 @@ where
+         // so the events fire when the event loops handle these messages.
+         if pref!(compat_removed_frame_unload_enabled) {
+             for pipeline_id in self.active_descendant_pipelines(browsing_context_id) {
+-                self.unload_document(pipeline_id, DiscardBrowsingContext::Yes);
++                self.unload_document(pipeline_id, DiscardBrowsingContext::Yes, None);
+             }
+         }
+         self.close_browsing_context(webview_id, browsing_context_id);
+@@ -6986,7 +6990,7 @@ where
+             };
+ 
+         if let Some(old_pipeline_id) = old_pipeline_id {
+-            self.unload_document(old_pipeline_id, DiscardBrowsingContext::No);
++            self.unload_document(old_pipeline_id, DiscardBrowsingContext::No, None);
+         }
+ 
+         // A reload keeps the document state that same-document entries share, so it applies
+@@ -7542,12 +7546,21 @@ where
+ 
+     /// Send a message to script requesting the document associated with this pipeline runs the 'unload' algorithm.
+     #[servo_tracing::instrument(skip_all)]
+-    fn unload_document(&mut self, pipeline_id: PipelineId, dbc: DiscardBrowsingContext) {
++    fn unload_document(
++        &mut self,
++        pipeline_id: PipelineId,
++        dbc: DiscardBrowsingContext,
++        replacement: Option<PipelineId>,
++    ) {
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.set_has_active_document(false);
+             let _ = pipeline
+                 .event_loop
+-                .send(ScriptThreadMessage::UnloadDocument(pipeline_id, dbc));
++                .send(ScriptThreadMessage::UnloadDocument(
++                    pipeline_id,
++                    dbc,
++                    replacement,
++                ));
+         }
+     }
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d8846d134e55c5c5f00ab2b31a4b129a09cdf2ba..2b0a90adeb44efdeee0d617dce7449c9263ba5d5 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -3543,9 +3543,26 @@ impl Document {
+ 
+     /// Unload a document that another document in the same frame replaces. A replacement in this
+     /// script thread has already hidden the document in [`Self::hide_for_replacement`].
+-    pub(crate) fn unload_for_replacement(&self, cx: &mut JSContext) {
++    /// `replacement` is an existing document that a history traversal restores.
++    pub(crate) fn unload_for_replacement(
++        &self,
++        cx: &mut JSContext,
++        replacement: Option<&Document>,
++    ) {
+         if self.page_showing.get() && !self.window_detached() {
+-            self.fire_page_swap(cx, None, None);
++            if let Some(replacement) = replacement.filter(|replacement| {
++                replacement.origin().same_origin(&self.origin()) &&
++                    !replacement.is_initial_about_blank()
++            }) {
++                let started = Instant::now();
++                let activation = NavigationActivation::new_for_traversal(cx, self, replacement);
++                let transition = self.setup_outbound_view_transition(cx, false);
++                let params =
++                    self.swap_and_hide(cx, activation.as_deref(), transition.as_deref(), started);
++                replacement.set_inbound_view_transition(params);
++            } else {
++                self.fire_page_swap(cx, None, None);
++            }
+         }
+         self.unload(cx, false);
+     }
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index 5cbbc093b0a3e55cca6b757f55c2b0e0bf6bc595..f3d71a4d61da9bf2edc8fa747b587adb2d89a069 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -541,16 +541,52 @@ impl NavigationActivation {
+                 NavigationHistoryEntry::new(cx, window, Some(url), -1, data, false)
+             },
+         };
+-        Some(reflect_dom_object(
++        Some(Self::new_for_page_swap(
++            cx,
++            window,
++            navigation_type,
++            &from,
++            &entry,
++        ))
++    }
++
++    /// Like [`Self::new_for_replacement`], but for a traversal to an existing document.
++    pub(crate) fn new_for_traversal(
++        cx: &mut JSContext,
++        document: &Document,
++        replacement: &Document,
++    ) -> Option<DomRoot<Self>> {
++        let window = document.window();
++        let from = window.Navigation(cx).GetCurrentEntry(cx)?;
++        let PreviousEntry { url, data, .. } = PreviousEntry::current(replacement);
++        // TODO: Find the index of the entry.
++        let entry = NavigationHistoryEntry::new(cx, window, url, -1, data, false);
++        Some(Self::new_for_page_swap(
++            cx,
++            window,
++            NavigationType::Traverse,
++            &from,
++            &entry,
++        ))
++    }
++
++    fn new_for_page_swap(
++        cx: &mut JSContext,
++        window: &Window,
++        navigation_type: NavigationType,
++        from: &NavigationHistoryEntry,
++        entry: &NavigationHistoryEntry,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
+             cx,
+             Box::new(Self {
+                 reflector_: Reflector::new(),
+                 navigation_type: Cell::new(navigation_type),
+-                from: MutNullableDom::new(Some(&from)),
+-                entry: MutDom::new(&entry),
++                from: MutNullableDom::new(Some(from)),
++                entry: MutDom::new(entry),
+             }),
+             window,
+-        ))
++        )
+     }
+ 
+     pub(super) fn update(
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 256fe70f6f543a6bf6fd267cdcce7caa431967a0..979f68c8c7661aece4f235e5abd01592c5bdf334 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2113,8 +2113,12 @@ impl ScriptThread {
+                 history_handling,
+                 target_snapshot_params,
+             ),
+-            ScriptThreadMessage::UnloadDocument(pipeline_id, discard_browsing_context) => {
+-                self.handle_unload_document(cx, pipeline_id, discard_browsing_context)
++            ScriptThreadMessage::UnloadDocument(
++                pipeline_id,
++                discard_browsing_context,
++                replacement,
++            ) => {
++                self.handle_unload_document(cx, pipeline_id, discard_browsing_context, replacement)
+             },
+             ScriptThreadMessage::ResizeInactive(id, new_size) => {
+                 self.handle_resize_inactive_msg(id, new_size)
+@@ -3566,12 +3570,17 @@ impl ScriptThread {
+         cx: &mut JSContext,
+         pipeline_id: PipelineId,
+         discard_browsing_context: DiscardBrowsingContext,
++        replacement: Option<PipelineId>,
+     ) {
+         let document = self.documents.borrow().find_document(pipeline_id);
+         if let Some(document) = document {
+             match discard_browsing_context {
+                 DiscardBrowsingContext::Yes => document.unload_for_removal(cx),
+-                DiscardBrowsingContext::No => document.unload_for_replacement(cx),
++                DiscardBrowsingContext::No => {
++                    let replacement =
++                        replacement.and_then(|id| self.documents.borrow().find_document(id));
++                    document.unload_for_replacement(cx, replacement.as_deref());
++                },
+             }
+         }
+     }
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 4d228f6fc76fcb09274bdd672cf4ee67152afca6..f21b1e75d4ac4edf1c23757a19f4594758533486 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -188,8 +188,9 @@ pub enum ScriptThreadMessage {
+     ResizeInactive(PipelineId, ViewportDetails),
+     /// Window switched from fullscreen mode.
+     ExitFullScreen(PipelineId),
+-    /// Notifies the script that the document associated with this pipeline should 'unload'.
+-    UnloadDocument(PipelineId, DiscardBrowsingContext),
++    /// Notifies the script that the document associated with this pipeline should 'unload'. A
++    /// history traversal also passes the pipeline whose existing document replaces it.
++    UnloadDocument(PipelineId, DiscardBrowsingContext, Option<PipelineId>),
+     /// Notifies the script that a pipeline should be closed.
+     ExitPipeline(WebViewId, PipelineId, DiscardBrowsingContext),
+     /// Notifies the script that the whole thread should be closed.

@@ -1,0 +1,1 @@
+**Update focus in other frames right away.** After focusing something in a frame, the parent's `document.activeElement` and `:focus` stayed the same until a later task, and the element that lost focus got its `blur` event late. Frames in other script threads still update later.

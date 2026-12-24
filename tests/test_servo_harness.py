@@ -145,6 +145,15 @@ class FlowControlTests(unittest.TestCase):
             self.assertEqual(saved["platform"]["harness"], "h2flow")
 
 
+class ReleaseActionsTests(unittest.TestCase):
+    def test_patch_changes_only_the_executor_and_its_tests(self):
+        pins = harness.manifest("releaseactions")
+        self.assertEqual(pins["wpt"], PINS["wpt"])
+        text = (harness.DATA / pins["patch"]).read_text()
+        self.assertEqual(sorted(re.findall(r"^diff --git a/(\S+) b/\S+$", text, re.MULTILINE)),
+                         ["tools/wptrunner/wptrunner/executors/executorwebdriver.py", pins["tests"]])
+
+
 class HarnessEvidenceTests(unittest.TestCase):
     def test_preserved_patch_driver_and_paired_evidence(self):
         pins = harness.manifest()
