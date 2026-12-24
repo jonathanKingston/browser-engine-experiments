@@ -122,7 +122,7 @@ def patch_bytes(pins, file, fetch_history=False):
     return raw
 
 
-def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
+def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, data=None):
     """Resume only from known Git trees. Never reset a checkout."""
     stages = pins["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
@@ -159,7 +159,7 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
                 subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
                                cwd=out / name, input=historical[patch], check=True)
             else:
-                git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
+                git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
             git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
@@ -283,6 +283,8 @@ def main():
     revision.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
     revision.add_argument("--pin", choices=[PINS["servo"], *(r["from"] for r in REBASES)],
                           help="replay current or archived Servo pins and patch bytes")
+    revision.add_argument("--series", type=Path,
+                          help="replay a refreshed series written by servo_drift.py")
     parser.add_argument("--fetch-history", action="store_true",
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
@@ -300,11 +302,15 @@ def main():
         parser.error("--sanitizer has its own build settings")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
+    data = args.series and args.series.resolve()
+    if data:
+        pins = json.loads((data / "pins.json").read_text())
+    else:
+        pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
     if args.through and args.through not in ["base", *(s["name"] for s in pins["patches"])]:
         parser.error(f"No stage {args.through} on the selected Servo pin")
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
-                    pins, args.fetch_history)
+                    pins, args.fetch_history, data)
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
