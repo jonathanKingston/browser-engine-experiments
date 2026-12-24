@@ -43,7 +43,7 @@ The other differences are in rounding: a fractional size, one color level, and t
 - An empty size, or more than 8192 × 8192 pixels in total, gives `OUT_OF_MEMORY`. The page chooses the size, so this limits the memory for one upload to 256 MiB for the drawing, and as much again for the copy that is sent.
 - The image is drawn again for each upload. 200 uploads of a small image took 0.6 seconds, and one of 8192 × 8192 took 0.5 seconds.
 - A slow SVG holds up the page while it is drawn.
-- `drawImage()`, `createPattern()`, `createImageBitmap()`, `VideoFrame` and WebGPU still ignore SVG images. They can use the same function, `ImageCache::draw_vector_image`, in a separate patch.
+- `VideoFrame` and WebGPU still ignore SVG images. They can use the same function, `ImageCache::draw_vector_image`, in a separate patch. 2D canvases use it in [`svgcanvas`](svg-canvas.md).
 
 ## Reading other origins
 
