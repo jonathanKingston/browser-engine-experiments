@@ -1,0 +1,1 @@
+**Give frames with storage access their cookies.** `requestStorageAccess()` uses the permission or asks the embedder after user activation. A granted document gets its unpartitioned cookies back, also for requests to its own origin and after navigating itself. See the [note](notes/third-party-cookies.md).
