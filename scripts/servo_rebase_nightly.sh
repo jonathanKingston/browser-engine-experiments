@@ -39,13 +39,21 @@ main() {
         done
     fi
 
+    # The scripts need Python 3.11, which a Mac's own python3 can predate.
+    python=python3
+    for name in python3.13 python3.12 python3.11; do
+        if command -v "$name" >/dev/null; then
+            python=$name
+            break
+        fi
+    done
     # Keep the machine awake for the run, where it has the means.
     awake=
     if command -v caffeinate >/dev/null; then
         awake="caffeinate -i"
     fi
     # Low priority, so a test run on the same machine keeps its cores.
-    $awake nice -n 10 python3 scripts/servo_resolve.py --out "$out" --chat "$url" \
+    $awake nice -n 10 "$python" scripts/servo_resolve.py --out "$out" --chat "$url" \
         --model "${MUSE_MODEL:-glimmer_1_5}" --pull-request "$@"
 }
 
