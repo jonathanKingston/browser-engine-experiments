@@ -170,7 +170,7 @@ One difference from Chromium remains. For one unbroken line of text, `getClientR
 
 ### `React-Stockcharts-SVG`
 
-Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. From its code, stage 351, `svgmutation`, is what redraws it. That stage was not switched off to confirm it.
+Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. Stage 351, `svgmutation`, is part of the cause. With that stage's extra invalidation switched off, an iteration serialises 17 times instead of 27 and takes 0.797 (0.788–0.806) of the time. What causes the other repeats wasn't traced.
 
 A trial build kept the serialising until the next rendering update. It cut 27 serialisations in an iteration to 4. Five runs of six iterations gave:
 
@@ -181,6 +181,18 @@ A trial build kept the serialising until the next rendering update. It cut 27 se
 | Trial against unpatched | 1.373 (1.350–1.395) |
 
 Some of the last figure is the redrawing that unpatched Servo leaves out. The rest wasn't split up.
+
+[`svgserializelate`](../pending/svgserializelate/note.md) is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
+
+| Suite | Rounds × iterations | Suite time |
+|---|---|---|
+| `React-Stockcharts-SVG` | 5 × 6 | 0.578 (0.566–0.588) |
+| `React-Stockcharts-SVG`, again | 7 × 6 | 0.590 (0.556–0.640) |
+| `Charts-observable-plot` | 5 × 5 | 0.992 (0.980–1.003) |
+| `TodoMVC-Backbone` | 7 × 5 | 1.008 (0.991–1.025) |
+| `TodoMVC-jQuery` | 7 × 2 | 0.978 (0.966–0.990) |
+
+The patch shouldn't affect the two TodoMVC suites, so the jQuery figure is probably noise.
 
 ### WebComponents loading
 
