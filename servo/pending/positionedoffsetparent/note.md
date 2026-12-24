@@ -1,0 +1,1 @@
+**Skip table cells and tables when finding the `offsetParent` of a positioned element.** Only an element with `position: static` stops at a `td`, `th` or `table` that isn't positioned itself. Servo always stopped there, so a sticky or relative element in a table reported its offset from the table. Upstream has the same bug. Drop when it is fixed there.
