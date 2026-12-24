@@ -9,6 +9,7 @@ for a in "" --multiprocess; do
  for f in f i; do echo "== $f"; T=16 bash run.sh "$B" "https://web-platform.test:9143/$f.html" $PREF $a > /dev/null; python3 check_log.py; done
  echo "== service worker navigate()"; bash service-worker-navigate.sh "$B" $a
  echo "== cross-site frame navigates its parent"; bash remote-parent.sh "$B" $a
+ echo "== opener policy reports"; T=9 python3 opener-reports.py "$B" $a
 done
 echo "######## middle click, one process"; python3 middle-click.py "$B" true
 echo "######## error page icon"; python3 error-icon.py "$B"

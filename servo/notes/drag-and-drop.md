@@ -120,7 +120,7 @@ The rooting lint reports no errors, and no warnings in the files changed here.
 ## What remains
 
 - **Undo.** Servo's editing has no undo at all, so there is nothing to connect a drop to.
-- **`designMode`.** Servo has no `document.designMode`. The patches ask for the editing host of a node, so a drop will work there once `designMode` makes one.
+- **`designMode`.** The pending `designmode` entry adds `document.designMode`. The patches ask for the editing host of a node, so a drop should work there. It has not been tried.
 - **A caret at the drop position during the drag.** Layout paints the caret of the document's selection. A second caret would need its own state in layout, and moving the selection instead would lose what is being dragged.
 - **Frames from another origin.** A drag does not reach them, so they get neither events nor data.
 - **An empty editing host without a height.** Servo gives it no line, so the pointer cannot be over it.
