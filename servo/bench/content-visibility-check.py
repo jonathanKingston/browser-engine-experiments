@@ -61,7 +61,9 @@ PROBE = """
   const reset=()=>all.forEach(e=>{if(e.scrollTop)e.scrollTop=0;if(e.scrollLeft)e.scrollLeft=0});
   scrollTo(0,0);reset();await F();reset();L();
   const before=snap(),root=document.documentElement;
-  root.style.display='none';L();await F();root.style.display='';L();reset();scrollTo(0,0);L();
+  // A frame without boxes forgets which content-visibility: auto contents are skipped.
+  const auto=all.some(e=>getComputedStyle(e).contentVisibility=='auto');
+  root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
   const after=snap(),near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
   const i=before.findIndex((b,n)=>!b.every((v,k)=>near(v,after[n][k])));
   if(i>=0)console.log('CV-FRESH-DIFF '+all[i].localName+' '+(all[i].id||'-')+' '+before[i].map(Math.round)+' -> '+after[i].map(Math.round));
@@ -86,7 +88,19 @@ def main():
     p.add_argument("--count", type=int, default=50)
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--auto", action="store_true",
+                   help="use content-visibility: auto, where the builds may differ but each "
+                        "must still match its own layout from scratch")
     a = p.parse_args()
+    if a.auto:
+        global PROBE
+        RULES[:] = [rule.replace("content-visibility:hidden", "content-visibility:auto") for rule in RULES]
+        # Which contents are skipped is decided once a frame. Let it settle before the two
+        # layouts that are compared.
+        for old, new in (("'hidden'", "'auto'"),
+                         ("const before=snap()", "await F();await F();await F();L();const before=snap()")):
+            assert old in PROBE
+            PROBE = PROBE.replace(old, new)
     a.out.mkdir(parents=True, exist_ok=True)
     jobs = [(s, k) for s in range(a.start, a.start + a.count) for k in a.kinds]
     total = Counter()
