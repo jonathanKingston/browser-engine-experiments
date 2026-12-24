@@ -352,7 +352,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({row["last"] if row["first"] == row["last"] else f"{row['first']} – {row['last']}":
                           [row[key] for key in ("before", "after", "gains", "losses", "priority_gains",
                                                 "priority_losses", "sub_gains", "sub_losses",
-                                                "left_crash", "new_crash")]
+                                                "left_crash", "new_crash", "new_timeout", "new_error")]
                           for row in data["focused"]},
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("focused.md", "| [").items()})
