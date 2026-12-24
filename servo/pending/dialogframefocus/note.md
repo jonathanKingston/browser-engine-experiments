@@ -1,0 +1,1 @@
+**Remember focus in other frames when a dialog opens.** A dialog only remembered the focused element of its own document. Closing one in a frame now gives focus back to the page around it, and closing one in the page gives it back to the element inside the frame. Frames in other script threads are not searched.

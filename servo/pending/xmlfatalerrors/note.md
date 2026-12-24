@@ -1,0 +1,1 @@
+**Stop at XML that isn't well-formed.** The tokeniser's errors now make `responseXML` null and `DOMParser` return an error document. Two kinds don't count: character references that only HTML forbids, and errors in a document with an internal DTD subset, which Servo skips. A stray `&` still passes.
