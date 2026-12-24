@@ -2235,7 +2235,7 @@ python3 scripts/land_servo.py --lint --out "$out" STAGE...
 
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs the same check as a separate job when a pull request gets the `servo-build` label, or when started by hand. It covers the end of the series and the entries that the pull request changes, and fails if the lint finds an error. That does not block a merge.
 
-`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them. At stage 1605, `timerclear`, it has none, and the same four warnings as at stage 1522.
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them. At stage 1605, `timerclear`, on Servo `875075355c13`, it has none, and the same four warnings as at stage 1522.
 
 Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
 
