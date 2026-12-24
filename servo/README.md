@@ -2073,6 +2073,10 @@ git merge origin/main
 
 A branch cut before the last Servo rebase needs rebasing first.
 
+## Look for memory errors and data races
+
+`replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
+
 ## Time page loads on recorded sites
 
 Live sites change between visits, so two loads of one cannot be compared. Firefox's performance tests load recorded copies instead. [`scripts/servo_pageload.py`](../scripts/servo_pageload.py) replays the same recordings to Servo, Chrome and Firefox and times each load. [The saved run](results/pageload/README.md) has the results. This is a separate test from the sample of popular sites, which counts the sites that load. This one times a fixed set of pages.
