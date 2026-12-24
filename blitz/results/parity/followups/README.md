@@ -24,6 +24,8 @@ Each patch cites the specification text it follows. Tests marked with a file nam
 | 15–16 | Invalidate `:has()` for each new sibling and at each state change | Unit tests, 1 WPT page |
 | 17 | Add whole virtual clock jumps to `Date` | Unit test |
 | 18 | Style every nested `::first-letter` | Unit test, 1 WPT page |
+| 19 | Make boxes with layout or paint containment stacking contexts, so `content-visibility: hidden` also hides descendants with a `z-index` | Unit tests, 4 WPT pages |
+| 20 | Stop hit testing at a box that skips its contents | Unit test |
 
 Drop a patch when the one it corrects is dropped or upstream handles the same case.
 
@@ -32,6 +34,8 @@ Drop a patch when the one it corrects is dropped or upstream handles the same ca
 Each step ran on the same [9,531 URLs](../focus/followups.txt.gz). Passes went from 5,769 to 5,797. Thirty URLs gained a pass and two lost one. Thirty-six assertions gained a pass and none lost one. There were no new timeouts or crashes. These ran on Linux x86-64, so compare them only with each other.
 
 The final build also ran 20,007 URLs from the other CSS directories. It gained three pages and lost none, and no assertion changed. An earlier version of patch 11 lost three pages and 28 assertions here, because lines still exported their alphabetic baseline.
+
+Patches 19 onward ran on a wider list of [15,404 URLs](../focus/review.txt.gz). It adds the transform, flexbox, animation, container query, sizing, display, UI and HTML rendering directories to the list above. A different Linux x86-64 machine ran these steps with four Rayon threads, so its starting point of 10,264 passes is a new baseline. The same build passed 5,799 of the 9,531 URLs above there, with 516 skipped instead of 386. Passes went from 10,264 to 10,268. Four URLs gained a pass and none lost one. No assertion, timeout or crash changed.
 
 Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in `css/CSS2/normal-flow/`. They expect an SVG without dimensions to fill its container. CSS 2 gives it 300 by 150. Chromium does the same, and none of the four [pinned browser lists](../README.md#scope) pass either test.
 
