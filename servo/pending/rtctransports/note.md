@@ -1,1 +1,0 @@
-**Add the transport objects.** `RTCSctpTransport`, `RTCDtlsTransport` and `RTCIceTransport` follow the state that the `rtc` backend reports. The answering side is “connecting” until its SCTP association is up. `rtc` calls that state closed.

@@ -1,1 +1,0 @@
-**Record the size of every generated mipmap level.** `generateMipmap` left out the last level and the depth of 3D textures. The layers of a 2D array don't add levels. Drop when upstream Servo records them.

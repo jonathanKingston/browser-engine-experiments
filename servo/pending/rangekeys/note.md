@@ -1,1 +1,0 @@
-**Move range inputs with the keyboard.** The arrow keys scrolled the page. They now move the thumb by a step, in the direction of the slider. Page Up and Page Down move it by a tenth of the range, Home and End to its ends.

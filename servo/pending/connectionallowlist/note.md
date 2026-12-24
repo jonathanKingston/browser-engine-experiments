@@ -1,1 +1,0 @@
-**Check requests against `Connection-Allowlist`.** A page can list the only URLs that it and its workers may connect to. The proposal is experimental, so `network_connection_allowlist_enabled` is off by default. Reports are missing, and WebRTC is not blocked. [Causes and measurements](notes/connection-allowlist.md).

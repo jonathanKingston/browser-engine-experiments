@@ -721,16 +721,13 @@ def closing_a_busy_tab(browser):
 
 # Failures with a known cause or scope: what each case returns in place of the expected values, and
 # why. Don't add one before repeating it and finding where it comes from.
-NAMED_FRAME = "open() doesn't find a named frame on another site. The unpatched pin does the same."
 KNOWN = {
     ("database-of-ended-process", "multi"): (
         {"upgraded": "timed out", "value": None},
         "The connection of a killed process keeps blocking an upgrade. The unpatched pin does the same."),
-    ("frame-whose-process-ends", "single"): ({"found by name": False}, NAMED_FRAME),
-    ("frame-whose-process-ends", "ipc"): ({"found by name": False}, NAMED_FRAME),
     ("frame-whose-process-ends", "multi"): (
-        {"found by name": False, "load again": "timed out", "message again": "timed out"},
-        NAMED_FRAME + " A site whose process was killed can't load in a frame again, also on the pin."),
+        {"load again": "timed out", "message again": "timed out"},
+        "A site whose process was killed can't load in a frame again. The unpatched pin does the same."),
     **{("popup-on-another-site", mode): (
         {"closed": [False, "timed out"]},
         "close() leaves a popup on another site open. The unpatched pin does the same.")

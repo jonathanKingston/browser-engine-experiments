@@ -1,1 +1,0 @@
-**Honor `blocking=render` on scripts in markup.** Servo read the attribute only after a script had used the element's `blocking` property. Also release the block when the document's load is aborted, or the page would stay blank.

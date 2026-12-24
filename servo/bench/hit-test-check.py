@@ -67,7 +67,7 @@ def main():
     with ThreadPoolExecutor(a.jobs) as pool:
         for (seed, kind), (outcome, same, bad, hits, sig) in zip(jobs, pool.map(one, jobs)):
             total[outcome] += 1; total["same"] += same; total["mismatch"] += bad; total["items"] += hits
-            if bad or outcome == "PANIC":
+            if bad or outcome != "OK":
                 print(kind, seed, outcome, same, bad, sig, flush=True)
     print(dict(total))
 
