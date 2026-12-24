@@ -45,11 +45,21 @@ A line that is not found costs one comparison of its key with up to eight others
 
 [`skip-ink-changes.py`](../bench/skip-ink-changes.py) loads [`skip-ink-changes.html`](../bench/skip-ink-changes.html) in the `skipink` build and in the build with this entry. The page has sixteen kinds of decorated text: underlines and overlines, double, wavy and dotted lines, nested decorations, vertical text, columns, justified text, shadows, transforms, Chinese and Japanese text, a custom highlight, links, an ellipsis and soft hyphens. A seed picks forty changes from script: fonts, sizes, text, `text-underline-offset`, `text-decoration-thickness`, writing modes, `zoom`, transforms, colours and scrolling, with huge, tiny, negative and empty values. The page paints three times after each change, so that an answer from the cache is painted too. Each seed is also loaded with all changes made before the first paint.
 
-On the cases and the first 40 seeds, 39 pages are the same in both builds after every change and 2 differ from their fresh load in both builds, the same way. None differ between the builds. The run over 300 seeds and at device pixel ratios of 1.5 and 2 is being repeated on this version of the entry.
+Pages that are the same in both builds after every change, pages that differ from their fresh load in both builds in the same way, and pages that differ between the builds:
 
-A build that leaves the line rectangle and the glyph positions out of the key differs on 36 of 41 pages, so the comparison sees a stale answer.
+| Device pixel ratio | Pages | Same | Stale in both | Different |
+|---|---:|---:|---:|---:|
+| 1 | 301 | 276 | 25 | 0 |
+| 1.5 | 101 | 92 | 9 | 0 |
+| 2 | 101 | 92 | 9 | 0 |
 
-The WPT comparison and `servo_fuzz.py --relayout` are still running.
+The 25 stale pages are the same 25 with the preference off, so they are not about skip-ink. They have not been reduced.
+
+A build that leaves the line rectangle and the glyph positions out of the key differs on 36 of 41 pages, so the comparison sees a stale answer. That build was made on the series before round five, where the patch differs by one import line.
+
+`servo_fuzz.py --relayout` now also sets `text-decoration-line`, `-style`, `-thickness`, `text-decoration-skip-ink` and `text-underline-offset`. 150 seeds each of its `layout` and `mixed` pages pass in both builds.
+
+The saved comparison ran the 18,934 WPT pages that `skipink` was measured on, which include `css/css-text-decor`. Both builds pass 16,522, and no assertion changed.
 
 ## Timings
 
