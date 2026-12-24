@@ -410,7 +410,7 @@ The other pages that got worse in one run gave the same results on both builds i
 
 Two of the patches were merged with faults that these lists didn't show, because I chose the pages by folder:
 
-- `xmlserialization` stopped `<svg xmlns="http://www.w3.org/2000/svg">` from drawing in HTML pages. 538 files in WPT contain that markup, and only 30 of them were in the lists. 16 pages that passed on the clean build failed, and 2 more timed out. [inline-svg-paint.py](../bench/inline-svg-paint.py) now checks the pixels for ten ways to set the attribute.
+- `xmlserialization` stopped `<svg xmlns="http://www.w3.org/2000/svg">` from drawing in HTML pages. 538 files in WPT contain that markup, and only 30 of them were in the lists. 15 pages that passed on the clean build failed, and 2 others timed out. [inline-svg-paint.py](../bench/inline-svg-paint.py) now checks the pixels for ten ways to set the attribute.
 - `xmldeclaration` rejected a string with a byte order mark before the XML declaration. `xml/xml-bom.html` lost 2 checks.
 
 Both are fixed in their entries. These runs then chose pages by the markup or API that the patches touch:
