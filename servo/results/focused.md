@@ -2,7 +2,7 @@
 
 Each row compares two builds on identical URLs. Ranges cover all patches from the first named stage through the last. Only the combined change was measured for a range. The runs overlap and vary in scope. Use the [full support table](progress.md) for the browser comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass. A page leaving CRASH can still fail or time out. New TIMEOUT and New ERROR count pages that end that way after and did not before, which the URL columns show only when the page passed before.
 
-Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `collectionattributes` use `d7997db411`. Current replay uses `875075355c`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
+Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `collectionattributes` use `d7997db411`. Later pairs through `topanchormode` use `875075355c`. Current replay uses `158dd1a988`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
 
 | Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH | New TIMEOUT | New ERROR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

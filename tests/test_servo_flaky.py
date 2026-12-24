@@ -5,7 +5,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
 from servo_flaky import TEST262, compare, interval, load, rates, record, record_peer, sample
-from servo_score import PINS, reference, source_pins
+from servo_score import PINS, REBASES, archived_pins, reference, source_pins
 
 
 class ServoFlakyTest(unittest.TestCase):
@@ -62,13 +62,14 @@ class ServoFlakyTest(unittest.TestCase):
 
     def test_saved_runs_hold_pages_of_their_sample(self):
         inventory = reference()[0]
+        measured = [source_pins(), *(source_pins(archived_pins(rebase)) for rebase in REBASES)]
         for data in load():
             with self.subTest(data["build"]):
                 self.assertEqual(len(data["statuses"]), data["runs"])
                 self.assertTrue(all(sum(run.values()) == data["sample"] for run in data["statuses"]))
                 if "sources" in data:
                     self.assertEqual(data["wpt"], PINS["wpt"])
-                    self.assertEqual(data["sources"], source_pins()[data["build"]])
+                    self.assertIn(data["sources"], [pins.get(data["build"]) for pins in measured])
                     pages = set(sample(inventory, data["sample"]))
                     self.assertLessEqual({*data["pages"], *data["assertions"]}, pages)
                     self.assertEqual(data["test262"], sum(test.startswith(TEST262) for test in pages))

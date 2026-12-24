@@ -59,6 +59,19 @@ All four builds use macOS arm64, the same release settings, dummy media and expe
 
 In the changed-area selection, both local comparisons include nine passing CORS assertions whose names change from server port 18000 to 38000. The raw +13/−9 assertion counts retain these nine name changes and four additional passes. The upstream and patched-change comparisons use matching names.
 
+## Focused rebase comparison: 875075355c → 158dd1a988
+
+Both patched builds stop at `topanchormode`. [Old Servo](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) and [new Servo](https://github.com/servo/servo/tree/158dd1a9887feeb86dae5d533e8e57273a1ee848) use the same WPT pin. Each change cell shows URL gains/losses, then assertion gains/losses. These [focused results](rebase-158dd1a98.json.gz) do not update the full score.
+
+| Selection | Old base | Old patched | New base | New patched | Upstream alone | Local on old | Local on new | Patched change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Changed upstream expectations | 7 / 110 (6.36%) | 59 / 110 (53.64%) | 47 / 110 (42.73%) | 77 / 110 (70.00%) | +44/−4, +667/−26 | +53/−1, +2106/−0 | +30/−0, +1765/−0 | +18/−0, +324/−24 |
+| Changed upstream areas | 72 / 1,733 (4.15%) | 1,532 / 1,733 (88.40%) | 72 / 1,733 (4.15%) | 1,525 / 1,733 (88.00%) | +1/−1, +68/−7 | +1465/−5, +11090/−21 | +1461/−8, +11022/−20 | +0/−7, +0/−6 |
+
+All four builds use Linux x86_64, the same release settings, dummy media and experimental WPT options. Selections overlap and are not a full-suite score.
+
+Upstream's `resvg` 0.51 and its new `align` mapping cost the patched build the checks listed in the [rebase notes](../notes/rebase-158dd1a988.md#pages-that-lost-something). The other losses between the patched builds are pages that vary from run to run on both.
+
 ## Local runs
 
 Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
