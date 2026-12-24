@@ -402,7 +402,7 @@ The other lists cover the modules that the patches touch. Of their 13,159 pages,
 | `pointerevents/pointerlock/pointerevent_movementxy_with_pointerlock.html` | Fails later | It gets past its first check now, and then needs `requestPointerLock()`, which Servo doesn't have. |
 | `svg/linking/reftests/href-use-element.html` | Stops passing | It only passed because the page and its reference were both blank. The page draws now. The reference uses `xlink:href`, which Servo doesn't follow for `<use>` in inline SVG. |
 
-The other pages that got worse in one run gave the same results on both builds in at least five repeats, or varied on both. One varies more with the patches. `html/browsers/browsing-the-web/history-traversal/pagereveal/order-in-new-document-navigation-iframe.html` failed 8 of 17 repeats with them and 3 of 17 without. A frame sometimes renders before its `pageshow` event. Not traced further.
+The other pages that got worse in one run gave the same results on both builds in at least five repeats, or varied on both. `html/browsers/browsing-the-web/history-traversal/pagereveal/order-in-new-document-navigation-iframe.html` depends on how busy the machine is, not on the patches. With every core busy it failed 50 of 60 runs with them and 53 of 60 without. On its own it failed 0 and 1 of 45. A frame sometimes renders before its `pageshow` event.
 
 `test-navigation-type-reload.html` and `domxpath/fn-lang.html` only look worse because their checks get other names now. The WebSocket pages over HTTP/2 hang at random on both builds. On an earlier version, 29 of 56 runs timed out without the patches and 31 with them.
 
