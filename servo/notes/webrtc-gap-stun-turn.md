@@ -27,14 +27,12 @@ libwebrtc already uses `.local` names for host candidates and blanks the related
 
 ## Tests
 
-The browser and WPT results below come from when the entries followed `rtcdtlsrole`. They are being measured again. On the new base, the tests of `components/webrtc` go from 60 to 70 with libwebrtc, and stay at 57 with `rtc`.
-
 `rtc-turn`, which `rtc` already depends on, has a TURN server without sockets. The tests of the crate give it sockets on this machine and count every datagram. It can pretend that clients are behind a NAT. Nothing is installed, and no public server is used.
 
 | Tests of `components/webrtc` | Passed | Failed | Ignored |
 | --- | ---: | ---: | ---: |
-| libwebrtc before | 50 | 0 | 6 |
-| libwebrtc after both entries | 59 | 0 | 6 |
+| libwebrtc before | 60 | 0 | 6 |
+| libwebrtc after both entries | 70 | 0 | 6 |
 | `rtc`, before and after | 57 | 0 | 0 |
 
 The same checks ran in pages of a full build, headless on Linux x86_64:
@@ -47,13 +45,23 @@ The same checks ran in pages of a full build, headless on Linux x86_64:
 | Four servers whose names do not exist | No event | Four events, with null `address` and `port` |
 | `webrtc 'block'`, with servers, `setConfiguration()`, relay only and `restartIce()` | No packet to the server | No packet to the server |
 
-[The 430 WebRTC pages](../results/controls/rtciceservers-libwebrtc.json.gz) of WPT gave the same results for `rtcdtlsrole` and `rtciceservers`, both with libwebrtc: 105 pages, 1,593 of 3,577 assertions, 15 timeouts and no crashes. Most of them have no servers or only check the configuration. The one about failing servers needs `addTrack()`.
+The 430 WebRTC pages of WPT ran before and after. Before is `streamencoder` with `rtctransceivers`, `rtclocaltracks` and `rtclibplatforms`. No build crashed.
 
-[With `rtcicecandidateerror`](../results/controls/rtcicecandidateerror-libwebrtc.json.gz), they gain the two assertions about `onicecandidateerror` in `idlharness.https.window.html`. That run lost `protocol/candidate-exchange.https.html?interop-2026`, which is intermittent: the state sometimes reaches `completed` before the page looks. In 40 repeats of each build, it failed 8 times for `rtcdtlsrole`, 3 for `rtciceservers` and never for `rtcicecandidateerror`.
+| Build | Pages | Assertions of 3,577 | Timeouts |
+| --- | ---: | ---: | ---: |
+| libwebrtc before | 104 | 1,593 | 11 |
+| [libwebrtc with `rtciceservers`](../results/controls/rtciceservers-libwebrtc.json.gz) | 105 | 1,594 | 11 |
+| [libwebrtc with both](../results/controls/rtcicecandidateerror-libwebrtc.json.gz) | 105 | 1,595 | 11 |
+| `rtc` before | 103 | 1,584 | 14 |
+| `rtc` with both | 102 | 1,585 | 14 |
 
-The default build was measured before and after both entries. It passes 103 pages each time, gains the same two assertions and loses none.
+Only the two assertions about `onicecandidateerror` in `idlharness.https.window.html` are a real gain. Most pages have no servers or only check the configuration. The other differences are intermittent:
 
-`RTCPeerConnection-onicecandidateerror.https.html` fails until `addTrack()` works. After that, its first case will still fail, because it expects an address whenever the port is not 0, and both are null here. The second case lists four servers. A page with the same servers but a data channel got exactly the URLs that it expects.
+* `protocol/candidate-exchange.https.html?interop-2026` failed before and passed after. The state sometimes reaches `completed` before the page looks. On an earlier base, 40 repeats of each build failed 8 times before, 3 with `rtciceservers` and never with both.
+* The first assertion of `RTCDataChannel-worker-GC.html` was lost with libwebrtc. In 40 repeats of each build, it failed once before and never with one or both entries.
+* `mediacapture-streams/enumerateDevices-with-navigation.https.html` was lost with `rtc`. It makes no peer connection. In 400 repeats of each build, taking turns, it failed 16 times before and 12 after. None of them failed with the message of the original run.
+
+`RTCPeerConnection-onicecandidateerror.https.html` needs `addTrack()`, which is behind `dom_webrtc_transceiver_enabled`. Its first case expects an address whenever the port is not 0, and both are null here. The second case lists four servers. A page with the same servers but a data channel got exactly the URLs that it expects.
 
 ## What `rtc` would need
 
