@@ -65,14 +65,19 @@ Four pages newly time out in step 1. `MediaStream-MediaElement-firstframe`, `Med
 
 ### Steps 4 and 5
 
-The ten entries were measured together on stage 1290, `dropwdframepaint`, with the same 2,161 pages and options as above.
+The ten entries were measured together on stage 1504, `svgcsstransform`, followed by the pending WebRTC entries and `mediarecorder`. The 2,161 pages and options are the same as above. The entries conflict with those pending ones, so they land after them.
 
 | Build | Pages | Assertions | Timeouts | Errors | Crashes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dropwdframepaint` | 781 / 2,161 | 36,404 / 49,302 | 109 | 126 | 0 |
-| [`playtimeupdate`](../pending/playtimeupdate/focused.json.gz) | 797 / 2,161 | 36,614 / 49,340 | 106 | 126 | 0 |
+| `mediarecorder` | 905 / 2,161 | 37,753 / 49,591 | 113 | 117 | 0 |
+| [`playtimeupdate`](../pending/playtimeupdate/focused.json.gz) | 921 / 2,161 | 37,963 / 49,629 | 110 | 117 | 0 |
 
-This gained 16 pages and lost no page or assertion. The 24 pages that changed ran five more times on both builds with the same results. Every entry passes the rooting lint on its own.
+The entries gain 16 pages and 210 assertions, and lose no page. The 26 pages that changed ran five more times on both builds, and 24 of them gave the same results every time. The other two vary between runs:
+
+* `webrtc/RTCDataChannel-worker-GC.html` lost one assertion, its control test. That passed in the first run without the entries and failed in the five repeats, so the loss is not theirs.
+* One more assertion of `track-active-cues.html` passed in two of six runs with the entries and in none without. It is not counted above.
+
+Every entry passes the rooting lint on its own.
 
 * **Constraints and settings, 13 pages:** `GUM-echoCancellation-all`, `-boolean` and `-remote-only`, `GUM-impossible-constraint`, `GUM-invalid-facing-mode`, `GUM-required-constraint-with-ideal-value`, `MediaDevices-getSupportedConstraints`, `MediaDevices-getUserMedia`, `MediaStreamTrack-getCapabilities`, `MediaStreamTrack-getSettings`, `MediaStreamTrack-getSettings-ended`, `overconstrained_error` and `idlharness`. `GUM-required-constraint-with-ideal-value` needs the player too.
 * **Player, three pages:** `MediaStream-MediaElement-firstframe`, `MediaStream-MediaElement-preload-none` and `MediaStream-removetrack`. They no longer time out.
@@ -135,7 +140,7 @@ The same pages also ran on a build with the GStreamer backend. It denied every r
 
 ## Still unsafe with real devices
 
-The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way.
+The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, and stays that way for now, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way. [Issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475) tracks the list below.
 
 * **Nothing shows that capture is running.** This is a decision for servoshell.
 * **`enabled = false` does not turn the device off, and clones can defeat it.** With `trackenabled`, a disabled microphone is silent and a disabled camera is black. The device stays open and its light stays on. With GStreamer, a track and its clones share one source. If a page keeps an enabled clone, for example for a volume meter, the disabled original still carries sound. This was only tried with test signals. What was captured just before still arrives.
@@ -170,7 +175,7 @@ The adapted check differs in what it exposes and when, in handling late answers,
 * The fake devices and the GStreamer backend were tried before the rebase only.
 * For steps 4 and 5, the unit tests of the `servo-media-streams` and `servo-media-gstreamer` crates pass. One of them disables a microphone and a camera made of test signals and checks every byte.
 * A local page changed streams from script: constraints on a playing video, disabled tracks and their clones, tracks added after the end, streams that start empty, another `srcObject`, a removed and adopted element, and huge, tiny and empty constraints. It found that a frame rate of 0 was accepted, which is fixed.
-* The browser was also built with GStreamer on the current `main` and these entries, and ran the same local pages with GStreamer’s test sources. **Playing captured video crashes the page there without the pending entry `streamencoder`.** The code that encodes video set `error-resilient` and `picture-id-mode` from text, which GStreamer 1.24.2 refuses. The unpatched pin has the same two lines.
+* Before the entries were rebased on the pending WebRTC ones, the browser was also built with GStreamer, and ran the same local pages with its test sources. **Playing captured video crashes the page there without the pending entry `streamencoder`.** The code that encodes video set `error-resilient` and `picture-id-mode` from text, which GStreamer 1.24.2 refuses. The unpatched pin has the same two lines.
 * With the same two changes as `streamencoder` in a throwaway build, 14 of the 16 `srcObject` tests in the local copy pass. In the other two, time keeps moving while the element is paused. A disabled camera was black at the first sample, 0.12 seconds later, and stayed black for 2.5 seconds. Frames already on their way are still shown, which took longer than 0.15 seconds right after playback started. Six of nine tests in the local page of changes from script fail there, and all nine pass with the dummy backend. A second element could not play the same microphone, and a video whose stream first had no live track stayed without metadata after a camera track was added. Two fail because the test sources do not report their sizes, one because it samples before the picture turns black, and one because of the pause.
 * The machine has no IPv6, which the runner’s HTTP/3 server needs, so the runs left that server out on all builds. No selected page passes or fails because of it.
 * The runner read preferences from the unpatched checkout before. It now uses those of each stage, since Servo stops at a name it does not know.
