@@ -13,7 +13,9 @@
 static void *run(void *unused) {
     void *(*volatile copy)(void *, const void *, size_t) = memcpy;
     char buffer[32], *freed = malloc(32);
-    usleep(100000);  // Let the browser start, but come before the page is done.
+    // Let the browser start, but come before a fuzz page is done. A WPT run needs about 2500.
+    char *delay = getenv("CONTROL_DELAY_MS");
+    usleep((delay ? atoi(delay) : 100) * 1000);
     free(freed);
     copy(buffer, freed, 32);
     write(2, buffer, 1);

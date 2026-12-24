@@ -107,26 +107,32 @@ def fuzz_logs(directory):
 
 
 def wpt_logs(raw):
-    """Yield each WPT page with what the browser printed while it ran.
+    """Yield each WPT page with the reports that began while it ran.
 
     The log names a browser only by its process, so pages that ran at the same time share its
-    output. Repeat a page alone to see whether a report is its own.
+    reports. Repeat a page alone to see whether a report is its own. One that comes between pages
+    goes to the page before, and one before the first page is listed as `startup`.
     """
-    running, output, order = {}, {}, []
+    running, output, owners, last = set(), {}, {}, "startup"
     with raw.open() as lines:
         for line in lines:
             entry = json.loads(line)
             if entry["action"] == "test_start":
-                running[entry["test"]] = output[entry["test"]] = []
-                order.append(entry["test"])
+                last = entry["test"]
+                running.add(last)
+                output.setdefault(last, [])
             elif entry["action"] == "test_end":
-                running.pop(entry["test"], None)
+                running.discard(entry["test"])
             elif entry["action"] == "process_output":
-                for page in running.values():
-                    page.append((entry["process"], entry["data"]))
-    for page in order:
+                process = entry["process"]
+                if START.search(entry["data"]):
+                    owners[process] = sorted(running) or [last]
+                # A page can end before the sanitizer has printed its whole report.
+                for page in owners.get(process, []):
+                    output.setdefault(page, []).append((process, entry["data"]))
+    for page, printed in output.items():
         # Keep the lines of one browser together, or two reports could mix.
-        yield page, "\n".join(data for _, data in sorted(output[page], key=lambda item: str(item[0])))
+        yield page, "\n".join(data for _, data in sorted(printed, key=lambda item: str(item[0])))
 
 
 def choose(rows):

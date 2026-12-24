@@ -125,15 +125,18 @@ class SanitizerTest(unittest.TestCase):
                 json.dumps({"kind": "layout", "seed": seed}) + "\n" for seed in range(3)))
             (fuzz / "layout-1.log").write_text(ASAN)
             raw = fuzz / "wpt.raw"
-            # The report belongs to the page that runs while the browser prints it.
+            # The report belongs to the page that runs when it begins, even if the page ends first.
+            begun, *stack = ({"action": "process_output", "process": 71, "data": line}
+                             for line in ASAN.splitlines()[2:])
             events = [{"action": "test_start", "test": "/a.html"}, {"action": "test_end", "test": "/a.html"},
                       {"action": "test_start", "test": "/b.html"},
-                      *({"action": "process_output", "process": 71, "data": line} for line in ASAN.splitlines()),
-                      {"action": "test_end", "test": "/b.html"}]
+                      begun, {"action": "test_end", "test": "/b.html"}, *stack,
+                      {"action": "test_start", "test": "/c.html"}, {"action": "test_end", "test": "/c.html"}]
             raw.write_text("".join(json.dumps(event) + "\n" for event in events))
             pages, found = sanitizer.count([("fuzz", sanitizer.fuzz_logs(fuzz)), ("wpt", sanitizer.wpt_logs(raw))])
-        self.assertEqual(pages, {"fuzz": 3, "wpt": 2})
-        [report] = found.values()
+        self.assertEqual(pages, {"fuzz": 3, "wpt": 3})
+        [(title, report)] = found.items()
+        self.assertIn("script::dom::node::Node::remove", title)
         self.assertEqual(report, {"kind": "use after free", "pages": ["layout-1", "/b.html"]})
 
 
