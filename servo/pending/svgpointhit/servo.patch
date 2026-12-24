@@ -1,0 +1,307 @@
+Subject: [PATCH] servo: Add `isPointInFill()` and `isPointInStroke()`
+
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index 49b321581f8bf74b21a47a7f2c016ba4e98b2142..6d72db568c699f60b7826409e1bf67d739aa05e3 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -23,6 +23,7 @@ use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize
+ use style::values::specified::svg_path::{PathCommand, SVGPathData, SVGPathPosition};
+ 
+ mod bounds;
++mod hit;
+ mod matrix;
+ mod motion;
+ 
+@@ -153,6 +154,10 @@ impl SVGGeometryElement {
+     /// the end of the equivalent path or at the requested distance. Both
+     /// queries use local user units, independent of the pathLength attribute.
+     pub(super) fn measure_path(&self, cx: &mut JSContext, distance: f64) -> (f64, Option<Point>) {
++        self.query_equivalent_path(cx, Distance(distance))
++    }
++
++    fn query_equivalent_path<Q: GeometryQuery>(&self, cx: &mut JSContext, query: Q) -> Q::Output {
+         let element = self.upcast::<Element>();
+         let name = element.local_name();
+         // The points of a polygon or polyline and the endpoints of a
+@@ -181,7 +186,7 @@ impl SVGGeometryElement {
+             style.as_deref(),
+             animated.as_deref().unwrap_or_default(),
+             || self.upcast::<SVGElement>().viewport_size(cx),
+-            Distance(distance),
++            query,
+         )
+     }
+ }
+diff --git a/components/script/dom/svg/geometry/hit.rs b/components/script/dom/svg/geometry/hit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f76f6445441e08b2f69d61ac12071871f00d706c
+--- /dev/null
++++ b/components/script/dom/svg/geometry/hit.rs
+@@ -0,0 +1,206 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://svgwg.org/svg2-draft/types.html#InterfaceSVGGeometryElement>
++
++use html5ever::LocalName;
++use js::context::JSContext;
++use kurbo::{
++    Affine, BezPath, Cap, Join, ParamCurveNearest, PathEl, Point, Rect, Shape, Stroke, StrokeOpts,
++};
++use servo_arc::Arc as ServoArc;
++use style::properties::ComputedValues;
++use style::values::computed::svg::{StrokeLinecap, StrokeLinejoin, VectorEffect};
++use style::values::computed::{FillRule, LengthPercentage};
++use style::values::generics::svg::{SVGLength, SVGStrokeDashArray};
++
++use super::{Axis, GeometryQuery, MatrixTarget, ellipse, measure, resolve_unzoomed, rounded_rect};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::element::Element;
++use crate::dom::node::Node;
++use crate::dom::svg::numeric::{Component, NumericAttribute};
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svggeometryelement::SVGGeometryElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++
++/// A dashed path has at most this many repetitions of the pattern. Dashes that are shorter than
++/// that can't be told apart from each other.
++const MAX_DASH_REPETITIONS: f64 = 100_000.;
++
++/// The equivalent path of a shape.
++struct EquivalentPath;
++
++impl GeometryQuery for EquivalentPath {
++    type Output = BezPath;
++
++    fn path(self, elements: impl Iterator<Item = PathEl>) -> Self::Output {
++        let mut elements = elements.take_while(PathEl::is_finite).peekable();
++        if !matches!(elements.peek(), Some(PathEl::MoveTo(_))) {
++            return BezPath::new();
++        }
++        elements.collect()
++    }
++
++    fn rect(self, rect: Rect, rx: f64, ry: f64) -> Self::Output {
++        if rx <= 0. || ry <= 0. {
++            return self.path(rect.path_elements(0.));
++        }
++        self.path(rounded_rect(rect, rx, ry).iter())
++    }
++
++    fn ellipse(self, center: Point, rx: f64, ry: f64) -> Self::Output {
++        self.path(ellipse(center, rx, ry))
++    }
++}
++
++/// The largest distance of the point or the path from the origin.
++fn magnitude(path: &BezPath, point: Point) -> f64 {
++    let bounds = path.control_box();
++    [bounds.x0, bounds.y0, bounds.x1, bounds.y1, point.x, point.y]
++        .into_iter()
++        .fold(0., |magnitude, coordinate| magnitude.max(coordinate.abs()))
++}
++
++/// Points on the path itself are inside of it. The attributes that the path comes from have single
++/// precision.
++fn is_on_path(path: &BezPath, point: Point) -> bool {
++    let tolerance = magnitude(path, point) * 1e-6;
++    path.segments()
++        .any(|segment| segment.nearest(point, tolerance).distance_sq <= tolerance * tolerance)
++}
++
++impl SVGGeometryElement {
++    fn connected_style(&self, cx: &mut JSContext) -> Option<ServoArc<ComputedValues>> {
++        self.upcast::<Node>()
++            .is_connected()
++            .then(|| self.upcast::<Element>().style(cx))
++            .flatten()
++    }
++
++    pub(in crate::dom::svg) fn is_point_in_fill(&self, cx: &mut JSContext, point: Point) -> bool {
++        if !point.is_finite() {
++            return false;
++        }
++        let path = self.query_equivalent_path(cx, EquivalentPath);
++        if is_on_path(&path, point) {
++            return true;
++        }
++        // Open subpaths are implicitly closed.
++        let elements = path.elements();
++        let mut closed = Vec::with_capacity(elements.len() + 1);
++        for (index, element) in elements.iter().enumerate() {
++            if index != 0 &&
++                matches!(element, PathEl::MoveTo(_)) &&
++                !matches!(elements[index - 1], PathEl::ClosePath)
++            {
++                closed.push(PathEl::ClosePath);
++            }
++            closed.push(*element);
++        }
++        if !matches!(closed.last(), None | Some(PathEl::ClosePath)) {
++            closed.push(PathEl::ClosePath);
++        }
++        let path = BezPath::from_vec(closed);
++        let fill_rule = self.connected_style(cx).map_or(FillRule::Nonzero, |style| {
++            style.get_inherited_svg().fill_rule
++        });
++        match fill_rule {
++            FillRule::Nonzero => path.winding(point) != 0,
++            FillRule::Evenodd => path.winding(point) % 2 != 0,
++        }
++    }
++
++    pub(in crate::dom::svg) fn is_point_in_stroke(
++        &self,
++        cx: &mut JSContext,
++        mut point: Point,
++    ) -> bool {
++        if !point.is_finite() {
++            return false;
++        }
++        let mut path = self.query_equivalent_path(cx, EquivalentPath);
++        if path.elements().is_empty() {
++            return false;
++        }
++        let mut stroke = Stroke::new(1.).with_caps(Cap::Butt).with_join(Join::Miter);
++        if let Some(style) = self.connected_style(cx) {
++            // The stroke of a `non-scaling-stroke` element is in the coordinate system of the
++            // host, rather than in its own.
++            if style
++                .get_svg()
++                .vector_effect
++                .contains(VectorEffect::NON_SCALING_STROKE)
++            {
++                let matrix: Affine = self
++                    .upcast::<SVGGraphicsElement>()
++                    .user_space_matrix(cx, MatrixTarget::DocumentViewport);
++                path = matrix * path;
++                point = matrix * point;
++            }
++            stroke = self.stroke_style(cx, &style, &path);
++        }
++        if stroke.width <= 0. {
++            return false;
++        }
++        let size = path.control_box().size().max_side().max(stroke.width);
++        let outline = kurbo::stroke(path, &stroke, &StrokeOpts::default(), size * 1e-5);
++        outline.winding(point) != 0 || is_on_path(&outline, point)
++    }
++
++    /// <https://svgwg.org/svg2-draft/painting.html#StrokeShape>
++    fn stroke_style(&self, cx: &mut JSContext, style: &ComputedValues, path: &BezPath) -> Stroke {
++        let svg = style.get_inherited_svg();
++        let zoom = style.effective_zoom;
++        let basis = Axis::Diagonal.basis(self.upcast::<SVGElement>().viewport_size(cx));
++        let resolve = |length: &LengthPercentage| f64::from(resolve_unzoomed(length, basis, zoom));
++        let width = match &svg.stroke_width {
++            SVGLength::LengthPercentage(width) => resolve(&width.0),
++            SVGLength::ContextValue => 1.,
++        };
++        let stroke = Stroke::new(width)
++            .with_caps(match svg.stroke_linecap {
++                StrokeLinecap::Butt => Cap::Butt,
++                StrokeLinecap::Round => Cap::Round,
++                StrokeLinecap::Square => Cap::Square,
++            })
++            .with_join(match svg.stroke_linejoin {
++                StrokeLinejoin::Miter => Join::Miter,
++                StrokeLinejoin::Round => Join::Round,
++                StrokeLinejoin::Bevel => Join::Bevel,
++            })
++            .with_miter_limit(f64::from(svg.stroke_miterlimit.0));
++
++        let SVGStrokeDashArray::Values(dashes) = &svg.stroke_dasharray else {
++            return stroke;
++        };
++        if dashes.is_empty() {
++            return stroke;
++        }
++        // <https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute>
++        let (length, _) = measure(path.iter(), f64::INFINITY);
++        let path_length = NumericAttribute {
++            name: LocalName::from("pathLength"),
++            component: Component::Single,
++        }
++        .value::<f32>(self.upcast());
++        let has_path_length = self
++            .upcast::<Element>()
++            .has_attribute(&LocalName::from("pathLength"));
++        let scale = if has_path_length && path_length >= 0. {
++            length / f64::from(path_length)
++        } else {
++            1.
++        };
++        let dashes: Vec<f64> = dashes.iter().map(|dash| resolve(&dash.0) * scale).collect();
++        let period: f64 = dashes.iter().sum();
++        if !period.is_finite() || period <= 0. || length / period > MAX_DASH_REPETITIONS {
++            return stroke;
++        }
++        let offset = match &svg.stroke_dashoffset {
++            SVGLength::LengthPercentage(offset) => resolve(offset) * scale,
++            SVGLength::ContextValue => 0.,
++        };
++        stroke.with_dashes(offset, dashes)
++    }
++}
+diff --git a/components/script/dom/svg/svggeometryelement.rs b/components/script/dom/svg/svggeometryelement.rs
+index 7a729d6abba2394fc432a7e115f9ad8331b0023a..1a855370e22127e49c22d3248885d2fc821ad512 100644
+--- a/components/script/dom/svg/svggeometryelement.rs
++++ b/components/script/dom/svg/svggeometryelement.rs
+@@ -5,8 +5,10 @@
+ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix};
+ use js::context::JSContext;
++use kurbo::Point;
+ use stylo_dom::ElementState;
+ 
++use crate::dom::bindings::codegen::Bindings::DOMPointBinding::DOMPointInit;
+ use crate::dom::bindings::codegen::Bindings::SVGGeometryElementBinding::SVGGeometryElementMethods;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+@@ -56,6 +58,17 @@ impl SVGGeometryElement {
+ 
+ impl SVGGeometryElementMethods<crate::DomTypeHolder> for SVGGeometryElement {
+     animated_number_getter!(PathLength, "pathLength", Single);
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__isPointInFill>
++    fn IsPointInFill(&self, cx: &mut JSContext, point: &DOMPointInit) -> bool {
++        self.is_point_in_fill(cx, Point::new(point.x, point.y))
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__isPointInStroke>
++    fn IsPointInStroke(&self, cx: &mut JSContext, point: &DOMPointInit) -> bool {
++        self.is_point_in_stroke(cx, Point::new(point.x, point.y))
++    }
++
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__getTotalLength>
+     fn GetTotalLength(&self, cx: &mut JSContext) -> Finite<f32> {
+         let (length, _) = self.measure_path(cx, f64::INFINITY);
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 5ea46fa462467f82b053745cd98196c66fcdd066..e79e3e7033f4ac7085f8a3f7f0c9194079eaa953 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1712,7 +1712,7 @@ DOMInterfaces = {
+ 
+ 'SVGGeometryElement': {
+     'weakReferenceable': True,
+-    'cx': ['GetPointAtLength', 'GetTotalLength', 'PathLength'],
++    'cx': ['GetPointAtLength', 'GetTotalLength', 'IsPointInFill', 'IsPointInStroke', 'PathLength'],
+ },
+ 
+ 'SVGGradientElement': {
+diff --git a/components/script_bindings/webidls/SVGGeometryElement.webidl b/components/script_bindings/webidls/SVGGeometryElement.webidl
+index 45006ff268f944078bab4ebd2dc650430c3ea7d8..704d05977f0a26f937ebf5d9ac2ddefab7dbf365 100644
+--- a/components/script_bindings/webidls/SVGGeometryElement.webidl
++++ b/components/script_bindings/webidls/SVGGeometryElement.webidl
+@@ -7,8 +7,8 @@
+ interface SVGGeometryElement : SVGGraphicsElement {
+   [SameObject] readonly attribute SVGAnimatedNumber pathLength;
+ 
+-  //boolean isPointInFill(optional DOMPointInit point = {});
+-  //boolean isPointInStroke(optional DOMPointInit point = {});
++  boolean isPointInFill(optional DOMPointInit point = {});
++  boolean isPointInStroke(optional DOMPointInit point = {});
+   float getTotalLength();
+   [Throws] DOMPoint getPointAtLength(float distance);
+ };
