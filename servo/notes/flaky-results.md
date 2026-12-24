@@ -2,7 +2,36 @@
 
 The rate wanted is the share of WPT pages whose result changes between runs of the same build. A page's result is its status in the full runs, so `OK` means that an assertion failed.
 
-**Status: the repeated runs of this series are not done yet.** The figures below come from wpt.fyi and from results that were already saved.
+## This series and unpatched Servo
+
+A random sample of 15,000 pages ran twice on one build of each on 24 December 2026:
+
+| Build | Changed in two runs | 95% interval | Without test262 | Only an assertion changed |
+|---|---:|---:|---:|---:|
+| Unpatched pin | 3 (0.020%) | 0.007%–0.059% | 0.034% | 3 |
+| Stage 1504, `svgcsstransform` | 5 (0.033%) | 0.014%–0.078% | 0.057% | 1 |
+
+The difference is within the error, so this doesn't show that the patches make results more or less stable. Both intervals include the 0.046% of pages that differ between two runs of upstream Servo on wpt.fyi.
+
+| Page | Unpatched pin | Stage 1504 |
+|---|---|---|
+| `html/semantics/forms/the-select-element/multiple-pickers-crash.html` | `PASS`, `CRASH` | `PASS`, `TIMEOUT` |
+| `html/browsers/browsing-the-web/navigating-across-documents/navigation-unload-same-origin-fragment.html` | `PASS`, `OK` | steady |
+| `webdriver/tests/classic/element_click/navigate.py` | `OK`, `TIMEOUT` | steady |
+| `event-timing/buffered-and-duration-threshold.html` | steady | `PASS`, `OK` |
+| `html/browsers/browsing-the-web/scroll-to-fragid/embedded-svg-document-fragment-does-not-scroll-parent.tentative.html` | steady | `PASS`, `OK` |
+| `html/browsers/browsing-the-web/unloading-documents/005.html` | steady | `TIMEOUT`, `OK` |
+| `pointerevents/compat/pointerevent_touch-action_two-finger_interaction.html` | steady | `TIMEOUT`, `OK` |
+
+Eight pages are too few to say which directories flip most. The wpt.fyi runs below show that better.
+
+A second check ran 111 pages six times on each build. They had flipped in upstream Servo on wpt.fyi or in the saved macOS results, so this is not a rate. On the pin 19 changed status, and at stage 1504 17 did, 12 of them the same pages. Examples are `beacon/beacon-basic.https.window.html`, both `fetch/stale-while-revalidate` pages, `download-referrerpolicy.html` and `RTCRtpSender-maxFramerate.https.html`. Most of the 111 pages stayed steady here.
+
+Limits:
+
+- The runs used one Linux x86_64 machine with four processes, the dummy media backend and the h2 flow-control harness. More load may cause more timeouts.
+- `main` has added stages since stage 1504. They were not run.
+- The proxy refused `download.servo.org`, so the nightly that wpt.fyi ran could not be repeated here.
 
 ## Rates on wpt.fyi
 
@@ -29,7 +58,17 @@ The other repeats cannot give a rate. Most reran pages because they had changed,
 
 ## How large a sample
 
-At a rate of 0.1%, a random sample needs about 15,000 pages for an error of ±50%, 61,000 for ±25% and 96,000 for ±20%. A sample of a few thousand pages finds a handful of flips and says little.
+The rarer the flips, the more pages a rate needs:
+
+| Rate | Pages for ±50% | Pages for ±25% |
+|---:|---:|---:|
+| 0.03% | 51,000 | 205,000 |
+| 0.05% | 31,000 | 123,000 |
+| 0.1% | 15,000 | 61,000 |
+
+The suite has 128,648 pages. At about 0.03% for two runs, 15,000 pages give an order of magnitude. Two full runs would find about 40 pages, for an error near ±30%. More runs also help, because they find more pages, but the result is then only comparable with the same number of runs.
+
+The sample took 29 minutes a run at stage 1504 and 43 minutes on the pin, with four processes on four cores. At that speed a full run takes about four and six hours. A repeatable figure for the dashboard needs two full runs of one build on one machine, and four to compare with the wpt.fyi table.
 
 ## How others track it
 
@@ -53,4 +92,12 @@ For another browser version, download the `raw_results_url` of each run from `ht
 python3 scripts/servo_flaky.py --save-peer wptfyi-chrome --changed changed.txt chrome-?.json
 ```
 
-For a build of this series, run the pages that `--sample PAGES` prints several times with `servo_wpt.py`, then pass the reports to `--save STAGE`.
+For a build of this series, make it with `replay_servo.py --build`, run the sample several times, and save the reports. `--save` does not replace a saved file, so delete the old one first. The figures above used:
+
+```sh
+python3 scripts/servo_flaky.py --sample 15000 > sample.txt
+# For each run, with --stage base for the unpatched pin
+.runs/servo-pair/servo/.venv/bin/python scripts/servo_wpt.py --out .runs/servo-pair --wpt .runs/servo-wpt-tests \
+  --harness h2flow --stage svgcsstransform --urls sample.txt --report top-1.json --processes 4
+python3 scripts/servo_flaky.py --save svgcsstransform top-1.json top-2.json
+```
