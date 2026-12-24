@@ -549,22 +549,22 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group.
 467. **Measure flex baselines from the correct cross edge.** Convert the item’s block-relative distance to the container’s cross direction.
 468. **Align first and last flex baseline groups separately.** Calculate the extent of each group and keep its baseline relative to the line.
-469. **Expose Navigation API navigate and reload methods.** Keep method promises and the supplied info value alive until the matching navigation commits or fails.
+469. **Expose Navigation API navigate and reload methods.** Keep method promises and the supplied info value alive until the matching navigation commits or fails. The `state` option reaches a new document only with `navigatestate`, and then only without platform objects. [What is still missing](notes/navigation-api.md#what-is-still-missing) lists the limits of stages 469 to 484.
 470. **Handle intercepted navigations in the active document.** Use the shared URL and history steps for commits and wait for interception handlers.
 471. **Expose the active navigation transition.** Complete the matching transition without clearing a replacement started by a success or error handler.
 472. **Scroll intercepted navigations to their fragment.** Use the document’s indicated part for both automatic scrolling and explicit scroll requests.
 473. **Reset focus after intercepted navigation.** Use the focus sequence to detect handler changes even if focus returns to the original element.
-474. **Resolve Navigation API traversal targets.** Map same-document history entries to joint history steps and settle traversal promises.
+474. **Resolve Navigation API traversal targets.** Map same-document history entries to joint history steps and settle traversal promises. Entries in other documents need stage 642. A document that the session history dropped for length returns with one entry and a new key ([limits](notes/navigation-api.md#what-is-still-missing)).
 475. **Parse history state URLs using the document encoding.** Keep the current URL for an empty argument.
 476. **Convert negative history offsets without negation.** Use the unsigned magnitude for backward traversal, including the smallest signed offset.
 477. **Restore scroll positions on same-document traversal.** Respect the entry’s scroll restoration mode and saved offset before falling back to fragment scrolling.
-478. **Observe classic history traversal through the Navigation API.** Account for joint history offsets when dispatching traversal events for script-driven history changes.
+478. **Observe classic history traversal through the Navigation API.** Account for joint history offsets when dispatching traversal events for script-driven history changes. Traversals from the browser's buttons or another frame fire no `navigate` event until `observedtraversals`, and that event cannot be cancelled ([limits](notes/navigation-api.md#what-is-still-missing)).
 479. **Normalize form data while encoding the submission.** Leave the original entry list intact for consumers of the navigation event.
 480. **Pass form submissions to navigation observers.** Carry the originating form controls and submission data through the appropriate navigation steps.
 481. **Preserve automatic history handling for links.** Let navigation decide whether an existing target should replace its entry.
-482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes.
+482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes. Only `content="0"` counts here. `refreshreload` adds `0;` and `0; url=`, and a refresh to the page's own address stays a `replace` ([limits](notes/navigation-api.md#what-is-still-missing)).
 483. **Expose the source and destination of navigation activation.** Keep the activation’s original entry available even if script replaces it before first reading navigation.
-484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary. This stage lists them in `entries()`. Navigating to them needs the joint history lookup added in stage 642.
+484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary. This stage lists them in `entries()`. Navigating to them needs the joint history lookup added in stage 642. Entries after the current one are lost with a document that was dropped for length ([limits](notes/navigation-api.md#what-is-still-missing)).
 485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
@@ -578,7 +578,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 495. **Replace the sole initial blank entry on history updates.** Use the document’s initial state even if an earlier history update changed the displayed URL.
 496. **Cancel pending navigation when a child frame is removed.** Notify the constellation before callbacks can reconnect the frame and settle outstanding navigation promises.
 497. **Keep the original navigation timing type.** Report the load that created the document independently of subsequent same-document traversals.
-498. **Preserve exception details on navigation errors.** Reuse the script error report to populate the navigation error event.
+498. **Preserve exception details on navigation errors.** Reuse the script error report to populate the navigation error event. The change is in the shared error report, so `reportError()` and everything else that reads the report show the exception name too.
 499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
 500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
 501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.

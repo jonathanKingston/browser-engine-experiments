@@ -1,6 +1,6 @@
 # Navigation API: the preference, a review, and what is still missing
 
-Stages 431–439, 469–484, 493–500, 511–512 and 546–551 added the Navigation API. A code review of them listed eight problems and some smaller ones ([#110](https://github.com/jonathanKingston/browser-engine-experiments/issues/110)). This note records which of them later stages had already fixed, what nine pending entries change, and the limits that remain.
+Stages 431–439, 469–484, 493–500, 511–512 and 546–551 added the Navigation API. A code review of them listed eight problems and some smaller ones ([#110](https://github.com/jonathanKingston/browser-engine-experiments/issues/110)). This note records which of them later stages had already fixed, what ten pending entries change, and the limits that remain.
 
 ## The preference
 
@@ -14,7 +14,7 @@ With the preference off, `window.navigation` and the eight interfaces are not de
 
 ## What the review found
 
-Each row was tried with a small page on a build of the series through `remotenavigation` (stage 1522 and the pending history entries), and again with the nine entries. The pinned Servo has no Navigation API, so none of this comes from upstream.
+Each row was tried with a small page on a build of the series through `remotenavigation` (stage 1522 and the pending history entries), and again with the ten entries. The pinned Servo has no Navigation API, so none of this comes from upstream.
 
 | Item | Before | With the entries |
 |---|---|---|
@@ -34,6 +34,7 @@ Each row was tried with a small page on a build of the series through `remotenav
 | `traverseTo()` past a discarded frame document | Already fixed: both promises fulfil | Same |
 | `navigate('file:…')` refused, `location.href` not ([#117](https://github.com/jonathanKingston/browser-engine-experiments/issues/117)) | A web page opens the file through `location.href` or a link | Refused on every path. `filenavigation` |
 | Fragment entries of a discarded top-level document in the embedder's history list | With `session_history_max_length=1`, a page that adds `#1` and `#2` and then loads two more documents is listed as `#2`, `#2`, `#2`, second, third | Listed as the page, `#1`, `#2`, second, third. `historylisturls`. A page cannot see the list, so both builds printed it from a temporary line in the constellation |
+| Stage 498 is described as changing navigation errors only | `reportError(new TypeError('boom'))` reports `TypeError: boom` | Same. The README now says the change is shared |
 | `stop_delaying_load_events_mode()` missed when a child navigation is aborted | Does not apply: nothing reads the flag. `WindowProxy` only sets it, as in the pinned Servo. The parent's `load` fired on a page that aborts a frame navigation from `beforeunload` | No change |
 
 The pages are short. Two of them:
@@ -67,11 +68,14 @@ Further pages cover a deferred traversal whose handler rejects or is replaced by
 
 ## WPT
 
-1,189 pages ran on both builds on Linux x86_64: `/navigation-api/`, `/html/browsers/history/`, `/html/browsers/browsing-the-web/`, `/navigation-timing/`, the `meta` element and form submission. The build before passed 1,004 and 1,005 pages in two runs. The build with the entries passed 1,005.
+1,189 pages ran on both builds on Linux x86_64: `/navigation-api/`, `/html/browsers/history/`, `/html/browsers/browsing-the-web/`, `/navigation-timing/`, the `meta` element and form submission. The build before passed 1,004 and 1,005 pages in two runs. The build with the entries passed 1,005 with nine of them and 1,006 with all ten.
 
 * Gained: `navigation-api/navigation-activation/activation-traverse-not-in-entries.html`, from `activationfrom`.
-* `html/browsers/history/the-history-interface/001.html` varies on both builds. It passes 40, 39 or 36 of its 40 assertions, and the saved comparison leaves it out. The page never reads `navigation`. The counts are in the pull request that added these entries.
-* `scroll-to-fragid/embedded-svg-document-fragment-does-not-scroll-parent.tentative.html`, `location_replace_session_history.html` and `intercept-cross-origin-focus-without-user-activation.html` differed between the two runs of the first build.
+* Six pages vary on both builds, and the saved comparison leaves them out. It has 1,183 pages: 1,003 passed before and 1,004 after.
+  * `html/browsers/history/the-history-interface/001.html` never reads `navigation`. In 33 runs of the page alone it passed all 40 assertions 20 times before and 17 times after, 39 of them 8 and 9 times, and 36 of them 5 and 7 times.
+  * In ten runs each, `navigation-unload-same-origin-fragment.html` passed 6 times before and 5 after, `unloading-documents/005.html` timed out 5 times before and 6 after, and `embedded-svg-document-fragment-does-not-scroll-parent.tentative.html` passed 1, 2 or 3 of its 3 assertions on both.
+  * `location_replace_session_history.html` ends in an error or a timeout on both. `intercept-cross-origin-focus-without-user-activation.html` differed between the two runs of the first build.
+* The 404 pages of the process check gave the same results with one process and with several. The tab test gave the same answers as on the build before the entries.
 
 Most of the fixes have no WPT page, which is why the review found them.
 
