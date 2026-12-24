@@ -204,24 +204,25 @@ class DashboardTests(unittest.TestCase):
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
 
-    def test_sanitizer_check_counts_reports_of_the_newest_stage_and_of_unpatched_servo(self):
+    def test_sanitizer_check_gives_the_memory_errors_of_the_newest_stage(self):
         def build(reports, **pages):
-            kinds = Counter(reports.values())
-            return {"pages": pages, "kinds": dict(kinds), "reports": {title: {"kind": kind} for title, kind in reports.items()}}
+            return {"pages": pages, "kinds": dict(Counter(reports.values())),
+                    "reports": {title: {"kind": kind} for title, kind in reports.items()}}
 
         builds = {"base-asan": build({}, fuzz=4, wpt=5), "base-tsan": build({"a": "data race"}, fuzz=2),
-                  "old-tsan": build({}, fuzz=2), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
+                  "old-asan": build({"e": "overflow", "f": "overflow"}, fuzz=4), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
                   "new-tsan": build({"a": "data race", "b": "data race", "c": "lock order"}, fuzz=2)}
         found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
-        self.assertEqual((found["count"], found["unpatched"]), (4, 1))
-        self.assertIn("stage 7 ", found["note"])
-        self.assertIn("AddressSanitizer found 1 (overflow 1) on 1,204 pages.", found["note"])
-        self.assertIn("ThreadSanitizer found 3 (data race 2, lock order 1) on 2 pages.", found["note"])
-        # A sanitizer that unpatched Servo was not built with has nothing to compare with.
-        del builds["base-asan"]
+        # The thread reports are in the note only, because their count changes with timing.
+        self.assertEqual(found["value"], "1 memory error")
+        self.assertIn("on 1,204 fuzz and WPT pages at stage 7. Unpatched Servo had 0 on 9 pages.", found["note"])
+        self.assertIn("ThreadSanitizer reported 3 distinct problems on 2 pages and 1 for unpatched Servo.", found["note"])
+        # A stage that only ThreadSanitizer ran on is not the newest with a memory count.
+        del builds["new-asan"]
         found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
-        self.assertEqual((found["count"], found["unpatched"]), (3, 1))
-        self.assertNotIn("AddressSanitizer", found["note"])
+        self.assertEqual(found["value"], "2 memory errors")
+        self.assertIn("on 4 fuzz and WPT pages at stage 3.", found["note"])
+        self.assertNotIn("ThreadSanitizer", found["note"])
 
     def test_webgl_suite_counts_pages_whose_runs_all_pass(self):
         rows = [{"url": "/_webgl/conformance/a.html", "chromium": "OK 2/2", "base": "OK 2/2", "old": "OK 2/2", "new": "OK 2/2"},
