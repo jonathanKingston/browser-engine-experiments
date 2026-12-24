@@ -71,19 +71,17 @@ A compromised process can lie about each. It could already ask for the cookies o
 
 ## Measurements
 
-These numbers are from the end of stage 1299. The entries now stand on `storageaccessdefault`, after stage 1504, and are being measured again there.
-
-Each entry was compared on the same 1,701 pages on Linux, just after `cookiecontext`, so without the blocking of third-party cookies. The pages cover cookies, Cookie Store, fetch, service workers, workers, navigation, history, forms, WebSockets, XHR, beacons, storage access, Content Security Policy and WebDriver.
+Each entry was compared on the same 1,701 pages on Linux, after `storageaccessdefault`, so with third-party cookies blocked. The pages cover cookies, Cookie Store, fetch, service workers, workers, navigation, history, forms, WebSockets, XHR, beacons, storage access, Content Security Policy and WebDriver.
 
 | Build | Pages passed | Assertions passed |
 |---|---:|---:|
-| `cookiecontext` | 1,268 | 11,111 |
-| `samesitecookies` | 1,281 | 11,141 |
-| `samesitelaxdefault` | 1,290 | 11,181 |
+| `storageaccessdefault` | 1,353 | 11,466 |
+| `samesitecookies` | 1,357 | 11,491 |
+| `samesitelaxdefault` | 1,355 | 11,498 |
 
-With the preference off, the 483 cookie and service worker pages among them give the results of `samesitecookies`, apart from one page about timing that varies on every build.
+Blocking already withholds many of the cookies that these entries withhold, so they gain less here. An earlier version was measured without blocking, on stage 1299: 1,268 pages, then 1,281 and 1,290.
 
-The one steady loss is the WebSocket page below. The other lost assertions are not about cookies, and vary between runs of the same build: `beacon-basic`, `iframe-src-204`, `send-redirect`, `window-open-popup`, `navigation-unload-same-origin-fragment` and `unload/004`. The last one crashed once with `samesitecookies`, in `OneshotTimers::fire_timer`: a timer fired after the list of timers was emptied. These patches don't touch that code, and ten more runs on each build passed.
+About cookies, `samesitecookies` gains 28 assertions, `samesitelaxdefault` gains 11, and neither loses any. The other changes vary between runs of the same build. Sixteen pages ran six more times on the three builds and with the preference off, and no loss was tied to one of them. `send-redirect` seemed to be, so it ran 20 more times each: it failed 9 times without the patches, 4 with `samesitecookies`, 6 with the default on and 7 with it off.
 
 An earlier version of the patches, with the same cookie code, was timed. Requests with 150 cookies are not measurably slower. In 20 rounds of 1,500 fetches, the builds with the patches took a median of 0.03 ms longer for a fetch of about 1.1 ms. A second run of the build without them took 0.02 ms longer than the first.
 
@@ -93,14 +91,16 @@ The new default needed changes to eleven existing unit tests. They used cookies 
 
 ## WPT pages that still fail
 
-With the preference off, the rest of `/cookies/samesite/` fails only because of cookies without the attribute. Firefox and Safari fail the same assertions. With it on, as it is by default, these are left:
+Without the blocking of third-party cookies, and with the preference off, the rest of `/cookies/samesite/` fails only because of cookies without the attribute. Firefox and Safari fail the same assertions. With it on, as it is by default, these are left:
 
 | Page | Why |
 |---|---|
 | `form-post-blank.https.html` and its reload page | The two-minute exception above. Chrome, Firefox and Safari fail them |
 | `get_all_cookies-default-samesite.html`, `get_named_cookie-default-samesite.html` | WebDriver should report `Lax` for a cookie without the attribute. Only Chrome does |
 
-The default also costs one page that passes without it, `/websockets/cookies/cross-origin-cookie-set.html`. It wants a cookie without the attribute to be stored from a cross-site WebSocket. Chrome fails it too. `third-party-cookie-accepted.https.html` in the same directory wants the opposite, and starts to pass.
+Blocking makes more of them fail, because they want `None` cookies in cross-site requests.
+
+Without blocking, the default also costs one page, `/websockets/cookies/cross-origin-cookie-set.html`. It wants a cookie without the attribute to be stored from a cross-site WebSocket. Chrome fails it too. `third-party-cookie-accepted.https.html` in the same directory wants the opposite, and starts to pass.
 
 ## Known gaps
 
