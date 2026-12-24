@@ -1,1 +1,0 @@
-**Tell the cookie store who asks.** Requests, `document.cookie`, `CookieStore` and WebSocket handshakes now say which ancestors their document has, using the sites that `storagekeysites` records. Nothing uses it yet. See the [note](notes/third-party-cookies.md).

@@ -62,7 +62,7 @@ Checked and kept:
 
 ## Outcomes
 
-The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
+The patches from `webkitgradientline` to `navigationconnection` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
 
 These numbers were measured on 24 December 2026 at stage 1756, `topanchormode`, and at the last entry of the batch, `navigationconnection`. Both builds use the same Linux setup. Some of the WebSocket pages over HTTP/2 vary between runs.
 

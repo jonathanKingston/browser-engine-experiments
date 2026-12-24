@@ -1,1 +1,0 @@
-**Detach the old style sheet when a link loads another one.** After `href` changed, `link.sheet` and `document.styleSheets` kept returning the old sheet, and rules inserted through it were lost. Drop when upstream clears its CSSOM sheet.

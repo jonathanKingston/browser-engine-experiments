@@ -1,1 +1,0 @@
-**Hide the overflow of SVG viewports by default.** The computed `overflow` of `<svg>`, `<symbol>`, `<image>`, `<marker>` and `<pattern>` was `visible`, while the drawing was clipped. Add the rule that SVG 2 has for browsers.

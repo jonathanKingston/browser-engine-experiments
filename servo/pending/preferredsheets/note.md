@@ -1,1 +1,0 @@
-**Apply only the preferred set of titled style sheets.** The first titled sheet names the set, and later sheets with another title start disabled. Every titled sheet applied before. Drop when upstream tracks the preferred name.

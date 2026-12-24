@@ -1,1 +1,0 @@
-**Synthesize a flex container's baseline from its first or last item.** When that item had no baseline, the container used one from a later item, or its own margin edge if there was none. It now uses the item's border edge. Upstream has the same bug. Drop when it is fixed there.

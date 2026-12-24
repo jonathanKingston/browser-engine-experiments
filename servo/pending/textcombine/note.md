@@ -1,1 +1,0 @@
-**Lay out `text-combine-upright: all`.** Vertical text can put a short piece of horizontal text, such as a date, in the space of one character. All of it was laid out as normal text. Wider text is now scaled down to fit. Ladybird has this too. An emphasis mark belongs to the composition as a whole. Drop when upstream lays it out.

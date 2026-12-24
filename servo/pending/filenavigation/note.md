@@ -1,1 +1,0 @@
-**Keep web pages from navigating to `file:` URLs, however they try.** Only `navigation.navigate()` refused, and `location.href`, links and forms still opened the file. The rule is now in the shared navigation steps, and `compat_local_file_navigation_enabled` turns it off.

@@ -1,1 +1,0 @@
-**Accept `:hover` and similar states after an unknown `::-webkit-` pseudo-element.** One such selector dropped the whole rule, including the other selectors in its list. Drop when Stylo accepts them for Servo.

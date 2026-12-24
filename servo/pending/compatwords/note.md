@@ -1,1 +1,0 @@
-**Make room for more than 64 `compat_*` switches.** The table that `compattable` added keeps one bit for each switch in a single 64-bit word. 56 are in use, and entries that are waiting add twelve. It now uses as many words as the switches need. Nothing else changes: the unit tests pass with the 56 switches and with 80 more added for the test. Drop with `compattable`.

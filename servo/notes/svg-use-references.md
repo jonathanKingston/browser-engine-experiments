@@ -8,7 +8,7 @@ Servo draws an inline `<svg>` from a serialized copy. For a `use` element that r
 
 **`xlink:href`.** Only an unprefixed `href` was looked up, so `<use xlink:href="#id">` drew nothing unless the element was in the same `<svg>`. With both attributes, the XML serializer of stage 1756 wrote `href` twice. That is not well formed, so none of the SVG was drawn. The unpatched Servo pin does the same on the same cases, with the same lookup and the same two `href` attributes, so the series did not cause this. `svgusexlink` gives the `use` element in the image the one reference that applies, `href` before `xlink:href` as [SVG 2 says](https://svgwg.org/svg2-draft/linking.html#XLinkRefAttrs), written as `href`. It also takes out an attribute named `xlink:href` in no namespace, which `setAttribute("xlink:href", …)` makes and which is not a reference. The XML would read its name as a prefix.
 
-The result does not depend on how the serializer writes prefixes. The pending `xmlserialization` entry changes that.
+The result does not depend on how the serializer writes prefixes. Stage 1891, `xmlserialization`, changes that.
 
 **Changes to the target.** A change inside an `<svg>` drew that `<svg>` again and no other. A `use` element elsewhere went on showing the old shape, and one whose target arrived later never drew it. This failed with `href` too. `svgusetarget` keeps, for each ID that an image looked up for a `use` element, the `<svg>` elements that did. They are drawn again when an element gets or loses that ID, which covers adding, removing and renaming, or when something changes in an element with that ID or below it. An ID that was looked up and not found is kept too.
 
@@ -72,6 +72,6 @@ A page with 3,000 `<svg>` elements that each refer to one shape and to one missi
 
 Style rules from outside an `<svg>` do not reach its shapes, whether they are drawn directly or through `use`. `<style>#t { fill: green }</style>` in the page leaves `<rect id="t" fill="red">` red, and Chromium draws it green. These entries do not change that.
 
-Other elements still get `href` twice from the serializer of stage 1756. A `linearGradient` with both `href` and `xlink:href` blanks its `<svg>`, and one with `xlink:href` alone works. The pending `xmlserialization` entry keeps the prefix, which should end that. These entries leave it alone.
+Other elements still get `href` twice from the serializer of stage 1756. A `linearGradient` with both `href` and `xlink:href` blanks its `<svg>`, and one with `xlink:href` alone works. Stage 1891, `xmlserialization`, keeps the prefix, which should end that. These entries leave it alone.
 
 Drop `svgusexlink` and `svgusetarget` when upstream Servo paints inline SVG without serializing it.

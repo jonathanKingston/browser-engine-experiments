@@ -1,1 +1,0 @@
-**Return the containing block of a fixed element as its `offsetParent`.** It was always null, even when a transformed ancestor contained the element, so `offsetLeft` and `offsetTop` were relative to the page. Without such an ancestor it is still null. Upstream has the same bug. Drop when it is fixed there.
