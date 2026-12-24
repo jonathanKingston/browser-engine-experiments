@@ -231,7 +231,7 @@ Five step 2 pages still fail:
 * **Lost:** one assertion, in `protocol/simulcast-answer.html`. It passed because `setParameters()` did nothing. libwebrtc offers a disabled encoding as `~rid`, which the test does not allow.
 * **Added lines:** 1,932, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
 
-The default build, with `rtc` and the preference off, has not been measured yet.
+The default build, with `rtc` and the preference off, passed 103 pages and 1,584 assertions before and 102 and 1,583 after. The difference is `mediacapture-streams/enumerateDevices-with-navigation.https.html`, which times out now and then. Repeated 30 times on each build, it timed out three times on both.
 
 What to know:
 
