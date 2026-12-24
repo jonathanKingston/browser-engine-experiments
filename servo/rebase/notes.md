@@ -26,3 +26,12 @@ Resolved by a model that was shown each conflict and each compiler message in tu
 * `servo/components/layout/flow/mod.rs`, line 2,644: Kept the stage's `flow_stretch_sizes`, orthogonal swapping, and local `content_box_sizes`/`padding_border_sums`, and kept upstream's `container_writing_mode` argument to `preferred_aspect_ratio`.
 * `servo/components/layout/formatting_contexts.rs`, line 410: Kept upstream's `preferred_aspect_ratio` call with `containing_block_writing_mode` and the stage's orthogonal-vs-inline dispatch for `constraint_space`.
 * Fix 1: Upstream added a `containing_block_writing_mode` argument to `ConstraintSpace::new`, but the stage's `orthogonal_content_sizes` still called it with three arguments, so it now passes `containing_block.style.writing_mode`.
+
+## absolute
+
+Upstream's version of the positioned sizing code solved the inline and block axes directly with the containing-block solvers and left orthogonal flows as a TODO, so the stage's older solver wiring did not apply cleanly. The resolution detects orthogonality with is_orthogonal_to, swaps the inline and block sizing solvers for automatic, stretch and computed-size resolution and swaps the laid-out content size before margin solving, while keeping inset and margin solving in the containing-block axes and leaving the content-measurement calls on containing_block_writing_mode. Recheck orthogonal insets, alignment, replaced boxes and floats, especially whether content measurement should follow the positioned box's writing mode rather than containing_block_writing_mode and whether swapped sizing still resolves correctly against the containing-block LogicalAxis.
+
+Resolved by a model that was shown each conflict and each compiler message in turn. It reported:
+
+* `servo/components/layout/positioned.rs`, line 687: I kept the stage's `orthogonal` definition for the later solver swaps and upstream's `preferred_aspect_ratio` call with `containing_block_writing_mode`, dropping the stage's pre-swapped `padding_border_sums` since upstream now handles orthogonality inside that function.
+* `servo/components/layout/positioned.rs`, line 749: Kept the stage's `block_sizing`/`inline_sizing` substitutions from the second side and upstream's `containing_block_writing_mode` argument from the first side.
