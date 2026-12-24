@@ -46,7 +46,18 @@ The other differences are not from these entries:
 
 Some pages leave a service worker behind, which then controls later pages in the same browser. After `embed-and-object-are-not-intercepted`, `partitioned-claim` can time out. After `fetch-cors-exposed-header-names`, `static-router-subresource` and two others lose assertions. Both happen on the old build as well.
 
-`update-not-allowed.https.html` sometimes hangs in its last assertion, with or without these entries. In a loop with new browsers it hung in 10 of 200 runs before and 19 of 200 after. The old service worker reports the end of its last event before the messages that it posted have left. If a newer worker is waiting, the old one is terminated first and its messages are lost. A page that posts 1,000 messages in this way loses them in every run on both builds.
+`ServiceWorkerGlobalScope/unregister.https.html` finds a registration that another page in its folder left behind. If the folder runs in alphabetical order, it fails 12 of 12 times with or without `workerendmessages`. Alone, it passes.
+
+## Messages lost at the end of an event
+
+`workerendmessages` follows `partitionedcaches` and fixes an older bug. `update-not-allowed.https.html` sometimes hung in its last assertion. The old service worker reported the end of its last event before the messages that it had posted left. If a newer worker was waiting, the old one was terminated first and its messages were lost.
+
+| New browser for every run | `svgcsstransform` | `partitionedcaches` | `workerendmessages` |
+|---|---:|---:|---:|
+| `update-not-allowed` hangs | 10 of 200 | 19 of 200 | 0 of 400 |
+| A page whose worker posts 1,000 messages and then ends its event loses some | 10 of 10 | 10 of 10 | 0 of 10 |
+
+On 1,677 service worker, worker and messaging pages, the only difference is the `unregister` page above.
 
 ## What changed when they were combined
 
@@ -60,7 +71,6 @@ Some pages leave a service worker behind, which then controls later pages in the
 
 * The unit tests of `servo-net` and `servo-net-traits`: 436 pass in `servo-net` before and 448 after. The same seven fail on both. Four need IPv6 and three start a runtime that a process can only have once.
 * Every entry compiles in turn, and passes the rooting lint.
-* The test of `servo-storage` in `cacheconstellation` does not compile yet, because `ClientStorageThreadFactory::new` has a second argument now. The release build is not affected.
 * Local pages check partitioned registrations, claims, `Clear-Site-Data` and shared workers (11 checks), and secure and insecure navigations of a frame by itself, by `location` and by a link (10 checks). All pass.
 
 macOS, Windows and multiprocess mode were not run.

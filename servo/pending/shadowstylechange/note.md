@@ -1,1 +1,0 @@
-**Restyle a shadow tree when its style elements change.** Adding, removing or refilling a `<style>` in a connected shadow root had no effect until something else invalidated its styles. Tell the shadow root, as already happens for linked sheets. See the [style changes](bench/shadow-style-changes.html). Drop when upstream Servo does this.

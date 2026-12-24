@@ -1,0 +1,1 @@
+**Draw SVG images in 2D canvases.** `drawImage()`, `createPattern()` and `createImageBitmap()` accept an `<img>` with an SVG. `drawImage()` draws it at the resolution of the canvas, so it stays sharp. Results are in [the SVG canvas note](notes/svg-canvas.md). Drop when upstream Servo implements it.
