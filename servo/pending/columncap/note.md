@@ -1,0 +1,1 @@
+**Allow 10,000 columns in a multi-column container.** `multicolumn` stopped at 1,000. Its separate limit on the number of pieces still bounds the work for many boxes side by side. Drop with `multicolumn`.

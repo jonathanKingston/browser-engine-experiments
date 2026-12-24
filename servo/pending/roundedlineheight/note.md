@@ -1,0 +1,1 @@
+**Round the font metrics behind `line-height: normal` to whole pixels.** Blink and WebKit round the ascent, the descent and the line gap. Servo kept fractions such as 18.65px, so each line of text moved later content to a fractional position. CSS leaves the value of `normal` to the browser. Drop when upstream rounds them.
