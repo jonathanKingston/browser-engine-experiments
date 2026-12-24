@@ -2489,7 +2489,7 @@ python3 scripts/land_servo.py --lint --out "$out" STAGE...
 
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs the same check as a separate job when a pull request gets the `servo-build` label, or when started by hand. It covers the end of the series and the entries that the pull request changes, and fails if the lint finds an error. That does not block a merge.
 
-`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them. At stage 1605, `timerclear`, on Servo `875075355c13`, it has none, and the same four warnings as at stage 1522.
 
 Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
 
@@ -2695,15 +2695,57 @@ The command's work is judged afterwards, whatever it reports:
 
 A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
 
-`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge.
 
+### Run it each night
+
+[`scripts/servo_rebase_nightly.sh`](../scripts/servo_rebase_nightly.sh) is one night's run on a machine with a local model. It pulls `main` and starts `muse-inference`, unless a server already answers on its port. It then runs the runner with `--chat` and `--pull-request` at low priority, and stops the server if it started it. A stop that the model resolves becomes a draft pull request. A stop it cannot resolve leaves a line in `.runs/servo-resolve/trials.jsonl` and nothing else. While no rebase is in progress it prints that and stops before starting the model. Committing a `rebase/target.json` to `main` is what starts the next one.
+
+Give it a clone that nothing else uses, because the runner switches branches there. On a Mac:
+
+* Keep the clone on the internal disk. A launchd job cannot read an external disk until the user allows it in Privacy settings.
+* Two files in this repository have names that differ only by case. On a disk that ignores case, leave them out, or the tree is never clean:
+
+```sh
+git clone --no-checkout https://github.com/jonathanKingston/browser-engine-experiments.git ~/servo-rebase-nightly/repo
+cd ~/servo-rebase-nightly/repo
+git sparse-checkout init --no-cone
+printf '/*\n!/servo/libraries/react/src/stream.jsx\n' > .git/info/sparse-checkout
+git checkout main
 ```
-17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+
+A launchd agent in `~/Library/LaunchAgents` then runs the script from that clone. This one runs at 04:30, after the hosted drift check:
+
+```xml
+<key>Label</key>
+<string>local.servo-rebase-nightly</string>
+<key>ProgramArguments</key>
+<array>
+    <string>/bin/sh</string>
+    <string>/Users/NAME/servo-rebase-nightly/repo/scripts/servo_rebase_nightly.sh</string>
+</array>
+<key>StartCalendarInterval</key>
+<dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+</dict>
+<key>StandardOutPath</key>
+<string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
+<key>StandardErrorPath</key>
+<string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
 ```
+
+`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once now. Run it once that way before trusting the schedule: a launchd job starts with a bare path and none of a terminal's settings.
+
+The job does one stop a night and then waits. While a stage's `rebase/STAGE` branch exists and `main` lacks its patch, later nights skip it. Merge the draft to move on. To have a stage tried again, close its draft and delete the branch.
 
 The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
 
-Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
+
+The runner is not the machine that saved the comparisons, and it differs from them on a few pages whatever the series. Before blaming a resolution for a page, build the same stage without rebase mode and see whether the runner differs there too. Each build keeps its raw logs, which hold the screenshots of the reftests that failed. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
 ### Finish a rebase
 
