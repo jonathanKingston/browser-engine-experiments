@@ -90,6 +90,19 @@ This [pending patch](../pending/siblinginvalidation/note.md) restyles only the d
 * **What is left:** Backbone still takes about 10% longer than unpatched Servo, and jQuery about 13%. These include `formvalidity` and `svgstyle`, which this patch doesn't touch.
 * The machine, build settings and Speedometer version are [the same kind](#how-it-was-measured) as before, in a random browser order each round. [The rounds](../bench/compare/siblinginvalidation) are saved.
 
+## `layoutimageload`
+
+Stage 1532 lays out some documents once more before their `load` event. This moves work out of the timed step of `TodoMVC-Preact-Complex-DOM`, so **the better time of that suite is not a speed-up**. The two Preact suites were timed with and without the patch on 24 December 2026, for 30 rounds. The build was stage 1504 with the 39 patches that later landed as stages 1523 to 1561.
+
+| Suite | Suite time | Whole run | Noise, whole run |
+|---|---|---|---|
+| `TodoMVC-Preact-Complex-DOM` | 0.833 (0.813–0.853) | 1.015 (1.004–1.027) | 1.009 (0.996–1.021) |
+| `TodoMVC-Preact` | 0.993 (0.970–1.016) | 0.997 (0.984–1.011) | 1.015 (0.997–1.034) |
+
+* **Whole run** is the time until the page reports its results. The patch makes it at most slightly longer.
+* **Noise** compares two copies of the build without the patch.
+* The machine and flags are [the same kind](#how-it-was-measured) as before. The times for each round are not saved, and the other suites weren't timed.
+
 ## Four fixes together
 
 Stage 1562, `columnflexswitch`, was timed with and without four pending patches on 24 December 2026: [`linkparse`](../pending/linkparse/note.md), [`sheetorder`](../pending/sheetorder/note.md), [`siblinginvalidation`](../pending/siblinginvalidation/note.md) and [`neverinvalid`](../pending/neverinvalid/note.md). The affected suites ran for 16 rounds and the rest for five.
