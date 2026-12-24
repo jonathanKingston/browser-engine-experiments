@@ -1,0 +1,1 @@
+**Drop queued and due timers when a document's timers are cleared.** Unloading a document emptied its timers but left the queued timer event valid, which panicked when it ran, and let the other timers of the current batch run. The unpatched pin has the same bug. [Causes and results](notes/cleared-timers.md).
