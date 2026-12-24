@@ -2686,6 +2686,28 @@ We also reran all 107 URLs with a lost page, a lost assertion or a new severe st
 
 The full run has 56 new timeouts. Only `redirect-keepalive.https.any.html` passed before, and it is unstable. 53 and 52 of the 56 repeated, as did eight of the nine new errors. None of the pages with new errors passed before.
 
+## Full run through stage 1605
+
+The [timerclear report](results/full/timerclear.json.xz) records 107,389 passes out of 128,648 URLs (83.48%), a net gain of 77 over stage 1561. The Chrome and Safari priority group rose from 90,670 to 90,712 of 95,184 (95.30%). The setup is that of the stage 1561 run. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 107,389 | 83 | 6 | 21,259 |
+| Both Firefox and Safari | 94,029 | 90,237 | 40 | 3 | 3,792 |
+| Either Firefox or Safari | 112,894 | 104,640 | 51 | 5 | 8,254 |
+| Firefox | 109,281 | 102,427 | 46 | 5 | 6,854 |
+| Safari | 97,642 | 92,450 | 45 | 3 | 5,192 |
+| Both Chrome and Safari | 95,184 | 90,712 | 45 | 3 | 4,472 |
+
+The comparison spans 44 stages, 43 of them landed after this run measured them together. Across all URLs, 557 assertions gained a pass and 30 lost one. Timeouts went from 1,226 to 1,203. No URL has a new crash.
+
+We ran the 19 pages with a lost page, a lost assertion or a new severe status six times on stages 1562 and 1605. Two of the losses are real:
+
+* `position-sticky-input-box-gets-focused-after-scroll.html` [passed only because its sticky box never moved](notes/sticky-positioning.md). Firefox and Safari fail it too.
+* `getBoundingClientRect-shy.html` loses the assertion that a range from 1 to 7 includes the hyphen, and gains five others. Before `rangetextrects`, a range returned the boxes of the elements after it.
+
+The other five lost pages passed again on both stages, except `send-redirect.htm`, which is unstable on both.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
