@@ -1,0 +1,1 @@
+**Hide collapsed ruby annotations and the ones that repeat their base.** `visibility: collapse` and an annotation with the [same text as its base](https://drafts.csswg.org/css-ruby-1/#autohide) keep their place in the pairing but take no space. A change to the text or to `visibility` pairs them again. Drop with `rubylayout`.
