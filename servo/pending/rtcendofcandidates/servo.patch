@@ -1,0 +1,150 @@
+diff --git a/components/script/dom/webrtc/rtcicetransport.rs b/components/script/dom/webrtc/rtcicetransport.rs
+index c7cec6f0528ad3b567f34680ac8ee5ddc1dea478..ec5e682e6b2c682f4e8c63a5f9d1afe242c25a4d 100644
+--- a/components/script/dom/webrtc/rtcicetransport.rs
++++ b/components/script/dom/webrtc/rtcicetransport.rs
+@@ -5,7 +5,8 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use servo_media::webrtc::{IceCandidate, IceRole, SelectedCandidate, SelectedCandidatePair};
+ use stylo_atoms::Atom;
+@@ -45,6 +46,8 @@ pub(crate) struct RTCIceTransport {
+     backend_role: Cell<IceRole>,
+     state: Cell<RTCIceTransportState>,
+     gathering_state: Cell<RTCIceGathererState>,
++    /// The generation of candidates that the page knows the end of, by its username fragment.
++    ended_generation: DomRefCell<Option<String>>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-selectedcandidatepair>
+     selected_candidate_pair: MutNullableDom<RTCIceCandidatePair>,
+ }
+@@ -69,6 +72,7 @@ impl RTCIceTransport {
+                 backend_role: Cell::new(role),
+                 state: Cell::new(state.convert()),
+                 gathering_state: Cell::new(gathering_state.convert()),
++                ended_generation: Default::default(),
+                 selected_candidate_pair: MutNullableDom::new(None),
+             }),
+             global,
+@@ -133,6 +137,21 @@ impl RTCIceTransport {
+             .fire_event(cx, Atom::from("selectedcandidatepairchange"));
+     }
+ 
++    /// The candidate for the end of the current generation, unless this has returned it before.
++    pub(crate) fn end_of_candidates(&self, no_gc: &NoGC) -> Option<IceCandidate> {
++        if self.state.get() == RTCIceTransportState::Closed {
++            return None;
++        }
++        let description = self.connection.GetLocalDescription()?;
++        let candidate = description.end_of_candidates(self.mid.as_deref())?;
++        let mut ended_generation = self.ended_generation.safe_borrow_mut(no_gc);
++        if *ended_generation == candidate.username_fragment {
++            return None;
++        }
++        ended_generation.clone_from(&candidate.username_fragment);
++        Some(candidate)
++    }
++
+     fn selected_candidate(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/webrtc/rtcpeerconnection.rs b/components/script/dom/webrtc/rtcpeerconnection.rs
+index bbcaaca2b8ca0b558702b16b7684a1d71b58f8af..603ef440a91cb9973b8dd7877d35f96f55b9e7d8 100644
+--- a/components/script/dom/webrtc/rtcpeerconnection.rs
++++ b/components/script/dom/webrtc/rtcpeerconnection.rs
+@@ -206,6 +206,14 @@ impl WebRtcSignaller for RTCSignaller {
+     }
+ 
+     fn update_gathering_state(&self, state: GatheringState) {
++        if state == GatheringState::Complete {
++            let this = self.trusted.clone();
++            self.task_source
++                .queue(task!(on_end_of_candidates: move |cx| {
++                    let this = this.root();
++                    this.on_end_of_candidates(cx);
++                }));
++        }
+         let this = self.trusted.clone();
+         self.task_source
+             .queue(task!(update_gathering_state: move |cx| {
+@@ -675,6 +683,33 @@ impl RTCPeerConnection {
+             return;
+         }
+         self.add_local_candidate(cx, &candidate);
++        self.fire_ice_candidate(cx, candidate);
++    }
++
++    /// The steps for each transport that is finished gathering a generation of candidates.
++    fn on_end_of_candidates(&self, cx: &mut JSContext) {
++        if self.is_closed.get() {
++            return;
++        }
++        self.add_local_candidate(cx, &IceCandidate::default());
++        let transports: Vec<DomRoot<RTCDtlsTransport>> = self
++            .transports
++            .borrow()
++            .iter()
++            .map(|transport| transport.as_rooted())
++            .collect();
++        for transport in transports {
++            // An event handler may have closed the connection.
++            if self.is_closed.get() {
++                return;
++            }
++            if let Some(candidate) = transport.ice_transport().end_of_candidates(cx.no_gc()) {
++                self.fire_ice_candidate(cx, candidate);
++            }
++        }
++    }
++
++    fn fire_ice_candidate(&self, cx: &mut JSContext, candidate: IceCandidate) {
+         let candidate = RTCIceCandidate::new(cx, self.global().as_window(), &candidate.convert());
+         let event = RTCPeerConnectionIceEvent::new(
+             cx,
+@@ -1363,9 +1398,6 @@ impl RTCPeerConnection {
+ 
+         // step 4
+         self.ice_gathering_state.set(state);
+-        if state == RTCIceGatheringState::Complete {
+-            self.add_local_candidate(cx, &IceCandidate::default());
+-        }
+         if let Some(transport) = self.ice_transport() {
+             transport.update_gathering_state(cx, state);
+             // An event handler may have closed the connection.
+diff --git a/components/script/dom/webrtc/rtcsessiondescription.rs b/components/script/dom/webrtc/rtcsessiondescription.rs
+index bea4e27c0110cae70ef3f29c7a5c496eecff69f9..4891787b2b8f43efcdf3b407752667701c29d82d 100644
+--- a/components/script/dom/webrtc/rtcsessiondescription.rs
++++ b/components/script/dom/webrtc/rtcsessiondescription.rs
+@@ -150,6 +150,29 @@ impl RTCSessionDescription {
+             .collect()
+     }
+ 
++    /// The end-of-candidates indication of the ICE transport, where `mid` is as in
++    /// [`Self::candidates`].
++    pub(crate) fn end_of_candidates(&self, mid: Option<&str>) -> Option<IceCandidate> {
++        let sdp = self.sdp.borrow().to_string();
++        let (session, media_descriptions) = split_sdp(&sdp);
++        media_descriptions
++            .into_iter()
++            .enumerate()
++            .find_map(|(index, media_description)| {
++                let attribute =
++                    |name| find_attribute(session, media_description, name).map(str::to_owned);
++                if mid.is_some() && attribute("mid").as_deref() != mid {
++                    return None;
++                }
++                Some(IceCandidate {
++                    candidate: String::new(),
++                    sdp_mid: attribute("mid"),
++                    sdp_mline_index: index.try_into().ok(),
++                    username_fragment: Some(attribute("ice-ufrag")?),
++                })
++            })
++    }
++
+     /// Whether an `a=ice-options` line for the session or for any media description has `option`.
+     pub(crate) fn has_ice_option(&self, option: &str) -> bool {
+         self.sdp
