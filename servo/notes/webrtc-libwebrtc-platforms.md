@@ -4,7 +4,7 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 
 ## Recommendation
 
-**Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64**, once the whole browser has also been built and compared on a Mac. [The switch](#default) is prepared, but `rtc` is still the default.
+**Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64.** The whole browser builds on both, and no page is lost on either. [The switch](#default) is prepared, but `rtc` is still the default.
 
 It cannot be the default on every platform Servo supports. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. H.264 and H.265 stay out until someone decides on [their patent position](#licenses), which this page cannot do.
 
@@ -15,6 +15,7 @@ It cannot be the default on every platform Servo supports. There is no archive f
 | Space for the unpacked archive | None | 0.7 GB on Linux x86_64, 1.2 GB on macOS arm64 |
 | Compiler | Rust | On Linux also clang 21.1 or later. On macOS, Xcode |
 | Release binary, Linux x86_64 | 265.5 MB | 281.7 MB, with codecs |
+| Release binary, macOS arm64, without debug information | 224.0 MB | 234.5 MB, with codecs |
 | Notices | From Cargo | Also those of the archive, by hand |
 | Updates | Cargo | New checksums, and a rebuild of the shim against headers without a stable interface |
 | Trust | Source on crates.io | Binaries built by LiveKit’s CI, with checksums but no signatures |
@@ -27,7 +28,7 @@ All 11 digests are on GitHub’s release page. The nine that Servo could use wer
 | --- | ---: | ---: | --- | --- |
 | `linux-x64` | 156 | 86 | Its own | Built and tested |
 | `linux-arm64` | 172 | 65 | Its own | Shim compiled, not linked or run |
-| `mac-arm64` | 272 | 721 | The system’s | Crate built and tested |
+| `mac-arm64` | 272 | 721 | The system’s | Built and tested |
 | `mac-x64` | 229 | 514 | The system’s | Read only |
 | `win-x64` | 114 | 89 | MSVC | Does not fit |
 | `win-arm64` | 113 | 78 | MSVC | Does not fit, read only |
@@ -83,7 +84,7 @@ This is a reading of the files, not legal advice.
 
 Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv, libc++ and libc++abi, going by its symbols. All of these have permissive licenses.
 
-**Codecs.** `rtctransceivers` links Opus, G.711, G.722, libvpx, libaom and dav1d. The browser for Linux x86_64 has no symbols of FFmpeg or OpenH264. The archives contain both:
+**Codecs.** `rtctransceivers` links Opus, G.711, G.722, libvpx, libaom and dav1d. The browsers for Linux x86_64 and macOS arm64 have no symbols of OpenH264 or of FFmpeg’s decoders. The archives contain both:
 
 | | Linux | macOS | Windows | Android |
 | --- | --- | --- | --- | --- |
@@ -109,10 +110,20 @@ Both backends at the end of the pending WebRTC entries, after stage 1504, on the
 | `rtc` | 198 / 571 | 2,876 / 4,993 | 17 | 0 |
 | libwebrtc | 262 / 571 | 3,444 / 5,067 | 42 | 0 |
 
-Of the 271 pages under `webrtc/`, `rtc` passes 66 and libwebrtc 128. Of the 178 there that Chrome and Safari both pass, `rtc` passes 50 and libwebrtc 102.
+The same pages on macOS 15 arm64, on a GitHub runner, later and with `rtcparameters` as well, with [their own comparison](../results/controls/rtclibnotices-rtc-libwebrtc-macos.json.gz):
+
+| Build, macOS arm64 | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtc` | 198 / 571 | 2,920 / 5,011 | 17 | 0 |
+| libwebrtc | 286 / 571 | 3,782 / 5,367 | 47 | 0 |
+
+Of the 271 pages under `webrtc/`, `rtc` passes 66 on both systems, and libwebrtc 128 on Linux and 152 on macOS. Of the 178 there that Chrome and Safari both pass, `rtc` passes 50, and libwebrtc 102 and 118. The difference between the two systems for libwebrtc is mostly `rtcparameters`, so it does not compare them.
+
+The details are for Linux unless they name macOS:
 
 * **Repeated:** a second libwebrtc run passed `protocol/handover-datachannel.html` too, and lost nothing.
 * **Lost:** no page, and nine assertions. Six check that wrong `sendEncodings` throw, and passed because `addTransceiver()` was missing. Two no longer run, because their pages now wait for media in an earlier test. The last is in `RTCDataChannel-worker-GC.html`, which [passes at random](webrtc-data-channels.md) with either backend.
+* **On macOS:** `rtc` passes the same 198 pages as on Linux. libwebrtc loses no page and three assertions. Two are those that no longer run, and one checks that a wrong `encodingComplexity` throws, which is not there yet.
 * **Timeouts:** 31 more pages time out, because they get further and then wait for media or for what later steps add. Six no longer do.
 * **The default build** does not change. It gave the same results before and after the two entries, except for `enumerateDevices-with-navigation.https.html`, which passes in some runs only.
 
@@ -141,7 +152,7 @@ It would catch a patch that breaks the shim, the driver or their tests. It would
 
 ## Not checked
 
-* The whole browser on macOS, any WPT page there, and how much the release binary grows.
+* A full run with libwebrtc on macOS.
 * Linking and running on Linux arm64 and macOS x86_64.
 * A build with GStreamer.
 * Whether the archives can be reproduced from LiveKit’s scripts.
