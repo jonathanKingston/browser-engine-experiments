@@ -1,0 +1,1 @@
+**Animate the view transition pseudo-elements.** Find the named elements before and after the update, build the pseudo-element tree and move each group from its old to its new place. The tree is a set of elements outside the document that style and layout visit after the children of the root element. [What is covered and what still fails](notes/view-transitions.md).
