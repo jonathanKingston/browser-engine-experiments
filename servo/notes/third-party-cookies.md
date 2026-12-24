@@ -89,7 +89,7 @@ All 3,372 pages of these directories, the sandboxing pages included, ran on the 
 | `/html/anonymous-iframe/` | 20 | 20 | 20 | 20 |
 | All pages | 21,900 | 21,901 | 21,940 | 21,928 |
 
-The numbers are passing assertions. "Before" is `partitionedcaches`. Between `cookiecontext` and all entries, 47 are gained and 8 lost. Of these, 44 gains and three losses are due to the entries:
+The numbers are passing assertions. "Before" is `partitionedcaches`. One line of its unit test `components/storage/tests/cache_storage.rs` has changed since, which no page can notice. The entries apply to stage 1522 with that change, but have not been built there. Between `cookiecontext` and all entries, 47 are gained and 8 lost. Of these, 44 gains and three losses are due to the entries:
 
 - 39 gains are in `/storage-access-api/`, three in `/cookies/`, one is the third-party part of the service worker page for partitioned cookies, and one is a page that sets the `storage-access` permission.
 - All three losses expect a cookie on another site to be stored, which is what blocking stops. Two are the `;domain=not-web-platform.test` cases of `/cookies/prefix/__secure.header.https.html`, and one is `/websockets/cookies/cross-origin-cookie-set.html`.
