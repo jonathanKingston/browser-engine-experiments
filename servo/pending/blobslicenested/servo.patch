@@ -1,0 +1,182 @@
+Subject: [PATCH] servo: Read a slice of a slice from the file manager within the outer slice
+
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 43eb7e58b5f0ca84b1bf6c6db1923c87e0dda2ca..3feaac68feb56dcef2ea1ce35b03986509acad28 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -713,12 +713,12 @@ impl FileManagerStore {
+         id: &Uuid,
+         file_token: &FileTokenCheck,
+         origin_in: &ImmutableOrigin,
+-        rel_pos: RelativePos,
++        mut bounds: BlobBounds,
+     ) -> Result<(), BlobURLStoreError> {
+         let file_impl = self.get_impl(id, file_token, origin_in)?;
+         match file_impl {
+             FileImpl::Memory(buf) => {
+-                let range = rel_pos.to_abs_range(buf.size as usize);
++                let (range, _) = bounds.resolve(buf.size)?;
+                 let buf = BlobBuf {
+                     filename: None,
+                     type_string: buf.type_string,
+@@ -741,7 +741,7 @@ impl FileManagerStore {
+                 let opt_filename = metadata.name.to_str().map(|s| s.to_string());
+ 
+                 let mime = mime_guess::from_path(&metadata.name).first();
+-                let range = rel_pos.to_abs_range(metadata.size as usize);
++                let (range, _) = bounds.resolve(metadata.size)?;
+ 
+                 let mut file = tokio::fs::File::open(&metadata.path)
+                     .await
+@@ -766,14 +766,8 @@ impl FileManagerStore {
+             FileImpl::Sliced(parent_id, inner_rel_pos, _) => {
+                 // Next time we don't need to check validity since
+                 // we have already done that for requesting URL if necessary
+-                Box::pin(self.get_blob_buf(
+-                    sender,
+-                    &parent_id,
+-                    file_token,
+-                    origin_in,
+-                    rel_pos.slice_inner(&inner_rel_pos),
+-                ))
+-                .await
++                bounds.slices.push(inner_rel_pos);
++                Box::pin(self.get_blob_buf(sender, &parent_id, file_token, origin_in, bounds)).await
+             },
+         }
+     }
+@@ -790,7 +784,10 @@ impl FileManagerStore {
+             &id,
+             &FileTokenCheck::NotRequired,
+             &origin_in,
+-            RelativePos::full_range(),
++            BlobBounds {
++                range: None,
++                slices: Vec::new(),
++            },
+         )
+         .await
+     }
+diff --git a/components/net/tests/filemanager_thread.rs b/components/net/tests/filemanager_thread.rs
+index b5f13259bb9b0d6c24012bab880e61f44d8de2df..7b35496a6c9d11963171f988973884dd2760bd3e 100644
+--- a/components/net/tests/filemanager_thread.rs
++++ b/components/net/tests/filemanager_thread.rs
+@@ -13,7 +13,7 @@ use embedder_traits::{
+ use net::async_runtime::init_async_runtime;
+ use net::embedder::NetToEmbedderMsg;
+ use net::filemanager_thread::FileManager;
+-use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError};
++use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
+ use net_traits::filemanager_thread::{
+     FileManagerThreadError, FileManagerThreadMsg, FileRegistry, ReadFileProgress, RelativePos,
+ };
+@@ -22,6 +22,7 @@ use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_base::{Epoch, generic_channel};
+ use servo_config::prefs::Preferences;
+ use servo_url::{ImmutableOrigin, ServoUrl};
++use uuid::Uuid;
+ 
+ use crate::create_generic_embedder_proxy_and_receiver;
+ 
+@@ -197,24 +198,21 @@ fn check_slices_of_registered_file(filemanager: &FileManager, origin: ImmutableO
+     assert_eq!(file.type_string, "text/plain");
+     assert_eq!(file.size, content.len() as u64);
+ 
+-    for (start, end) in [(0, 0), (1, 3), (0, content.len()), (3, content.len())] {
++    let slice = |parent, (start, end)| {
+         let (sender, receiver) = generic_channel::channel().unwrap();
+         filemanager.handle(FileManagerThreadMsg::AddSlicedURLEntry(
+-            file.id,
+-            RelativePos::from_opts(Some(start as i64), Some(end as i64)),
++            parent,
++            RelativePos::from_opts(start, end),
+             String::new(),
+             sender,
+             origin.clone(),
+         ));
+-        let slice = receiver.recv().unwrap().unwrap();
+-
++        receiver.recv().unwrap().unwrap()
++    };
++    let read = |id| {
+         let (sender, receiver) =
+             GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
+-        filemanager.handle(FileManagerThreadMsg::ReadFile(
+-            sender,
+-            slice,
+-            origin.clone(),
+-        ));
++        filemanager.handle(FileManagerThreadMsg::ReadFile(sender, id, origin.clone()));
+         let mut bytes = BytesMut::new();
+         loop {
+             match receiver.recv().unwrap().unwrap() {
+@@ -223,6 +221,45 @@ fn check_slices_of_registered_file(filemanager: &FileManager, origin: ImmutableO
+                 ReadFileProgress::EOF => break,
+             }
+         }
+-        assert_eq!(bytes, content[start..end]);
++        bytes
++    };
++
++    for (start, end) in [(0, 0), (1, 3), (0, content.len()), (3, content.len())] {
++        let id = slice(file.id, (Some(start as i64), Some(end as i64)));
++        assert_eq!(read(id), content[start..end]);
++    }
++
++    // The offsets of a slice of a slice count from the ends of the outer one.
++    let id = Uuid::new_v4();
++    let memory = BlobBuf {
++        filename: None,
++        type_string: String::new(),
++        size: content.len() as u64,
++        bytes: content.clone().into(),
++    };
++    filemanager.promote_memory(id, memory, false, origin.clone());
++    for id in [file.id, id] {
++        let outer = slice(id, (Some(1), Some(5)));
++        for (inner, expected) in [
++            ((None, None), 1..5),
++            ((Some(0), Some(0)), 1..1),
++            ((Some(2), Some(100)), 3..5),
++            ((Some(-2), None), 3..5),
++            ((Some(-100), Some(-1)), 1..4),
++            ((Some(50), Some(60)), 5..5),
++            ((Some(3), Some(1)), 4..4),
++            ((Some(i64::MIN), Some(i64::MAX)), 1..5),
++        ] {
++            let nested = slice(outer, inner);
++            assert_eq!(read(nested), content[expected.clone()], "{inner:?}");
++            let again = slice(nested, (Some(1), Some(-1)));
++            let expected = &content[expected];
++            let last = expected.len().saturating_sub(1);
++            assert_eq!(
++                read(again),
++                expected.get(1..last).unwrap_or_default(),
++                "{inner:?}"
++            );
++        }
+     }
+ }
+diff --git a/components/shared/net/filemanager_thread.rs b/components/shared/net/filemanager_thread.rs
+index b68d9ad2c528ee8b3eb43159fb0f0f190b425781..ad5af229250ea2a69f13a1871bd0394b06554c75 100644
+--- a/components/shared/net/filemanager_thread.rs
++++ b/components/shared/net/filemanager_thread.rs
+@@ -81,18 +81,6 @@ impl RelativePos {
+         }
+     }
+ 
+-    /// Slice the inner sliced range by repositioning
+-    pub fn slice_inner(&self, rel_pos: &RelativePos) -> RelativePos {
+-        RelativePos {
+-            start: self.start + rel_pos.start,
+-            end: match (self.end, rel_pos.end) {
+-                (Some(old_end), Some(rel_end)) => Some(old_end + rel_end),
+-                (old, None) => old,
+-                (None, rel) => rel,
+-            },
+-        }
+-    }
+-
+     /// Compute absolute range by giving the total size
+     /// <https://w3c.github.io/FileAPI/#slice-method-algo>
+     pub fn to_abs_range(&self, size: usize) -> Range<usize> {

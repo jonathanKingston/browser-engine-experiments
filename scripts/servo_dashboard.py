@@ -18,8 +18,10 @@ from blitz_overlap import STAGE
 from parity import area, changes
 import servo_advisories
 import servo_baseline
+import servo_benchmarks
 import servo_combined
 import servo_devtools
+import servo_flaky
 import servo_extra_results
 import servo_footprint
 import servo_latest
@@ -280,11 +282,58 @@ def baseline_measure(features, passed):
             "best": max(MAJOR, key=lambda product: wide["pass"][product])}
 
 
+def benchmark_measure(saved, name, index):
+    """Give the series' score in one benchmark, beside the other browsers' scores on the same machine.
+
+    A higher score is better. A browser with no score stopped in one of the tests, so it is left out.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    series = results["series"]
+    when = datetime.fromisoformat(suite["date"])
+    note = (f"Higher is better. The median of {len(series['runs'])} complete runs at stage {index[suite['stage']]:,}. "
+            f"The runs spread {series['spread']:.1%}. {suite['machine']['os']}, {when.day} {when:%B %Y}.")
+    if results.get("base", series)["score"] is None:
+        note += " Unpatched Servo has no score, because it does not finish every test."
+    return {"score": series["score"], "note": note,
+            "scores": {browser: results[browser]["score"] for browser in MAJOR if results.get(browser, {}).get("score")}}
+
+
 def devtools_measure(saved, stages):
     """Count the developer tools features that work at the newest saved stage, beside Firefox's."""
     rows = {name: servo_devtools.counts(result)["All"] for name, result in saved["browsers"].items()}
     working, tried = rows[max((name for name in rows if name in stages), key=stages.index)]
     return {"passed": working, "urls": tried, "browsers": {"firefox": rows["firefox"][0]}, "best": "firefox"}
+
+
+def flaky_measure(saved, index):
+    """Give the share of pages whose result differs between two runs of one build, at the newest stage measured.
+
+    It is the average over each pair of runs, so it stays comparable when a build is run more often.
+    """
+    def share(data):
+        return servo_flaky.rates(data)[1] / data["sample"]
+
+    def bounds(data):
+        return servo_flaky.interval(servo_flaky.rates(data)[1], data["sample"])
+
+    ours = {data["build"]: data for data in saved if "browser" not in data}
+    stage = max((name for name in ours if index.get(name)), key=index.get)
+    series = ours[stage]
+    low, high = bounds(series)
+    note = (f"Pages whose result differs between two runs of one build, in a random sample of {series['sample']:,} at stage "
+            f"{index[stage]:,}. The 95% interval is {low:.3%} to {high:.3%}.")
+    if base := ours.get("base"):
+        base_low, base_high = bounds(base)
+        note += f" Unpatched Servo: {share(base):.3%}, {base_low:.3%} to {base_high:.3%}."
+        if base_low <= high and low <= base_high:
+            note += " The two intervals overlap."
+    peers = sorted((share(data), data["browser"]["product"]) for data in saved if "browser" in data)
+    if peers:
+        note += " Runs on wpt.fyi: " + ", ".join(
+            f"{'upstream Servo' if browser == 'servo' else browser.capitalize()} {rate:.3%}" for rate, browser in peers) + "."
+    return {"value": f"{share(series):.2%} of pages", "note": note}
 
 
 def footprint_measure(saved):
@@ -696,6 +745,8 @@ def build():
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
+        "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
+        "flaky": flaky_measure(servo_flaky.load(), index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
         "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),
         "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],

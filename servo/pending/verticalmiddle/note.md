@@ -1,1 +1,0 @@
-**Align the middle of inline boxes in vertical text.** Half the x-height counts from the alphabetic baseline, which is not the one that upright lines align to. Drop when upstream Servo uses the dominant baseline.

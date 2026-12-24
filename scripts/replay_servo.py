@@ -122,7 +122,7 @@ def patch_bytes(pins, file, fetch_history=False):
     return raw
 
 
-def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
+def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, data=None):
     """Resume only from known Git trees. Never reset a checkout."""
     stages = pins["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
@@ -159,7 +159,7 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
                 subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
                                cwd=out / name, input=historical[patch], check=True)
             else:
-                git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
+                git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
             git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
@@ -235,7 +235,21 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False, sanitizer=None):
+def lint(out, sources, jobs, pins=PINS, media_stack="dummy"):
+    """Check the current trees with crown, Servo's rooting lint."""
+    engine = out / "servo"
+    # The series patches crown, so use the version from these trees.
+    crown = out / "crown"
+    subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
+                    "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
+    env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
+               PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    with local_sources(out, [key for key in CRATES if key in sources], pins) as config:
+        subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
+                        "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
+
+
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
@@ -249,18 +263,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
         triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
         quick.update(sanitizer_compilers(out, triple))
     env = dict(os.environ, **quick)
-    if lint:
-        # The series patches crown, so use the version from this stage.
-        crown = out / "crown"
-        subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
-                        "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
-        env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
-                   PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
     with local_sources(out, crates, pins) as config:
-        if lint:
-            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
-                            "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
-            return
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
@@ -283,6 +286,8 @@ def main():
     revision.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
     revision.add_argument("--pin", choices=[PINS["servo"], *(r["from"] for r in REBASES)],
                           help="replay current or archived Servo pins and patch bytes")
+    revision.add_argument("--series", type=Path,
+                          help="replay a refreshed series written by servo_drift.py")
     parser.add_argument("--fetch-history", action="store_true",
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
@@ -300,13 +305,17 @@ def main():
         parser.error("--sanitizer has its own build settings")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
+    data = args.series and args.series.resolve()
+    if data:
+        pins = json.loads((data / "pins.json").read_text())
+    else:
+        pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
     if args.through and args.through not in ["base", *(s["name"] for s in pins["patches"])]:
         parser.error(f"No stage {args.through} on the selected Servo pin")
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
-                    pins, args.fetch_history)
+                    pins, args.fetch_history, data)
     if args.lint:
-        build(out, stage, args.jobs, pins, args.media_stack, lint=True)
+        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack)
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer)
 
