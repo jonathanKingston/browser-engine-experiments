@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes about 5% less time than stage 1522, but two suites take 12 to 13% longer. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -214,6 +214,27 @@ No single stage explains it. In ten runs of eight iterations, the median time fr
 One profile of each build has the script thread busy for 182 ms while loading in unpatched Servo, and 269 ms in 1562 with the fixes. The difference is spread out: styling 17 ms, stacking contexts 16, serialising SVG about 14, layout 11, the box tree 8, display lists 6, parsing 5 and other work 10.
 
 Two layouts now run just before `load`, for web fonts (1022 `fontloadevent`) and for images (1532 `layoutimageload`). Skipping both gives 0.995 (0.979–1.012) of the whole run, so they only move work. Keeping SVG serialising until the next rendering update gives 0.991 (0.980–1.004).
+
+## Stage 1605 against stage 1522
+
+Stages 1523 to 1605 landed together overnight. Stage 1605, `timerclear`, was timed against stage 1522, `mediarecorder`, on 24 December 2026, with a second copy of 1522 for the noise.
+
+| 1605 against 1522 | Suite time | Whole run | Noise, suite time | Rounds |
+|---|---|---|---|---:|
+| All 32, geometric mean | 0.949 (0.945–0.953) | 0.916 (0.910–0.923) | 1.006 (0.997–1.017) | 10 |
+| Without `Editor-CodeMirror` and `NewsSite-Nuxt` | 0.947 (0.943–0.950) | 0.906 (0.903–0.910) | 1.002 (0.995–1.011) | 12 |
+| `React-Stockcharts-SVG` | 1.127 (1.114–1.145) | 1.115 (1.104–1.128) | 0.987 (0.958–1.004) | 12 |
+| `Editor-TipTap` | 1.122 (1.113–1.130) | 1.038 (0.987–1.083) | 0.994 (0.985–1.003) | 12 |
+| `NewsSite-Next` | 1.009 (0.999–1.016) | 1.074 (1.055–1.099) | 1.005 (0.992–1.018) | 12 |
+| `TodoMVC-Backbone-Complex-DOM` | 0.445 (0.435–0.455) | 0.625 (0.603–0.650) | 1.017 (0.982–1.062) | 12 |
+| `TodoMVC-jQuery-Complex-DOM` | 0.864 (0.850–0.879) | 0.842 (0.829–0.857) | 0.992 (0.969–1.016) | 12 |
+
+* **Faster:** all twelve suites with a complex DOM, by 3% to 55% in suite time. [The four fixes](#four-fixes-together) are among these stages.
+* **Slower:** `React-Stockcharts-SVG` and `Editor-TipTap`, in all of their timed steps but the first render of the chart. `NewsSite-Next` takes longer only over the whole run.
+* **Where the two slower suites change:** between stages 1522 and 1561, `quirksbodyscroll`. Stages 1561, 1562, 1593 and 1605 are equally slow. Ten rounds on each gave 1.115 to 1.128 for Stockcharts and 1.126 to 1.132 for TipTap.
+* **Timeouts:** seven of the 1,152 runs did not finish, all in `Editor-CodeMirror` and `NewsSite-Nuxt`. Five were on stage 1522 and two on 1605. In each, a module script failed to load from the local test server, with `client error (SendRequest)`. They are left out. The noise for all 32 suites has only the seven rounds in which both copies finished every suite.
+* **How:** each ratio is against the geometric mean of the two copies of 1522. The six browser orders ran twice each. The first round overlapped other work on the machine, so another in the same order replaced it.
+* **Machine:** an Apple M5 Max with macOS 27.0.1, so the times can't be compared with the ones above. The [build settings, Servo flags and Speedometer revision](#how-it-was-measured) are the same as before. [The rounds](../bench/compare/stage1605) are saved.
 
 ## `svgdisplay` has no fix
 
