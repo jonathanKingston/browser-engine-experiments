@@ -37,7 +37,7 @@ The cases are `href`, `xlink:href`, both in either order, an empty or dangling `
 | With `svgusetarget` | 54 |
 | With `svgusecycle` | 56 |
 
-The pin fails three more cases than stage 1756. It has no `href` property on the `use` element, and does not draw again after `href` is set, changed or removed.
+The pin also has no `href` property on the `use` element, and does not draw again after `href` is set, changed or removed. Earlier stages of the series fixed those.
 
 [`svg-use-paint.chromium.png`](../bench/svg-use-paint.chromium.png) is Chromium's picture of the first page. `--chromium` takes it again and holds Chromium to the same checks.
 
