@@ -2256,6 +2256,8 @@ The known security advisories for the crates in Servo's `Cargo.lock` are in `res
 
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
 
+The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 
 The dashboard's WebGL section counts the pages of the Khronos WebGL suite that pass, from [`results/extra/webgl.tsv.gz`](results/extra/webgl.tsv.gz). It has one line for the pages outside `deqp` and one for `deqp`. A page passes when every run of it passes. These pages are outside the WPT inventory, so no score includes them, and only the readiness check for WebGL reads them. [`results/extra/webgl.json`](results/extra/webgl.json) holds the date and the renderer of the run, so change it with each new run. [The note](notes/extra-suites.md) has the method.
