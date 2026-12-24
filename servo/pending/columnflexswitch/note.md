@@ -1,1 +1,0 @@
-**Add a preference that turns off `columnflexsize`.** With `compat_flex_column_size_enabled` off, the automatic height of a column flex container follows the CSS Flexbox algorithm again. It is on by default. Drop together with `columnflexsize`.
