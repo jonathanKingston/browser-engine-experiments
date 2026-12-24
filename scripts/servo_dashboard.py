@@ -368,24 +368,26 @@ def release_measure(saved):
 
 
 def sanitizer_measure(saved, index):
-    """Count the distinct reports of the sanitizer builds, for the newest stage with any and for unpatched Servo.
+    """Give the memory errors that AddressSanitizer reports at the newest stage with such a build.
 
-    Only a sanitizer that ran on both builds counts, so the two numbers compare the same checks.
+    ThreadSanitizer's reports stay in the note. Whether a race shows depends on timing, so their count is no score.
     """
-    names = {"asan": "AddressSanitizer", "tsan": "ThreadSanitizer"}
     builds = saved["builds"]
-    stage = max((name.rsplit("-", 1)[0] for name in builds if index.get(name.rsplit("-", 1)[0])), key=index.get)
-    both = [key for key in names if f"{stage}-{key}" in builds and f"base-{key}" in builds]
-    parts = []
-    for key in both:
-        build = builds[f"{stage}-{key}"]
-        kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(build["kinds"].items()))
-        found = f"{len(build['reports'])} ({kinds})" if kinds else "none"
-        parts.append(f"{names[key]} found {found} on {sum(build['pages'].values()):,} pages.")
-    note = (f"Distinct reports from builds of stage {index[stage]:,} that check memory and threads, on fuzz and WPT pages. "
-            + " ".join(parts))
-    return {"count": sum(len(builds[f"{stage}-{key}"]["reports"]) for key in both),
-            "unpatched": sum(len(builds[f"base-{key}"]["reports"]) for key in both), "note": note}
+    stage = max((name[:-5] for name in builds if name.endswith("-asan") and index.get(name[:-5])), key=index.get)
+
+    def found(build):
+        return len(builds[build]["reports"]), sum(builds[build]["pages"].values())
+
+    errors, pages = found(f"{stage}-asan")
+    note = f"Distinct AddressSanitizer reports on {pages:,} fuzz and WPT pages at stage {index[stage]:,}."
+    if "base-asan" in builds:
+        note += " Unpatched Servo had {} on {:,} pages.".format(*found("base-asan"))
+    if f"{stage}-tsan" in builds:
+        races, raced = found(f"{stage}-tsan")
+        unpatched = " and {} for unpatched Servo".format(found("base-tsan")[0]) if "base-tsan" in builds else ""
+        note += (f" ThreadSanitizer reported {races} distinct problems on {raced:,} pages{unpatched}."
+                 " Whether a race shows depends on timing.")
+    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note}
 
 
 def screenreader_measure(saved):
