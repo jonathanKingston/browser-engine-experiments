@@ -1,1 +1,0 @@
-**Leave adopted stylesheets out of `styleSheets`.** `document.styleSheets` and `shadowRoot.styleSheets` list only the sheets of elements and headers. Developer tools and the check that delays the load event for fonts still count adopted ones. Drop when upstream Servo leaves them out.

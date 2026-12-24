@@ -1,6 +1,8 @@
 # 63 pending patches together at stage 1210
 
-This run measured every patch in `servo/pending` at `fc4a71d721` as one build, on top of stage 1210, `svgimagesize`. The base is the saved [full run at that stage](../README.md#full-run-through-stage-1210). The [saved pair](../results/combined/pending.json.xz) covers all 128,648 URLs. Both runs used the same Mac, Servo `875075355c`, WPT `c154e12b61`, experimental features and dummy media. It replaces the [Linux run of 115 patches](pending-together.md).
+A [run of 184 patches at stage 1299](pending-together-stage-1299.md) has replaced this one in the dashboard.
+
+This run measured every patch in `servo/pending` at `fc4a71d721` as one build, on top of stage 1210, `svgimagesize`. The base is the saved [full run at that stage](../README.md#full-run-through-stage-1210). The [saved pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/473736dfd0fe369791418608192ce5a3cd7f882f/servo/results/combined/pending.json.xz) covers all 128,648 URLs. Both runs used the same Mac, Servo `875075355c`, WPT `c154e12b61`, experimental features and dummy media. It replaces the [Linux run of 115 patches](pending-together.md).
 
 | Build | Pages passed | Chrome and Safari set | Timeouts | Errors | Crashes |
 |---|---:|---:|---:|---:|---:|
@@ -22,7 +24,7 @@ Pages with a lost pass or assertion also ran six times on each build, with a new
 | `emptyselect` | `contain-layout-select-001.tentative` | It hides the arrow with `appearance`, which Servo doesn't support. |
 | `emptyselect` | `webdriver/tests/classic/get_element_shadow_root/get.py` | WebDriver returns the browser's own shadow tree, see below. |
 
-The first four were already in the patches' own comparisons. The WebDriver page was in none of them. It checks that an empty `select` reports no shadow root. The patch builds the internal tree for an empty `select`, and `handle_get_element_shadow_root` returns any shadow root without checking whether it is internal. That gap is older than the patch. No build has confirmed a fix.
+The first four were already in the patches' own comparisons. The WebDriver page was in none of them. It checks that an empty `select` reports no shadow root. The patch builds the internal tree for an empty `select`, and `handle_get_element_shadow_root` returns any shadow root without checking whether it is internal. That gap is older than the patch. `webdriverwidgetroot` fixes it.
 
 Four assertions were lost in pages that failed on both builds. Three failed in every repeat with the patches: one each from `emptyselect`, `capturedeviceids` and [`indexedsetter`](media-elements.md). The fourth, in `track-active-cues.html`, [passes at random](media-elements.md).
 
@@ -50,14 +52,3 @@ The patch for the 22 pages comes from the pages' own error messages and test sou
 ## Since the run
 
 `main` moved to stage 1290 during the run. Of the 63 patches, 24 have landed, 36 are pending as measured, and `medialazy`, `svgctm` and `svgtransformredraw` have changed. Patches parked after `fc4a71d721` were not measured. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
-
-## Replacing this run
-
-Build both trees, then save full runs and at least one repeat of every changed page:
-
-```sh
-python3 scripts/servo_combined.py --save build.json --before before-?.json --after after-?.json --repeat before-again.json after-again.json
-python3 scripts/servo_combined.py --summary
-```
-
-`build.json` names the base stage, the `main` commit, the combined trees and the patches applied. Remove `servo/results/combined` after the next full run that includes these patches.

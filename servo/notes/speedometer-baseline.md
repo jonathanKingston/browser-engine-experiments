@@ -1,6 +1,7 @@
 # Speedometer 3 baseline
 
-Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. Stages after 1143 have not been timed.
+Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. No stage after 1299 has been timed.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -21,7 +22,7 @@ The last row is the noise. #325 falls inside it, so its 1% is not an improvement
 
 ## Suites that take at least 10% longer
 
-Each has one profile on the unpatched build and one on the series, sampled every 2 ms. The profiles include some work outside the measured steps. They are leads. No slowdown has been traced to a patch, and a change of 40 ms or less is only a few samples.
+Each has one profile on the unpatched build and one on the series, sampled every 2 ms. The profiles include some work outside the measured steps. They are leads, and [the next section](#which-patches-cause-it) tests some of them. A change of 40 ms or less is only a few samples.
 
 | Suite | Time | What takes longer |
 |---|---:|---|
@@ -43,6 +44,36 @@ Where to look first:
 * **Form validity.** `update_validity_of_form_owner_and_fieldsets` comes from stage 899, `formvalidity`.
 
 An earlier version of this note gave the unpatched times for inline SVG and form validity as 0 ms, because it looked for single function names. Unpatched Servo does both kinds of work. In the SVG case the compiler had merged the function into its caller. The figures now count all such work in both builds.
+
+## Which patches cause it
+
+A build of stage 1299, `opfssync`, had a temporary switch for each of seven suspects. Nine suites ran for 20 rounds on 23 December 2026. jQuery ran for 10, and the figures below come from 12 more that were run to settle it. Ratios are suite times unless they say otherwise. Differences under about 4% are noise.
+
+| Suite | Series against unpatched | 95% interval | With all seven off, against unpatched |
+|---|---:|---|---:|
+| `TodoMVC-Backbone-Complex-DOM` | 1.673 | 1.614–1.719 | 1.068 |
+| `Charts-observable-plot` | 1.301 | 1.261–1.339 | 1.035 |
+| `TodoMVC-Preact-Complex-DOM` | 1.295 | 1.258–1.335 | 1.066 |
+| `TodoMVC-jQuery-Complex-DOM` | 1.193 | 1.141–1.252 | 1.050 |
+| `TodoMVC-WebComponents-Complex-DOM` | 1.157 | | 1.120 |
+| `TodoMVC-Lit-Complex-DOM` | 1.147 | | 1.139 |
+| `NewsSite-Nuxt` | 1.124 | | 1.095 |
+| `TodoMVC-Angular-Complex-DOM` | 1.113 | | 1.040 |
+| `TodoMVC-Svelte-Complex-DOM` | 1.053 | | 1.050 |
+
+| Stage | Result | Time with it off, against the series |
+|---|---|---|
+| 394 `siblingsubtree` | Confirmed for Backbone and jQuery | Backbone 0.646, about 86% of its slowdown. jQuery 0.896 (0.849–0.942) |
+| 349 `svgdisplay` | Confirmed for observable-plot only | 0.800, about 85% of its slowdown. This is the most a fix could save, because CSS transforms need some of these styles |
+| 1022 `fontloadevent` | Confirmed for Preact | 0.839, about 70% of its slowdown. The whole run is no shorter (0.987), so it probably moves layout into the timed step |
+| 169 `svgstyle` | Confirmed, mainly while loading | Whole run 0.827 to 0.841 in Lit, Svelte, Angular, Preact and WebComponents, 0.949 in Backbone. Suite time changes only in Preact (0.889) and Angular (0.939) |
+| 899 `formvalidity` | Confirmed for jQuery | 0.900 (0.854–0.944). It overlaps with 394: the two together save 12%, not 20% |
+| 1063 `touchactions` | Small at most | Whole run 0.983 |
+| 1137 `motioncoordbox` | No measurable cost | |
+
+* **`siblingsubtree`** restyles every descendant of a sibling when a child is added or removed. The styling is what costs time: leaving out only the forced rebuild of the boxes saves nothing.
+* **Not explained:** most of the slowdown in Lit, WebComponents and Nuxt remains with all seven off.
+* The times for each round are not saved in this repository.
 
 ## A suite that did not finish
 
