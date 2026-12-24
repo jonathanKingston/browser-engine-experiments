@@ -2665,7 +2665,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | `linestartspace` | `block-in-inline-nested-001`\*, `block-in-inline-remove-005`\* and its two references\*, `remove-from-split-inline-5-ref`\*, `split-inner-inline-1`\* | An older bug that now shows, see below. |
 | `navigationcorp` | Five variants of `anonymous-iframe/embedding.tentative`, two of them\* | [They expect `<iframe credentialless>`](notes/pending-assertion-losses.md), which Servo ignores. |
 | `floatnegativemargin`, `firstline` | `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` | [Known losses](notes/css2-focus.md) |
-| `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
+| `firstline` | `first-line-first-letter-pseudo-elements-003` | The line around inline MathML gets the `::first-line` style of its block, which [MathML Core](https://w3c.github.io/mathml-core/#css-styling) rules out. The pending entry [`mathfirstline`](pending/mathfirstline/note.md) fixes it. |
 | `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
 | `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
 | `visibilityhandler` | `adoption-agency-pagehide-reentrant-write`\* | See above. |
@@ -2676,7 +2676,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | Probably `inlineblockarea` | `perform_actions/pointer_origin` | It points at an inline link around a block. That stage changed the area of such a link. |
 | Not isolated | `multicol-span-all-016`\*, `colr-glyph-composition` | |
 
-Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests put the space inside nested inline boxes and render the same as before.
+Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests have a block inside an inline box and render the same as before, because the space before the block still kerned with the text after it. The pending entry [`blocklineshaping`](pending/blocklineshaping/note.md) fixes that.
 
 The other six pages are not repeatable losses. `zh-Big5-late` passed all 24 runs. The other five, `mousemove-between`, `text-transform-upperlower-103`, `redirect-keepalive.https.any`, `the-history-interface/001` and `image-animation-paused-exact-frame`, passed and failed on builds of the same stage.
 
