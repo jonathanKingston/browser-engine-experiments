@@ -40,7 +40,7 @@ We compared 164 cases with Chromium 159. They cover sizes, source rectangles, tr
 | `createPattern()` on a 100,000 pixel SVG | An empty pattern | Throws `InvalidStateError` |
 | `createImageBitmap()` with a source rectangle on a 100,000 pixel SVG | Works | Rejects |
 
-One case differs for every kind of image, so it isn't from this patch. When the source rectangle starts outside the image, Servo draws the result in the wrong place.
+One case differed for every kind of image, so it isn’t from this patch. When the source rectangle started outside the image, Servo drew the result in the wrong place. The pending patch `drawimageclip` fixes that.
 
 ## Limits
 

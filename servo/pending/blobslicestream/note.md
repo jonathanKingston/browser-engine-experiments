@@ -1,0 +1,1 @@
+**Stream only the slice of a sliced file.** `stream()`, `arrayBuffer()`, `bytes()` and `FileReader` returned the whole file when its bytes were not in memory. The [slice checks](bench/blob-slices.html) cover all six of these patches.

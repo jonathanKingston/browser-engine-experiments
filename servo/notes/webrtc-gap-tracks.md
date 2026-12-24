@@ -1,6 +1,6 @@
 # WebRTC tracks and transceivers: what is missing
 
-An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. [Step 1](#step-1-transceivers) of the plan is a pending entry, and the rest is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Steps [1](#step-1-transceivers), [2](#step-2-local-tracks) and [3](#step-3-codecs-and-parameters) of the plan are pending entries, and the rest is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
 
 * Most of the gap needs no media. Of 180 pages, 100 only need the JavaScript objects and session descriptions, 29 also need a connection, and 45 need RTP to flow. The other 6 need something else.
 * `dom_webrtc_transceiver_enabled` should stay off. Without step 1 it exposes a stub that is not connected to anything, and with it no media flows yet.
@@ -216,6 +216,43 @@ Five step 2 pages still fail:
 | `receiver-track-live.https.html` | Media, from step 5. |
 
 `components/webrtc` has four new tests, for libwebrtc only: a remote offer that uses an added track, a track on an existing transceiver, rollback, and changed streams. Outside WPT, a page tried 100 tracks, 200 streams, senders of another connection, tracks of the wrong kind, closing the connection during `replaceTrack()`, and a sender whose frame is gone.
+
+## Step 3: codecs and parameters
+
+`rtcparameters` adds `getCapabilities()` and `getParameters()` to senders and receivers, `setParameters()`, `setCodecPreferences()`, and the `sendEncodings` of `addTransceiver()`. The same 430 pages after stage 1504, on libwebrtc with the preference on, with [the saved comparison](../results/controls/rtcparameters-libwebrtc.json.gz):
+
+| Build with libwebrtc | Pages | Assertions | Timeouts |
+| --- | ---: | ---: | ---: |
+| `rtclocaltracks` | 168 | 2,247 / 3,933 | 40 |
+| `rtcparameters` | 190 | 2,445 / 3,933 | 44 |
+
+* **Gained:** 22 pages, and none is lost or crashes. Of the 27 pages of step 3, 20 pass now, where 15 to 22 were expected. A second run had the same totals.
+* **Timeouts:** four more simulcast pages time out, because they now get as far as waiting for video.
+* **Lost:** one assertion, in `protocol/simulcast-answer.html`. It passed because `setParameters()` did nothing. libwebrtc offers a disabled encoding as `~rid`, which the test does not allow.
+* **Added lines:** 1,932, of which 279 are tests. That is more than the 600 to 1,000 expected. The checks of the specification are written in Servo, because libwebrtc makes them too late to throw the right errors.
+
+The default build, with `rtc` and the preference off, passed 103 pages and 1,584 assertions before and 102 and 1,583 after. The difference is `mediacapture-streams/enumerateDevices-with-navigation.https.html`, which times out now and then. Repeated 30 times on each build, it timed out three times on both.
+
+What to know:
+
+* **The encoder has nothing to follow yet.** libwebrtc has the parameters, and uses them once step 5 sends tracks.
+* **There is no H.264.** The libwebrtc build has VP8, VP9 and AV1 for video. Pages that want H.264 fail, and some say that `clockRate` is missing.
+* **Simulcast has libwebrtc's limits.** There are at most three encodings, and a `rid` has at most 16 letters and digits. A remote offer never adds simulcast to an existing transceiver. An offer with fewer encodings removes the others at once, instead of with the answer, and a rollback does not bring them back. The parameters show what libwebrtc really has.
+* **`rtcp.cname` is empty** until a description is set for a sender with a track, because libwebrtc does not choose it earlier.
+* **A `maxFramerate` of 0** is a `RangeError` in `addTransceiver()`, as in the specification. One assertion of `RTCRtpParameters-maxFramerate.html` wants it to work. `setParameters()` accepts it.
+
+Seven step 3 pages still fail:
+
+| Page | Missing |
+| --- | --- |
+| `RTCPeerConnection-addTransceiver.https.html?rest`, `RTCPeerConnection-transceivers.https.html` | `RTCRtpTransceiver.stopped`, which is no longer in the specification. |
+| `RTCRtpParameters-codecs.html?rest` | Three things. It wants another error for parameters without `codecs`, and codecs for a receiver whose transceiver only sends, both against the specification. libwebrtc also sorts and completes the parameters of a remote codec. |
+| `RTCRtpParameters-maxFramerate.html` | The 0 above. |
+| `RTCRtpTransceiver-setCodecPreferences.html?interop-2026` | H.264. |
+| `protocol/simulcast-answer.html` | The `~rid` above. |
+| `protocol/video-codecs.https.html` | H.264. |
+
+`components/webrtc` has seven new tests. Six are for libwebrtc only: capabilities, preferences, negotiated parameters, changed encodings, and simulcast in an offer and in an answer. Outside WPT, a page tried 1,000 encodings, 10,000 preferred codecs, limits from 5e-324 to 1e308, every kind of invalid `rid`, changed read-only parameters, and closing, stopping or negotiating during `setParameters()`.
 
 ## What the later areas need
 

@@ -176,7 +176,7 @@ What to know about them:
 * **Certificates.** ECDSA keys use P-256. RSA keys have 2,048, 3,072 or 4,096 bits. 1,024 is refused, which costs one assertion. `rtc` uses only the first certificate of the configuration.
 * **ICE restart.** `rtc` ended the ICE session as soon as either side applied an offer that restarts it. The patches keep it until the answer, and keep its pair until the new credentials have one. So messages keep arriving, the states stay `connected`, and a rollback changes nothing.
 * **Transfer.** The page that created the channel keeps the connection. The worker’s channel exchanges messages with it over IPC, and closes when the page goes away.
-* **Relay only.** `iceTransportPolicy: "relay"` was ignored, so the peers connected directly. Now nothing is gathered and nothing is sent, and descriptions leave out the candidates from before the policy changed. TURN servers would make it useful.
+* **Relay only.** `iceTransportPolicy: "relay"` was ignored, so the peers connected directly. Now nothing is gathered and nothing is sent, and descriptions leave out the candidates from before the policy changed. [TURN servers](webrtc-gap-stun-turn.md) make it useful, with libwebrtc only.
 * **Unloading.** Peer connections close with their document. A page with an open one is not kept in the back/forward cache, because it would find it closed.
 * **Message ports.** `messageportstart` fixes a general bug that a WebRTC page found: script that set `onmessage` and then added another listener missed the messages that had been waiting. It was also run on 1,797 pages that use ports or shared workers: with the two entries after it, none lost a page or an assertion. `webcodecs/serialization-to-shared-and-service-workers.https.html` stopped timing out.
 
@@ -219,7 +219,7 @@ These pages failed with `rtc`, libwebrtc or both, and stay as they are:
 * **GStreamer builds behave the same**, apart from media capture. They use `rtc` and hide local addresses, too. See [the comparison](webrtc-gstreamer.md), which also covers the older `webrtcbin` controller that nothing uses. No GStreamer build has connected to another browser.
 * The connection allowlist has no effect on WebRTC.
 * There are no tracks or transceivers.
-* There are no STUN and TURN servers. Peers that cannot reach each other directly do not connect.
+* `rtc` uses no STUN and TURN servers. Peers that cannot reach each other directly do not connect. [Pending entries](webrtc-gap-stun-turn.md) add them to the libwebrtc backend.
 * `rtc` cannot make a second DTLS connection, so a peer cannot be replaced by another with a new certificate. `protocol/handover-datachannel.html` needs that. It is not worth adding to `rtc` if data channels move to libwebrtc, where the page [fails for another reason](webrtc-libwebrtc.md#handover).
 * `rtc-ice` drops checks that arrive before the answer. It can answer them, but only does so for its own handshake extension. `webrtc-stats/getStats-remote-candidate-ufrag.html` waits for one and times out.
 * `rtc` does not send data channels in the order of their `priority`. `rtcpriority` only passes the value on.

@@ -1,0 +1,1 @@
+**Read a slice of a slice within the outer slice.** The file manager added the offsets of nested slices together. This applies once the outer slice has been read, because it then has an entry there. Reads now resolve the slices as fetches have done since `blobrange`.
