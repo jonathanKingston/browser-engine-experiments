@@ -1,0 +1,260 @@
+Subject: [PATCH] servo: Report audio connections that do not exist on disconnect
+
+diff --git a/components/media/audio/graph.rs b/components/media/audio/graph.rs
+index 384848ae6fd0d9facadeb18bdf6d15cb7647d535..532d3ee70fd718c079920fc1dd5ae9838010fa93 100644
+--- a/components/media/audio/graph.rs
++++ b/components/media/audio/graph.rs
+@@ -92,7 +92,7 @@ pub trait PortKind {
+ #[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Hash, Debug, MallocSizeOf)]
+ pub struct PortId<Kind: PortKind>(NodeId, PortIndex<Kind>);
+ 
+-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, MallocSizeOf)]
++#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, MallocSizeOf)]
+ /// Marker type for denoting that the port is an input port
+ /// of the node it is connected to
+ pub struct InputPort;
+diff --git a/components/script/dom/audio/audionode.rs b/components/script/dom/audio/audionode.rs
+index ed80e4e22517669461f85efdce58e9770d961f99..506578e64d7b86195701d4c8448f15e65b444ac5 100644
+--- a/components/script/dom/audio/audionode.rs
++++ b/components/script/dom/audio/audionode.rs
+@@ -7,6 +7,8 @@ use std::cell::Cell;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use log::warn;
++use rustc_hash::FxHashSet;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::InheritTypes::{
+     AudioNodeTypeId, AudioScheduledSourceNodeTypeId, EventTargetTypeId,
+ };
+@@ -14,7 +16,7 @@ use servo_media::audio::audio_node::{
+     AudioNodeInit, AudioNodeMessage, ChannelCountMode as ServoMediaChannelCountMode, ChannelInfo,
+     ChannelInterpretation as ServoMediaChannelInterpretation,
+ };
+-use servo_media::audio::graph::NodeId;
++use servo_media::audio::graph::{InputPort, NodeId, PortId};
+ 
+ use crate::conversions::Convert;
+ use crate::dom::audio::audioparam::AudioParam;
+@@ -45,6 +47,10 @@ pub(crate) struct AudioNode {
+     channel_count: Cell<u32>,
+     channel_count_mode: Cell<ChannelCountMode>,
+     channel_interpretation: Cell<ChannelInterpretation>,
++    /// The connections from this node, as the index of the output and the input or [`AudioParam`]
++    /// that it is connected to.
++    #[no_trace]
++    connections: DomRefCell<FxHashSet<(u32, PortId<InputPort>)>>,
+ }
+ 
+ impl AudioNode {
+@@ -64,6 +70,7 @@ impl AudioNode {
+             channel_count: Cell::new(options.count),
+             channel_count_mode: Cell::new(options.mode),
+             channel_interpretation: Cell::new(options.interpretation),
++            connections: Default::default(),
+         }
+     }
+ 
+@@ -114,6 +121,62 @@ impl AudioNode {
+     pub(crate) fn node_id(&self) -> Option<NodeId> {
+         self.node_id
+     }
++
++    /// Throw an `IndexSizeError` if this node does not have the given output.
++    fn check_output(&self, output: u32) -> ErrorResult {
++        if output >= self.number_of_outputs {
++            return Err(Error::IndexSize(Some(
++                "Output index is out of range".into(),
++            )));
++        }
++        Ok(())
++    }
++
++    /// Remove the connections that match the given function. Returns false if there are none.
++    fn remove_connections(&self, matches: impl Fn(u32, PortId<InputPort>) -> bool) -> bool {
++        let Some(source_id) = self.node_id() else {
++            return false;
++        };
++        let context = self.context.audio_context_impl();
++        let context = context.lock().unwrap();
++        let mut connections = self.connections.borrow_mut();
++        let old_length = connections.len();
++        connections.retain(|(output, input)| {
++            let remove = matches(*output, *input);
++            if remove {
++                context.disconnect_output_between_to(source_id.output(*output), *input);
++            }
++            !remove
++        });
++        connections.len() != old_length
++    }
++
++    /// Remove the connections to a destination that match the given function. Throw an
++    /// `InvalidAccessError` if there are none.
++    fn disconnect_from(
++        &self,
++        context: &BaseAudioContext,
++        destination_id: Option<NodeId>,
++        matches: impl Fn(u32, PortId<InputPort>) -> bool,
++    ) -> ErrorResult {
++        // Inert nodes are never connected.
++        if self.node_id().is_none() || destination_id.is_none() {
++            return Ok(());
++        }
++        if *self.context != *context || !self.remove_connections(matches) {
++            return Err(Error::InvalidAccess(Some(
++                "There is no such connection".into(),
++            )));
++        }
++        Ok(())
++    }
++
++    /// Whether the given port is one of the inputs of this node, rather than one of its
++    /// [`AudioParam`]s.
++    fn is_input(&self, port: PortId<InputPort>) -> bool {
++        self.node_id()
++            .is_some_and(|id| (0..self.number_of_inputs).any(|input| id.input(input) == port))
++    }
+ }
+ 
+ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+@@ -150,6 +213,9 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+             .lock()
+             .unwrap()
+             .connect_ports(source_id.output(output), dest_id.input(input));
++        self.connections
++            .borrow_mut()
++            .insert((output, dest_id.input(input)));
+ 
+         Ok(DomRoot::from_ref(destination))
+     }
+@@ -179,103 +245,70 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+ 
+         dest.check_automatic_makeup_gain()?;
+ 
++        let input = param_node.param(dest.param_type());
+         self.context
+             .audio_context_impl()
+             .lock()
+             .unwrap()
+-            .connect_ports(
+-                source_id.output(output),
+-                param_node.param(dest.param_type()),
+-            );
++            .connect_ports(source_id.output(output), input);
++        self.connections.borrow_mut().insert((output, input));
+ 
+         Ok(())
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect>
+     fn Disconnect(&self) -> ErrorResult {
+-        if let Some(node_id) = self.node_id() {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_all_from(node_id);
+-        }
++        self.remove_connections(|_, _| true);
+         Ok(())
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect-output>
+     fn Disconnect_(&self, out: u32) -> ErrorResult {
+-        if let Some(node_id) = self.node_id() {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_output(node_id.output(out));
+-        }
++        self.check_output(out)?;
++        self.remove_connections(|output, _| output == out);
+         Ok(())
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect-destinationnode>
+     fn Disconnect__(&self, to: &AudioNode) -> ErrorResult {
+-        if let (Some(from_node), Some(to_node)) = (self.node_id(), to.node_id()) {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_between(from_node, to_node);
+-        }
+-        Ok(())
++        self.disconnect_from(&to.context, to.node_id(), |_, input| to.is_input(input))
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect-destinationnode-output>
+     fn Disconnect___(&self, to: &AudioNode, out: u32) -> ErrorResult {
+-        if let (Some(from_node), Some(to_node)) = (self.node_id(), to.node_id()) {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_output_between(from_node.output(out), to_node);
+-        }
+-        Ok(())
++        self.check_output(out)?;
++        self.disconnect_from(&to.context, to.node_id(), |output, input| {
++            output == out && to.is_input(input)
++        })
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect-destinationnode-output-input>
+     fn Disconnect____(&self, to: &AudioNode, out: u32, inp: u32) -> ErrorResult {
+-        if let (Some(from_node), Some(to_node)) = (self.node_id(), to.node_id()) {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_output_between_to(from_node.output(out), to_node.input(inp));
++        self.check_output(out)?;
++        if inp >= to.number_of_inputs {
++            return Err(Error::IndexSize(Some("Input index is out of range".into())));
+         }
+-        Ok(())
++        let port = to.node_id().map(|id| id.input(inp));
++        self.disconnect_from(&to.context, to.node_id(), |output, input| {
++            output == out && Some(input) == port
++        })
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect>
+     fn Disconnect_____(&self, param: &AudioParam) -> ErrorResult {
+-        if let (Some(from_node), Some(param_node)) = (self.node_id(), param.node_id()) {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_to(from_node, param_node.param(param.param_type()));
+-        }
+-        Ok(())
++        let port = param.node_id().map(|id| id.param(param.param_type()));
++        self.disconnect_from(param.context(), param.node_id(), |_, input| {
++            Some(input) == port
++        })
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-disconnect>
+     fn Disconnect______(&self, param: &AudioParam, out: u32) -> ErrorResult {
+-        if let (Some(from_node), Some(param_node)) = (self.node_id(), param.node_id()) {
+-            self.context
+-                .audio_context_impl()
+-                .lock()
+-                .unwrap()
+-                .disconnect_output_between_to(
+-                    from_node.output(out),
+-                    param_node.param(param.param_type()),
+-                );
+-        }
+-        Ok(())
++        self.check_output(out)?;
++        let port = param.node_id().map(|id| id.param(param.param_type()));
++        self.disconnect_from(param.context(), param.node_id(), |output, input| {
++            output == out && Some(input) == port
++        })
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audionode-context>

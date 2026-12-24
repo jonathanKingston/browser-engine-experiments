@@ -1,0 +1,736 @@
+Subject: [PATCH] servo: Learn the service worker registrations of each origin
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index df06ae5b789323077d0196b6283a5e96543afb74..cd3b960f8813b0f2f4dc9db88ec4899c0e046412 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2932,12 +2932,15 @@ where
+                     generic_channel::channel().expect("Failed to create IPC channel!");
+                 let (fetch_sender, fetch_receiver) =
+                     generic_channel::channel().expect("Failed to create IPC channel!");
++                let (publisher_sender, publisher_receiver) =
++                    generic_channel::channel().expect("Failed to create IPC channel!");
+ 
+                 let sw_senders = SWManagerSenders {
+                     resource_threads: self.public_resource_threads.clone(),
+                     own_sender: own_sender.clone(),
+                     receiver,
+                     fetch_receiver,
++                    publisher_receiver,
+                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
+                     system_font_service_sender: self.system_font_service.to_sender(),
+                     namespace_request_sender: self.namespace_ipc_sender.clone(),
+@@ -2966,9 +2969,13 @@ where
+                     content.start::<SWF>(self.image_cache_factory.clone());
+                 }
+ 
+-                if let Err(error) = self
+-                    .service_worker_managers
+-                    .send(CoreResourceMsg::NetworkMediator(fetch_sender, origin))
++                if let Err(error) =
++                    self.service_worker_managers
++                        .send(CoreResourceMsg::NetworkMediator(
++                            fetch_sender,
++                            origin,
++                            publisher_sender,
++                        ))
+                 {
+                     warn!("Failed to connect SW manager to the resource thread: {error}");
+                 }
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 6008011932784758967460d569f6eaff4cfe1565..b60f60f8f172acf68f446ff71972a4dc38ea735b 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -113,6 +113,7 @@ use crate::http_cache::{
+     invalidate_cached_resources, refresh,
+ };
+ use crate::resource_thread::{AuthCache, AuthCacheEntry};
++use crate::service_workers::ServiceWorkers;
+ use crate::websocket_loader::start_websocket;
+ 
+ #[cfg(feature = "devtools")]
+@@ -139,6 +140,7 @@ pub struct HttpState {
+     pub auth_cache: RwLock<AuthCache>,
+     pub cors_cache: RwLock<CorsCache>,
+     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
++    pub service_workers: RwLock<ServiceWorkers>,
+     pub client: ServoClient,
+     pub override_manager: CertificateErrorOverrideManager,
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index c5ca178e897315d341daf724ea7da972cf5beb97..3aa7686054a7d270ee40fcdfb04c4117f16b7edf 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -22,6 +22,7 @@ pub mod local_directory_listing;
+ pub mod protocols;
+ pub mod request_interceptor;
+ pub mod resource_thread;
++pub mod service_workers;
+ pub mod subresource_integrity;
+ #[cfg(feature = "test-util")]
+ pub mod test_util;
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index a8e8736157b3cdc4503b4007cb1fbc372a769f9d..a03076fe10eb4edd0bb5d90fb4fbaf272cd67e83 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -24,7 +24,6 @@ use net_traits::request::{
+     BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
+ };
+ use net_traits::response::{Response, ResponseInit};
+-use net_traits::service_workers::ServiceWorkerFetch;
+ use net_traits::{
+     AsyncRuntime, ChannelFetchTaskTarget, CookieData, CookieSource, CoreResourceMsg,
+     CoreResourceThread, DiscardFetch, FetchChannels, FetchTaskTarget, NetworkError,
+@@ -45,9 +44,8 @@ use rustls_pki_types::pem::PemObject;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{
+     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
+-    GenericSender,
+ };
+-use servo_url::{ImmutableOrigin, ServoUrl};
++use servo_url::ServoUrl;
+ use tokio::sync::{Mutex as TokioMutex, watch};
+ 
+ use crate::async_runtime::{init_async_runtime, spawn_task};
+@@ -70,6 +68,7 @@ use crate::http_cache::{HttpCache, HttpCacheAssignment};
+ use crate::http_loader::{HttpState, http_redirect_fetch};
+ use crate::protocols::ProtocolRegistry;
+ use crate::request_interceptor::RequestInterceptor;
++use crate::service_workers::connect_manager;
+ use crate::websocket_loader::create_handshake_request;
+ 
+ /// Load a file with CA certificate and produce a RootCertStore with the results.
+@@ -236,6 +235,7 @@ fn create_http_states(
+         auth_cache: RwLock::new(auth_cache),
+         cors_cache: RwLock::new(CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
++        service_workers: Default::default(),
+         http_cache: HttpCache::new(HttpCacheAssignment::Public(cache_directory)),
+         client: create_http_client(create_tls_config(
+             ca_certificates.clone(),
+@@ -253,6 +253,7 @@ fn create_http_states(
+         auth_cache: RwLock::new(AuthCache::default()),
+         cors_cache: RwLock::new(CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
++        service_workers: Default::default(),
+         http_cache: HttpCache::new(HttpCacheAssignment::Private),
+         client: create_http_client(create_tls_config(
+             ca_certificates,
+@@ -332,14 +333,13 @@ impl ResourceChannelManager {
+                             };
+                             let _ = refresh_request.new_token_sender.send(refreshed_token);
+                         } else if id == service_worker_id {
+-                            let CoreResourceMsg::NetworkMediator(mediator_chan, origin) = msg
++                            let CoreResourceMsg::NetworkMediator(mediator_chan, origin, publisher) =
++                                msg
+                             else {
+                                 log::error!("Service worker channel received unexpected message");
+                                 continue;
+                             };
+-                            self.resource_manager
+-                                .sw_managers
+-                                .insert(origin, mediator_chan);
++                            connect_manager(&public_http_state, origin, mediator_chan, publisher);
+                         } else if id == reporter_id {
+                             if let CoreResourceMsg::CollectMemoryReport(report_chan) = msg {
+                                 self.process_report(
+@@ -792,7 +792,6 @@ type DevtoolsMessage = ();
+ 
+ pub struct CoreResourceManager {
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+-    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerFetch>>,
+     filemanager: FileManager,
+     request_interceptor: RequestInterceptor,
+     ca_certificates: CACertificates<'static>,
+@@ -813,7 +812,6 @@ impl CoreResourceManager {
+     ) -> CoreResourceManager {
+         CoreResourceManager {
+             devtools_sender,
+-            sw_managers: Default::default(),
+             filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
+             request_interceptor: RequestInterceptor::new(embedder_proxy),
+             ca_certificates,
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..93829aa349be341e64d01d5f544d4dfa681c3adc
+--- /dev/null
++++ b/components/net/service_workers.rs
+@@ -0,0 +1,124 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! What net knows about the service workers of each origin. The service worker managers
++//! publish it, so that a fetch only has to wait for a manager if a worker has to handle it.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use log::warn;
++use net_traits::service_workers::{
++    PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerFetch,
++};
++use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_url::{ImmutableOrigin, ServoUrl};
++
++use crate::http_loader::HttpState;
++
++struct ServiceWorkersForOrigin {
++    /// Hands a fetch to the service worker manager of the origin.
++    manager: GenericSender<ServiceWorkerFetch>,
++    /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
++    registrations: Vec<PublishedRegistration>,
++}
++
++#[derive(Default)]
++pub struct ServiceWorkers {
++    origins: HashMap<ImmutableOrigin, ServiceWorkersForOrigin>,
++}
++
++impl ServiceWorkers {
++    pub fn add_manager(
++        &mut self,
++        origin: ImmutableOrigin,
++        manager: GenericSender<ServiceWorkerFetch>,
++    ) {
++        self.origins.insert(
++            origin,
++            ServiceWorkersForOrigin {
++                manager,
++                registrations: Vec::new(),
++            },
++        );
++    }
++
++    /// Replace the registrations of an origin. Those with a scope of another origin are dropped.
++    pub fn set_registrations(
++        &mut self,
++        origin: &ImmutableOrigin,
++        registrations: Vec<PublishedRegistration>,
++    ) {
++        if let Some(service_workers) = self.origins.get_mut(origin) {
++            service_workers.registrations = registrations;
++            service_workers
++                .registrations
++                .retain(|registration| registration.scope_url.origin() == *origin);
++        }
++    }
++
++    pub fn manager(&self, origin: &ImmutableOrigin) -> Option<GenericSender<ServiceWorkerFetch>> {
++        self.origins
++            .get(origin)
++            .map(|service_workers| service_workers.manager.clone())
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#scope-match-algorithm>
++    pub fn match_registration(&self, client_url: &ServoUrl) -> Option<&PublishedRegistration> {
++        // Set matchingScopeString to the longest value in scopeStringSet which
++        // the value of clientURLString starts with, if it exists.
++        // Note: the strings are compared as they are, and include the query.
++        self.origins
++            .get(&client_url.origin())?
++            .registrations
++            .iter()
++            .filter(|registration| {
++                client_url
++                    .as_str()
++                    .starts_with(registration.scope_url.as_str())
++            })
++            .max_by_key(|registration| registration.scope_url.as_str().len())
++    }
++}
++
++/// Connect the service worker manager that the constellation has started for an origin,
++/// and give it a publisher that is bound to that origin.
++pub(crate) fn connect_manager(
++    http_state: &Arc<HttpState>,
++    origin: ImmutableOrigin,
++    manager: GenericSender<ServiceWorkerFetch>,
++    publisher_sender: GenericSender<RegistrationPublisher>,
++) {
++    http_state
++        .service_workers
++        .write()
++        .add_manager(origin.clone(), manager);
++
++    // The manager must not keep the state alive when net exits.
++    let http_state = Arc::downgrade(http_state);
++    let publisher = GenericCallback::new(move |message| {
++        let Ok(PublishRegistrations {
++            registrations,
++            done,
++        }) = message
++        else {
++            return warn!("Failed to receive service worker registrations.");
++        };
++        if let Some(http_state) = http_state.upgrade() {
++            http_state
++                .service_workers
++                .write()
++                .set_registrations(&origin, registrations);
++        }
++        let _ = done.send(());
++    });
++    match publisher {
++        Ok(publisher) => {
++            if publisher_sender.send(publisher).is_err() {
++                warn!("Failed to connect a service worker manager.");
++            }
++        },
++        Err(error) => warn!("Failed to create a service worker registration publisher: {error}"),
++    }
++}
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index ad2a5d11cfb2739270c4e8e271353221c8374a4f..5eabd90cd092e72ee0d599d081e2862edbef7421 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -22,6 +22,7 @@ mod http_cache;
+ mod http_loader;
+ mod image_cache;
+ mod resource_thread;
++mod service_workers;
+ mod subresource_integrity;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+@@ -126,6 +127,7 @@ fn create_http_state(
+         auth_cache: RwLock::new(net::resource_thread::AuthCache::default()),
+         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
++        service_workers: Default::default(),
+         http_cache: net::http_cache::HttpCache::new(assignment),
+         client: create_http_client(create_tls_config(
+             net::connector::CACertificates::Default,
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2651ac35cdb00103653dd3c3e3623b20726c935f
+--- /dev/null
++++ b/components/net/tests/service_workers.rs
+@@ -0,0 +1,67 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use net::service_workers::ServiceWorkers;
++use net_traits::service_workers::PublishedRegistration;
++use servo_base::generic_channel;
++use servo_base::id::{ServiceWorkerRegistrationId, TEST_NAMESPACE};
++use servo_url::ServoUrl;
++
++fn url(path: &str) -> ServoUrl {
++    ServoUrl::parse("https://example.com")
++        .unwrap()
++        .join(path)
++        .unwrap()
++}
++
++/// The scope that matches `path`, given registrations for `scopes`.
++fn matching_scope(scopes: &[&str], path: &str) -> Option<String> {
++    let mut service_workers = ServiceWorkers::default();
++    let origin = url("/").origin();
++    service_workers.add_manager(origin.clone(), generic_channel::channel().unwrap().0);
++    service_workers.set_registrations(
++        &origin,
++        scopes
++            .iter()
++            .map(|scope| PublishedRegistration {
++                id: ServiceWorkerRegistrationId::new(),
++                scope_url: url(scope),
++                active_worker: None,
++            })
++            .collect(),
++    );
++    service_workers
++        .match_registration(&url(path))
++        .map(|registration| registration.scope_url.as_str().to_owned())
++}
++
++#[test]
++fn test_match_registration() {
++    servo_base::id::PipelineNamespace::install(TEST_NAMESPACE);
++
++    let scopes = ["/a/", "/a/b/c", "/a/b/", "/a/b/c?d=1"];
++    let assert_match = |path: &str, scope: Option<&str>| {
++        assert_eq!(
++            matching_scope(&scopes, path),
++            scope.map(|scope| url(scope).as_str().to_owned()),
++            "{path}"
++        );
++    };
++    // The longest scope matches, in any order.
++    assert_match("/a/x", Some("/a/"));
++    assert_match("/a/b/x", Some("/a/b/"));
++    // The scope is a prefix of the string, not of the path segments.
++    assert_match("/a/b/cx", Some("/a/b/c"));
++    // The query counts.
++    assert_match("/a/b/c?d=12", Some("/a/b/c?d=1"));
++    assert_match("/a/b/c?e", Some("/a/b/c"));
++    assert_match("/a", None);
++    assert_match("/", None);
++}
++
++#[test]
++fn test_match_registration_of_other_origin() {
++    let service_workers = ServiceWorkers::default();
++    assert!(service_workers.match_registration(&url("/")).is_none());
++}
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 4f023c80049d2a7048086b2bb63ec00a442e1315..1b9a0dff14030fedd491f372436f7102f080f0a3 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -15,7 +15,10 @@ use std::thread::{self, JoinHandle};
+ use crossbeam_channel::{Sender, never, select, unbounded};
+ use fonts::{FontContext, SystemFontServiceProxy};
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+-use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
++use net_traits::service_workers::{
++    ActiveServiceWorker, PublishRegistrations, PublishedRegistration, RegistrationPublisher,
++    ServiceWorkerFetch, ServiceWorkerFetchResponse,
++};
+ use paint_api::CrossProcessPaintApi;
+ use servo_base::generic_channel::{self, GenericSender, ReceiveError, RoutedReceiver};
+ use servo_base::id::{
+@@ -62,6 +65,11 @@ pub(crate) struct ServiceWorker {
+     pending_events: usize,
+     /// <https://w3c.github.io/ServiceWorker/#dfn-skip-waiting-flag>
+     skip_waiting: bool,
++    /// Whether <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
++    /// contains `fetch`.
++    handles_fetch: bool,
++    /// Fetches that have to wait until this worker is activated.
++    waiting_fetches: Vec<Box<ServiceWorkerFetch>>,
+     script: ServiceWorkerScript,
+ }
+ 
+@@ -178,6 +186,8 @@ pub struct ServiceWorkerManager {
+     /// Clients with a ready promise that is pending, along with the id of that promise.
+     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-container-ready-promise>
+     pending_ready_promises: Vec<(ServiceWorkerClient, u64)>,
++    /// To tell net about the registrations.
++    registration_publisher: RegistrationPublisher,
+     // own sender to send messages here
+     own_sender: GenericSender<ServiceWorkerMsg>,
+     // receiver to receive messages from constellation
+@@ -193,7 +203,9 @@ pub struct ServiceWorkerManager {
+ }
+ 
+ impl ServiceWorkerManager {
++    #[expect(clippy::too_many_arguments)]
+     fn new(
++        registration_publisher: RegistrationPublisher,
+         own_sender: GenericSender<ServiceWorkerMsg>,
+         from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
+         resource_port: RoutedReceiver<ServiceWorkerFetch>,
+@@ -212,6 +224,7 @@ impl ServiceWorkerManager {
+             terminated_workers: Vec::new(),
+             clients: HashMap::new(),
+             pending_ready_promises: Vec::new(),
++            registration_publisher,
+             own_sender,
+             own_port: from_constellation_receiver,
+             resource_receiver: resource_port,
+@@ -268,10 +281,51 @@ impl ServiceWorkerManager {
+                 .send(ServiceWorkerFetchResponse::Fallback);
+             return true;
+         };
+-        worker.send_event(ServiceWorkerScriptMsg::Fetch(Box::new(fetch)));
++        let fetch = Box::new(fetch);
++        if worker.info.state == ServiceWorkerState::Activating {
++            // If activeWorker’s state is "activating", wait for activeWorker’s state to
++            // become "activated".
++            worker.waiting_fetches.push(fetch);
++        } else {
++            worker.send_event(ServiceWorkerScriptMsg::Fetch(fetch));
++        }
+         true
+     }
+ 
++    /// Tell net about the registrations. This has to happen before clients can find out
++    /// about a change, so that it applies to every fetch that they start afterwards.
++    fn publish_registrations(&self) {
++        let registrations = self
++            .registrations
++            .values()
++            .map(|registration| PublishedRegistration {
++                id: registration.id,
++                scope_url: registration.scope_url.clone(),
++                active_worker: registration
++                    .active_worker
++                    .and_then(|worker_id| self.workers.get(&worker_id))
++                    .map(|worker| ActiveServiceWorker {
++                        id: worker.info.id,
++                        script_url: worker.info.script_url.clone(),
++                        handles_fetch: worker.handles_fetch,
++                    }),
++            })
++            .collect();
++        let (done, done_receiver) = generic_channel::channel().unwrap();
++        // Note: wait for net, since the fetches of clients arrive there on another channel.
++        if self
++            .registration_publisher
++            .send(PublishRegistrations {
++                registrations,
++                done,
++            })
++            .is_err() ||
++            done_receiver.recv().is_err()
++        {
++            warn!("Failed to publish service worker registrations.");
++        }
++    }
++
+     fn receive_message(&mut self) -> generic_channel::ReceiveResult<Message> {
+         loop {
+             select! {
+@@ -632,6 +686,11 @@ impl ServiceWorkerManager {
+             return;
+         };
+         worker.info.state = state;
++        if state == ServiceWorkerState::Activated {
++            for fetch in std::mem::take(&mut worker.waiting_fetches) {
++                worker.send_event(ServiceWorkerScriptMsg::Fetch(fetch));
++            }
++        }
+ 
+         // Step 3: Let settingsObjects be all environment settings objects whose origin is worker’s script url’s origin.
+         // Step 4: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop.
+@@ -738,6 +797,7 @@ impl ServiceWorkerManager {
+ 
+             // Note: the registration has to be in the map for the steps below.
+             self.registrations.insert(scope_url.clone(), registration);
++            self.publish_registrations();
+ 
+             // Step 6: Let matchedClients be a list of service worker clients whose creation URL matches registration’s storage key and registration’s scope url.
+             // Step 7: For each client of matchedClients, resolve its ready promise if it is pending.
+@@ -783,6 +843,7 @@ impl ServiceWorkerManager {
+         // Step 1: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
+         // Step 3: Remove registration map[(registration’s storage key, job’s scope url)].
+         let registration = self.registrations.remove(&job.scope_url);
++        self.publish_registrations();
+ 
+         // Step 2: If registration is null, then:
+         // Step 2.1: Invoke Resolve Job Promise with job and false.
+@@ -952,6 +1013,7 @@ impl ServiceWorkerManager {
+                     job.update_via_cache.unwrap_or_default(),
+                 ),
+             );
++            self.publish_registrations();
+         }
+         // Step 7: Invoke Update algorithm passing job as the argument.
+         self.handle_update_job(job)
+@@ -1039,6 +1101,8 @@ impl ServiceWorkerManager {
+             // Step 11.3: If newestWorker is null, then remove registration map[(registration’s storage key, serialized registration’s scope url)].
+             if registration.get_newest_worker().is_some() {
+                 self.registrations.insert(scope_url.clone(), registration);
++            } else {
++                self.publish_registrations();
+             }
+ 
+             // Step 11.4: Invoke Finish Job with job and abort these steps.
+@@ -1156,10 +1220,13 @@ impl ServiceWorkerManager {
+     /// The part of <https://w3c.github.io/ServiceWorker/#update>
+     /// that runs when the worker has evaluated its script, or has failed to do so.
+     fn continue_update(&mut self, worker_id: ServiceWorkerId, result: ServiceWorkerScriptResult) {
+-        let Some(worker) = self.workers.get(&worker_id) else {
++        let Some(worker) = self.workers.get_mut(&worker_id) else {
+             return;
+         };
+         let scope_url = worker.info.scope_url.clone();
++        if let ServiceWorkerScriptResult::Evaluated { handles_fetch } = result {
++            worker.handles_fetch = handles_fetch;
++        }
+         if self
+             .running_job(&scope_url)
+             .is_none_or(|queued_job| queued_job.worker_id != Some(worker_id))
+@@ -1168,7 +1235,7 @@ impl ServiceWorkerManager {
+         }
+ 
+         let error = match result {
+-            ServiceWorkerScriptResult::Evaluated => {
++            ServiceWorkerScriptResult::Evaluated { .. } => {
+                 // Step 17: Else, invoke Install algorithm with job, worker, and registration as its arguments.
+                 self.install(&scope_url, worker_id);
+                 return;
+@@ -1207,6 +1274,7 @@ impl ServiceWorkerManager {
+             .is_some_and(|registration| registration.get_newest_worker().is_none())
+         {
+             self.registrations.remove(&scope_url);
++            self.publish_registrations();
+         }
+ 
+         // Steps 8.3 and 16.3: Invoke Finish Job with job and abort these steps.
+@@ -1309,6 +1377,8 @@ fn update_serviceworker(
+         closing,
+         pending_events: 0,
+         skip_waiting: false,
++        handles_fetch: false,
++        waiting_fetches: Vec::new(),
+         script,
+     }
+ }
+@@ -1323,6 +1393,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+             own_sender,
+             receiver,
+             fetch_receiver,
++            publisher_receiver,
+             system_font_service_sender,
+             namespace_request_sender,
+             paint_api,
+@@ -1339,7 +1410,11 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+ 
+         let swmanager_thread = move || {
+             PipelineNamespace::set_installer_sender(namespace_request_sender);
++            let Ok(registration_publisher) = publisher_receiver.recv() else {
++                return warn!("The service worker manager is not connected to net.");
++            };
+             ServiceWorkerManager::new(
++                registration_publisher,
+                 own_sender,
+                 from_constellation,
+                 resource_port,
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 457aba219f34b24e5af15d8bd59cbc7d12c87147..b463e8d3da97b87d9358be50e112f53028b8de62 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -955,7 +955,11 @@ impl WorkerGlobalScope {
+                 shared.queue_pending_connect_events();
+             } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+                 service_worker.script_evaluated(match result {
+-                    Ok(()) => ServiceWorkerScriptResult::Evaluated,
++                    Ok(()) => ServiceWorkerScriptResult::Evaluated {
++                        handles_fetch: self
++                            .upcast::<EventTarget>()
++                            .has_listeners_for(&atom!("fetch")),
++                    },
+                     Err(_) => ServiceWorkerScriptResult::Failed(JobError::TypeError),
+                 });
+             }
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index d99834d91ff5bdd079ec054653e4bec95f39460d..e4967e5ec083eb6fc924553202022e65659c58e7 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -28,7 +28,7 @@ use net_traits::request::{
+     Destination, InsecureRequestsPolicy, Referrer, RequestBody, RequestClient,
+     UpgradeInsecureNavigations,
+ };
+-use net_traits::service_workers::ServiceWorkerFetch;
++use net_traits::service_workers::{RegistrationPublisher, ServiceWorkerFetch};
+ use net_traits::{ReferrerPolicy, ResourceThreads};
+ use paint_api::CrossProcessPaintApi;
+ use profile_traits::mem::MemoryReportResult;
+@@ -317,6 +317,8 @@ pub struct SWManagerSenders {
+     pub receiver: GenericReceiver<ServiceWorkerMsg>,
+     /// Receiver of the fetches that the service workers have to handle.
+     pub fetch_receiver: GenericReceiver<ServiceWorkerFetch>,
++    /// Receiver of the means to tell net about the registrations.
++    pub publisher_receiver: GenericReceiver<RegistrationPublisher>,
+ }
+ 
+ /// Messages sent to Service Worker Manager thread
+@@ -368,7 +370,12 @@ pub enum ServiceWorkerMsg {
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub enum ServiceWorkerScriptResult {
+     /// The script has been evaluated.
+-    Evaluated,
++    Evaluated {
++        /// Whether the script added a listener for the fetch event. Listeners that are
++        /// added later do not count.
++        /// <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
++        handles_fetch: bool,
++    },
+     /// The script is byte-for-byte identical to that of the newest worker,
+     /// and has not been evaluated.
+     Unchanged,
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 32aca8ded005bf714cf9e126f9a603d96bb684ae..c0d5f427905476b7e541916a8d6aaf5a6c91f1cd 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -53,7 +53,7 @@ use crate::request::{Request, RequestBuilder};
+ use crate::response::{
+     OpaqueResponseBody, OpaqueResponseBodySender, Response, ResponseInit, opaque_response_body,
+ };
+-use crate::service_workers::ServiceWorkerFetch;
++use crate::service_workers::{RegistrationPublisher, ServiceWorkerFetch};
+ 
+ pub mod blob_url_store;
+ pub mod fetch;
+@@ -937,7 +937,12 @@ pub enum CoreResourceMsg {
+     /// Send the service worker network mediator for an origin to CoreResourceThread.
+     /// It gets the fetches of that origin, so this is only accepted from the constellation,
+     /// which has a channel of its own for this.
+-    NetworkMediator(GenericSender<ServiceWorkerFetch>, ImmutableOrigin),
++    /// The manager of the origin receives a publisher for its registrations.
++    NetworkMediator(
++        GenericSender<ServiceWorkerFetch>,
++        ImmutableOrigin,
++        GenericSender<RegistrationPublisher>,
++    ),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),
+     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 9ed195400a3d19324d094e6a9b13df0ae4c0c827..c055617ba60cde927beddd07a7ffc98bc0124434 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -2,21 +2,59 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! The messages with which a fetch is handed to a service worker, and answered by it.
++//! The messages between net and the service worker managers. A manager publishes its
++//! registrations, and net then hands it the fetches that its workers have to handle.
+ 
+ use std::mem;
+ 
+ use http::HeaderMap;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+-use servo_base::generic_channel::GenericCallback;
+-use servo_base::id::{ServiceWorkerClientId, ServiceWorkerRegistrationId};
++use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_base::id::{ServiceWorkerClientId, ServiceWorkerId, ServiceWorkerRegistrationId};
+ use servo_url::ServoUrl;
+ 
+ use crate::http_status::HttpStatus;
+ use crate::request::RequestBuilder;
+ use crate::response::{Response, ResponseBody, ResponseType};
+ 
++/// The parts of a <https://w3c.github.io/ServiceWorker/#dfn-service-worker-registration>
++/// that decide whether a service worker handles a fetch.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct PublishedRegistration {
++    pub id: ServiceWorkerRegistrationId,
++    /// <https://w3c.github.io/ServiceWorker/#dfn-scope-url>
++    pub scope_url: ServoUrl,
++    /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
++    ///
++    /// A registration without one is published too, since it prevents
++    /// registrations with a shorter scope from matching.
++    pub active_worker: Option<ActiveServiceWorker>,
++}
++
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ActiveServiceWorker {
++    pub id: ServiceWorkerId,
++    /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
++    pub script_url: ServoUrl,
++    /// Whether the <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
++    /// contains `fetch`. If not, the worker can control a client but is not asked to
++    /// handle its fetches.
++    pub handles_fetch: bool,
++}
++
++/// Publishes the registrations of a single origin, that of the service worker manager
++/// that has it. A manager cannot publish registrations for another origin.
++pub type RegistrationPublisher = GenericCallback<PublishRegistrations>;
++
++/// Replace the registrations of an origin, for matching with fetches.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct PublishRegistrations {
++    pub registrations: Vec<PublishedRegistration>,
++    /// Told when the registrations apply to all fetches that start from now on.
++    pub done: GenericSender<()>,
++}
++
+ /// The arguments of <https://w3c.github.io/ServiceWorker/#handle-fetch>,
+ /// sent to the service worker manager for the origin of the registration.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]

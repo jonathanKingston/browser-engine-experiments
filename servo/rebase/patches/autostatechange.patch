@@ -1,0 +1,662 @@
+Subject: [PATCH] servo: Fire contentvisibilityautostatechange
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index c0c56195ee1226444ef304a057f1c33c21652d2d..b6ef219f29e5577cd1dbbadc6284812e7633ba6b 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -131,6 +131,53 @@ impl RememberedSizes {
+     }
+ }
+ 
++/// The elements whose boxes have `content-visibility: auto`. The weak slots work like those of
++/// [`RememberedSizes`].
++#[derive(Default)]
++pub(crate) struct AutoVisibilityBoxes {
++    /// Each box is stored with a number that is higher the later the box was first seen.
++    boxes: FxHashMap<OpaqueNode, (usize, WeakRefCell<Option<LayoutBox>>)>,
++    next_number: usize,
++}
++
++impl AutoVisibilityBoxes {
++    pub(crate) fn observe(&mut self, node: OpaqueNode, slot: &ArcRefCell<Option<LayoutBox>>) {
++        if let Some((_, old)) = self.boxes.get(&node) &&
++            old.upgrade().is_some_and(|old| old.ptr_eq(slot))
++        {
++            return;
++        }
++        self.boxes
++            .insert(node, (self.next_number, slot.downgrade()));
++        self.next_number += 1;
++    }
++
++    /// Drops the elements that no longer have such a box and returns the others, in the order in
++    /// which they were first seen.
++    pub(crate) fn update(&mut self) -> Vec<OpaqueNode> {
++        self.boxes.retain(|_, (_, slot)| {
++            slot.upgrade().is_some_and(|slot| {
++                slot.borrow()
++                    .as_ref()
++                    .and_then(|layout_box| {
++                        layout_box.with_base(|base| {
++                            base.style
++                                .has_auto_content_visibility(base.base_fragment_info.flags)
++                        })
++                    })
++                    .unwrap_or(false)
++            })
++        });
++        let mut nodes: Vec<_> = self
++            .boxes
++            .iter()
++            .map(|(node, (number, _))| (*number, *node))
++            .collect();
++        nodes.sort_unstable_by_key(|(number, _)| *number);
++        nodes.into_iter().map(|(_, node)| node).collect()
++    }
++}
++
+ pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+ 
+ pub(crate) struct LayoutContext<'a> {
+@@ -149,6 +196,9 @@ pub(crate) struct LayoutContext<'a> {
+     /// Intrinsic sizes recorded at the last rendering update.
+     pub remembered_sizes: &'a RwLock<RememberedSizes>,
+ 
++    /// The elements that script checks for relevance to the user.
++    pub auto_visibility_boxes: &'a RwLock<AutoVisibilityBoxes>,
++
+     /// Inline sizes measured before cyclic percentages resolve. Only active
+     /// during the first layout of a document with orthogonal size queries.
+     pub intrinsic_queries: Option<OnceLock<Mutex<FxHashMap<OpaqueNode, Au>>>>,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 52d8b26c3d558bf5f815c2b50de2134a28be7adb..7ee21713ddb9f559b89a8d895076451c08a08d15 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -95,7 +95,9 @@ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes};
++use crate::context::{
++    AutoVisibilityBoxes, CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes,
++};
+ use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+@@ -253,6 +255,9 @@ pub struct LayoutThread {
+     /// The last rendered sizes of elements opting into contain-intrinsic-size: auto.
+     remembered_sizes: RwLock<RememberedSizes>,
+ 
++    /// The elements whose boxes have `content-visibility: auto`.
++    auto_visibility_boxes: RwLock<AutoVisibilityBoxes>,
++
+     /// Generated text from the last counter traversal.
+     counter_values: RefCell<CounterValues>,
+ 
+@@ -921,6 +926,10 @@ impl Layout for LayoutThread {
+         with_layout_state(|| self.remembered_sizes.get_mut().update(true));
+     }
+ 
++    fn nodes_with_auto_content_visibility(&mut self) -> Vec<OpaqueNode> {
++        with_layout_state(|| self.auto_visibility_boxes.get_mut().update())
++    }
++
+     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
+         time_profile!(
+             profile_time::ProfilerCategory::Layout,
+@@ -1143,6 +1152,7 @@ impl LayoutThread {
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
++            auto_visibility_boxes: Default::default(),
+             counter_values: Default::default(),
+             counters_removed: Default::default(),
+             resolved_images_cache: Default::default(),
+@@ -1635,6 +1645,7 @@ impl LayoutThread {
+             query_contributions: Default::default(),
+             counter_values: &mut counter_values,
+             remembered_sizes: &self.remembered_sizes,
++            auto_visibility_boxes: &self.auto_visibility_boxes,
+             style_context: self.build_shared_style_context(
+                 guards,
+                 &snapshot_map,
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index fe7dba99e2c996b6087a592f26e3af06df332157..069cd25497c6ce72420149332514474fa1bc652e 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -354,6 +354,7 @@ pub(crate) trait ComputedValuesExt {
+     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32;
+     fn effective_containment(&self) -> Contain;
+     fn skips_contents(&self, fragment_flags: FragmentFlags) -> bool;
++    fn has_auto_content_visibility(&self, fragment_flags: FragmentFlags) -> bool;
+     fn supports_layout_and_paint_containment(&self, fragment_flags: FragmentFlags) -> bool;
+     fn has_containment(&self, fragment_flags: FragmentFlags, containment: Contain) -> bool;
+     fn intrinsic_size_override(&self, axis: LogicalAxis) -> &ContainIntrinsicSize;
+@@ -687,6 +688,13 @@ impl ComputedValuesExt for ComputedValues {
+             self.supports_layout_and_paint_containment(fragment_flags)
+     }
+ 
++    /// Whether `content-visibility: auto` applies to this box.
++    /// <https://drafts.csswg.org/css-contain-2/#content-visibility>
++    fn has_auto_content_visibility(&self, fragment_flags: FragmentFlags) -> bool {
++        self.get_box().content_visibility == ContentVisibility::Auto &&
++            self.supports_layout_and_paint_containment(fragment_flags)
++    }
++
+     /// <https://drafts.csswg.org/css-contain-2/#containment-layout>
+     /// <https://drafts.csswg.org/css-contain-2/#containment-paint>
+     fn supports_layout_and_paint_containment(&self, fragment_flags: FragmentFlags) -> bool {
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index f47c8b24bb7324af5745be2fc1f9017a2b9439c2..f48b8fb957b7068bac2d0c75504e9b6acb9a8365 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -16,6 +16,7 @@ use style::logical_geometry::LogicalAxis;
+ use style::selector_parser::{PseudoElement, RestyleDamage};
+ use style::stylesheets::Origin;
+ use style::traversal::{DomTraversal, recalc_style_at};
++use style::values::computed::ContentVisibility;
+ 
+ use crate::BoxTree;
+ use crate::context::LayoutContext;
+@@ -272,6 +273,14 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+                 .write()
+                 .observe(node.opaque(), &node.ensure_inner_layout_data().self_box);
+         }
++        if let Some(style) = element_data.styles.get_primary() &&
++            style.get_box().content_visibility == ContentVisibility::Auto
++        {
++            layout_context
++                .auto_visibility_boxes
++                .write()
++                .observe(node.opaque(), &node.ensure_inner_layout_data().self_box);
++        }
+         (
+             LayoutDamage::from(std::mem::take(&mut element_data.damage)),
+             element_data.styles.is_display_none(),
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 62ff53cba6cbc22f32f34d23cae04aeebea5ecf1..21e776d218cdbf06d130fcd3a0fd6ed14adccaae 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -125,6 +125,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
+ use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
++use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+ use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
+     SetHTMLOptions, SetHTMLUnsafeOptions,
+ };
+@@ -155,6 +156,7 @@ use crate::dom::bindings::xmlname::matches_name_production;
+ use crate::dom::cdatasection::CDATASection;
+ use crate::dom::comment::Comment;
+ use crate::dom::compositionevent::CompositionEvent;
++use crate::dom::contentvisibilityautostatechangeevent::ContentVisibilityAutoStateChangeEvent;
+ use crate::dom::css::cssstylesheet::CSSStyleSheet;
+ use crate::dom::css::fontfaceset::FontFaceSet;
+ use crate::dom::css::stylesheetlist::{StyleSheetList, StyleSheetListOwner};
+@@ -208,7 +210,7 @@ use crate::dom::html::htmlscriptelement::{
+ };
+ use crate::dom::html::htmltitleelement::HTMLTitleElement;
+ use crate::dom::htmldetailselement::DetailsNameGroups;
+-use crate::dom::intersectionobserver::IntersectionObserver;
++use crate::dom::intersectionobserver::{IntersectionObserver, is_close_to_the_viewport};
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::keyboardevent::KeyboardEvent;
+ use crate::dom::largestcontentfulpaint::LargestContentfulPaint;
+@@ -470,6 +472,9 @@ bitflags! {
+         /// one more rendering update possibility after this happens, so that any potential screenshot
+         /// reflects the up-to-date contents.
+         const FontReadyPromiseFulfilled = 1 << 2;
++        /// Scrolling made skipped contents relevant to the user, which only lasts until the next
++        /// rendering update.
++        const ContentRelevancyChanged = 1 << 3;
+     }
+ }
+ 
+@@ -771,6 +776,11 @@ pub(crate) struct Document {
+     /// while a formatting context is being rebuilt.
+     #[no_trace]
+     query_container_sizes: AtomicRefCell<FxHashMap<OpaqueNode, Size2D<Option<Au>>>>,
++    /// Whether each element with `content-visibility: auto` is currently relevant to the user.
++    /// Elements that have not been checked since they were connected are not in this map.
++    /// <https://drafts.csswg.org/css-contain-2/#currently-relevant-to-the-user>
++    #[no_trace]
++    content_relevancy: RefCell<FxHashMap<OpaqueNode, bool>>,
+     /// The first time each container was painted, keyed by
+     /// [`ContainerTimingRecord::root_element`]. Layout has no notion of when compositing
+     /// happens, so this is remembered here, from the paint time of the first entry
+@@ -4244,7 +4254,9 @@ impl Document {
+             // Step 16.2.2. Let hadInitialVisibleContentVisibilityDetermination be false.
+             // Step 16.2.3. For each element element with 'auto' used value of 'content-visibility':
+             // Step 16.2.4. If hadInitialVisibleContentVisibilityDetermination is true, then continue.
+-            // TODO: Implement content-visibility
++            //
++            // Skipped contents still take part in layout, so relevancy cannot change it. That is
++            // why this happens in `Self::update_content_relevancy`, after the final layout.
+ 
+             // <https://drafts.csswg.org/css-sizing-4/#last-remembered>
+             self.window().layout_mut().remember_intrinsic_sizes();
+@@ -4275,6 +4287,101 @@ impl Document {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/css-contain-2/#update-content-relevancy-for-a-document>
++    ///
++    /// The only effect of a change is the `contentvisibilityautostatechange` event. Layout does
++    /// not skip the contents of elements with `content-visibility: auto` yet.
++    pub(crate) fn update_content_relevancy(&self, cx: &mut JSContext) {
++        let elements = self.window().elements_with_auto_content_visibility();
++        if elements.is_empty() {
++            self.content_relevancy.borrow_mut().clear();
++            return;
++        }
++
++        // > Either the element or its contents are focused [or] placed in the top layer.
++        let mut focused_or_top_layer = FxHashSet::default();
++        for element in self
++            .focus_handler()
++            .focused_area()
++            .element()
++            .map(DomRoot::from_ref)
++            .into_iter()
++            .chain(self.overlay_handler().top_layer_elements())
++        {
++            focused_or_top_layer.extend(
++                element
++                    .upcast::<Node>()
++                    .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
++                    .map(|node| node.to_opaque()),
++            );
++        }
++        let selected_range = self
++            .selection()
++            .and_then(|selection| selection.active_range(cx))
++            .filter(|range| !range.collapsed());
++
++        let mut content_relevancy = FxHashMap::default();
++        for element in elements {
++            let node = element.upcast::<Node>();
++            let is_relevant = focused_or_top_layer.contains(&node.to_opaque()) ||
++                selected_range
++                    .as_ref()
++                    .is_some_and(|range| range.IntersectsNode(cx.no_gc(), node)) ||
++                is_close_to_the_viewport(cx, &element);
++            content_relevancy.insert(node.to_opaque(), is_relevant);
++            // An element that has not been checked before always gets an event.
++            // See <https://github.com/w3c/csswg-drafts/issues/9803>.
++            if self.content_relevancy.borrow().get(&node.to_opaque()) != Some(&is_relevant) {
++                self.queue_content_visibility_auto_state_change_event(&element, !is_relevant);
++            }
++        }
++        *self.content_relevancy.borrow_mut() = content_relevancy;
++    }
++
++    /// Scrolling to something in skipped contents makes them relevant to the user until the next
++    /// rendering update, even if the scroll does not bring them close to the viewport.
++    pub(crate) fn make_skipped_ancestors_relevant(&self, no_gc: &NoGC, target: &Element) {
++        if self.content_relevancy.borrow().is_empty() {
++            return;
++        }
++        for ancestor in target
++            .upcast::<Node>()
++            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
++        {
++            let mut content_relevancy = self.content_relevancy.borrow_mut();
++            let Some(is_relevant) = content_relevancy.get_mut(&ancestor.to_opaque()) else {
++                continue;
++            };
++            if !mem::replace(is_relevant, true) &&
++                let Some(element) = ancestor.downcast::<Element>()
++            {
++                self.queue_content_visibility_auto_state_change_event(element, false);
++                self.add_rendering_update_reason(RenderingUpdateReason::ContentRelevancyChanged);
++            }
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed>
++    fn queue_content_visibility_auto_state_change_event(&self, element: &Element, skipped: bool) {
++        let element = Trusted::new(element);
++        self.owner_global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(content_visibility_auto_state_change: move |cx| {
++                let element = element.root();
++                if !element.upcast::<Node>().is_connected() {
++                    return;
++                }
++                let event = ContentVisibilityAutoStateChangeEvent::new(
++                    cx,
++                    &element.owner_window(),
++                    Atom::from("contentvisibilityautostatechange"),
++                    skipped,
++                );
++                event.upcast::<Event>().fire(cx, element.upcast());
++            }));
++    }
++
+     /// <https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations>
+     pub(crate) fn broadcast_active_resize_observations(
+         &self,
+@@ -5167,6 +5274,7 @@ impl Document {
+             paint_timing_info: Cell::new(PaintTimingInfo::now()),
+             container_timing_records: DomRefCell::new(Default::default()),
+             query_container_sizes: Default::default(),
++            content_relevancy: Default::default(),
+             container_first_render_times: DomRefCell::new(Default::default()),
+             adopted_stylesheets: Default::default(),
+             pending_scroll_events: Default::default(),
+@@ -6154,6 +6262,9 @@ impl Document {
+                     .borrow_mut()
+                     .remove(&node.to_opaque());
+             }
++            self.content_relevancy
++                .borrow_mut()
++                .remove(&node.to_opaque());
+             if let Some(style_data) = element.clean_up_style_data() {
+                 self.window()
+                     .layout()
+diff --git a/components/script/dom/document/document_overlay_handler.rs b/components/script/dom/document/document_overlay_handler.rs
+index 7b4b390649dd9c0f4eb10099cf0127fe730edf6c..7cd3675c15f40a2b45979b26ebb4c56cec4ce483 100644
+--- a/components/script/dom/document/document_overlay_handler.rs
++++ b/components/script/dom/document/document_overlay_handler.rs
+@@ -533,6 +533,14 @@ impl DocumentOverlayHandler {
+             .collect()
+     }
+ 
++    pub(crate) fn top_layer_elements(&self) -> Vec<DomRoot<Element>> {
++        self.top_layer
++            .borrow()
++            .iter()
++            .map(|element| element.as_rooted())
++            .collect()
++    }
++
+     pub(crate) fn top_layer_contains(&self, element: &Element) -> bool {
+         self.top_layer
+             .borrow()
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 7499a6ade3abd589f05acc339e8fc428d5051e8a..65b6ec1a81b73dd0b0b964656fc4df0711258a0f 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -4439,6 +4439,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             return;
+         }
+ 
++        self.owner_document()
++            .make_skipped_ancestors_relevant(cx.no_gc(), self);
++
+         // Step 8: Scroll the element into view with behavior, block, inline, and container.
+         self.scroll_into_view_with_options(
+             cx,
+diff --git a/components/script/dom/event/contentvisibilityautostatechangeevent.rs b/components/script/dom/event/contentvisibilityautostatechangeevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3068cab24a9ed0d12388d1229a94c798775772f
+--- /dev/null
++++ b/components/script/dom/event/contentvisibilityautostatechangeevent.rs
+@@ -0,0 +1,101 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::inheritance::Castable;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::ContentVisibilityAutoStateChangeEventBinding::{
++    ContentVisibilityAutoStateChangeEventInit, ContentVisibilityAutoStateChangeEventMethods,
++};
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::window::Window;
++
++/// <https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed>
++#[dom_struct]
++pub(crate) struct ContentVisibilityAutoStateChangeEvent {
++    event: Event,
++    /// <https://drafts.csswg.org/css-contain-2/#dom-contentvisibilityautostatechangeevent-skipped>
++    skipped: bool,
++}
++
++impl ContentVisibilityAutoStateChangeEvent {
++    fn new_inherited(skipped: bool) -> ContentVisibilityAutoStateChangeEvent {
++        ContentVisibilityAutoStateChangeEvent {
++            event: Event::new_inherited(),
++            skipped,
++        }
++    }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        type_: Atom,
++        skipped: bool,
++    ) -> DomRoot<ContentVisibilityAutoStateChangeEvent> {
++        Self::new_with_proto(cx, window, None, type_, false, false, skipped)
++    }
++
++    fn new_with_proto(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: Atom,
++        bubbles: bool,
++        cancelable: bool,
++        skipped: bool,
++    ) -> DomRoot<ContentVisibilityAutoStateChangeEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(ContentVisibilityAutoStateChangeEvent::new_inherited(
++                skipped,
++            )),
++            window,
++            proto,
++        );
++        event
++            .upcast::<Event>()
++            .init_event(type_, bubbles, cancelable);
++        event
++    }
++}
++
++impl ContentVisibilityAutoStateChangeEventMethods<crate::DomTypeHolder>
++    for ContentVisibilityAutoStateChangeEvent
++{
++    /// <https://drafts.csswg.org/css-contain-2/#dom-contentvisibilityautostatechangeevent-contentvisibilityautostatechangeevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &ContentVisibilityAutoStateChangeEventInit,
++    ) -> DomRoot<ContentVisibilityAutoStateChangeEvent> {
++        Self::new_with_proto(
++            cx,
++            window,
++            proto,
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++            init.skipped,
++        )
++    }
++
++    /// <https://drafts.csswg.org/css-contain-2/#dom-contentvisibilityautostatechangeevent-skipped>
++    fn Skipped(&self) -> bool {
++        self.skipped
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/event/mod.rs b/components/script/dom/event/mod.rs
+index c855f9bb8306508ccd72831702f8544f9694e80f..b1d4b75900c855d5579de2fec6b736e892dbaa0e 100644
+--- a/components/script/dom/event/mod.rs
++++ b/components/script/dom/event/mod.rs
+@@ -9,6 +9,7 @@ pub(crate) mod beforeunloadevent;
+ pub(crate) mod closeevent;
+ pub(crate) mod commandevent;
+ pub(crate) mod compositionevent;
++pub(crate) mod contentvisibilityautostatechangeevent;
+ pub(crate) mod customevent;
+ pub(crate) mod errorevent;
+ #[expect(clippy::module_inception, reason = "The interface name is Event")]
+diff --git a/components/script/dom/intersectionobserver/intersectionobserver.rs b/components/script/dom/intersectionobserver/intersectionobserver.rs
+index 8b39167dca7e39f607ceabda073e22ab3bb4ea2a..56399fd2cd1e5cfffa38f77be28395a94fb90e71 100644
+--- a/components/script/dom/intersectionobserver/intersectionobserver.rs
++++ b/components/script/dom/intersectionobserver/intersectionobserver.rs
+@@ -16,9 +16,11 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_geometry::f32_rect_to_au_rect;
++use style::Zero;
+ use style::parser::Parse;
+ use style::stylesheets::CssRuleType;
+-use style::values::computed::Overflow;
++use style::values::computed::{LengthPercentage, Overflow};
++use style::values::generics::rect::Rect as StyleRect;
+ use style::values::specified::intersection_observer::IntersectionObserverMargin;
+ use style_traits::{CSSPixel, ParsingMode, ToCss};
+ 
+@@ -1157,6 +1159,35 @@ fn compute_the_intersection(
+     Some(intersection_rect)
+ }
+ 
++/// Whether an element with `content-visibility: auto` is close to the viewport. The layout of its
++/// document must be up to date.
++///
++/// <https://drafts.csswg.org/css-contain-2/#close-to-the-viewport>
++pub(crate) fn is_close_to_the_viewport(cx: &mut JSContext, element: &Element) -> bool {
++    let document = element.owner_document();
++    let root = document
++        .window()
++        .top_level_document_if_local()
++        .unwrap_or(document);
++    let viewport = f32_rect_to_au_rect(Rect::from_size(root.window().viewport_details().size));
++    // > Note: This margin is meant to allow the user agent to begin preparing for an element to be
++    // > in the viewport soon. A margin of 50% is suggested as a reasonable default.
++    let viewport_with_margin = viewport.inflate(viewport.size.width / 2, viewport.size.height / 2);
++
++    let Some(target_rect) = element.upcast::<Node>().border_box_without_reflow() else {
++        return false;
++    };
++    compute_the_intersection(
++        cx,
++        element,
++        &ElementOrDocument::Document(root),
++        viewport_with_margin,
++        target_rect,
++        &IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero())),
++    )
++    .is_some()
++}
++
+ /// The values from computing step 2.2.4-2.2.14 in
+ /// <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>.
+ /// See [`IntersectionObserver::maybe_compute_intersection_output`].
+diff --git a/components/script/dom/macros.rs b/components/script/dom/macros.rs
+index da6e49f1a3a0dad35a12512b2283a86c92f68294..c6737a8c20a88af873af073813a051c3e2e47c9b 100644
+--- a/components/script/dom/macros.rs
++++ b/components/script/dom/macros.rs
+@@ -625,6 +625,11 @@ macro_rules! global_event_handlers(
+         event_handler!(click, GetOnclick, SetOnclick);
+         event_handler!(close, GetOnclose, SetOnclose);
+         event_handler!(command, GetOncommand, SetOncommand);
++        event_handler!(
++            contentvisibilityautostatechange,
++            GetOncontentvisibilityautostatechange,
++            SetOncontentvisibilityautostatechange
++        );
+         event_handler!(contextlost, GetOncontextlost, SetOncontextlost);
+         event_handler!(contextmenu, GetOncontextmenu, SetOncontextmenu);
+         event_handler!(contextrestored, GetOncontextrestored, SetOncontextrestored);
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 0f7c01cb074f0fff77d893630045cce51e10808a..190c9a21a4eb9c3a8b7609c1f57b5db3133062bb 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -4228,6 +4228,20 @@ impl Window {
+         document.store_lcp_candidate(candidate, element.as_deref());
+     }
+ 
++    /// The elements to which `content-visibility: auto` applied in the last layout.
++    #[expect(unsafe_code)]
++    pub(crate) fn elements_with_auto_content_visibility(&self) -> Vec<DomRoot<Element>> {
++        let nodes = self.layout_mut().nodes_with_auto_content_visibility();
++        // Safety: layout only returns nodes that still own their layout data, so they are live.
++        nodes
++            .into_iter()
++            .filter_map(|node| unsafe {
++                let node_address = UntrustedNodeAddress(node.id() as *const c_void);
++                DomRoot::downcast::<Element>(from_untrusted_node_address(node_address))
++            })
++            .collect()
++    }
++
+     /// Resolve each Container Timing record's [`OpaqueNode`]s to DOM elements and park
+     /// the record on the document, keyed by its ID, until paint reports the time the
+     /// frame carrying it was composited.
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 0ca872dc52664ab185e47c0f20bcdb57a3a8844c..6c2e428b2e077b27602da579ca323b064660644c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1335,6 +1335,8 @@ impl ScriptThread {
+             // A synchronous paint during parsing is not a rendering update.
+             document.window().layout_mut().remember_intrinsic_sizes();
+ 
++            document.update_content_relevancy(cx);
++
+             // > 23. For each doc of docs, process top layer removals given doc.
+             document.overlay_handler().process_top_layer_removals(cx);
+         }
+diff --git a/components/script_bindings/webidls/ContentVisibilityAutoStateChangeEvent.webidl b/components/script_bindings/webidls/ContentVisibilityAutoStateChangeEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..a50a807d9ead6f6d9edda80d641796fedc3ac9de
+--- /dev/null
++++ b/components/script_bindings/webidls/ContentVisibilityAutoStateChangeEvent.webidl
+@@ -0,0 +1,14 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-contain-2/#content-visibility-auto-state-changed
++[Exposed=Window]
++interface ContentVisibilityAutoStateChangeEvent : Event {
++  constructor(DOMString type, optional ContentVisibilityAutoStateChangeEventInit eventInitDict = {});
++  readonly attribute boolean skipped;
++};
++
++dictionary ContentVisibilityAutoStateChangeEventInit : EventInit {
++  boolean skipped = false;
++};
+diff --git a/components/script_bindings/webidls/EventHandler.webidl b/components/script_bindings/webidls/EventHandler.webidl
+index d46071e59ebe62fe7356abf20f733c2d7baaa5d9..af6efffd7a1bdedb7b63fa06af3277662f4284af 100644
+--- a/components/script_bindings/webidls/EventHandler.webidl
++++ b/components/script_bindings/webidls/EventHandler.webidl
+@@ -40,6 +40,7 @@ interface mixin GlobalEventHandlers {
+            attribute EventHandler onclick;
+            attribute EventHandler onclose;
+            attribute EventHandler oncommand;
++           attribute EventHandler oncontentvisibilityautostatechange;
+            attribute EventHandler oncontextlost;
+            attribute EventHandler oncontextmenu;
+            attribute EventHandler oncontextrestored;
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 2e1e49a2a0b29d301971e0ccd49fdb86ba31952c..cf1379e4bef89cad75c2ebdf5cc0fa3793a3d9d3 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -427,6 +427,9 @@ pub trait Layout {
+     /// Record the last rendered dimensions for contain-intrinsic-size: auto.
+     fn remember_intrinsic_sizes(&mut self);
+ 
++    /// The elements in the box tree to which `content-visibility: auto` applies.
++    fn nodes_with_auto_content_visibility(&mut self) -> Vec<OpaqueNode>;
++
+     /// Drop a detached element's remembered sizes at the next rendering update
+     /// unless it has rejoined the document in the meantime.
+     fn detach_intrinsic_size_observer(&mut self, node: OpaqueNode);

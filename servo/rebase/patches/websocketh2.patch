@@ -1,0 +1,834 @@
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index d4f62eca68f91ccbd1da705c8d553746c75dc35c..cd6c476ab9c07101633299c0e7af758bb3b1248c 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -39,7 +39,7 @@ devtools_traits = { workspace = true, optional = true }
+ embedder_traits = { workspace = true }
+ fst = { workspace = true }
+ fonts = { workspace = true }
+-futures = { workspace = true }
++futures = { workspace = true, features = ["std"] }
+ futures-core = { workspace = true }
+ futures-util = { workspace = true }
+ h3 = { workspace = true, optional = true }
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 66e175bbe139f91ebd75b4e78a71439ffa959edc..80f3475d6284fa7c7171959f65f94e43b712e384 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -12,17 +12,17 @@ use std::time::Duration;
+ use std::{fmt, io};
+ 
+ use futures::task::{Context, Poll};
+-use futures::{Future, TryFutureExt};
++use futures::{Future, TryFutureExt, ready};
+ use http::uri::{Authority, Uri as Destination};
+ use http_body_util::combinators::BoxBody;
+ use hyper::body::Bytes;
+ use hyper::rt::Executor;
+ use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
+-use hyper_util::client::legacy::Client;
+ use hyper_util::client::legacy::connect::proxy::Tunnel;
+ use hyper_util::client::legacy::connect::{
+     Connected, Connection, HttpConnector as HyperHttpConnector,
+ };
++use hyper_util::client::legacy::{Client, ResponseFuture};
+ use hyper_util::rt::{TokioIo, TokioTimer};
+ use log::warn;
+ use net_traits::ConnectionTimingInfo;
+@@ -150,10 +150,98 @@ impl ConnectionLimit {
+     }
+ }
+ 
++/// Counts the open HTTP/2 connections to each origin whose server accepts WebSockets.
++#[derive(Clone, Default)]
++struct WebSocketOrigins(Arc<Mutex<HashMap<Destination, usize>>>);
++
++impl WebSocketOrigins {
++    fn add(&self, origin: &Destination) {
++        *self.0.lock().entry(origin.clone()).or_default() += 1;
++    }
++
++    fn remove(&self, origin: &Destination) {
++        let mut origins = self.0.lock();
++        if let Some(count) = origins.get_mut(origin) {
++            *count -= 1;
++            if *count == 0 {
++                origins.remove(origin);
++            }
++        }
++    }
++}
++
++/// Reads the settings that a server sends at the start of an HTTP/2 connection. Hyper
++/// does not say whether they allow WebSockets when the connection belongs to a [`Client`].
++struct Http2Settings {
++    origin: Destination,
++    origins: WebSocketOrigins,
++    /// The start of the connection, until it holds the whole settings frame.
++    start: Option<Vec<u8>>,
++    accepts_websockets: bool,
++}
++
++impl Http2Settings {
++    fn new(origin: Destination, origins: WebSocketOrigins) -> Self {
++        Self {
++            origin,
++            origins,
++            start: Some(Vec::new()),
++            accepts_websockets: false,
++        }
++    }
++
++    fn read(&mut self, bytes: &[u8]) {
++        let Some(start) = &mut self.start else {
++            return;
++        };
++        start.extend_from_slice(bytes);
++        let Some(accepts_websockets) = settings_accept_websockets(start) else {
++            return;
++        };
++        self.start = None;
++        self.accepts_websockets = accepts_websockets;
++        if accepts_websockets {
++            self.origins.add(&self.origin);
++        }
++    }
++}
++
++impl Drop for Http2Settings {
++    fn drop(&mut self) {
++        if self.accepts_websockets {
++            self.origins.remove(&self.origin);
++        }
++    }
++}
++
++/// Whether the settings frame that starts an HTTP/2 connection enables extended CONNECT.
++/// Returns `None` if `start` does not hold the whole frame.
++/// <https://www.rfc-editor.org/rfc/rfc8441#section-3>
++fn settings_accept_websockets(start: &[u8]) -> Option<bool> {
++    const FRAME_TYPE_SETTINGS: u8 = 4;
++    const SETTINGS_ENABLE_CONNECT_PROTOCOL: [u8; 2] = [0, 8];
++    /// Hyper does not allow the server to send larger frames.
++    const MAX_FRAME_SIZE: usize = 16_384;
++
++    let (header, rest) = start.split_at_checked(9)?;
++    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
++    if header[3] != FRAME_TYPE_SETTINGS || length > MAX_FRAME_SIZE {
++        return Some(false);
++    }
++    let settings = rest.get(..length)?;
++    Some(
++        settings
++            .chunks_exact(6)
++            .rfind(|setting| setting[..2] == SETTINGS_ENABLE_CONNECT_PROTOCOL)
++            .is_some_and(|setting| setting[2..] == [0, 0, 0, 1]),
++    )
++}
++
+ #[derive(Clone)]
+ pub struct InstrumentedConnector<T> {
+     inner: HyperRustlsHttpsConnector<T>,
+     limit: ConnectionLimit,
++    websocket_origins: WebSocketOrigins,
+ }
+ 
+ impl<T> InstrumentedConnector<T> {
+@@ -161,6 +249,7 @@ impl<T> InstrumentedConnector<T> {
+         Self {
+             inner,
+             limit: Default::default(),
++            websocket_origins: Default::default(),
+         }
+     }
+ }
+@@ -175,6 +264,8 @@ pub struct InstrumentedStream<T> {
+     inner: MaybeHttpsStream<T>,
+     tls_info: RefCell<Option<TlsHandshakeInfo>>,
+     connection_timing_info: ConnectionTimingInfo,
++    /// Set if the connection uses HTTP/2.
++    http2_settings: Option<Http2Settings>,
+     /// Counts this connection towards the [`ConnectionLimit`] until it closes.
+     _permit: OwnedSemaphorePermit,
+ }
+@@ -236,22 +327,26 @@ where
+         stream: MaybeHttpsStream<T>,
+         connection_timing_info: ConnectionTimingInfo,
+         permit: OwnedSemaphorePermit,
++        http2_settings: Http2Settings,
+     ) -> Self {
+         match stream {
+             MaybeHttpsStream::Http(inner) => Self {
+                 inner: MaybeHttpsStream::Http(inner),
+                 tls_info: RefCell::new(None),
+                 connection_timing_info,
++                http2_settings: None,
+                 _permit: permit,
+             },
+             MaybeHttpsStream::Https(tls_stream) => {
+                 let (_tcp, tls) = tls_stream.inner().get_ref();
+                 let tls_info = TlsHandshakeInfo::from_connection(tls);
++                let is_http2 = tls_info.alpn_protocol.as_deref() == Some(ALPN_H2);
+ 
+                 Self {
+                     inner: MaybeHttpsStream::Https(tls_stream),
+                     tls_info: RefCell::new(Some(tls_info)),
+                     connection_timing_info,
++                    http2_settings: is_http2.then_some(http2_settings),
+                     _permit: permit,
+                 }
+             },
+@@ -291,9 +386,25 @@ where
+     fn poll_read(
+         self: std::pin::Pin<&mut Self>,
+         cx: &mut Context<'_>,
+-        buf: hyper::rt::ReadBufCursor<'_>,
++        mut buf: hyper::rt::ReadBufCursor<'_>,
+     ) -> Poll<Result<(), io::Error>> {
+-        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
++        let this = self.get_mut();
++        let inner = std::pin::Pin::new(&mut this.inner);
++        let Some(settings) = this
++            .http2_settings
++            .as_mut()
++            .filter(|settings| settings.start.is_some())
++        else {
++            return inner.poll_read(cx, buf);
++        };
++
++        let mut bytes = [0; 1024];
++        let length = bytes.len().min(buf.remaining());
++        let mut read = hyper::rt::ReadBuf::new(&mut bytes[..length]);
++        ready!(inner.poll_read(cx, read.unfilled()))?;
++        settings.read(read.filled());
++        buf.put_slice(read.filled());
++        Poll::Ready(Ok(()))
+     }
+ }
+ 
+@@ -355,6 +466,7 @@ where
+ 
+     fn call(&mut self, dst: Destination) -> Self::Future {
+         let limit = self.limit.clone();
++        let http2_settings = Http2Settings::new(dst.clone(), self.websocket_origins.clone());
+         let future = self.inner.call(dst.clone());
+         Box::pin(async move {
+             // The wait for a permit is not part of the connection.
+@@ -381,6 +493,7 @@ where
+                 stream,
+                 connection_timing_info,
+                 permit,
++                http2_settings,
+             ))
+         })
+     }
+@@ -774,7 +887,31 @@ impl Service<Destination> for ProxyConnector {
+     }
+ }
+ 
+-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
++pub struct ServoClient {
++    client: Client<InstrumentedConnector<ProxyConnector>, BoxedBody>,
++    websocket_origins: WebSocketOrigins,
++}
++
++impl ServoClient {
++    pub fn request(&self, request: hyper::Request<BoxedBody>) -> ResponseFuture {
++        self.client.request(request)
++    }
++
++    /// Whether there is an open HTTP/2 connection to the origin of `url` whose server
++    /// accepts WebSockets.
++    pub fn accepts_websockets(&self, url: &Destination) -> bool {
++        let (Some(scheme), Some(authority)) = (url.scheme(), url.authority()) else {
++            return false;
++        };
++        // Hyper passes this form of the origin to the connector.
++        let origin = Destination::builder()
++            .scheme(scheme.clone())
++            .authority(authority.clone())
++            .path_and_query("/")
++            .build();
++        origin.is_ok_and(|origin| self.websocket_origins.0.lock().contains_key(&origin))
++    }
++}
+ 
+ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+     let connector = hyper_rustls::HttpsConnectorBuilder::new()
+@@ -784,7 +921,9 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .enable_http2()
+         .wrap_connector(ProxyConnector::new());
+ 
+-    Client::builder(TokioExecutor {})
++    let connector = InstrumentedConnector::from(connector);
++    let websocket_origins = connector.websocket_origins.clone();
++    let client = Client::builder(TokioExecutor {})
+         .http1_title_case_headers(true)
+         // The default 16 KiB size is insufficient for certain sites like YouTube
+         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+@@ -794,5 +933,9 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .pool_timer(TokioTimer::new())
+         // `ConnectionLimit` bounds the total, so every open connection can be kept for reuse.
+         .pool_max_idle_per_host(MAX_CONNECTIONS_PER_ORIGIN)
+-        .build(InstrumentedConnector::from(connector))
++        .build(connector);
++    ServoClient {
++        client,
++        websocket_origins,
++    }
+ }
+diff --git a/components/net/test_util.rs b/components/net/test_util.rs
+index 64f4327d96428c73046090e10d4af16edcf62a39..c0aa19354b9b83fe0814d853037751d6345217d5 100644
+--- a/components/net/test_util.rs
++++ b/components/net/test_util.rs
+@@ -176,6 +176,22 @@ fn load_private_key_from_file() -> Result<PrivateKeyDer<'static>, Box<dyn std::e
+     }
+ }
+ 
++/// Create a TLS acceptor that offers these ALPN protocols, and return its certificates.
++pub fn make_ssl_acceptor(
++    alpn_protocols: Vec<Vec<u8>>,
++) -> (TlsAcceptor, Vec<CertificateDer<'static>>) {
++    let certificates = load_certificates_from_pem().expect("Invalid certificate");
++    let key = load_private_key_from_file().expect("Invalid key");
++
++    let mut config = rustls::ServerConfig::builder()
++        .with_no_client_auth()
++        .with_single_cert(certificates.clone(), key)
++        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
++        .expect("Could not create rustls ServerConfig");
++    config.alpn_protocols = alpn_protocols;
++    (TlsAcceptor::from(Arc::new(config)), certificates)
++}
++
+ pub fn make_ssl_server<H>(handler: H) -> (Server, UrlWithBlobClaim)
+ where
+     H: Fn(HyperRequest<Incoming>, &mut HyperResponse<BoxBody<Bytes, hyper::Error>>)
+@@ -194,15 +210,7 @@ where
+     let url_string = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+     let url = UrlWithBlobClaim::new(ServoUrl::parse(&url_string).unwrap(), None);
+ 
+-    let certificates = load_certificates_from_pem().expect("Invalid certificate");
+-    let key = load_private_key_from_file().expect("Invalid key");
+-
+-    let config = rustls::ServerConfig::builder()
+-        .with_no_client_auth()
+-        .with_single_cert(certificates.clone(), key)
+-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+-        .expect("Could not create rustls ServerConfig");
+-    let acceptor = TlsAcceptor::from(Arc::new(config));
++    let (acceptor, certificates) = make_ssl_acceptor(vec![]);
+ 
+     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+     let server = async move {
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index d6da32f3cec39a4ece66e14cf971e8b29307fc86..922dfa524e64224079a2ccf5f374ec63409b888f 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -24,6 +24,7 @@ mod image_cache;
+ mod resource_thread;
+ mod service_workers;
+ mod subresource_integrity;
++mod websocket_loader;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+ 
+diff --git a/components/net/tests/websocket_loader.rs b/components/net/tests/websocket_loader.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..30ea5cb9151698de611af248430c81725e342ace
+--- /dev/null
++++ b/components/net/tests/websocket_loader.rs
+@@ -0,0 +1,317 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::convert::Infallible;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++
++use async_tungstenite::WebSocketStream;
++use async_tungstenite::tokio::{TokioAdapter, accept_async};
++use crossbeam_channel::{Receiver, unbounded};
++use futures::StreamExt;
++use futures::io::{AsyncRead, AsyncWrite};
++use http::header::{
++    CONNECTION, COOKIE, HOST, HeaderValue, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
++    UPGRADE,
++};
++use http::{HeaderMap, Method, StatusCode, Version};
++use hyper::body::Incoming;
++use hyper::ext::Protocol;
++use hyper::server::conn::http2;
++use hyper::service::service_fn;
++use hyper::{Request as HyperRequest, Response as HyperResponse};
++use hyper_util::rt::{TokioExecutor, TokioIo};
++use net::async_runtime::{spawn_blocking_task, spawn_task};
++use net::fetch::methods::{FetchContext, WebSocketChannel};
++use net::test_util::{create_generic_embedder_proxy, make_ssl_acceptor};
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{Referrer, RequestBuilder, RequestMode};
++use net_traits::{MessageData, WebSocketDomAction, WebSocketNetworkEvent};
++use parking_lot::Mutex;
++use profile_traits::generic_callback::GenericCallback;
++use servo_base::generic_channel::{LazyCallback, lazy_callback};
++use servo_base::id::TEST_WEBVIEW_ID;
++use servo_url::ServoUrl;
++use tokio::net::TcpListener;
++use tungstenite::Message;
++use tungstenite::protocol::Role;
++
++use crate::{fetch_with_context, make_body, new_fetch_context};
++
++/// Send back each message until the client closes the WebSocket.
++async fn echo<S: AsyncRead + AsyncWrite + Unpin>(mut stream: WebSocketStream<S>) {
++    while let Some(Ok(message)) = stream.next().await {
++        if matches!(message, Message::Text(_)) && stream.send(message).await.is_err() {
++            break;
++        }
++    }
++}
++
++struct TestServer {
++    url: ServoUrl,
++    context: FetchContext,
++    connections: Arc<AtomicUsize>,
++    /// The version and the headers of each handshake over HTTP/2.
++    handshakes: Receiver<(Version, HeaderMap)>,
++}
++
++/// Start a server that accepts WebSockets over HTTP/1.1, and over HTTP/2 if
++/// `enable_connect_protocol` is set.
++fn start_server(enable_connect_protocol: bool) -> TestServer {
++    // This starts the async runtime.
++    let _ = create_generic_embedder_proxy::<()>();
++    let (acceptor, certificates) = make_ssl_acceptor(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
++    let listener = spawn_blocking_task(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
++    let url = format!(
++        "https://localhost:{}/",
++        listener.local_addr().unwrap().port()
++    );
++    let connections = Arc::new(AtomicUsize::new(0));
++    let accepted = connections.clone();
++    let (handshake_sender, handshakes) = unbounded();
++
++    let service = move |mut request: HyperRequest<Incoming>| {
++        let mut response = HyperResponse::new(make_body(vec![]));
++        if request.method() == Method::CONNECT {
++            let protocol = request.extensions().get::<Protocol>().unwrap();
++            assert_eq!(protocol.as_str(), "websocket");
++            let _ = handshake_sender.send((request.version(), request.headers().clone()));
++            match request.uri().path() {
++                "/missing" => *response.status_mut() = StatusCode::NOT_FOUND,
++                path => {
++                    let protocol = match path {
++                        "/unknown-protocol" => Some(HeaderValue::from_static("unknown")),
++                        "/no-protocol" => None,
++                        _ => request.headers().get(SEC_WEBSOCKET_PROTOCOL).cloned(),
++                    };
++                    if let Some(protocol) = protocol {
++                        response
++                            .headers_mut()
++                            .insert(SEC_WEBSOCKET_PROTOCOL, protocol);
++                    }
++                    let upgrade = hyper::upgrade::on(&mut request);
++                    spawn_task(async move {
++                        let stream = TokioAdapter::new(TokioIo::new(upgrade.await.unwrap()));
++                        echo(WebSocketStream::from_raw_socket(stream, Role::Server, None).await)
++                            .await;
++                    });
++                },
++            }
++        }
++        std::future::ready(Ok::<_, Infallible>(response))
++    };
++    spawn_task(async move {
++        loop {
++            let (stream, _) = listener.accept().await.unwrap();
++            accepted.fetch_add(1, Ordering::SeqCst);
++            let acceptor = acceptor.clone();
++            let service = service.clone();
++            spawn_task(async move {
++                let stream = acceptor.accept(stream).await.unwrap();
++                if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
++                    echo(accept_async(stream).await.unwrap()).await;
++                    return;
++                }
++                let mut builder = http2::Builder::new(TokioExecutor::new());
++                if enable_connect_protocol {
++                    builder.enable_connect_protocol();
++                }
++                let _ = builder
++                    .serve_connection(TokioIo::new(stream), service_fn(service))
++                    .await;
++            });
++        }
++    });
++
++    let context = new_fetch_context(None, None, None);
++    for certificate in &certificates {
++        context.state.override_manager.add_override(certificate);
++    }
++    TestServer {
++        url: ServoUrl::parse(&url).unwrap(),
++        context,
++        connections,
++        handshakes,
++    }
++}
++
++impl TestServer {
++    /// Load a page, which leaves an HTTP/2 connection open.
++    fn load_page(&mut self) {
++        let request = RequestBuilder::new(
++            Some(TEST_WEBVIEW_ID),
++            UrlWithBlobClaim::new(self.url.clone(), None),
++            Referrer::NoReferrer,
++        )
++        .origin(self.url.origin())
++        .policy_container(Default::default())
++        .build();
++        let response = fetch_with_context(request, &mut self.context);
++        assert!(!response.is_network_error());
++    }
++
++    fn open(&mut self, path: &str, protocols: &[&str]) -> TestSocket {
++        open_websocket(&mut self.context, self.url.join(path).unwrap(), protocols)
++    }
++}
++
++fn open_websocket(context: &mut FetchContext, url: ServoUrl, protocols: &[&str]) -> TestSocket {
++    let mut original_url = url.clone();
++    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
++    original_url.as_mut_url().set_scheme(scheme).unwrap();
++    let mut headers = HeaderMap::new();
++    headers.insert(HOST, HeaderValue::from_static("localhost"));
++    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
++    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
++    headers.insert(
++        SEC_WEBSOCKET_KEY,
++        HeaderValue::from_static("AAAAAAAAAAAAAAAAAAAAAA=="),
++    );
++    headers.insert(COOKIE, HeaderValue::from_static("name=value"));
++    if !protocols.is_empty() {
++        let protocols = HeaderValue::from_str(&protocols.join(",")).unwrap();
++        headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols);
++    }
++
++    let (event_sender, events) = unbounded();
++    let event_sender = GenericCallback::new(move |event: Result<_, _>| {
++        let _ = event_sender.send(event.unwrap());
++    })
++    .unwrap();
++    let (actions, action_receiver) = lazy_callback();
++    context.websocket_chan = Some(Arc::new(Mutex::new(WebSocketChannel::new(
++        event_sender,
++        Some(action_receiver),
++    ))));
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::new(url.clone(), None),
++        Referrer::NoReferrer,
++    )
++    .origin(ServoUrl::parse("https://example.com").unwrap().origin())
++    .policy_container(Default::default())
++    .headers(headers)
++    .mode(RequestMode::WebSocket {
++        protocols: protocols.iter().map(|name| name.to_string()).collect(),
++        original_url,
++    })
++    .build();
++    let response = fetch_with_context(request, context);
++    TestSocket {
++        opened: !response.is_network_error(),
++        actions,
++        events,
++    }
++}
++
++struct TestSocket {
++    opened: bool,
++    actions: LazyCallback<WebSocketDomAction>,
++    events: Receiver<WebSocketNetworkEvent>,
++}
++
++impl TestSocket {
++    fn next_event(&self) -> WebSocketNetworkEvent {
++        self.events.recv_timeout(Duration::from_secs(10)).unwrap()
++    }
++
++    fn assert_opened(&self, expected_protocol: Option<&str>) {
++        assert!(self.opened);
++        let WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use } = self.next_event()
++        else {
++            panic!("Expected the connection to open");
++        };
++        assert_eq!(protocol_in_use.as_deref(), expected_protocol);
++    }
++
++    fn assert_echoes(&self, text: &str) {
++        let message = WebSocketDomAction::SendMessage(MessageData::Text(text.into()));
++        self.actions.send(message).unwrap();
++        let WebSocketNetworkEvent::MessageReceived(MessageData::Text(reply)) = self.next_event()
++        else {
++            panic!("Expected a message");
++        };
++        assert!(reply == text);
++    }
++
++    fn assert_closes(&self) {
++        let close = WebSocketDomAction::Close(Some(3000), Some("done".into()));
++        self.actions.send(close).unwrap();
++        let WebSocketNetworkEvent::Close(code, reason) = self.next_event() else {
++            panic!("Expected the connection to close");
++        };
++        assert_eq!((code, reason.as_str()), (Some(3000), "done"));
++    }
++}
++
++#[test]
++fn test_websockets_share_http2_connection() {
++    let mut server = start_server(true);
++    server.load_page();
++    let first = server.open("/echo", &[]);
++    let second = server.open("/echo", &["chat"]);
++    first.assert_opened(None);
++    second.assert_opened(Some("chat"));
++
++    let (version, headers) = server.handshakes.recv().unwrap();
++    assert_eq!(version, Version::HTTP_2);
++    assert_eq!(headers[ORIGIN], "https://example.com");
++    assert_eq!(headers[COOKIE], "name=value");
++    for name in [HOST, CONNECTION, UPGRADE, SEC_WEBSOCKET_KEY] {
++        assert!(!headers.contains_key(&name), "Unexpected {name}");
++    }
++
++    first.assert_echoes("first");
++    // This is larger than the initial flow control window of the stream.
++    second.assert_echoes(&"x".repeat(1 << 20));
++    first.assert_closes();
++    // Closing one WebSocket does not affect others on the connection.
++    second.assert_echoes("second");
++    second.assert_closes();
++    server.load_page();
++    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
++}
++
++#[test]
++fn test_failed_websocket_handshakes_over_http2() {
++    let mut server = start_server(true);
++    server.load_page();
++    for (path, protocols) in [
++        ("/missing", &[][..]),
++        ("/no-protocol", &["chat"][..]),
++        ("/unknown-protocol", &["chat"][..]),
++        ("/unknown-protocol", &[][..]),
++    ] {
++        let socket = server.open(path, protocols);
++        assert!(!socket.opened, "{path} {protocols:?}");
++        // A failure must not lead to another attempt over HTTP/1.1.
++        assert_eq!(server.handshakes.len(), 1);
++        let _ = server.handshakes.recv();
++    }
++    let socket = server.open("/echo", &[]);
++    socket.assert_opened(None);
++    socket.assert_echoes("still open");
++    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
++}
++
++#[test]
++fn test_websocket_uses_http1_without_support_for_http2() {
++    // The server does not accept WebSockets over HTTP/2.
++    let mut server = start_server(false);
++    server.load_page();
++    let socket = server.open("/echo", &[]);
++    socket.assert_opened(None);
++    socket.assert_echoes("text");
++    socket.assert_closes();
++    assert!(server.handshakes.is_empty());
++    assert_eq!(server.connections.load(Ordering::SeqCst), 2);
++
++    // The server does, but there is no connection to share.
++    let mut server = start_server(true);
++    let socket = server.open("/echo", &[]);
++    socket.assert_opened(None);
++    socket.assert_closes();
++    assert!(server.handshakes.is_empty());
++}
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 909c98f8038991ce84cc51bddfc5531b9f7e6533..6f070a7fc6f4b4cf9946f52c1fff05d104c39db8 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -15,13 +15,19 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use async_tungstenite::WebSocketStream;
+-use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
++use async_tungstenite::tokio::{TokioAdapter, client_async_tls_with_connector_and_config};
++use futures::future::Either;
++use futures::io::{AsyncRead, AsyncWrite};
+ use futures::stream::StreamExt;
+ use headers::{
+     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
+ };
+-use http::HeaderMap;
+ use http::header::{self, HeaderName, HeaderValue};
++use http::{HeaderMap, Method, StatusCode, Version};
++use http_body_util::{BodyExt, Empty};
++use hyper::ext::Protocol;
++use hyper::upgrade::Upgraded;
++use hyper_util::rt::TokioIo;
+ use log::{debug, trace, warn};
+ use net_traits::request::{RequestBuilder, RequestMode};
+ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
+@@ -32,9 +38,9 @@ use tokio::net::TcpStream;
+ use tokio::select;
+ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+ use tokio_rustls::TlsConnector;
+-use tungstenite::error::{Error, ProtocolError, UrlError};
++use tungstenite::error::{Error, ProtocolError, SubProtocolError, UrlError};
+ use tungstenite::handshake::client::Response;
+-use tungstenite::protocol::CloseFrame;
++use tungstenite::protocol::{CloseFrame, Role};
+ use tungstenite::{ClientRequestBuilder, Message};
+ 
+ use crate::async_runtime::spawn_task;
+@@ -213,10 +219,10 @@ fn setup_dom_listener(
+ /// closes the connection or an error occurs. Since this is an async
+ /// function that uses the select operation, it will run as a task
+ /// on the WS tokio runtime.
+-async fn run_ws_loop(
++async fn run_ws_loop<S: AsyncRead + AsyncWrite + Unpin>(
+     mut dom_receiver: UnboundedReceiver<DomMsg>,
+     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
+-    mut stream: WebSocketStream<ConnectStream>,
++    mut stream: WebSocketStream<S>,
+ ) {
+     loop {
+         select! {
+@@ -305,6 +311,85 @@ async fn run_ws_loop(
+     }
+ }
+ 
++type Http2Stream = TokioAdapter<TokioIo<Upgraded>>;
++
++/// Open a WebSocket as a stream of an HTTP/2 connection that is already in use for the
++/// same origin. Returns `None` if the handshake needs an HTTP/1.1 connection instead.
++/// <https://www.rfc-editor.org/rfc/rfc8441#section-5>
++async fn connect_over_http2(
++    http_state: &HttpState,
++    client: &net_traits::request::Request,
++) -> Result<Option<(WebSocketStream<Http2Stream>, Response)>, Error> {
++    // The credentials in the URL are already in the `Authorization` header.
++    let mut url = client.url().into_url();
++    let _ = url.set_username("");
++    let _ = url.set_password(None);
++    let mut request = http::Request::builder()
++        .method(Method::CONNECT)
++        .version(Version::HTTP_2)
++        .uri(url.as_str())
++        .extension(Protocol::from_static("websocket"))
++        .body(Empty::new().map_err(|error| match error {}).boxed())?;
++    if !http_state.client.accepts_websockets(request.uri()) {
++        return Ok(None);
++    }
++
++    // HTTP/2 uses pseudo-headers in place of these, and has no key to confirm.
++    let mut headers = client.headers.clone();
++    for name in [
++        header::HOST,
++        header::CONNECTION,
++        header::UPGRADE,
++        header::SEC_WEBSOCKET_KEY,
++    ] {
++        headers.remove(name);
++    }
++    let has_protocols = headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL);
++    *request.headers_mut() = headers;
++
++    let mut response = match http_state.client.request(request).await {
++        Ok(response) => response,
++        // The shared connection closed, and its replacement does not use HTTP/2.
++        Err(error)
++            if error
++                .connect_info()
++                .is_some_and(|connection| !connection.is_negotiated_h2()) =>
++        {
++            return Ok(None);
++        },
++        Err(error) => return Err(Error::Io(std::io::Error::other(error))),
++    };
++
++    let upgrade = hyper::upgrade::on(&mut response);
++    let response = response.map(|_| None);
++    if response.status() != StatusCode::OK {
++        return Err(Error::Http(Box::new(response)));
++    }
++    // `process_ws_response` checks that the server chose one of the protocols.
++    let error = match (
++        has_protocols,
++        response
++            .headers()
++            .contains_key(header::SEC_WEBSOCKET_PROTOCOL),
++    ) {
++        (true, false) => Some(SubProtocolError::NoSubProtocol),
++        (false, true) => Some(SubProtocolError::ServerSentSubProtocolNoneRequested),
++        _ => None,
++    };
++    if let Some(error) = error {
++        return Err(Error::Protocol(
++            ProtocolError::SecWebSocketSubProtocolError(error),
++        ));
++    }
++
++    let stream = upgrade
++        .await
++        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
++    let stream = TokioAdapter::new(TokioIo::new(stream));
++    let stream = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
++    Ok(Some((stream, response)))
++}
++
+ /// Initiate a new async WS connection. Returns an error if the connection fails
+ /// for any reason, or if the response isn't valid. Otherwise, the endless WS
+ /// listening loop will be started.
+@@ -338,6 +423,10 @@ pub(crate) async fn start_websocket(
+     // Race the entire connection attempt (including DNS, TCP and TLS) against
+     // cancellation, so a stalled handshake cannot retain the DOM callback.
+     let connection = async {
++        if let Some((stream, response)) = connect_over_http2(&http_state, client).await? {
++            return Ok::<_, Error>((Either::Left(stream), response));
++        }
++
+         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
+         let socket = try_socket.map_err(Error::Io)?;
+         let connector = TlsConnector::from(Arc::new(tls_config));
+@@ -358,7 +447,10 @@ pub(crate) async fn start_websocket(
+             );
+         }
+ 
+-        client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
++        let (stream, response) =
++            client_async_tls_with_connector_and_config(builder, socket, Some(connector), None)
++                .await?;
++        Ok((Either::Right(stream), response))
+     };
+     let (stream, response) = select! {
+         biased;
+@@ -379,7 +471,14 @@ pub(crate) async fn start_websocket(
+         }
+ 
+         trace!("about to start ws loop for {}", url);
+-        spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
++        match stream {
++            Either::Left(stream) => {
++                spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
++            },
++            Either::Right(stream) => {
++                spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
++            },
++        }
+     } else {
+         trace!("client closed connection for {}, not running loop", url);
+     }

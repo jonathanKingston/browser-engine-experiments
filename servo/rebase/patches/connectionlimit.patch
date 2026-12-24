@@ -1,0 +1,252 @@
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 5de63d30afd1aff37fd674271ff12654ee55640a..a6b0eedd44cb99e7239a5b119322adde3ae69292 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -35,6 +35,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::pref;
+ use tokio::net::TcpStream;
++use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+ use tower::Service;
+ 
+ use crate::async_runtime::spawn_task;
+@@ -47,6 +48,10 @@ pub const ALPN_H2: &str = "h2";
+ 
+ const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+ 
++/// The number of connections that can be open to one origin, matching other browsers.
++/// Requests to an HTTP/2 server share a connection, so this only delays HTTP/1.1 requests.
++const MAX_CONNECTIONS_PER_ORIGIN: usize = 6;
++
+ #[derive(Clone)]
+ pub struct ServoHttpConnector {
+     inner: HyperHttpConnector,
+@@ -105,14 +110,58 @@ impl Service<Destination> for ServoHttpConnector {
+ 
+ type BoxError = Box<dyn std::error::Error + Send + Sync>;
+ 
++tokio::task_local! {
++    /// Set while polling the futures that hyper hands to [`TokioExecutor`].
++    static HYPER_BACKGROUND_TASK: ();
++}
++
++/// Limits the connections to each origin. Hyper only limits the idle ones.
++#[derive(Clone, Default)]
++struct ConnectionLimit {
++    origins: Arc<Mutex<HashMap<Destination, Arc<Semaphore>>>>,
++}
++
++impl ConnectionLimit {
++    /// Wait until another connection to `origin` can be opened. The connection counts
++    /// towards the limit until the returned permit is dropped.
++    async fn acquire(&self, origin: Destination) -> Result<OwnedSemaphorePermit, BoxError> {
++        let semaphore = {
++            let mut origins = self.origins.lock();
++            if !origins.contains_key(&origin) {
++                // Each connection, and each request waiting for one, holds a reference.
++                origins.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
++            }
++            origins
++                .entry(origin)
++                .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_ORIGIN)))
++                .clone()
++        };
++
++        let mut permit = std::pin::pin!(semaphore.acquire_owned());
++        std::future::poll_fn(|cx| {
++            // When a request can reuse a connection before its own is open, hyper finishes
++            // opening the new one in the background. Give up if that has yet to start.
++            if HYPER_BACKGROUND_TASK.try_with(|_| ()).is_ok() {
++                return Poll::Ready(Err("The request reused another connection".into()));
++            }
++            permit.as_mut().poll(cx).map_err(Into::into)
++        })
++        .await
++    }
++}
++
+ #[derive(Clone)]
+ pub struct InstrumentedConnector<T> {
+     inner: HyperRustlsHttpsConnector<T>,
++    limit: ConnectionLimit,
+ }
+ 
+ impl<T> InstrumentedConnector<T> {
+     fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
+-        Self { inner }
++        Self {
++            inner,
++            limit: Default::default(),
++        }
+     }
+ }
+ 
+@@ -126,6 +175,8 @@ pub struct InstrumentedStream<T> {
+     inner: MaybeHttpsStream<T>,
+     tls_info: RefCell<Option<TlsHandshakeInfo>>,
+     connection_timing_info: ConnectionTimingInfo,
++    /// Counts this connection towards the [`ConnectionLimit`] until it closes.
++    _permit: OwnedSemaphorePermit,
+ }
+ 
+ impl<T: Unpin> Unpin for InstrumentedStream<T> {}
+@@ -184,12 +235,14 @@ where
+     fn from_maybe_https_stream(
+         stream: MaybeHttpsStream<T>,
+         connection_timing_info: ConnectionTimingInfo,
++        permit: OwnedSemaphorePermit,
+     ) -> Self {
+         match stream {
+             MaybeHttpsStream::Http(inner) => Self {
+                 inner: MaybeHttpsStream::Http(inner),
+                 tls_info: RefCell::new(None),
+                 connection_timing_info,
++                _permit: permit,
+             },
+             MaybeHttpsStream::Https(tls_stream) => {
+                 let (_tcp, tls) = tls_stream.inner().get_ref();
+@@ -199,6 +252,7 @@ where
+                     inner: MaybeHttpsStream::Https(tls_stream),
+                     tls_info: RefCell::new(Some(tls_info)),
+                     connection_timing_info,
++                    _permit: permit,
+                 }
+             },
+         }
+@@ -300,28 +354,33 @@ where
+     }
+ 
+     fn call(&mut self, dst: Destination) -> Self::Future {
+-        // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
+-        // Step 3. Let timingInfo be a new connection timing info.
+-
+-        // From: <https://fetch.spec.whatwg.org/#create-a-connection>
+-        // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
+-        //
+-        // TODO: Revisit when domain lookup start and end are implemented. Fetch
+-        // performs domain lookup before setting the connection start time, but the
+-        // inner connector performs DNS here, so this timestamp currently includes it.
+-        let connection_timing_info = ConnectionTimingInfo {
+-            // Fetch defaults these to 0 until their steps run.
+-            domain_lookup_start_time: None,
+-            connection_start_time: Some(CrossProcessInstant::now()),
+-            connection_end_time: None,
+-            secure_connection_start_time: None,
+-        };
+-        let future = self.inner.call(dst);
++        let limit = self.limit.clone();
++        let future = self.inner.call(dst.clone());
+         Box::pin(async move {
++            // The wait for a permit is not part of the connection.
++            let permit = limit.acquire(dst).await?;
++
++            // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
++            // Step 3. Let timingInfo be a new connection timing info.
++
++            // From: <https://fetch.spec.whatwg.org/#create-a-connection>
++            // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
++            //
++            // TODO: Revisit when domain lookup start and end are implemented. Fetch
++            // performs domain lookup before setting the connection start time, but the
++            // inner connector performs DNS here, so this timestamp currently includes it.
++            let connection_timing_info = ConnectionTimingInfo {
++                // Fetch defaults these to 0 until their steps run.
++                domain_lookup_start_time: None,
++                connection_start_time: Some(CrossProcessInstant::now()),
++                connection_end_time: None,
++                secure_connection_start_time: None,
++            };
+             let stream = future.await.map_err(|error| -> BoxError { error })?;
+             Ok(InstrumentedStream::from_maybe_https_stream(
+                 stream,
+                 connection_timing_info,
++                permit,
+             ))
+         })
+     }
+@@ -419,7 +478,7 @@ where
+     F: Future<Output = ()> + 'static + std::marker::Send,
+ {
+     fn execute(&self, fut: F) {
+-        spawn_task(fut);
++        spawn_task(HYPER_BACKGROUND_TASK.scope((), fut));
+     }
+ }
+ 
+@@ -718,10 +777,7 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .timer(TokioTimer::new())
+         // This is necessary for hyper to reap unused idle keep-alive connections.
+         .pool_timer(TokioTimer::new())
+-        // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
+-        // does not allow controlling this directly. Until we have code to manually do that, this
+-        // limit controls the maximum idle connections per host, which we still don't want to grow
+-        // without bound.
+-        .pool_max_idle_per_host(6)
++        // `ConnectionLimit` bounds the total, so every open connection can be kept for reuse.
++        .pool_max_idle_per_host(MAX_CONNECTIONS_PER_ORIGIN)
+         .build(InstrumentedConnector::from(connector))
+ }
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index d262da834557b7ce577b0c2049350110ac676296..0d9c7944be8f631a7f10a43b321b93baf75ac61b 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -2536,3 +2536,59 @@ fn test_cancellation_sends_started_post() {
+     assert!(response.is_network_error());
+     assert!(server.join().unwrap().ends_with("last words"));
+ }
++
++#[test]
++fn test_limit_connections_per_origin() {
++    for keep_alive in [true, false] {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        let accepted = Arc::new(AtomicUsize::new(0));
++        let open = Arc::new(AtomicUsize::new(0));
++        let max_open = Arc::new(AtomicUsize::new(0));
++        let counters = (accepted.clone(), max_open.clone());
++        std::thread::spawn(move || {
++            let (accepted, max_open) = counters;
++            for stream in listener.incoming() {
++                let mut stream = stream.unwrap();
++                accepted.fetch_add(1, Ordering::SeqCst);
++                max_open.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
++                let open = open.clone();
++                std::thread::spawn(move || {
++                    let mut buffer = [0; 4096];
++                    while stream.read(&mut buffer).is_ok_and(|length| length != 0) {
++                        std::thread::sleep(Duration::from_millis(10));
++                        if keep_alive {
++                            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
++                            stream.write_all(response).unwrap();
++                        } else {
++                            open.fetch_sub(1, Ordering::SeqCst);
++                            let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
++                            stream.write_all(response).unwrap();
++                            break;
++                        }
++                    }
++                });
++            }
++        });
++
++        let context = new_fetch_context(None, None, None);
++        let (sender, receiver) = unbounded();
++        for _ in 0..32 {
++            let request = HyperRequest::get(&url).body(make_body(vec![])).unwrap();
++            let response = context.state.client.request(request);
++            let sender = sender.clone();
++            spawn_task(async move {
++                let _ = sender.send(response.await.map(|response| response.status()));
++            });
++        }
++        for _ in 0..32 {
++            let status = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
++            assert_eq!(status.unwrap(), StatusCode::OK);
++        }
++        // Requests that reused a connection must not open the one they had waited for.
++        std::thread::sleep(Duration::from_millis(100));
++        assert_eq!(max_open.load(Ordering::SeqCst), 6);
++        let expected = if keep_alive { 6 } else { 32 };
++        assert_eq!(accepted.load(Ordering::SeqCst), expected);
++    }
++}

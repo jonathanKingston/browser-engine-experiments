@@ -1,0 +1,370 @@
+Subject: [PATCH] servo: Send a service worker the whole request and accept a whole response
+
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 68b151b16ff1320ded5201a4c45c07154579ea2a..9bd14623a99263e22cbc6f61d1f5df73a944d94b 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -24,10 +24,11 @@ use net_traits::request::{
+     BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
+ };
+ use net_traits::response::{Response, ResponseInit};
++use net_traits::service_workers::ServiceWorkerFetch;
+ use net_traits::{
+     AsyncRuntime, ChannelFetchTaskTarget, CookieData, CookieSource, CoreResourceMsg,
+-    CoreResourceThread, CustomResponseMediator, DiscardFetch, FetchChannels, FetchTaskTarget,
+-    NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
++    CoreResourceThread, DiscardFetch, FetchChannels, FetchTaskTarget, NetworkError,
++    ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
+     WebSocketNetworkEvent,
+ };
+ use parking_lot::{Mutex, RwLock};
+@@ -770,7 +771,7 @@ type DevtoolsMessage = ();
+ 
+ pub struct CoreResourceManager {
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+-    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
++    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerFetch>>,
+     filemanager: FileManager,
+     request_interceptor: RequestInterceptor,
+     ca_certificates: CACertificates<'static>,
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 25fd2316cd13d8f6049674effabce4dfd09eb0c1..2ffba05da287c4ffb6e229d118118873030a22bc 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -14,14 +14,14 @@ use std::thread::{self, JoinHandle};
+ 
+ use crossbeam_channel::{Sender, never, select, unbounded};
+ use fonts::{FontContext, SystemFontServiceProxy};
++use net_traits::CoreResourceMsg;
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+-use net_traits::{CoreResourceMsg, CustomResponseMediator};
++use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
+ use paint_api::CrossProcessPaintApi;
+ use servo_base::generic_channel::{self, GenericSender, ReceiveError, RoutedReceiver};
+ use servo_base::id::{
+     PipelineNamespace, ServiceWorkerClientId, ServiceWorkerId, ServiceWorkerRegistrationId,
+ };
+-use servo_config::pref;
+ use servo_constellation_traits::{
+     ExtendableEventKind, Job, JobError, JobResult, JobResultValue, JobType, SWManagerSenders,
+     ScopeThings, ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClient,
+@@ -35,12 +35,11 @@ use crate::dom::serviceworkerglobalscope::{
+     PostMessageSource, ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScript,
+     ServiceWorkerScriptMsg, ServiceWorkerScripts,
+ };
+-use crate::dom::serviceworkerregistration::longest_prefix_match;
+ use crate::event_loop::svg_font::SvgFontResolver;
+ use crate::runtime::script_runtime::ThreadSafeJSContext;
+ 
+ enum Message {
+-    FromResource(CustomResponseMediator),
++    FromResource(Box<ServiceWorkerFetch>),
+     FromConstellation(Box<ServiceWorkerMsg>),
+ }
+ 
+@@ -185,7 +184,7 @@ pub struct ServiceWorkerManager {
+     // receiver to receive messages from constellation
+     own_port: RoutedReceiver<ServiceWorkerMsg>,
+     // to receive resource messages
+-    resource_receiver: RoutedReceiver<CustomResponseMediator>,
++    resource_receiver: RoutedReceiver<ServiceWorkerFetch>,
+     /// A shared [`FontContext`] to use for all service workers spawned by this [`ServiceWorkerManager`].
+     font_context: Arc<FontContext>,
+     /// Image factory used to provide each service worker with their own image cache.
+@@ -198,7 +197,7 @@ impl ServiceWorkerManager {
+     fn new(
+         own_sender: GenericSender<ServiceWorkerMsg>,
+         from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
+-        resource_port: RoutedReceiver<CustomResponseMediator>,
++        resource_port: RoutedReceiver<ServiceWorkerFetch>,
+         font_context: Arc<FontContext>,
+         paint_api: CrossProcessPaintApi,
+         image_cache_factory: Arc<dyn ImageCacheFactory>,
+@@ -223,20 +222,11 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
+-    pub(crate) fn get_matching_scope(&self, load_url: &ServoUrl) -> Option<ServoUrl> {
+-        for scope in self.registrations.keys() {
+-            if longest_prefix_match(scope, load_url) {
+-                return Some(scope.clone());
+-            }
+-        }
+-        None
+-    }
+-
+     fn handle_message(&mut self) {
+         while let Ok(message) = self.receive_message() {
+             let should_continue = match message {
+                 Message::FromConstellation(msg) => self.handle_message_from_constellation(*msg),
+-                Message::FromResource(msg) => self.handle_message_from_resource(msg),
++                Message::FromResource(fetch) => self.handle_message_from_resource(*fetch),
+             };
+             if !should_continue {
+                 break;
+@@ -261,18 +251,25 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
+-    fn handle_message_from_resource(&mut self, mediator: CustomResponseMediator) -> bool {
+-        if serviceworker_enabled() &&
+-            let Some(scope) = self.get_matching_scope(&mediator.load_url) &&
+-            let Some(registration) = self.registrations.get(&scope) &&
+-            let Some(worker) = registration
+-                .active_worker
+-                .and_then(|worker_id| self.workers.get(&worker_id))
+-        {
+-            worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
++    /// The part of <https://w3c.github.io/ServiceWorker/#handle-fetch> that hands
++    /// a fetch to the active worker.
++    fn handle_message_from_resource(&mut self, fetch: ServiceWorkerFetch) -> bool {
++        // Let activeWorker be registration’s active worker.
++        let Some(worker) = self
++            .registrations
++            .values()
++            .chain(&self.unregistered)
++            .find(|registration| registration.id == fetch.registration_id)
++            .and_then(|registration| registration.active_worker)
++            .and_then(|worker_id| self.workers.get(&worker_id))
++        else {
++            // The registration was cleared in the meantime.
++            let _ = fetch
++                .response_sender
++                .send(ServiceWorkerFetchResponse::Fallback);
+             return true;
+-        }
+-        let _ = mediator.response_chan.send(None);
++        };
++        worker.send_message(ServiceWorkerScriptMsg::Fetch(Box::new(fetch)));
+         true
+     }
+ 
+@@ -284,8 +281,8 @@ impl ServiceWorkerManager {
+                         .map(|msg| Message::FromConstellation(Box::new(msg)));
+                 },
+                 recv(self.resource_receiver) -> result_msg => {
+-                    match generic_channel::to_receive_result::<CustomResponseMediator>(result_msg) {
+-                        Ok(mediator) => return Ok(Message::FromResource(mediator)),
++                    match generic_channel::to_receive_result::<ServiceWorkerFetch>(result_msg) {
++                        Ok(fetch) => return Ok(Message::FromResource(Box::new(fetch))),
+                         // The workers can do without the resource thread, which may exit first.
+                         Err(ReceiveError::Disconnected) => self.resource_receiver = never(),
+                         Err(error) => warn!("Invalid message from the resource thread: {error:?}"),
+@@ -1365,7 +1362,3 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+             .ok()
+     }
+ }
+-
+-pub(crate) fn serviceworker_enabled() -> bool {
+-    pref!(dom_serviceworker_enabled)
+-}
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 3acc208b098a7b04f497267d673715e18cb84951..516d4ca184736cf07a1d23cdad1ce1a6c57433f4 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -19,11 +19,12 @@ use fonts::FontContext;
+ use js::context::JSContext;
+ use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
++use net_traits::Metadata;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::headers::get_value_from_header_list;
+ use net_traits::image_cache::ImageCache;
+ use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer};
+-use net_traits::{CustomResponseMediator, Metadata};
++use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
+ use rand::random;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+@@ -102,8 +103,8 @@ pub(crate) enum ServiceWorkerScriptMsg {
+     Update(ServiceWorkerUpdate),
+     /// Message common to all workers
+     CommonWorker(WorkerScriptMsg),
+-    /// Message to request a custom response by the service worker
+-    Response(CustomResponseMediator),
++    /// Answer a fetch: <https://w3c.github.io/ServiceWorker/#handle-fetch>
++    Fetch(Box<ServiceWorkerFetch>),
+     /// Wake-up call from the task queue.
+     WakeUp,
+     /// Message to set online state on service worker
+@@ -683,12 +684,14 @@ impl ServiceWorkerGlobalScope {
+             CommonWorker(WorkerScriptMsg::Common(msg)) => {
+                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
+             },
+-            Response(mediator) => {
++            Fetch(fetch) => {
+                 // TODO XXXcreativcoder This will eventually use a FetchEvent interface to fire event
+                 // when we have the Request and Response dom api's implemented
+                 // https://w3c.github.io/ServiceWorker/#fetchevent-interface
+                 self.upcast::<EventTarget>().fire_event(cx, atom!("fetch"));
+-                let _ = mediator.response_chan.send(None);
++                let _ = fetch
++                    .response_sender
++                    .send(ServiceWorkerFetchResponse::Fallback);
+             },
+             WakeUp => {},
+             SetNetworkOnlineState(online) => {
+diff --git a/components/shared/net/http_status.rs b/components/shared/net/http_status.rs
+index 62e53c602216cebe0bc18aca0d6e8997d513a87a..16bfa4fd84f05299fa8a6b5d5e9bd517789b0b9e 100644
+--- a/components/shared/net/http_status.rs
++++ b/components/shared/net/http_status.rs
+@@ -6,10 +6,10 @@
+ 
+ use std::ops::RangeBounds;
+ 
++use http::StatusCode;
++use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ 
+-use crate::{MallocSizeOf, StatusCode};
+-
+ /// A representation of a HTTP Status Code and Message that can be used for
+ /// DOM Response objects and other cases.
+ /// These objects are immutable once created.
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 2941552056939a58ad52073259aa9b4325eec7ba..f1a42e96a1b2439ffd15910cac18f8825fa6ce16 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -14,7 +14,7 @@ use content_security_policy::{self as csp};
+ use cookie::Cookie;
+ use crossbeam_channel::{Receiver, Sender, unbounded};
+ use headers::{ContentType, HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
+-use http::{HeaderMap, HeaderValue, StatusCode, header};
++use http::{HeaderMap, HeaderValue, header};
+ use hyper_serde::Serde;
+ use hyper_util::client::legacy::Error as HyperError;
+ use malloc_size_of::malloc_size_of_is_0;
+@@ -53,6 +53,7 @@ use crate::request::{Request, RequestBuilder};
+ use crate::response::{
+     OpaqueResponseBody, OpaqueResponseBodySender, Response, ResponseInit, opaque_response_body,
+ };
++use crate::service_workers::ServiceWorkerFetch;
+ 
+ pub mod blob_url_store;
+ pub mod fetch;
+@@ -66,6 +67,7 @@ pub mod quality;
+ pub mod request;
+ pub(crate) mod resource_fetch_timing;
+ pub mod response;
++pub mod service_workers;
+ pub use resource_fetch_timing::{
+     ConnectionTimingInfo, RedirectEndValue, RedirectStartValue, ResourceAttribute,
+     ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
+@@ -90,41 +92,6 @@ pub enum LoadContext {
+     CacheManifest,
+ }
+ 
+-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+-pub struct CustomResponse {
+-    #[serde(
+-        deserialize_with = "::hyper_serde::deserialize",
+-        serialize_with = "::hyper_serde::serialize"
+-    )]
+-    pub headers: HeaderMap,
+-    #[serde(
+-        deserialize_with = "::hyper_serde::deserialize",
+-        serialize_with = "::hyper_serde::serialize"
+-    )]
+-    pub raw_status: (StatusCode, String),
+-    pub body: Vec<u8>,
+-}
+-
+-impl CustomResponse {
+-    pub fn new(
+-        headers: HeaderMap,
+-        raw_status: (StatusCode, String),
+-        body: Vec<u8>,
+-    ) -> CustomResponse {
+-        CustomResponse {
+-            headers,
+-            raw_status,
+-            body,
+-        }
+-    }
+-}
+-
+-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+-pub struct CustomResponseMediator {
+-    pub response_chan: GenericCallback<Option<CustomResponse>>,
+-    pub load_url: ServoUrl,
+-}
+-
+ /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)
+ /// for providing a referrer header for a request
+ #[derive(
+@@ -968,7 +935,7 @@ pub enum CoreResourceMsg {
+     /// Clear the network cache.
+     ClearCache(Option<GenericSender<()>>),
+     /// Send the service worker network mediator for an origin to CoreResourceThread
+-    NetworkMediator(GenericSender<CustomResponseMediator>, ImmutableOrigin),
++    NetworkMediator(GenericSender<ServiceWorkerFetch>, ImmutableOrigin),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),
+     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d3bfddf2a79989d25eb1cf5a6d400f4094e500f
+--- /dev/null
++++ b/components/shared/net/service_workers.rs
+@@ -0,0 +1,61 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The messages with which a fetch is handed to a service worker, and answered by it.
++
++use http::HeaderMap;
++use malloc_size_of_derive::MallocSizeOf;
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::GenericCallback;
++use servo_base::id::{ServiceWorkerClientId, ServiceWorkerRegistrationId};
++use servo_url::ServoUrl;
++
++use crate::http_status::HttpStatus;
++use crate::request::RequestBuilder;
++use crate::response::ResponseType;
++
++/// The arguments of <https://w3c.github.io/ServiceWorker/#handle-fetch>,
++/// sent to the service worker manager for the origin of the registration.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ServiceWorkerFetch {
++    /// The registration whose active worker has to handle the fetch.
++    pub registration_id: ServiceWorkerRegistrationId,
++    /// The request to expose to the worker.
++    pub request: Box<RequestBuilder>,
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-clientid>
++    pub client_id: Option<ServiceWorkerClientId>,
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-resultingclientid>
++    pub resulting_client_id: Option<ServiceWorkerClientId>,
++    /// Receives a single response. If it is dropped without one, for example because
++    /// the worker is terminated, then the fetch fails with a network error.
++    pub response_sender: GenericCallback<ServiceWorkerFetchResponse>,
++}
++
++/// The result of <https://w3c.github.io/ServiceWorker/#handle-fetch>
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub enum ServiceWorkerFetchResponse {
++    /// The worker did not respond, and the fetch goes to the network.
++    Fallback,
++    NetworkError,
++    Response(Box<ServiceWorkerResponse>),
++}
++
++/// A <https://fetch.spec.whatwg.org/#concept-response> that a service worker responded with.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ServiceWorkerResponse {
++    /// The type of the response. The other members are those of the
++    /// internal response if this is an opaque type.
++    pub response_type: ResponseType,
++    /// Empty if the response was created by script.
++    pub url_list: Vec<ServoUrl>,
++    pub status: HttpStatus,
++    #[serde(
++        deserialize_with = "::hyper_serde::deserialize",
++        serialize_with = "::hyper_serde::serialize"
++    )]
++    pub headers: HeaderMap,
++    /// TODO: the whole body is read before it is sent, instead of streaming it.
++    #[serde(with = "serde_bytes")]
++    pub body: Vec<u8>,
++}

@@ -1,0 +1,779 @@
+Subject: [PATCH] servo: Let service workers read the body of a request
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 51362bbdb90666837a4a108caf7e1c8d2aa4f501..0da4d89774c7db4b1fcf9f3017edf49d6465b7cb 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -979,21 +979,13 @@ pub(crate) async fn http_fetch(
+     // Step 3. If request’s service-workers mode is "all", then
+     if request.service_workers_mode == ServiceWorkersMode::All {
+         // Step 3.1. Let requestForServiceWorker be a clone of request.
+-        // TODO Step 3.2. If requestForServiceWorker’s body is non-null, then
++        // Step 3.2. If requestForServiceWorker’s body is non-null, then
+         // set it to a body that is piped through a new TransformStream.
+-        // Note: until then, a request with a body goes to the network. The worker would not see
+-        // the body, and would lose it if it fetched the request again. This runs for each
+-        // redirect, which can drop the body. There is nothing to lose if the body is empty.
+-        let loses_body = request
+-            .body
+-            .as_ref()
+-            .is_some_and(|body| body.len() != Some(0));
++        // Note: handle fetch tees the body, and leaves one of the branches to request.
+ 
+         // The first steps of handle fetch, which do not have to wait for the worker.
+         controller = controller_for_request(request, context);
+-        if let Some(controller) = &controller &&
+-            !loses_body
+-        {
++        if let Some(controller) = &controller {
+             // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
+             // fetchParams’s cross-origin isolated capability.
+             let service_worker_start_time = CrossProcessInstant::now();
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index 3aa7686054a7d270ee40fcdfb04c4117f16b7edf..be3d9aca696bdd9263e545994ca9973c13322f5c 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -20,6 +20,7 @@ pub mod http_loader;
+ pub mod image_cache;
+ pub mod local_directory_listing;
+ pub mod protocols;
++mod request_body_tee;
+ pub mod request_interceptor;
+ pub mod resource_thread;
+ pub mod service_workers;
+diff --git a/components/net/request_body_tee.rs b/components/net/request_body_tee.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39ae019fa79d805ba6724919295f10eb41ea194d
+--- /dev/null
++++ b/components/net/request_body_tee.rs
+@@ -0,0 +1,246 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Lets a service worker and the network both read the body of a request.
++
++use std::collections::VecDeque;
++use std::sync::Arc;
++
++use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
++use ipc_channel::router::ROUTER;
++use log::warn;
++use net_traits::request::{BodyChunkRequest, BodyChunkResponse, RequestBody};
++use parking_lot::Mutex;
++use rustc_hash::FxHashMap;
++use servo_base::generic_channel::GenericSharedMemory;
++
++/// <https://fetch.spec.whatwg.org/#concept-body-clone>
++///
++/// The chunks of `body` are only requested once one of the two bodies needs them.
++pub(crate) fn tee_request_body(body: &RequestBody) -> Option<(RequestBody, RequestBody)> {
++    let (first_sender, first_receiver) = ipc::channel().ok()?;
++    let (second_sender, second_receiver) = ipc::channel().ok()?;
++    let tee = Arc::new(Mutex::new(RequestBodyTee {
++        source: Some(body.clone()),
++        is_connected: false,
++        is_reading: false,
++        chunks: VecDeque::new(),
++        dropped_chunks: 0,
++        end: None,
++        readers: Default::default(),
++        next_reader_id: 0,
++    }));
++    route_reader(&tee, first_receiver);
++    route_reader(&tee, second_receiver);
++    Some((
++        body.with_channel(first_sender),
++        body.with_channel(second_sender),
++    ))
++}
++
++#[derive(Clone, Copy)]
++enum BodyEnd {
++    Done,
++    Error,
++}
++
++#[derive(Default)]
++struct Reader {
++    sender: Option<IpcSender<BodyChunkResponse>>,
++    /// The number of chunks that this has read.
++    position: usize,
++    /// The number of chunks that this still waits for.
++    requested: usize,
++}
++
++struct RequestBodyTee {
++    /// The body that the chunks come from, until nothing needs it anymore.
++    source: Option<RequestBody>,
++    is_connected: bool,
++    /// Whether a chunk was requested from the source, and has not arrived.
++    is_reading: bool,
++    /// The chunks after the first `dropped_chunks`.
++    chunks: VecDeque<GenericSharedMemory>,
++    dropped_chunks: usize,
++    end: Option<BodyEnd>,
++    /// There are more than two if one is cloned, or extracted again for a redirect.
++    readers: FxHashMap<usize, Reader>,
++    next_reader_id: usize,
++}
++
++impl RequestBodyTee {
++    /// Send every chunk that a reader waits for, and request another one if that is not enough.
++    fn transmit(tee: &Arc<Mutex<Self>>) {
++        let this = &mut *tee.lock();
++        let mut needs_chunk = false;
++        for reader in this.readers.values_mut() {
++            while reader.requested > 0 {
++                let Some(sender) = &reader.sender else {
++                    break;
++                };
++                // Note: a new reader cannot start if another one has read further.
++                let (chunk, end) = match reader.position.checked_sub(this.dropped_chunks) {
++                    Some(index) => (this.chunks.get(index), this.end),
++                    None => (None, Some(BodyEnd::Error)),
++                };
++                match (chunk, end) {
++                    (Some(chunk), _) => {
++                        let _ = sender.send(BodyChunkResponse::Chunk(chunk.clone()));
++                        reader.position += 1;
++                        reader.requested -= 1;
++                    },
++                    (None, Some(end)) => {
++                        let _ = sender.send(match end {
++                            BodyEnd::Done => BodyChunkResponse::Done,
++                            BodyEnd::Error => BodyChunkResponse::Error,
++                        });
++                        reader.sender = None;
++                    },
++                    (None, None) => {
++                        needs_chunk = true;
++                        break;
++                    },
++                }
++            }
++        }
++        this.drop_chunks();
++
++        if needs_chunk && !this.is_reading {
++            this.is_reading = true;
++            if this.request_chunk(tee).is_none() {
++                this.end = Some(BodyEnd::Error);
++                for reader in this.readers.values_mut() {
++                    if reader.requested > 0 &&
++                        let Some(sender) = reader.sender.take()
++                    {
++                        let _ = sender.send(BodyChunkResponse::Error);
++                    }
++                }
++            }
++        }
++    }
++
++    /// Drop the chunks that every reader has read, so that a long upload does not stay in
++    /// memory. A body with a source can be read again after a redirect, and is in memory anyway.
++    fn drop_chunks(&mut self) {
++        if self
++            .source
++            .as_ref()
++            .is_some_and(|source| !source.source_is_null())
++        {
++            return;
++        }
++        let position = self
++            .readers
++            .values()
++            .map(|reader| reader.position)
++            .min()
++            .unwrap_or(usize::MAX);
++        while self.dropped_chunks < position && self.chunks.pop_front().is_some() {
++            self.dropped_chunks += 1;
++        }
++    }
++
++    fn request_chunk(&mut self, tee: &Arc<Mutex<Self>>) -> Option<()> {
++        let stream = self.source.as_ref()?.clone_stream();
++        let stream = stream.lock();
++        let source = stream.as_ref()?;
++        if !self.is_connected {
++            let (sender, receiver) = ipc::channel().ok()?;
++            source.send(BodyChunkRequest::Connect(sender)).ok()?;
++            self.is_connected = true;
++            route_source(tee, receiver);
++        }
++        source.send(BodyChunkRequest::Chunk).ok()
++    }
++
++    fn receive(tee: &Arc<Mutex<Self>>, response: BodyChunkResponse) {
++        {
++            let mut this = tee.lock();
++            this.is_reading = false;
++            match response {
++                BodyChunkResponse::Chunk(chunk) if chunk.is_empty() => {},
++                BodyChunkResponse::Chunk(chunk) => this.chunks.push_back(chunk),
++                BodyChunkResponse::Done => this.end = Some(BodyEnd::Done),
++                BodyChunkResponse::Error => this.end = Some(BodyEnd::Error),
++            }
++        }
++        Self::transmit(tee);
++    }
++}
++
++/// Receives the chunks of the source. Dropped when the source goes away.
++struct SourceRoute(Arc<Mutex<RequestBodyTee>>);
++
++impl Drop for SourceRoute {
++    fn drop(&mut self) {
++        if self.0.lock().end.is_none() {
++            RequestBodyTee::receive(&self.0, BodyChunkResponse::Error);
++        }
++    }
++}
++
++fn route_source(tee: &Arc<Mutex<RequestBodyTee>>, receiver: IpcReceiver<BodyChunkResponse>) {
++    let route = SourceRoute(tee.clone());
++    ROUTER.add_typed_route(
++        receiver,
++        Box::new(move |response| {
++            RequestBodyTee::receive(&route.0, response.unwrap_or(BodyChunkResponse::Error));
++        }),
++    );
++}
++
++/// Receives the requests of a reader. Dropped when the reader goes away.
++struct ReaderRoute {
++    tee: Arc<Mutex<RequestBodyTee>>,
++    id: usize,
++}
++
++impl Drop for ReaderRoute {
++    fn drop(&mut self) {
++        let mut tee = self.tee.lock();
++        tee.readers.remove(&self.id);
++        tee.drop_chunks();
++        if tee.readers.is_empty() {
++            tee.source = None;
++        }
++    }
++}
++
++fn route_reader(tee: &Arc<Mutex<RequestBodyTee>>, receiver: IpcReceiver<BodyChunkRequest>) {
++    let route = {
++        let mut this = tee.lock();
++        let id = this.next_reader_id;
++        this.next_reader_id += 1;
++        this.readers.insert(id, Reader::default());
++        ReaderRoute {
++            tee: tee.clone(),
++            id,
++        }
++    };
++    ROUTER.add_typed_route(
++        receiver,
++        Box::new(move |request| {
++            let Ok(request) = request else {
++                return warn!("Failed to receive a request for a request body.");
++            };
++            match request {
++                BodyChunkRequest::Connect(sender) => {
++                    if let Some(reader) = route.tee.lock().readers.get_mut(&route.id) {
++                        reader.sender = Some(sender);
++                    }
++                },
++                BodyChunkRequest::Extract(receiver) | BodyChunkRequest::Clone(receiver) => {
++                    route_reader(&route.tee, receiver);
++                },
++                BodyChunkRequest::Chunk => {
++                    if let Some(reader) = route.tee.lock().readers.get_mut(&route.id) {
++                        reader.requested += 1;
++                    }
++                    RequestBodyTee::transmit(&route.tee);
++                },
++            }
++        }),
++    );
++}
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 1c54c2aac128b6b134c088c1cb79ef199465f574..7abc8fe282022bd059049e744e06be1389d5e453 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -42,6 +42,7 @@ use crate::fetch::methods::{
+ };
+ use crate::http_loader::HttpState;
+ use crate::protocols::is_url_potentially_trustworthy;
++use crate::request_body_tee::tee_request_body;
+ 
+ struct ServiceWorkersForOrigin {
+     /// Hands a fetch to the service worker manager of the origin.
+@@ -367,7 +368,7 @@ fn controller(registration: &PublishedRegistration) -> Option<ServiceWorkerContr
+ /// Returns `None` if the request has to go to the network.
+ /// If the body of the response is streamed, then `done_chan` is set to receive it.
+ pub(crate) async fn handle_fetch(
+-    request: &Request,
++    request: &mut Request,
+     controller: &ServiceWorkerController,
+     timing_info: &ResourceFetchTimingContainer,
+     done_chan: &mut DoneChannel,
+@@ -437,10 +438,18 @@ pub(crate) async fn handle_fetch(
+     })
+     .ok()?;
+ 
++    let mut request_for_worker = request_for_service_worker(request);
++    if let Some(body) = &request.body &&
++        let Some((worker_body, network_body)) = tee_request_body(body)
++    {
++        request_for_worker.body = Some(worker_body);
++        request.body = Some(network_body);
++    }
++
+     if manager
+         .send(ServiceWorkerFetch {
+             registration_id: controller.registration_id,
+-            request: Box::new(request_for_service_worker(request)),
++            request: Box::new(request_for_worker),
+             client_id,
+             resulting_client_id: request.reserved_client_id,
+             router_source: source,
+@@ -904,9 +913,7 @@ impl Drop for BodyStream {
+ /// The clone of a request that is exposed to a service worker, see step 3.1 of
+ /// <https://fetch.spec.whatwg.org/#concept-http-fetch>.
+ fn request_for_service_worker(request: &Request) -> RequestBuilder {
+-    // TODO: the body is missing, so `http_fetch` only gets here if it is null or empty. To send
+-    // it, split its stream in two: one for the worker, which has to make the body of the request
+-    // of the event from it, and one that stays intact for a fallback to the network.
++    // Note: the caller sets the body, if there is one.
+     let mut builder = RequestBuilder::new(
+         request.target_webview_id,
+         request.current_url_with_blob_claim(),
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 1c5593f7322a4fea878ecd21d56bacbee8bf4e9e..dc15e70d2340fa8b9d4dca31f1567a92db875177 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -278,18 +278,18 @@ fn service_worker_is_asked(body: Option<RequestBody>) -> bool {
+ }
+ 
+ #[test]
+-fn test_request_with_body_bypasses_service_worker() {
++fn test_request_with_body_reaches_service_worker() {
+     assert!(service_worker_is_asked(None));
+     assert!(service_worker_is_asked(Some(
+         create_request_body_with_content(String::new())
+     )));
+-    assert!(!service_worker_is_asked(Some(
++    assert!(service_worker_is_asked(Some(
+         create_request_body_with_content("body".into())
+     )));
+ 
+     // The length of a stream is not known.
+     let (sender, _receiver) = ipc::channel().unwrap();
+-    assert!(!service_worker_is_asked(Some(RequestBody::new(
++    assert!(service_worker_is_asked(Some(RequestBody::new(
+         sender,
+         BodySource::Null,
+         None
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index 886a4e1256e31fd896be01028c841868512f7f1e..25913f6ee6ffd8f3417563bcf14542f21efd528f 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -41,6 +41,7 @@ use crate::dom::bindings::str::{ByteString, DOMString, USVString};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::headers::{Guard, Headers};
+ use crate::dom::stream::readablestream::ReadableStream;
++use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
+ use crate::fetch::body::{
+     BodyMixin, BodySource, BodyType, Extractable, ExtractedBody, body_text_stream,
+     clone_body_stream_for_dom_body, consume_body,
+@@ -564,10 +565,20 @@ impl Request {
+             .as_ref()
+             .filter(|body| body.source_is_null())
+             .map(|body| body.len());
++        let body = new_req_inner
++            .body
++            .clone()
++            .filter(|body| !body.source_is_null());
+ 
+         let r_clone = Request::new(cx, &r.global(), None, url, None /* state */);
+         *r_clone.request.borrow_mut() = new_req_inner;
+ 
++        if let Some(body) = body {
++            r_clone.request.borrow_mut().body = Some(body.clone_body());
++            // Note: the stream of a body that comes from net keeps the channel of the original.
++            r.request.borrow_mut().body = Some(body.clone_body());
++        }
++
+         r_clone.Headers(cx).copy_from_headers(&r.Headers(cx))?;
+         r_clone.Headers(cx).set_guard(headers_guard);
+ 
+@@ -621,6 +632,20 @@ impl Request {
+         builder
+     }
+ 
++    /// Let script read the body, if this has one that comes from net.
++    pub(crate) fn create_body_stream(&self, cx: &mut JSContext) {
++        let Some(body) = self.request().body.clone() else {
++            return;
++        };
++        let stream = ReadableStream::new_with_external_underlying_byte_source(
++            cx,
++            &self.global(),
++            UnderlyingSourceType::RequestBody(&body),
++        )
++        .expect("Failed to create ReadableStream with external underlying source");
++        self.body_stream.set(Some(&stream));
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+     pub(crate) fn from_cache(
+         cx: &mut JSContext,
+diff --git a/components/script/dom/serviceworker/fetchevent.rs b/components/script/dom/serviceworker/fetchevent.rs
+index 5a7e507f4b12640d9bd6312148a7d186bb7539d4..0a8574a554833080f091759cce5cbf9566c48537 100644
+--- a/components/script/dom/serviceworker/fetchevent.rs
++++ b/components/script/dom/serviceworker/fetchevent.rs
+@@ -56,6 +56,7 @@ use crate::dom::response::Response;
+ use crate::dom::serviceworker::cachestorage::respond_from_cache;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
++use crate::fetch::body::BodyMixin;
+ use crate::fetch::fetch::FetchCallState;
+ use crate::fetch::network_listener::{
+     FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing,
+@@ -234,6 +235,7 @@ impl FetchEvent {
+         // and workerRealm.
+         // TODO: signal abort when the fetch is terminated.
+         let request = Request::from_cache(cx, global, *request);
++        request.create_body_stream(cx);
+         let preload_response = Promise::new(cx, global);
+         let handled = Promise::new(cx, global);
+         let client_id = client_id.map(|id| id.to_string()).unwrap_or_default();
+@@ -267,13 +269,42 @@ impl FetchEvent {
+                 // If eventCanceled is true, then return networkError.
+                 ServiceWorkerFetchResponse::NetworkError
+             } else {
+-                // Return null.
+-                ServiceWorkerFetchResponse::Fallback
++                event.fall_back(cx)
+             };
+             event.respond(cx, response);
+         }
+     }
+ 
++    /// The part about request bodies of
++    /// <https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch-algorithm>.
++    fn fall_back(&self, cx: &mut JSContext) -> ServiceWorkerFetchResponse {
++        // If response is null, request’s body is not null, and request’s body’s source is null,
++        // then:
++        let has_null_source = self
++            .request
++            .request()
++            .body
++            .as_ref()
++            .is_some_and(|body| body.source_is_null());
++        if has_null_source && let Some(stream) = self.request.body() {
++            // If request’s body is unusable, set handleFetchFailed to true.
++            if self.request.is_unusable() {
++                return ServiceWorkerFetchResponse::NetworkError;
++            }
++            // Else, cancel request’s body with undefined.
++            rooted!(&in(cx) let reason = UndefinedValue());
++            stream
++                .cancel(cx, &self.global(), reason.handle())
++                .set_promise_is_handled(cx);
++            // Note: script can have cloned the request, so that the stream is only a branch.
++            if let Some(body) = &self.request.request().body {
++                body.close_stream();
++            }
++        }
++        // Return null.
++        ServiceWorkerFetchResponse::Fallback
++    }
++
+     /// Let net send the response to the navigation preload request, if there is one.
+     fn receive_navigation_preload(
+         &self,
+diff --git a/components/script/dom/stream/readablebytestreamcontroller.rs b/components/script/dom/stream/readablebytestreamcontroller.rs
+index 5695eb2a9c2b782514ffb7683cd67aa391f0dc8e..7b845b11cfb327d42bf053e1022510b859683fc3 100644
+--- a/components/script/dom/stream/readablebytestreamcontroller.rs
++++ b/components/script/dom/stream/readablebytestreamcontroller.rs
+@@ -261,6 +261,10 @@ impl ReadableByteStreamController {
+         )
+     }
+ 
++    pub(crate) fn stream(&self) -> Option<DomRoot<ReadableStream>> {
++        self.stream.get()
++    }
++
+     #[allow(dead_code)]
+     pub(crate) fn set_stream(&self, stream: &ReadableStream) {
+         self.stream.set(Some(stream))
+diff --git a/components/script/dom/stream/underlyingsourcecontainer.rs b/components/script/dom/stream/underlyingsourcecontainer.rs
+index f542dbb205e3c6508ca7637f484df7bcd3b40f98..21f5f9cf8cf9ac52a1785eeed71b2be6c1f21d48 100644
+--- a/components/script/dom/stream/underlyingsourcecontainer.rs
++++ b/components/script/dom/stream/underlyingsourcecontainer.rs
+@@ -2,11 +2,14 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::jsapi::{Heap, JSObject};
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::rust::{HandleObject, HandleValue as SafeHandleValue};
++use net_traits::request::RequestBody;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::rooted_heap_handle;
+ 
+@@ -24,6 +27,7 @@ use crate::dom::response::Response;
+ use crate::dom::stream::asynciterableunderlyingsource::AsyncIterableUnderlyingSource;
+ use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
+ use crate::dom::stream::transformstream::TransformStream;
++use crate::fetch::body::pull_request_body;
+ 
+ /// A variation of [UnderlyingSourceType] used for storing state within UnderlyingContainer.
+ /// All variants have identical meanings to [UnderlyingSourceType].
+@@ -33,6 +37,8 @@ enum UnderlyingSource {
+     Memory(usize),
+     Blob(usize),
+     FetchResponse(Dom<Response>),
++    /// The second member is whether the body has been connected to the stream.
++    RequestBody(#[no_trace] RequestBody, Cell<bool>),
+     Js(JsUnderlyingSource, Heap<*mut JSObject>),
+     Tee(Dom<DefaultTeeUnderlyingSource>),
+     Transfer(Dom<MessagePort>),
+@@ -56,6 +62,9 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
+             UnderlyingSourceType::FetchResponse(response) => {
+                 UnderlyingSource::FetchResponse(Dom::from_ref(response))
+             },
++            UnderlyingSourceType::RequestBody(body) => {
++                UnderlyingSource::RequestBody(body.clone(), Cell::new(false))
++            },
+             UnderlyingSourceType::Js(source) => {
+                 UnderlyingSource::Js(source.clone(), Heap::default())
+             },
+@@ -86,6 +95,8 @@ pub(crate) enum UnderlyingSourceType<'a> {
+     Blob(usize),
+     /// A fetch response as underlying source.
+     FetchResponse(&'a Response),
++    /// A request body that this process gets from net.
++    RequestBody(&'a RequestBody),
+     /// A struct representing a JS object as underlying source,
+     /// and the actual JS object for use as `thisArg` in callbacks.
+     Js(&'a JsUnderlyingSource),
+@@ -111,6 +122,7 @@ impl UnderlyingSourceType<'_> {
+             UnderlyingSourceType::Memory(_) |
+                 UnderlyingSourceType::Blob(_) |
+                 UnderlyingSourceType::FetchResponse(_) |
++                UnderlyingSourceType::RequestBody(_) |
+                 UnderlyingSourceType::Transfer(_)
+         )
+     }
+@@ -217,6 +229,10 @@ impl UnderlyingSourceContainer {
+                 response.cancel_fetch();
+                 None
+             },
++            UnderlyingSource::RequestBody(body, _) => {
++                body.close_stream();
++                None
++            },
+             _ => None,
+         }
+     }
+@@ -267,6 +283,14 @@ impl UnderlyingSourceContainer {
+                 };
+                 Some(Ok(source.pull_algorithm(cx, &controller)))
+             },
++            UnderlyingSource::RequestBody(body, is_connected) => {
++                if let Controller::ReadableByteStreamController(controller) = controller &&
++                    let Some(stream) = controller.stream()
++                {
++                    pull_request_body(&stream, body, is_connected);
++                }
++                None
++            },
+             // Note: other source type have no pull steps for now.
+             UnderlyingSource::Transform(stream, _) => {
+                 // Return ! TransformStreamDefaultSourcePullAlgorithm(stream).
+diff --git a/components/script/fetch/body.rs b/components/script/fetch/body.rs
+index 3ebe650b97786ff9fb72523e6df07c492f7d1443..6f9a2805d4d983aab6eab8ab95d92e70a4679bd1 100644
+--- a/components/script/fetch/body.rs
++++ b/components/script/fetch/body.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
+ use std::io::Cursor;
+ use std::rc::Rc;
+ use std::{fs, ptr, str};
+@@ -134,6 +135,32 @@ impl TransmitBodyConnectHandler {
+         }
+     }
+ 
++    fn route(mut self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
++        ROUTER.add_typed_route(
++            chunk_request_receiver,
++            Box::new(move |message| match message.unwrap() {
++                BodyChunkRequest::Connect(sender) => {
++                    self.start_reading(sender);
++                },
++                BodyChunkRequest::Extract(receiver) => {
++                    self.re_extract(receiver);
++                },
++                BodyChunkRequest::Clone(receiver) => {
++                    self.clone_body(receiver);
++                },
++                BodyChunkRequest::Chunk => self.transmit_body_chunk(),
++            }),
++        );
++    }
++
++    /// Transmit the body over another channel as well.
++    /// TODO: use the stream of the clone, instead of the original, for a body with a null source.
++    fn clone_body(&self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
++        let mut body_handler = self.clone();
++        body_handler.reset_in_memory_done();
++        body_handler.route(chunk_request_receiver);
++    }
++
+     /// Re-extract the source to support streaming it again for a re-direct.
+     /// TODO: actually re-extract the source, instead of just cloning data, to support Blob.
+     fn re_extract(&mut self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
+@@ -151,6 +178,9 @@ impl TransmitBodyConnectHandler {
+                     BodyChunkRequest::Extract(receiver) => {
+                         body_handler.re_extract(receiver);
+                     },
++                    BodyChunkRequest::Clone(receiver) => {
++                        body_handler.clone_body(receiver);
++                    },
+                     BodyChunkRequest::Chunk => body_handler.transmit_source(),
+                 }
+             }),
+@@ -363,6 +393,64 @@ impl Callback for TransmitBodyPromiseRejectionHandler {
+     }
+ }
+ 
++/// Request a chunk of a body that net transmits to this process.
++/// This is <https://fetch.spec.whatwg.org/#concept-request-transmit-body> the other way around.
++pub(crate) fn pull_request_body(
++    stream: &ReadableStream,
++    body: &RequestBody,
++    is_connected: &Cell<bool>,
++) {
++    let channel = body.clone_stream();
++    let channel = channel.lock();
++    let Some(channel) = channel.as_ref() else {
++        return;
++    };
++    if !is_connected.replace(true) {
++        let (sender, receiver) = ipc::channel().unwrap();
++        // Note: net drops the sender at the end of the body, or if the stream is canceled.
++        let stream = Trusted::new(stream);
++        let task_source = stream
++            .root()
++            .global()
++            .task_manager()
++            .networking_task_source()
++            .to_sendable();
++        ROUTER.add_typed_route(
++            receiver,
++            Box::new(move |response| {
++                let stream = stream.clone();
++                let response = response.unwrap_or(BodyChunkResponse::Error);
++                task_source.queue(task!(receive_chunk_from_net: move |cx| {
++                    receive_request_body_chunk(cx, &stream.root(), response);
++                }));
++            }),
++        );
++        let _ = channel.send(BodyChunkRequest::Connect(sender));
++    }
++    let _ = channel.send(BodyChunkRequest::Chunk);
++}
++
++fn receive_request_body_chunk(
++    cx: &mut JSContext,
++    stream: &ReadableStream,
++    response: BodyChunkResponse,
++) {
++    // Note: script can cancel the stream before the chunk arrives.
++    if !stream.is_readable() {
++        return;
++    }
++    let mut realm = enter_auto_realm(cx, stream);
++    let cx = &mut realm.current_realm();
++    match response {
++        BodyChunkResponse::Chunk(chunk) => stream.enqueue_native(cx, chunk.to_vec()),
++        BodyChunkResponse::Done => stream.controller_close_native(cx),
++        BodyChunkResponse::Error => stream.error_native(
++            cx,
++            Error::Type(c"Failed to read the body of the request".to_owned()),
++        ),
++    }
++}
++
+ /// <https://fetch.spec.whatwg.org/#body-with-type>
+ pub(crate) struct ExtractedBody {
+     /// <https://fetch.spec.whatwg.org/#concept-body-stream>
+@@ -431,19 +519,7 @@ impl ExtractedBody {
+             },
+         };
+ 
+-        let mut body_handler = TransmitBodyConnectHandler::new(body);
+-        ROUTER.add_typed_route(
+-            chunk_request_receiver,
+-            Box::new(move |message| match message.unwrap() {
+-                BodyChunkRequest::Connect(sender) => {
+-                    body_handler.start_reading(sender);
+-                },
+-                BodyChunkRequest::Extract(receiver) => {
+-                    body_handler.re_extract(receiver);
+-                },
+-                BodyChunkRequest::Chunk => body_handler.transmit_body_chunk(),
+-            }),
+-        );
++        TransmitBodyConnectHandler::new(body).route(chunk_request_receiver);
+ 
+         // Return `components::net` view into this request body,
+         // which can be used by `net` to transmit it over the network.
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 06bca750e2139b1bef3c5b83a9c8fd4a123eb28c..7345e181586d965e03aa86f0b5c14c8dc99ffe8d 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -373,6 +373,8 @@ pub enum BodyChunkRequest {
+     Connect(IpcSender<BodyChunkResponse>),
+     /// Re-extract a new stream from the source, following a redirect.
+     Extract(IpcReceiver<BodyChunkRequest>),
++    /// Send the body to another receiver as well, from the start.
++    Clone(IpcReceiver<BodyChunkRequest>),
+     /// Ask for another chunk.
+     Chunk,
+ }
+@@ -406,6 +408,28 @@ impl RequestBody {
+         }
+     }
+ 
++    /// A body like this one, whose chunks come from another channel.
++    pub fn with_channel(&self, body_chunk_request_channel: IpcSender<BodyChunkRequest>) -> Self {
++        Self::new(
++            body_chunk_request_channel,
++            self.source.clone(),
++            self.total_bytes,
++        )
++    }
++
++    /// Part of <https://fetch.spec.whatwg.org/#concept-body-clone>
++    ///
++    /// The chunks of the clone have their own channel, so that both bodies can be read.
++    pub fn clone_body(&self) -> Self {
++        if let Some(channel) = &*self.body_chunk_request_channel.lock() &&
++            let Ok((sender, receiver)) = ipc::channel() &&
++            channel.send(BodyChunkRequest::Clone(receiver)).is_ok()
++        {
++            return self.with_channel(sender);
++        }
++        self.clone()
++    }
++
+     /// Step 12 of <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>
+     pub fn extract_source(&mut self) {
+         match self.source {

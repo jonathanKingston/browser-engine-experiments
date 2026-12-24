@@ -1,0 +1,183 @@
+Subject: [PATCH] servo: Keep the internal response of an opaque Response
+
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 414789245d8ff411bc213fa22ac8562f382593de..b5a8be229459c89c587e803a31a13f8263543a4a 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -11,7 +11,7 @@ use http::header::HeaderMap as HyperHeaders;
+ use hyper_serde::Serde;
+ use js::rust::{HandleObject, HandleValue};
+ use net_traits::http_status::HttpStatus;
+-use net_traits::response::{OpaqueResponseBody, Response as NetworkResponse, ResponseType};
++use net_traits::response::{OpaqueResponseBody, Response as NetTraitsResponse, ResponseType};
+ use net_traits::{Metadata, NetworkError, ResourceFetchTiming, ResourceTimingType};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::cformat;
+@@ -63,6 +63,13 @@ pub(crate) struct Response {
+     /// The stream that receives network delivered bytes for Fetch responses.
+     /// This must remain stable even if `body_stream` is replaced by `tee()` branches during `clone()`.
+     fetch_body_stream: MutNullableDom<ReadableStream>,
++    /// <https://fetch.spec.whatwg.org/#concept-internal-response>
++    /// The internal response of an opaque filtered response, without its body. The other
++    /// members of this object are the filtered view, and script must only ever see those.
++    #[no_trace]
++    internal_response: DomRefCell<Option<Box<NetTraitsResponse>>>,
++    /// The stream of the body of `internal_response`.
++    internal_body_stream: MutNullableDom<ReadableStream>,
+ }
+ 
+ impl Response {
+@@ -79,6 +86,8 @@ impl Response {
+             network_metadata: Default::default(),
+             body_stream: MutNullableDom::new(body_stream),
+             fetch_body_stream: MutNullableDom::new(body_stream),
++            internal_response: DomRefCell::new(None),
++            internal_body_stream: Default::default(),
+         }
+     }
+ 
+@@ -124,6 +133,22 @@ impl Response {
+         }
+     }
+ 
++    /// Step 5 of <https://fetch.spec.whatwg.org/#abort-fetch>
++    ///
++    /// This also errors the stream that the network feeds, if `clone()` or an opaque filter
++    /// means that it is not the body. Its readers would otherwise take the end of the
++    /// aborted fetch for the end of the body.
++    pub(crate) fn abort_body(&self, cx: &mut js::context::JSContext, reason: HandleValue) {
++        for stream in [self.body_stream.get(), self.fetch_body_stream.get()]
++            .into_iter()
++            .flatten()
++        {
++            if stream.is_readable() {
++                stream.error(cx, reason);
++            }
++        }
++    }
++
+     pub(crate) fn is_disturbed(&self) -> bool {
+         let body_stream = self.body_stream.get();
+         body_stream
+@@ -148,7 +173,7 @@ impl Response {
+         &self,
+         cx: &mut js::context::JSContext,
+     ) -> Fallible<(
+-        NetworkResponse,
++        NetTraitsResponse,
+         Option<DomRoot<ReadableStream>>,
+         Option<OpaqueResponseBody>,
+     )> {
+@@ -156,9 +181,9 @@ impl Response {
+         // <https://fetch.spec.whatwg.org/#concept-response-clone>
+         // Step 2: Let newResponse be a copy of response, except for its body.
+         let response = match self.network_metadata.borrow().as_deref() {
+-            Some(metadata) => NetworkResponse::from_metadata(metadata),
++            Some(metadata) => NetTraitsResponse::from_metadata(metadata),
+             None => {
+-                let mut response = NetworkResponse::new_with_url(
++                let mut response = NetTraitsResponse::new_with_url(
+                     self.url.borrow().clone(),
+                     ResourceFetchTiming::new(ResourceTimingType::None),
+                 );
+@@ -173,7 +198,7 @@ impl Response {
+         // filtered response whose internal response is a clone of response’s internal response.
+         let response = match *self.response_type.borrow() {
+             DOMResponseType::Default => response,
+-            DOMResponseType::Error => NetworkResponse::network_error(
++            DOMResponseType::Error => NetTraitsResponse::network_error(
+                 NetworkError::ResourceLoadError("Response.error()".to_owned()),
+             ),
+             DOMResponseType::Basic => response.to_filtered(ResponseType::Basic),
+@@ -432,6 +457,15 @@ impl ResponseMethods<crate::DomTypeHolder> for Response {
+         // Step 3: If response’s body is non-null, then set newResponse’s body
+         // to the result of cloning response’s body.
+         clone_body_stream_for_dom_body(cx, &self.body_stream, &new_response.body_stream)?;
++        new_response
++            .internal_response
++            .borrow_mut()
++            .clone_from(&self.internal_response.borrow());
++        clone_body_stream_for_dom_body(
++            cx,
++            &self.internal_body_stream,
++            &new_response.internal_body_stream,
++        )?;
+         // The cloned response must not receive network chunks directly; it is fed via the tee branch.
+         new_response.fetch_body_stream.set(None);
+ 
+@@ -569,6 +603,18 @@ impl Response {
+         self.set_response_members_by_type(cx, new_response_type);
+     }
+ 
++    /// Keep the internal response of an opaque filtered response.
++    pub(crate) fn set_internal_response(&self, metadata: Metadata) {
++        let mut response = NetTraitsResponse::new(
++            metadata.final_url,
++            ResourceFetchTiming::new(ResourceTimingType::None),
++        );
++        response.url_list = metadata.url_list;
++        response.status = metadata.status;
++        response.headers = metadata.headers.map(Serde::into_inner).unwrap_or_default();
++        *self.internal_response.borrow_mut() = Some(Box::new(response));
++    }
++
+     pub(crate) fn set_headers(
+         &self,
+         cx: &mut js::context::JSContext,
+@@ -606,14 +652,14 @@ impl Response {
+                 *self.url_list.borrow_mut() = vec![];
+                 *self.status.borrow_mut() = HttpStatus::new_error();
+                 self.set_headers(cx, None);
+-                self.body_stream.set(None);
+-                self.fetch_body_stream.set(None);
++                self.internal_body_stream
++                    .set(self.body_stream.take().as_deref());
+             },
+             DOMResponseType::Opaqueredirect => {
+                 *self.status.borrow_mut() = HttpStatus::new_error();
+                 self.set_headers(cx, None);
+-                self.body_stream.set(None);
+-                self.fetch_body_stream.set(None);
++                self.internal_body_stream
++                    .set(self.body_stream.take().as_deref());
+             },
+             DOMResponseType::Default => {},
+             DOMResponseType::Basic => {},
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 5a50bca0f827f3198127d74390ce9ff9f753b124..524fa6a33f1d5bfa909f7cb1e0b31a12e34edfa5 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -328,11 +328,7 @@ fn abort_fetch_call(
+         return;
+     };
+     // Step 5. If response’s body is non-null and is readable, then error response’s body with error.
+-    if let Some(body) = response.body() &&
+-        body.is_readable()
+-    {
+-        body.error(cx, abort_reason);
+-    }
++    response.abort_body(cx, abort_reason);
+ }
+ 
+ /// <https://fetch.spec.whatwg.org/#dom-global-fetch>
+@@ -690,7 +686,7 @@ impl FetchCallState {
+                 },
+                 FetchMetadata::Filtered { filtered, unsafe_ } => {
+                     if unsafe_.cache_response.is_some() {
+-                        self.response.set_network_metadata(unsafe_);
++                        self.response.set_network_metadata(unsafe_.clone());
+                     }
+                     match filtered {
+                         FilteredMetadata::Basic(m) => {
+@@ -702,9 +698,11 @@ impl FetchCallState {
+                             self.response.set_type(cx, DOMResponseType::Cors);
+                         },
+                         FilteredMetadata::Opaque => {
++                            self.response.set_internal_response(unsafe_);
+                             self.response.set_type(cx, DOMResponseType::Opaque);
+                         },
+                         FilteredMetadata::OpaqueRedirect(url) => {
++                            self.response.set_internal_response(unsafe_);
+                             self.response.set_type(cx, DOMResponseType::Opaqueredirect);
+                             self.response.set_final_url(url);
+                         },
