@@ -1,0 +1,203 @@
+Subject: [PATCH] servo: Measure everything that a use element draws
+
+diff --git a/components/script/dom/svg/geometry/bounds.rs b/components/script/dom/svg/geometry/bounds.rs
+index 07aa7120f4ea2cec86bd60fd371b991c6b4ad99e..38901106e475275075c87c4ee887afe7667aeba3 100644
+--- a/components/script/dom/svg/geometry/bounds.rs
++++ b/components/script/dom/svg/geometry/bounds.rs
+@@ -10,13 +10,14 @@ use html5ever::{local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use kurbo::{Affine, ParamCurveExtrema, PathEl, Point, Rect};
+ use percent_encoding::percent_decode_str;
+-use script_bindings::dom::UnrootedDom;
+ use smallvec::SmallVec;
+ use style::properties::ComputedValues;
+ use style::values::computed::{Length, TransformBox, Zoom};
+ use stylo_atoms::Atom;
+ 
++use super::hit_test::{MAX_USE_DEPTH, MAX_USE_INSTANCES};
+ use super::{GeometryQuery, resolve_coordinate, resolve_unzoomed};
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+@@ -32,6 +33,18 @@ use crate::dom::svg::svgtransform::Transform;
+ /// extrema. Transforming an axis-aligned box can overestimate the result.
+ struct FillBounds(Affine);
+ 
++/// An element that a traversal of a container still has to measure.
++struct Pending {
++    node: DomRoot<Node>,
++    transform: Affine,
++    /// The `use` element that refers directly to this element.
++    user: Option<DomRoot<SVGGraphicsElement>>,
++    /// Whether to go on to the next sibling.
++    siblings: bool,
++    /// How many `use` elements this is nested in.
++    depth: usize,
++}
++
+ impl FillBounds {
+     fn expand_by_ellipse(self, rect: Rect, rx: f64, ry: f64) -> Rect {
+         let [a, b, c, d, _, _] = self.0.as_coeffs();
+@@ -309,7 +322,9 @@ impl SVGGraphicsElement {
+                 local_name!("g") |
+                 local_name!("a") |
+                 local_name!("defs") |
+-                local_name!("symbol")
++                local_name!("switch") |
++                local_name!("symbol") |
++                local_name!("use")
+         ) {
+             return self.shape_bounds(no_gc, style, Affine::IDENTITY, animated_root);
+         }
+@@ -317,13 +332,26 @@ impl SVGGraphicsElement {
+         // A direct query on a non-rendered element still returns its
+         // geometry. Only rendered descendants contribute to a container.
+         // Traverse iteratively, keeping one pending sibling per level.
+-        let first = self.upcast::<Node>().get_first_child_unrooted(no_gc)?;
+-        let mut pending = SmallVec::<[(UnrootedDom<'_, Node>, Affine); 4]>::new();
+-        pending.push((first, Affine::IDENTITY));
++        let mut pending = SmallVec::<[Pending; 4]>::new();
++        pending.extend(self.drawn_child(no_gc, style, Affine::IDENTITY, animated_root, 0));
++        let mut instances = 0;
+         let mut bounds: Option<Rect> = None;
+-        while let Some((node, parent)) = pending.pop() {
+-            if let Some(next) = node.get_next_sibling_unrooted(no_gc) {
+-                pending.push((next, parent));
++        while let Some(Pending {
++            node,
++            transform: parent,
++            user,
++            siblings,
++            depth,
++        }) = pending.pop()
++        {
++            if siblings && let Some(next) = node.GetNextSibling() {
++                pending.push(Pending {
++                    node: next,
++                    transform: parent,
++                    user: None,
++                    siblings,
++                    depth,
++                });
+             }
+             let Some(child) = node.downcast::<SVGGraphicsElement>() else {
+                 continue;
+@@ -343,17 +371,44 @@ impl SVGGraphicsElement {
+             if hidden {
+                 continue;
+             }
+-            let transform = parent * child.local_transform(no_gc, style.as_deref(), animated_root);
++            let is_drawn_container = match *element.local_name() {
++                local_name!("svg") |
++                local_name!("g") |
++                local_name!("a") |
++                local_name!("switch") => true,
++                local_name!("symbol") => user.is_some(),
++                local_name!("use") => {
++                    instances += 1;
++                    instances <= MAX_USE_INSTANCES
++                },
++                _ => false,
++            };
++            let is_symbol = *element.local_name() == local_name!("symbol");
++            let mut transform = parent;
++            if !is_symbol {
++                transform *= child.local_transform(no_gc, style.as_deref(), animated_root);
++            }
++            if is_drawn_container && (is_symbol || child.is::<SVGSVGElement>()) {
++                let viewport = child.nested_viewport(
++                    no_gc,
++                    style.as_deref(),
++                    user.as_deref(),
++                    animated_root,
++                    child.upcast::<SVGElement>().animation_viewport_size(no_gc),
++                );
++                transform *= child.viewport_transform(viewport);
++            }
+             if !transform.is_finite() {
+                 continue;
+             }
+-            if matches!(
+-                *element.local_name(),
+-                local_name!("svg") | local_name!("g") | local_name!("a")
+-            ) {
+-                if let Some(first) = node.get_first_child_unrooted(no_gc) {
+-                    pending.push((first, transform));
+-                }
++            if is_drawn_container {
++                pending.extend(child.drawn_child(
++                    no_gc,
++                    style.as_deref(),
++                    transform,
++                    animated_root,
++                    depth,
++                ));
+             } else if let Some(rect) =
+                 child.shape_bounds(no_gc, style.as_deref(), transform, animated_root)
+             {
+@@ -362,4 +417,40 @@ impl SVGGraphicsElement {
+         }
+         bounds
+     }
++
++    /// The first element that this element draws: a child, or the target of a `use` element.
++    fn drawn_child(
++        &self,
++        no_gc: &NoGC,
++        style: Option<&ComputedValues>,
++        mut transform: Affine,
++        animated_root: Option<&SVGSVGElement>,
++        mut depth: usize,
++    ) -> Option<Pending> {
++        let mut user = None;
++        let mut siblings = false;
++        let node = match *self.upcast::<Element>().local_name() {
++            local_name!("use") => {
++                depth += 1;
++                if depth > MAX_USE_DEPTH {
++                    return None;
++                }
++                transform *= self.use_translation(no_gc, style, animated_root);
++                user = Some(DomRoot::from_ref(self));
++                DomRoot::upcast(self.upcast::<SVGElement>().used_element(no_gc)?)
++            },
++            local_name!("switch") => DomRoot::upcast(self.upcast::<SVGElement>().switch_child()?),
++            _ => {
++                siblings = true;
++                self.upcast::<Node>().GetFirstChild()?
++            },
++        };
++        Some(Pending {
++            node,
++            transform,
++            user,
++            siblings,
++            depth,
++        })
++    }
+ }
+diff --git a/components/script/dom/svg/geometry/hit_test.rs b/components/script/dom/svg/geometry/hit_test.rs
+index c1892dc184625e2832534c1d0f809ac6039adac5..c458f2810202f3a45c39a7e587730696b5d21ebe 100644
+--- a/components/script/dom/svg/geometry/hit_test.rs
++++ b/components/script/dom/svg/geometry/hit_test.rs
+@@ -34,8 +34,8 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+ /// References can form cycles and grow exponentially, so limit the elements visited
+ /// through each `use` chain and through all of them together.
+-const MAX_USE_DEPTH: usize = 16;
+-const MAX_USE_INSTANCES: usize = 4096;
++pub(super) const MAX_USE_DEPTH: usize = 16;
++pub(super) const MAX_USE_INSTANCES: usize = 4096;
+ const MAX_CLIP_DEPTH: usize = 16;
+ 
+ /// Dashing takes time and memory in proportion to the number of dashes.
+@@ -329,7 +329,7 @@ impl SVGElement {
+ 
+     /// The element that a `use` element makes an instance of.
+     /// <https://svgwg.org/svg2-draft/struct.html#UseElement>
+-    fn used_element(&self, no_gc: &NoGC) -> Option<DomRoot<SVGGraphicsElement>> {
++    pub(super) fn used_element(&self, no_gc: &NoGC) -> Option<DomRoot<SVGGraphicsElement>> {
+         let node = self.upcast::<Node>();
+         // An element that contains the reference would be drawn inside itself.
+         self.referenced_element(no_gc)

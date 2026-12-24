@@ -1,0 +1,313 @@
+Subject: [PATCH] servo: Leave out what a clipPath hides when finding a shape
+
+diff --git a/components/script/dom/svg/geometry/bounds.rs b/components/script/dom/svg/geometry/bounds.rs
+index 5ab9f0dd30857afea17396c9f256790160d50c54..07aa7120f4ea2cec86bd60fd371b991c6b4ad99e 100644
+--- a/components/script/dom/svg/geometry/bounds.rs
++++ b/components/script/dom/svg/geometry/bounds.rs
+@@ -94,7 +94,14 @@ impl SVGElement {
+     pub(super) fn referenced_element(&self, no_gc: &NoGC) -> Option<DomRoot<Element>> {
+         let reference = self.upcast::<Element>().href_attribute()?;
+         let value = reference.value();
+-        let fragment = value.trim().strip_prefix('#')?;
++        self.element_by_fragment(no_gc, value.trim().strip_prefix('#')?)
++    }
++
++    pub(super) fn element_by_fragment(
++        &self,
++        no_gc: &NoGC,
++        fragment: &str,
++    ) -> Option<DomRoot<Element>> {
+         let id = percent_decode_str(fragment).decode_utf8().ok()?;
+         if id.is_empty() {
+             return None;
+@@ -283,7 +290,14 @@ impl SVGGraphicsElement {
+             .is_connected()
+             .then(|| self.upcast::<Element>().style(cx))
+             .flatten();
+-        let no_gc = cx.no_gc();
++        self.object_bounds_with_style(cx.no_gc(), style.as_deref())
++    }
++
++    pub(super) fn object_bounds_with_style(
++        &self,
++        no_gc: &NoGC,
++        style: Option<&ComputedValues>,
++    ) -> Option<Rect> {
+         // Find the fragment once even when measuring a whole subtree.
+         let root = self.upcast::<SVGElement>().outermost_svg();
+         let animated_root = root
+@@ -297,7 +311,7 @@ impl SVGGraphicsElement {
+                 local_name!("defs") |
+                 local_name!("symbol")
+         ) {
+-            return self.shape_bounds(no_gc, style.as_deref(), Affine::IDENTITY, animated_root);
++            return self.shape_bounds(no_gc, style, Affine::IDENTITY, animated_root);
+         }
+ 
+         // A direct query on a non-rendered element still returns its
+diff --git a/components/script/dom/svg/geometry/hit_test.rs b/components/script/dom/svg/geometry/hit_test.rs
+index b0d6bfd10f874ac84bb8a4578698796276ecf89e..fafaae3ddc13c51ab7a77176ceeadb6204151f58 100644
+--- a/components/script/dom/svg/geometry/hit_test.rs
++++ b/components/script/dom/svg/geometry/hit_test.rs
+@@ -16,7 +16,7 @@ use style::properties::ComputedValues;
+ use style::values::computed::{
+     Inert, Interactivity, LengthPercentage, Overflow, PointerEvents, StrokeLinecap, StrokeLinejoin,
+ };
+-use style::values::generics::basic_shape::FillRule;
++use style::values::generics::basic_shape::{ClipPath, FillRule};
+ use style::values::generics::svg::{SVGLength, SVGPaintKind, SVGStrokeDashArray};
+ 
+ use super::{Axis, GeometryQuery, ellipse, resolve_unzoomed, rounded_rect, tolerance};
+@@ -24,7 +24,9 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::element::Element;
++use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::{Node, NodeTraits};
++use crate::dom::svg::svgclippathelement::SVGClipPathElement;
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svggeometryelement::SVGGeometryElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+@@ -34,6 +36,7 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ /// through each `use` chain and through all of them together.
+ const MAX_USE_DEPTH: usize = 16;
+ const MAX_USE_INSTANCES: usize = 4096;
++const MAX_CLIP_DEPTH: usize = 16;
+ 
+ /// Dashing takes time and memory in proportion to the number of dashes.
+ const MAX_DASHES: f64 = 100_000.;
+@@ -246,6 +249,84 @@ fn clips_overflow(style: &ComputedValues) -> bool {
+ }
+ 
+ impl SVGElement {
++    /// Whether this `clipPath` element leaves a point visible. The point and `bounds`, the
++    /// object bounding box, are in the user space of the element that it clips.
++    /// <https://drafts.fxtf.org/css-masking-1/#ClipPathElement>
++    fn clip_contains(
++        &self,
++        no_gc: &NoGC,
++        point: Point,
++        bounds: Rect,
++        animated_root: Option<&SVGSVGElement>,
++        depth: usize,
++    ) -> bool {
++        // A cycle makes the reference invalid, and an invalid reference doesn't clip.
++        if depth > MAX_CLIP_DEPTH {
++            return true;
++        }
++        let element = self.upcast::<Element>();
++        let attribute = |name| {
++            element
++                .get_attribute_string_ref(&name)
++                .map(|attr| attr.value().to_string())
++        };
++        // A clip path of its own applies in the space of the element that is clipped.
++        let style = element.style_without_reflow();
++        if style.is_some_and(|style| {
++            !self.is_inside_clip(no_gc, &style, point, || bounds, animated_root, depth)
++        }) {
++            return false;
++        }
++        let transform = attribute(local_name!("transform"))
++            .and_then(|value| resvg::usvg::parse_transform(&value))
++            .map_or(Affine::IDENTITY, |m| {
++                Affine::new([m.sx, m.ky, m.kx, m.sy, m.tx, m.ty].map(f64::from))
++            });
++        let units = attribute(local_name!("clipPathUnits"));
++        let units = if units.as_deref() == Some("objectBoundingBox") {
++            Affine::translate(bounds.origin().to_vec2()) *
++                Affine::scale_non_uniform(bounds.width(), bounds.height())
++        } else {
++            Affine::IDENTITY
++        };
++        let transform = units * transform;
++        if !transform.determinant().is_normal() {
++            return false;
++        }
++        let point = transform.inverse() * point;
++
++        self.upcast::<Node>()
++            .child_elements()
++            .filter_map(DomRoot::downcast::<SVGGraphicsElement>)
++            .any(|child| child.clips_to(no_gc, point, animated_root, depth))
++    }
++
++    /// Whether the `clip-path` of this element leaves a point in its user space visible.
++    fn is_inside_clip(
++        &self,
++        no_gc: &NoGC,
++        style: &ComputedValues,
++        point: Point,
++        bounds: impl FnOnce() -> Rect,
++        animated_root: Option<&SVGSVGElement>,
++        depth: usize,
++    ) -> bool {
++        // TODO: Test basic shapes once they are drawn.
++        let ClipPath::Url(url) = &style.get_svg().clip_path else {
++            return true;
++        };
++        let Some(clip) = url
++            .url()
++            .and_then(|url| url.fragment())
++            .and_then(|fragment| self.element_by_fragment(no_gc, fragment))
++            .and_then(DomRoot::downcast::<SVGClipPathElement>)
++        else {
++            return true;
++        };
++        clip.upcast::<SVGElement>()
++            .clip_contains(no_gc, point, bounds(), animated_root, depth + 1)
++    }
++
+     /// The element that a `use` element makes an instance of.
+     /// <https://svgwg.org/svg2-draft/struct.html#UseElement>
+     fn used_element(&self, no_gc: &NoGC) -> Option<DomRoot<SVGGraphicsElement>> {
+@@ -262,6 +343,96 @@ impl SVGElement {
+ }
+ 
+ impl SVGGraphicsElement {
++    /// Whether this child of a `clipPath` element leaves a point visible.
++    fn clips_to(
++        &self,
++        no_gc: &NoGC,
++        point: Point,
++        animated_root: Option<&SVGSVGElement>,
++        depth: usize,
++    ) -> bool {
++        let element = self.upcast::<Element>();
++        let Some(style) = element.style_without_reflow() else {
++            return false;
++        };
++        if style.get_box().display.is_none() ||
++            style.get_inherited_box().visibility != Visibility::Visible
++        {
++            return false;
++        }
++        let mut transform = self.local_transform(no_gc, Some(&style), animated_root);
++        let to_local = |transform: Affine| {
++            transform
++                .determinant()
++                .is_normal()
++                .then(|| transform.inverse() * point)
++        };
++        let Some(local) = to_local(transform) else {
++            return false;
++        };
++        let svg = self.upcast::<SVGElement>();
++        let bounds = || {
++            self.object_bounds_with_style(no_gc, Some(&style))
++                .unwrap_or_default()
++        };
++        if !svg.is_inside_clip(no_gc, &style, local, bounds, animated_root, depth) {
++            return false;
++        }
++
++        // A `use` element can only refer directly to a shape here.
++        let target = if *element.local_name() == local_name!("use") {
++            let Some(target) = svg.referenced_shape(no_gc) else {
++                return false;
++            };
++            let target = DomRoot::upcast::<SVGGraphicsElement>(target);
++            transform *= self.use_translation(no_gc, Some(&style), animated_root);
++            let target_style = target.upcast::<Element>().style_without_reflow();
++            transform *= target.local_transform(no_gc, target_style.as_deref(), animated_root);
++            target
++        } else {
++            DomRoot::from_ref(self)
++        };
++        let Some(style) = target.upcast::<Element>().style_without_reflow() else {
++            return false;
++        };
++        let Some(local) = to_local(transform) else {
++            return false;
++        };
++        let clip_rule = target.clip_rule(&style);
++        target.is::<SVGGeometryElement>() &&
++            target.contains(
++                no_gc,
++                &style,
++                Some(clip_rule),
++                None,
++                local,
++                1.,
++                animated_root,
++            )
++    }
++
++    /// The property is only parsed with a preference, but the attribute is always drawn.
++    /// <https://drafts.fxtf.org/css-masking-1/#the-clip-rule>
++    fn clip_rule(&self, style: &ComputedValues) -> FillRule {
++        if style.get_inherited_svg().clip_rule == FillRule::Evenodd {
++            return FillRule::Evenodd;
++        }
++        let rule = self
++            .upcast::<Node>()
++            .inclusive_ancestors(ShadowIncluding::No)
++            .map_while(DomRoot::downcast::<SVGElement>)
++            .find_map(|element| {
++                element
++                    .upcast::<Element>()
++                    .get_attribute_string_ref(&local_name!("clip-rule"))
++                    .map(|attr| attr.value().trim().to_string())
++            });
++        match rule.as_deref() {
++            Some("evenodd") => FillRule::Evenodd,
++            _ => FillRule::Nonzero,
++        }
++    }
++
+     /// Whether a point in this element's user space hits its fill or stroke.
+     fn is_hit(
+         &self,
+@@ -272,14 +443,29 @@ impl SVGGraphicsElement {
+         scale: f64,
+         animated_root: Option<&SVGSVGElement>,
+     ) -> bool {
+-        let svg = self.upcast::<SVGElement>();
++        let fill = parts.fill.then_some(style.get_inherited_svg().fill_rule);
+         let stroke = parts
+             .stroke
+             .then(|| self.stroke(no_gc, style))
+             .filter(|stroke| stroke.width > 0. && stroke.width.is_finite());
++        self.contains(no_gc, style, fill, stroke, point, scale, animated_root)
++    }
++
++    #[expect(clippy::too_many_arguments)]
++    fn contains(
++        &self,
++        no_gc: &NoGC,
++        style: &ComputedValues,
++        fill: Option<FillRule>,
++        stroke: Option<Stroke>,
++        point: Point,
++        scale: f64,
++        animated_root: Option<&SVGSVGElement>,
++    ) -> bool {
++        let svg = self.upcast::<SVGElement>();
+         let query = Contains {
+             point,
+-            fill: parts.fill.then_some(style.get_inherited_svg().fill_rule),
++            fill,
+             stroke,
+             accuracy: 0.05 / scale,
+             path_length: self
+@@ -435,6 +621,20 @@ impl SVGSVGElement {
+             if !is_symbol {
+                 transform *= graphics.local_transform(no_gc, Some(&style), animated_root);
+             }
++            if !matches!(style.get_svg().clip_path, ClipPath::None) {
++                if !transform.determinant().is_normal() {
++                    continue;
++                }
++                let local = transform.inverse() * point;
++                let bounds = || {
++                    graphics
++                        .object_bounds_with_style(no_gc, Some(&style))
++                        .unwrap_or_default()
++                };
++                if !svg_element.is_inside_clip(no_gc, &style, local, bounds, animated_root, 0) {
++                    continue;
++                }
++            }
+ 
+             // Every element that draws its children, or those of another element.
+             let mut child = None;

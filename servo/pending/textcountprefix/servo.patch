@@ -1,0 +1,201 @@
+diff --git a/components/script/dom/svg/svgtextcontentelement.rs b/components/script/dom/svg/svgtextcontentelement.rs
+index 6877aa3803b6eaa53585d6f72cf767b9a056975a..0c3da8b9c5e82bab57626f698580eccf30538c24 100644
+--- a/components/script/dom/svg/svgtextcontentelement.rs
++++ b/components/script/dom/svg/svgtextcontentelement.rs
+@@ -59,6 +59,32 @@ impl SVGTextContentElement {
+     }
+ }
+ 
++/// What a character does to the white space around it.
++#[derive(PartialEq)]
++enum Character {
++    /// A line feed that is kept and starts a new line.
++    Break,
++    /// White space that collapses with its neighbours.
++    Space,
++    Text,
++}
++
++impl Character {
++    fn of(ch: char, whitespace: WhiteSpaceCollapse) -> Self {
++        let collapse = matches!(
++            whitespace,
++            WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
++        );
++        if ch == '\n' && whitespace == WhiteSpaceCollapse::PreserveBreaks {
++            Self::Break
++        } else if collapse && matches!(ch, ' ' | '\t' | '\n' | '\r') {
++            Self::Space
++        } else {
++            Self::Text
++        }
++    }
++}
++
+ /// A space at the end of a text node can collapse with text outside the
+ /// queried tspan. Delay counting it until we know it isn't trailing space,
+ /// remembering which side of the element boundary supplied the first space.
+@@ -70,25 +96,53 @@ struct AddressableCharacters {
+ }
+ 
+ impl AddressableCharacters {
+-    fn append(&mut self, text: &str, whitespace: WhiteSpaceCollapse, in_target: bool) {
+-        let collapse = matches!(
+-            whitespace,
+-            WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
+-        );
+-        for ch in text.chars() {
+-            if ch == '\n' && whitespace == WhiteSpaceCollapse::PreserveBreaks {
+-                self.pending_space_in_target = None;
+-                self.line_has_text = false;
+-            } else if collapse && matches!(ch, ' ' | '\t' | '\n' | '\r') {
+-                if self.line_has_text {
+-                    self.pending_space_in_target.get_or_insert(in_target);
+-                }
++    /// The state at the start of `target`. Only the text since the last character that
++    /// is not collapsible white space matters, so read backwards and stop there. Counting
++    /// each of many spans then costs their own length, not the length of the whole text.
++    fn before(target: &Node, root: &Node, no_gc: &NoGC) -> Self {
++        let mut characters = Self::default();
++        let mut space = false;
++        for node in target.preceding_nodes_unrooted(no_gc, root) {
++            let Some(text) = node.downcast::<Text>() else {
+                 continue;
+-            } else {
+-                if self.pending_space_in_target.take() == Some(true) {
+-                    self.count = self.count.saturating_add(1);
++            };
++            let Some(whitespace) = rendered_white_space(&node, root, no_gc) else {
++                continue;
++            };
++            for ch in text.data().chars().rev() {
++                match Character::of(ch, whitespace) {
++                    Character::Break => return characters,
++                    Character::Space => space = true,
++                    Character::Text => {
++                        characters.line_has_text = true;
++                        characters.pending_space_in_target = space.then_some(false);
++                        return characters;
++                    },
+                 }
+-                self.line_has_text = true;
++            }
++        }
++        characters
++    }
++
++    fn append(&mut self, text: &str, whitespace: WhiteSpaceCollapse, in_target: bool) {
++        for ch in text.chars() {
++            match Character::of(ch, whitespace) {
++                Character::Break => {
++                    self.pending_space_in_target = None;
++                    self.line_has_text = false;
++                },
++                Character::Space => {
++                    if self.line_has_text {
++                        self.pending_space_in_target.get_or_insert(in_target);
++                    }
++                    continue;
++                },
++                Character::Text => {
++                    if self.pending_space_in_target.take() == Some(true) {
++                        self.count = self.count.saturating_add(1);
++                    }
++                    self.line_has_text = true;
++                },
+             }
+ 
+             // SVG DOM character indices are UTF-16 offsets before text-transform.
+@@ -99,6 +153,33 @@ impl AddressableCharacters {
+     }
+ }
+ 
++/// Whether an element inside a text root takes part in its text.
++fn is_rendered_text_child(element: &Element, no_gc: &NoGC) -> bool {
++    !element.is_display_none() && is_text_child(element, no_gc)
++}
++
++/// The white space handling of a text node, if every element between it and the
++/// text root takes part in the text.
++fn rendered_white_space(node: &Node, root: &Node, no_gc: &NoGC) -> Option<WhiteSpaceCollapse> {
++    let mut ancestors = node.ancestors_in_flat_tree_unrooted(no_gc);
++    let parent = ancestors.next()?;
++    let parent_element = parent.downcast::<Element>()?;
++    let whitespace = *parent_element
++        .style_without_reflow()?
++        .get_white_space_collapse();
++    let mut ancestor = Some(parent);
++    while let Some(node) = ancestor {
++        if node == *root {
++            return Some(whitespace);
++        }
++        if !is_rendered_text_child(node.downcast::<Element>()?, no_gc) {
++            return None;
++        }
++        ancestor = ancestors.next();
++    }
++    None
++}
++
+ /// Only correctly parented text content children and links are rendered inside
+ /// text. A link inherits its parent's content model, excluding another link.
+ /// <https://svgwg.org/svg2-draft/text.html#TextLayoutAlgorithm>
+@@ -134,8 +215,7 @@ impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElemen
+             return 0;
+         }
+ 
+-        // Resolve styles once, then process the entire text subtree so that
+-        // white-space collapsing spans element and DOM text node boundaries.
++        // Resolve styles once. The walks below only read them.
+         let no_gc = cx.no_gc();
+         let Some(root) = target
+             .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+@@ -178,15 +258,36 @@ impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElemen
+             return 0;
+         }
+ 
+-        let mut characters = AddressableCharacters::default();
++        // Every element from the target up to the text root has to take part in the text.
++        if root != *target &&
++            target
++                .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
++                .take_while(|node| *node != root)
++                .any(|node| {
++                    !node
++                        .downcast::<Element>()
++                        .is_some_and(|element| is_rendered_text_child(element, no_gc))
++                })
++        {
++            return 0;
++        }
++
++        // White space collapses across element and text node boundaries, so start
++        // from the state the text before the target leaves behind.
++        let mut characters = AddressableCharacters::before(target, &root, no_gc);
+         let mut in_target = false;
+-        let mut traversal = root.following_flat_tree_nodes_unrooted(no_gc);
+-        while let Some(step) = traversal.next() {
++        let mut left_target = false;
++        let mut traversal = target.following_flat_tree_nodes_unrooted(no_gc);
++        // Text after the target only decides whether a space the target ends with is kept.
++        while !left_target || characters.pending_space_in_target == Some(true) {
++            let Some(step) = traversal.next() else {
++                break;
++            };
+             match step {
+                 PrePostIteration::Enter(node) => {
+                     if node != root &&
+                         let Some(element) = node.downcast::<Element>() &&
+-                        (element.is_display_none() || !is_text_child(element, no_gc))
++                        !is_rendered_text_child(element, no_gc)
+                     {
+                         let _ = traversal.next_skipping_subtree();
+                         continue;
+@@ -213,6 +314,7 @@ impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElemen
+                     }
+                     if node == *target {
+                         in_target = false;
++                        left_target = true;
+                     }
+                 },
+             }
