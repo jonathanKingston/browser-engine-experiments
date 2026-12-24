@@ -2032,6 +2032,14 @@ rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
 python3 scripts/replay_servo.py --out "$out" --lint
 ```
 
+To check parked entries before they land, name them. Their pending dependencies and the rest of each batch are included. Without a name, this checks the end of the series:
+
+```sh
+python3 scripts/land_servo.py --lint --out "$out" STAGE...
+```
+
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs the same check as a separate job when a pull request gets the `servo-build` label, or when started by hand. It covers the end of the series and the entries that the pull request changes, and fails if the lint finds an error. That does not block a merge.
+
 `--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
 
 Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
@@ -2042,6 +2050,7 @@ Fix a report by borrowing the value, rooting it or marking its type as traced. A
 | `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
 | `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
 | `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
+
 ### Borrows held across a collection
 
 Tracing borrows every traced `DomRefCell` and `RefCell`, so a `borrow_mut()` guard that is still alive when a call collects panics. That needs a collection at exactly that point, which a test run seldom gives, and the lint does not look for it. [servo#51038](https://github.com/servo/servo/issues/51038) is an example: the guard in `if let Some(id) = cell.borrow_mut().take() { … }` lasts for the whole body. `safe_borrow_mut()` makes the compiler reject these. List the plain `borrow_mut()` calls that are left when a patch touches `components/script`:
@@ -2205,6 +2214,22 @@ python3 scripts/servo_resolve.py --out .runs/servo-resolve \
     --model zai-org/glm-4.7-flash --base-url http://localhost:1234
 ```
 
+`--chat` needs no coding agent. It asks a model for replacement code directly, through any server that speaks the OpenAI chat API:
+
+```sh
+~/muse-glimmer/venv/bin/muse-inference serve --port 8765 --concurrency 1
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --chat http://127.0.0.1:8765 --model glimmer_1_5
+```
+
+[`scripts/servo_resolve_chat.py`](../scripts/servo_resolve_chat.py) does the work. The model runs nothing and opens no file:
+
+1. It shows the model one conflict at a time, with the lines around it and what the stage and upstream each did to that file. The model's fenced answer replaces the conflict.
+2. It runs `./check`. On a failure it sends the compiler's output, the code at each place it names and the stage's diff. The model answers with `FILE`, `FIND` and `REPLACE` edits. An edit applies only to a file the stage changes, and only where its `FIND` text appears once.
+3. It repeats step 2 up to `--rounds` times, six by default, then writes `note.md` from the model's account of each step.
+
+Each stop adds a line to `trials.jsonl` in the output directory: the command, the model, the attempts, the minutes, what each attempt failed and whether the result was kept.
+
 The command's work is judged afterwards, whatever it reports:
 
 * No conflict marker is left, and something of the stage remains.
@@ -2294,6 +2319,8 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+
+The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
 
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 

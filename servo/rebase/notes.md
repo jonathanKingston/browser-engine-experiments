@@ -13,3 +13,16 @@ Upstream sizes replaced boxes in the writing mode of their containing block. `Re
 Built on Linux by the build workflow with `containment` before it, on the saved pair's 228 URLs. It keeps all 608 saved gains and has the same 66 lost assertions, with no new loss. It gains 35 more assertions on `contain-intrinsic-size-028.html` and `contain-intrinsic-size-logical-003.html`.
 
 Recheck a replaced box with size containment whose writing mode is orthogonal to its containing block. The pinned series sized it in its own axes. When Servo adds a preference for `contain-intrinsic-size`, drop the line in `components/config/prefs.rs`.
+
+## orthogonal
+
+Upstream had refactored containing-block stretch sizing, aspect-ratio and intrinsic-size handling, and the style-recalculation entry point, so the original orthogonal hunks no longer matched the current helpers and signatures. The resolution kept those upstream helpers, adapted the orthogonal logic to swap content and padding-border sizes into the parent axes and clear baselines, used the viewport size in the box's own writing mode as the fallback through the new stretch and content-size paths, excluded native widgets from orthogonal treatment, and threaded the device-change flag through style recalculation to invalidate affected orthogonal contributions. Please recheck floats, nested orthogonal blocks, and existing native widgets, especially shrink-to-fit and intrinsic sizing and viewport-change invalidation, before removing the viewport fallback.
+
+Resolved by `glimmer_1_5` through `servo_resolve.py --chat` in one attempt and 5.4 minutes, with the type check on. Nothing has built it or run its saved comparison yet.
+
+Resolved by a model that was shown each conflict and each compiler message in turn. It reported:
+
+* `servo/components/layout/flow/mod.rs`, line 2,023: Kept the stage's swapped `padding_border_sums` and upstream's `containing_block_writing_mode` argument and formatting.
+* `servo/components/layout/flow/mod.rs`, line 2,644: Kept the stage's `flow_stretch_sizes`, orthogonal swapping, and local `content_box_sizes`/`padding_border_sums`, and kept upstream's `container_writing_mode` argument to `preferred_aspect_ratio`.
+* `servo/components/layout/formatting_contexts.rs`, line 410: Kept upstream's `preferred_aspect_ratio` call with `containing_block_writing_mode` and the stage's orthogonal-vs-inline dispatch for `constraint_space`.
+* Fix 1: Upstream added a `containing_block_writing_mode` argument to `ConstraintSpace::new`, but the stage's `orthogonal_content_sizes` still called it with three arguments, so it now passes `containing_block.style.writing_mode`.

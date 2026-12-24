@@ -18,6 +18,7 @@ from blitz_overlap import STAGE
 from parity import area, changes
 import servo_advisories
 import servo_baseline
+import servo_benchmarks
 import servo_combined
 import servo_devtools
 import servo_extra_results
@@ -278,6 +279,24 @@ def baseline_measure(features, passed):
     return {"passed": wide["pass"]["servo"], "urls": wide["countable"], "note": note,
             "browsers": {product: wide["pass"][product] for product in MAJOR},
             "best": max(MAJOR, key=lambda product: wide["pass"][product])}
+
+
+def benchmark_measure(saved, name, index):
+    """Give the series' score in one benchmark, beside the other browsers' scores on the same machine.
+
+    A higher score is better. A browser with no score stopped in one of the tests, so it is left out.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    series = results["series"]
+    when = datetime.fromisoformat(suite["date"])
+    note = (f"Higher is better. The median of {len(series['runs'])} complete runs at stage {index[suite['stage']]:,}. "
+            f"The runs spread {series['spread']:.1%}. {suite['machine']['os']}, {when.day} {when:%B %Y}.")
+    if results.get("base", series)["score"] is None:
+        note += " Unpatched Servo has no score, because it does not finish every test."
+    return {"score": series["score"], "note": note,
+            "scores": {browser: results[browser]["score"] for browser in MAJOR if results.get(browser, {}).get("score")}}
 
 
 def devtools_measure(saved, stages):
@@ -696,6 +715,7 @@ def build():
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
+        "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
         "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),
         "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],
