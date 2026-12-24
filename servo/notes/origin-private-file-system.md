@@ -63,4 +63,11 @@ These checks ran on stage `webtransportstats`, with the same added and removed l
 * The comments cite steps that come from the tests and earlier knowledge of the specification. They have not been checked against its current text.
 * macOS and Windows have not been tested. Private browsing has only been tested through the shared temporary directory code.
 
-Two older bugs in blobs also affect these files. The blob URL of a slice cannot be fetched, and a slice of a slice can read past the end of the first one. Both also happen with blobs in memory on the baseline.
+Older bugs in slices of blobs also affected these files. The pending entries from `blobsliceurl` to `blobslicestream` fix them:
+
+* The blob URL of a slice could not be fetched (`blobsliceurl`), and would have had the type of its parent (`blobslicetype`).
+* A slice of a slice could read past the end of the first one, and its negative offsets counted from the wrong end. `slice()` did this (`blobslicerange`), and so did the file manager once the first slice had been read (`blobslicenested`).
+* A slice that had been read reported the wrong size (`blobslicesize`).
+* `stream()`, `arrayBuffer()`, `bytes()` and `FileReader` returned the whole file for a slice of a file on disk (`blobslicestream`).
+
+All but the last also happened with blobs in memory. The [slice checks](../bench/blob-slices.html) compare every way to read a slice with a slice of a string, for blobs in memory and files on disk. Serve the page from localhost, and add `?long` for a file that is read in several chunks.

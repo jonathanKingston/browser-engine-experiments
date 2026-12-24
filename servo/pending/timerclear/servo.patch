@@ -1,0 +1,140 @@
+Subject: [PATCH] servo: Drop queued and due timers when clearing them
+
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index df0bc869608742857cc1574b9d5669ffdf772dc3..3665b4bb0647e19c281e6813ccab24564c4227a8 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -570,9 +570,8 @@ impl OneshotTimers {
+                     {
+                         let mut queues_mut = self.runsteps_queues.borrow_mut();
+                         if let Some(q) = queues_mut.get_mut(&ordering_id_owned) {
+-                            if !q.is_empty() {
+-                                q.remove(0);
+-                            }
++                            // The completion steps can clear the queue and start new timers.
++                            q.retain(|entry| entry.handle != timer.data.handle);
+                             if q.is_empty() {
+                                 queues_mut.remove(&ordering_id_owned);
+                             }
+@@ -712,9 +711,18 @@ impl OneshotTimers {
+         self.js_timers.clear_timeout_or_interval(global, handle)
+     }
+ 
++    /// Clear the [map of active timers], when the document is unloaded or destroyed.
++    ///
++    /// A timer event can already be queued, and a callback of the current batch can lead here.
++    ///
++    /// [map of active timers]: https://html.spec.whatwg.org/multipage/#map-of-active-timers
+     pub(crate) fn clear(&self) {
++        self.invalidate_expected_event_id();
+         self.timers.borrow_mut().clear();
++        self.due_timers.borrow_mut().clear();
+         self.js_timers.clear();
++        self.map_of_active_timers.borrow_mut().clear();
++        self.runsteps_queues.borrow_mut().clear();
+     }
+ }
+ 
+diff --git a/tests/wpt/mozilla/tests/mozilla/resources/timers-due.html b/tests/wpt/mozilla/tests/mozilla/resources/timers-due.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..e138512003c198e8db1b6934143aa2d5d724c2a1
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/resources/timers-due.html
+@@ -0,0 +1,9 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<script>
++// A document with an unload listener is not kept for history, so its timers are cleared.
++addEventListener("unload", () => {});
++// Something is due nearly all the time.
++for (let i = 0; i < 6000; i++)
++  setTimeout(() => {}, i % 60);
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/timers-cleared-in-callback.html b/tests/wpt/mozilla/tests/mozilla/timers-cleared-in-callback.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ecd8e9c9013a804bcb6ef0d0b180a13658f9d8a
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/timers-cleared-in-callback.html
+@@ -0,0 +1,50 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>Timers of a document that was removed by a timer callback do not run</title>
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#unloading-document-cleanup-steps">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<body>
++<script>
++// Both timers are due before the first one runs, so Servo runs them in one batch.
++function dueTogether(t, callback, add) {
++  const frame = document.createElement("iframe");
++  document.body.append(frame);
++  t.add_cleanup(() => frame.remove());
++  const log = [];
++  frame.contentWindow.setTimeout(() => {
++    log.push("first");
++    callback(frame);
++  }, 0);
++  add(frame.contentWindow, log);
++  const end = performance.now() + 20;
++  while (performance.now() < end);
++  return new Promise(resolve => t.step_timeout(() => resolve(log), 100));
++}
++
++const timers = {
++  "function": (win, log) => win.setTimeout(() => log.push("second"), 1),
++  "string": (win, log) => {
++    win.log = log;
++    win.setTimeout("log.push('second')", 1);
++  },
++  "interval": (win, log) => {
++    const id = win.setInterval(() => {
++      log.push("second");
++      win.clearInterval(id);
++    }, 1);
++  },
++  "AbortSignal.timeout()": (win, log) => {
++    win.AbortSignal.timeout(1).onabort = () => log.push("second");
++  },
++};
++
++for (const [name, add] of Object.entries(timers)) {
++  promise_test(async t => {
++    assert_array_equals(await dueTogether(t, () => {}, add), ["first", "second"]);
++  }, `${name}: runs if the frame stays`);
++  promise_test(async t => {
++    assert_array_equals(await dueTogether(t, frame => frame.remove(), add), ["first"]);
++  }, `${name}: does not run if the frame is removed`);
++}
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/timers-cleared-while-due-crash.html b/tests/wpt/mozilla/tests/mozilla/timers-cleared-while-due-crash.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..a12f4e851e7f5b1eb9965b5dd0739efb254ad752
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/timers-cleared-while-due-crash.html
+@@ -0,0 +1,26 @@
++<!DOCTYPE html>
++<html class="test-wait">
++<meta charset="utf-8">
++<title>Unloading a document while one of its timers is due</title>
++<link rel="help" href="https://html.spec.whatwg.org/multipage/#unloading-document-cleanup-steps">
++<script src="/common/get-host-info.sub.js"></script>
++<body>
++<script>
++// The frame alternates between two sites, so the old document's event loop is idle when it is
++// asked to unload, and can run a timer event before it hears that the document is inactive.
++const {HTTP_ORIGIN, HTTP_NOTSAMESITE_ORIGIN} = get_host_info();
++const path = new URL("resources/timers-due.html", location).pathname;
++onload = async () => {
++  const frame = document.createElement("iframe");
++  document.body.append(frame);
++  for (let i = 0; i < 100; i++) {
++    await new Promise(resolve => {
++      frame.onload = resolve;
++      frame.src = `${i % 2 ? HTTP_NOTSAMESITE_ORIGIN : HTTP_ORIGIN}${path}?${i}`;
++    });
++    await new Promise(resolve => setTimeout(resolve, 5 + i % 10));
++  }
++  document.documentElement.classList.remove("test-wait");
++};
++</script>
++</html>
