@@ -3,10 +3,11 @@ import argparse
 import csv
 import difflib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import tomllib
 
 from parity import batches
 from replay_servo import SOURCES
@@ -20,12 +21,17 @@ SERVO_CONFIG = ["unstable_features=true", "binop_separator=Back",
                 "imports_granularity=Module", "group_imports=StdExternalCrate"]
 
 
+def lines(text):
+    """Split where Git does. str.splitlines also splits on form feeds and other separators."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
 def edits(source, formatted):
     """Return rustfmt replacements keyed by zero-based source line ranges."""
     if source == formatted:
         return {}
-    left = source.splitlines(keepends=True)
-    right = formatted.splitlines(keepends=True)
+    left = lines(source)
+    right = lines(formatted)
     diff = difflib.SequenceMatcher(None, left, right, autojunk=False)
     return {(i, j): ("".join(left[i:j]), "".join(right[k:l]))
             for tag, i, j, k, l in diff.get_opcodes() if tag != "equal"}
@@ -50,8 +56,25 @@ def introduced(before, after, patch):
             yield start, change
 
 
-def format_source(code, directory, servo):
-    args = ["rustfmt", "--edition", "2024", "--config", "skip_children=true", "--emit", "stdout"]
+def crate_edition(path, manifest):
+    """Return the edition `cargo fmt` passes for a file: its crate's, which a workspace can supply.
+
+    `manifest` returns the text of a Cargo.toml in the tree, or nothing when there is none.
+    """
+    for directory in PurePosixPath(path).parents:
+        text = manifest(str(directory / "Cargo.toml"))
+        package = tomllib.loads(text).get("package") if text else None
+        if package is None:
+            continue
+        edition = package.get("edition", "2015")
+        if isinstance(edition, dict):
+            edition = tomllib.loads(manifest("Cargo.toml"))["workspace"]["package"]["edition"]
+        return edition
+    return "2024"  # Outside any crate. Servo's own edition.
+
+
+def format_source(code, directory, servo, edition):
+    args = ["rustfmt", "--edition", edition, "--config", "skip_children=true", "--emit", "stdout"]
     if servo:
         for value in SERVO_CONFIG:
             args.extend(["--config", value])
@@ -66,11 +89,19 @@ def check_series(repo, revision, patches, servo=False):
         def git(*options):
             return subprocess.check_output(["git", *options], cwd=repo, env=env, text=True)
 
-        def diagnostics(blob):
+        def manifest(path):
+            found = subprocess.run(["git", "show", ":" + path], cwd=repo, env=env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            return found.stdout if found.returncode == 0 else None
+
+        def diagnostics(blob, path, patch):
             if not blob.strip("0"):
                 return {}
             code = git("cat-file", "blob", blob)
-            return edits(code, format_source(code, tmp, servo))
+            try:
+                return edits(code, format_source(code, tmp, servo, crate_edition(path, manifest)))
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"rustfmt failed on {path} at {patch.name}") from error
 
         (Path(tmp) / "rustfmt.toml").write_text(git("show", revision + ":rustfmt.toml"))
         git("read-tree", revision)
@@ -89,17 +120,17 @@ def check_series(repo, revision, patches, servo=False):
                     continue  # Rust templates contain embedded Python.
                 checked += 1
                 _, _, before, after, _ = meta.split()
-                issues = diagnostics(after)
+                issues = diagnostics(after, path, patch)
                 if not issues:
                     continue
-                prior = diagnostics(before)
+                prior = diagnostics(before, path, patch)
                 diff = git("diff", "--unified=0", before, after) if prior else ""
                 new = list(introduced(prior, issues, diff))
                 if new:
                     failures += 1
                     for line, (old, formatted) in new:
                         print(f"{patch.name} introduces a rustfmt change in {path}:{line + 1}")
-                        print("".join(difflib.unified_diff(old.splitlines(True), formatted.splitlines(True),
+                        print("".join(difflib.unified_diff(lines(old), lines(formatted),
                                                           path, "rustfmt")), end="")
         print(f"{repo.name}: {checked} Rust file changes, {failures} failures")
         return failures
