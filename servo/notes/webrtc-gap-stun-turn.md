@@ -7,7 +7,7 @@ Servo ignored `iceServers`, so only peers that can reach each other directly con
 | `rtciceservers` | Passes the servers and later changes to libwebrtc. Gathers server-reflexive and relayed candidates, also with `iceTransportPolicy: "relay"` |
 | `rtcicecandidateerror` | Fires `icecandidateerror` when a server fails |
 
-They follow `streamencoder` and land after `rtclocaltracks`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
+They follow `rtcparameters` and land after `streamencoder`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
 
 ## How it works
 
@@ -27,13 +27,15 @@ libwebrtc already uses `.local` names for host candidates and blanks the related
 
 ## Tests
 
+The browser and WPT results below come from before `rtcparameters`. They are being measured again.
+
 `rtc-turn`, which `rtc` already depends on, has a TURN server without sockets. The tests of the crate give it sockets on this machine and count every datagram. It can pretend that clients are behind a NAT. Nothing is installed, and no public server is used.
 
 | Tests of `components/webrtc` | Passed | Failed | Ignored |
 | --- | ---: | ---: | ---: |
-| libwebrtc before | 60 | 0 | 6 |
-| libwebrtc after both entries | 70 | 0 | 6 |
-| `rtc`, before and after | 57 | 0 | 0 |
+| libwebrtc before | 67 | 0 | 6 |
+| libwebrtc after both entries | 77 | 0 | 6 |
+| `rtc`, before and after | 58 | 0 | 0 |
 
 The same checks ran in pages of a full build, headless on Linux x86_64:
 
