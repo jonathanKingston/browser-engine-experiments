@@ -1,0 +1,225 @@
+Subject: [PATCH] servo: Convert fragments for plaintext editing hosts
+
+diff --git a/components/script/dom/execcommand/commands/inserthtml.rs b/components/script/dom/execcommand/commands/inserthtml.rs
+index ba0118fda84eaafc820e42a4a5d0fd530f60627c..7f6d341a1ccd20bc644fe4bf241209839b01f4aa 100644
+--- a/components/script/dom/execcommand/commands/inserthtml.rs
++++ b/components/script/dom/execcommand/commands/inserthtml.rs
+@@ -2,10 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use html5ever::local_name;
+ use js::context::JSContext;
+ use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
+ use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
+ use script_bindings::inheritance::Castable;
++use style::values::specified::WhiteSpaceCollapse;
+ use style::values::specified::box_::DisplayOutside;
+ 
+ use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+@@ -15,14 +17,111 @@ use crate::dom::bindings::codegen::UnionTypes::SetHTMLUnsafeOptionsOrTrustedHTML
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::document::Document;
++use crate::dom::documentfragment::DocumentFragment;
+ use crate::dom::element::Element;
+ use crate::dom::html::htmlbrelement::HTMLBRElement;
+-use crate::dom::iterators::ShadowIncluding;
++use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::html::htmlpreelement::HTMLPreElement;
++use crate::dom::iterators::{PrePostIteration, ShadowIncluding};
+ use crate::dom::node::Node;
+ use crate::dom::range::Range;
+ use crate::dom::selection::Selection;
++use crate::dom::servoparser::ServoParser;
+ use crate::dom::text::Text;
+ 
++/// Serialize the detached fragment for a plaintext host. Do not put it into
++/// the live document to measure innerText: doing so would activate its content.
++/// No style is available for detached nodes, so use the HTML block boundaries
++/// and preformatted text as the fallback rendering.
++fn plain_text(
++    cx: &mut JSContext,
++    context: &Element,
++    value: DOMString,
++    collapse_spaces: bool,
++) -> DOMString {
++    let mut text = String::new();
++    let mut separator = None;
++    // Iterate in the inert parser document. Adopting these nodes into a
++    // live document could start resource loads or upgrade custom elements.
++    for child in ServoParser::parse_html_fragment(cx, context, value, false, None) {
++        let mut pre_depth = 0;
++        let mut nodes = child.following_flat_tree_nodes_unrooted(cx.no_gc());
++        while let Some(event) = nodes.next() {
++            let (node, entering) = match event {
++                PrePostIteration::Enter(node) => (node, true),
++                PrePostIteration::Leave(node) => (node, false),
++            };
++            if let Some(element) = node.downcast::<Element>() {
++                if entering &&
++                    (element.is_shadow_host() ||
++                        element.has_attribute(&local_name!("hidden")) ||
++                        matches!(
++                            *element.local_name(),
++                            local_name!("script") |
++                                local_name!("style") |
++                                local_name!("head") |
++                                local_name!("title") |
++                                local_name!("noscript") |
++                                local_name!("noframes") |
++                                local_name!("template")
++                        ))
++                {
++                    // Consume the matching Leave event as well.
++                    let _ = nodes.next_skipping_subtree();
++                    continue;
++                }
++                if node.is::<HTMLPreElement>() {
++                    if entering {
++                        pre_depth += 1;
++                    } else {
++                        pre_depth -= 1;
++                    }
++                }
++                if entering && node.is::<HTMLBRElement>() {
++                    separator = None;
++                    text.push('\n');
++                } else if node.is_prohibited_paragraph_child() &&
++                    !text.is_empty() &&
++                    !text.ends_with('\n')
++                {
++                    separator = Some('\n');
++                }
++                continue;
++            }
++            let Some(data) = node.downcast::<Text>().filter(|_| entering) else {
++                continue;
++            };
++            let data = data.data();
++            let mut chars = data.chars().peekable();
++            while let Some(ch) = chars.next() {
++                if pre_depth == 0 && ch.is_ascii_whitespace() {
++                    if !text.is_empty() && !text.ends_with('\n') && separator.is_none() {
++                        separator = Some(' ');
++                    }
++                    continue;
++                }
++                if let Some(separator) = separator.take() {
++                    text.push(separator);
++                }
++                if pre_depth > 0 && collapse_spaces && ch == ' ' {
++                    let mut count = 1;
++                    while chars.next_if_eq(&' ').is_some() {
++                        count += 1;
++                    }
++                    let start = text.is_empty() || text.ends_with('\n');
++                    let end = matches!(chars.peek(), None | Some('\n'));
++                    if count > 1 || start || end {
++                        text.push_str(&Node::canonical_space_sequence(count, start, end));
++                        continue;
++                    }
++                }
++                text.push(ch);
++            }
++        }
++    }
++    DOMString::from(text)
++}
++
+ /// Move the insertion point out of inline formatting without applying the old
+ /// formatting to new markup. Build the trailing clones from the inside out so
+ /// each existing child is disconnected and reinserted at most once.
+@@ -127,7 +226,6 @@ pub(crate) fn execute_insert_html_command(
+     let host_is_current =
+         || document.is_fully_active() && host.is_connected() && &*host.owner_doc() == document;
+     if !host_is_current() ||
+-        host.is_in_plaintext_only_state() ||
+         range.end_container().editing_host_of().as_deref() != Some(&*host) ||
+         range.start_container().is_inert(cx)
+     {
+@@ -166,11 +264,36 @@ pub(crate) fn execute_insert_html_command(
+     if context.as_script().is_some() {
+         return false;
+     }
+-    let options = SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+-        SetHTMLUnsafeOptions::empty(),
+-    );
+-    let Ok(fragment) = context.parse_fragment(value, &options, cx) else {
+-        return false;
++    let plaintext = host.is_in_plaintext_only_state();
++    let fragment = if plaintext {
++        let Some(element) = host.downcast::<HTMLElement>() else {
++            return false;
++        };
++        let whitespace = context
++            .style(cx)
++            .map_or(WhiteSpaceCollapse::Collapse, |style| {
++                style.get_inherited_text().white_space_collapse
++            });
++        let collapse_spaces = matches!(
++            whitespace,
++            WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
++        );
++        let text = plain_text(cx, &context, value, collapse_spaces);
++        if whitespace == WhiteSpaceCollapse::Collapse && text.str().contains('\n') {
++            element.rendered_text_fragment(cx, text)
++        } else {
++            let fragment = DocumentFragment::new(cx, document);
++            Node::string_replace_all(cx, text, fragment.upcast());
++            fragment
++        }
++    } else {
++        let options = SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
++            SetHTMLUnsafeOptions::empty(),
++        );
++        let Ok(fragment) = context.parse_fragment(value, &options, cx) else {
++            return false;
++        };
++        fragment
+     };
+     let fragment = fragment.upcast::<Node>();
+ 
+@@ -195,12 +318,14 @@ pub(crate) fn execute_insert_html_command(
+             selection.active_range(cx).as_deref() == Some(&*range) &&
+             range.collapsed() &&
+             range.start_container().editing_host_of().as_deref() == Some(&*host) &&
+-            !host.is_in_plaintext_only_state()
++            host.is_in_plaintext_only_state() == plaintext
+     };
+     if !still_editing(cx) || range.start_container() != start {
+         return false;
+     }
+-    if split_inline_wrappers(cx, document, &host, &range).is_none() || !still_editing(cx) {
++    if !plaintext &&
++        (split_inline_wrappers(cx, document, &host, &range).is_none() || !still_editing(cx))
++    {
+         return false;
+     }
+     if range.InsertNode(cx, fragment).is_err() {
+diff --git a/components/script/dom/execcommand/contenteditable/node.rs b/components/script/dom/execcommand/contenteditable/node.rs
+index 6e2585f67fba9feb4e6e4af3beffcf2f61dfded5..b8d8ff0dbaaf4cdc13c02b4f672cee711f2e8376 100644
+--- a/components/script/dom/execcommand/contenteditable/node.rs
++++ b/components/script/dom/execcommand/contenteditable/node.rs
+@@ -1942,7 +1942,7 @@ impl Node {
+     }
+ 
+     /// <https://w3c.github.io/editing/docs/execCommand/#canonical-space-sequence>
+-    fn canonical_space_sequence(
++    pub(crate) fn canonical_space_sequence(
+         n: usize,
+         non_breaking_start: bool,
+         non_breaking_end: bool,
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index fd22f409468e50aa9e5b9ca3320aa820c92414be..9268e8f4f411f08356afe88861f5683070a81503 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -2117,7 +2117,7 @@ impl HTMLElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#rendered-text-fragment>
+-    fn rendered_text_fragment(
++    pub(crate) fn rendered_text_fragment(
+         &self,
+         cx: &mut JSContext,
+         input: DOMString,

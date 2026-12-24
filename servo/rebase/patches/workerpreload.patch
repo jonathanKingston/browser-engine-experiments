@@ -1,0 +1,590 @@
+Subject: [PATCH] servo: Fetch navigation preload requests and add FetchEvent.preloadResponse
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index f26d79f080524f21269a7a8a9a8dec54571cff7b..7de8bfb498e1e24f5b46d0b9b6e85000b84aee49 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1183,8 +1183,12 @@ pub(crate) async fn http_fetch(
+                 // Step 6.3."manual".1. If request’s mode is "navigate", then set fetchParams’s controller’s
+                 // next manual redirect steps to run HTTP-redirect fetch given fetchParams and response.
+                 // Note: a service worker can fetch the request of a navigation again. That is not a
+-                // navigation, and the worker must not see where the redirect goes.
+-                if request.mode == RequestMode::Navigate && request.is_navigation_request() {
++                // navigation, and the worker must not see where the redirect goes. The same is true
++                // for a navigation preload request, which is the only one without a reserved client.
++                if request.mode == RequestMode::Navigate &&
++                    request.is_navigation_request() &&
++                    request.reserved_client_id.is_some()
++                {
+                     // TODO: We don't implement Fetch controller. Instead, we update the location url
+                     // of the response here and don't call `http_redirect_fetch`. That's get called later.
+                     // Once we have a fetch controller here, we should update the code as specced.
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index ded9bbf3570ece68be2fe3f3c2cca54905ee933f..b7f75bbb2aafa7a18a9bc88977c09533a2645cc0 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -10,9 +10,11 @@ use std::mem;
+ use std::sync::Arc;
+ 
+ use bytes::Bytes;
+-use http::Method;
++use http::{HeaderValue, Method};
+ use log::warn;
+-use net_traits::request::{Destination, Origin, Request, RequestBuilder};
++use net_traits::request::{
++    Destination, Origin, Request, RequestBuilder, RequestId, ServiceWorkersMode,
++};
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+     PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerBodyRequest,
+@@ -20,7 +22,8 @@ use net_traits::service_workers::{
+     ServiceWorkerResponseBody,
+ };
+ use net_traits::{
+-    NetworkError, ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer,
++    ChannelFetchTaskTarget, FetchResponseMsg, NetworkError, ResourceAttribute, ResourceFetchTiming,
++    ResourceFetchTimingContainer,
+ };
+ use parking_lot::Mutex;
+ use servo_arc::Arc as ServoArc;
+@@ -28,10 +31,11 @@ use servo_base::generic_channel::{GenericCallback, GenericSender};
+ use servo_base::id::ServiceWorkerRegistrationId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
++use tokio::sync::oneshot;
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::fetch::methods::{
+-    CancellationListener, Data, DoneChannel, FetchContext, is_null_body_status,
++    CancellationListener, Data, DoneChannel, FetchContext, fetch, is_null_body_status,
+ };
+ use crate::http_loader::HttpState;
+ use crate::protocols::is_url_potentially_trustworthy;
+@@ -238,6 +242,9 @@ pub(crate) async fn handle_fetch(
+         .as_ref()
+         .and_then(|client| client.service_worker_client_id);
+ 
++    let navigation_preload = navigation_preload_request(request, controller, context)
++        .and_then(|request| start_navigation_preload(request, context));
++
+     let cancellation = context
+         .cancellation_listener
+         .clone()
+@@ -258,6 +265,7 @@ pub(crate) async fn handle_fetch(
+             request: Box::new(request_for_service_worker(request)),
+             client_id,
+             resulting_client_id: request.reserved_client_id,
++            navigation_preload,
+             response_sender,
+         })
+         .is_err()
+@@ -330,6 +338,125 @@ pub(crate) async fn handle_fetch(
+     }
+ }
+ 
++/// The preload request of <https://w3c.github.io/ServiceWorker/#handle-fetch>, if the
++/// registration has navigation preload enabled and the request is one that can use it.
++fn navigation_preload_request(
++    request: &Request,
++    controller: &ServiceWorkerController,
++    context: &FetchContext,
++) -> Option<Request> {
++    // If request is a navigation request, request’s method is `GET`, registration’s active
++    // worker’s set of event types to handle contains fetch, [...] then:
++    // Note: the caller has checked the event types.
++    if !request.is_navigation_request() || request.method != Method::GET {
++        return None;
++    }
++    let service_workers = context.state.service_workers.read();
++    let state = &service_workers
++        .registration(&controller.scope_url.origin(), controller.registration_id)?
++        .navigation_preload;
++
++    // If registration’s navigation preload enabled flag is set then:
++    if !state.enabled {
++        return None;
++    }
++
++    // Let preloadRequest be the result of cloning the request request.
++    let mut preload_request = request.clone();
++    preload_request.id = RequestId::default();
++
++    // Append to preloadRequestHeaders a new header whose name is
++    // `Service-Worker-Navigation-Preload` and value is registration’s navigation preload
++    // header value.
++    match HeaderValue::from_bytes(&state.header_value) {
++        Ok(value) => {
++            preload_request
++                .headers
++                .append("Service-Worker-Navigation-Preload", value);
++        },
++        Err(_) => warn!("Navigation preload header value cannot be sent."),
++    }
++
++    // Set preloadRequest’s service-workers mode to "none".
++    preload_request.service_workers_mode = ServiceWorkersMode::None;
++
++    // Note: the navigation request creates the reserved client. Without one, the response to
++    // the preload request does not reveal where it redirects to.
++    preload_request.reserved_client_id = None;
++    Some(preload_request)
++}
++
++/// Fetch the preload request in parallel, for as long as the fetch in `context` goes on.
++/// The response waits here until the service worker asks for it.
++fn start_navigation_preload(
++    request: Request,
++    context: &FetchContext,
++) -> Option<GenericCallback<GenericCallback<FetchResponseMsg>>> {
++    let (message_sender, mut messages) = unbounded_channel();
++    let sender = GenericCallback::new(move |message| {
++        if let Ok(message) = message {
++            let _ = message_sender.send(message);
++        }
++    })
++    .ok()?;
++    let mut target = ChannelFetchTaskTarget::new(
++        sender, false, /* expect_backpressure */
++        false, /* retain_response_for_cache */
++    );
++    let (worker_sender, worker_receiver) = oneshot::channel();
++    let mut worker_sender = Some(worker_sender);
++    let navigation_preload = GenericCallback::new(move |worker| {
++        if let Some(worker_sender) = worker_sender.take() &&
++            let Ok(worker) = worker
++        {
++            let _ = worker_sender.send(worker);
++        }
++    })
++    .ok()?;
++
++    let mut cancellation = Box::pin(
++        context
++            .cancellation_listener
++            .clone()
++            .cancellation_notified(),
++    );
++    let preload_cancellation_listener = Arc::new(CancellationListener::default());
++    let preload_context = FetchContext {
++        cancellation_listener: preload_cancellation_listener.clone(),
++        backpressure_listener: None,
++        ..context.clone()
++    };
++    spawn_task(async move {
++        fetch(request, &mut target, &preload_context).await;
++    });
++    spawn_task(async move {
++        let worker: Option<GenericCallback<FetchResponseMsg>> = tokio::select! {
++            worker = worker_receiver => worker.ok(),
++            _ = &mut cancellation => None,
++        };
++        let Some(worker) = worker else {
++            return preload_cancellation_listener.cancel();
++        };
++        loop {
++            tokio::select! {
++                message = messages.recv() => {
++                    // Note: the fetch sends a last message, even if it is canceled.
++                    let Some(message) = message else {
++                        return;
++                    };
++                    if worker.send(message).is_err() {
++                        return preload_cancellation_listener.cancel();
++                    }
++                },
++                _ = &mut cancellation, if !preload_cancellation_listener.cancelled() => {
++                    preload_cancellation_listener.cancel();
++                },
++            }
++        }
++    });
++    Some(navigation_preload)
++}
++
+ fn service_worker_error() -> NetworkError {
+     NetworkError::ResourceLoadError("Failed by the service worker".into())
+ }
+diff --git a/components/script/dom/serviceworker/fetchevent.rs b/components/script/dom/serviceworker/fetchevent.rs
+index c7c35ce301b67900fe698546f0134bc8a3701ad4..90f7b5e1f0a5fc862713c692803d2d5c16b1c00d 100644
+--- a/components/script/dom/serviceworker/fetchevent.rs
++++ b/components/script/dom/serviceworker/fetchevent.rs
+@@ -5,16 +5,20 @@
+ use std::cell::Cell;
+ use std::sync::Arc;
+ 
++use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+-use net_traits::request::RequestBuilder;
++use net_traits::request::{RequestBuilder, RequestId};
+ use net_traits::service_workers::{
+     ServiceWorkerBodyRequest, ServiceWorkerFetch, ServiceWorkerFetchResponse,
+     ServiceWorkerResponseBody,
+ };
++use net_traits::{
++    FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming, ResourceTimingType,
++};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::conversions::root_from_handlevalue;
+ use script_bindings::domstring::TracedDOMString;
+@@ -22,6 +26,7 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::ServiceWorkerClientId;
+ use servo_constellation_traits::ExtendableEventKind;
++use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+ 
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+@@ -30,15 +35,19 @@ use crate::dom::bindings::codegen::Bindings::FetchEventBinding::{
+     FetchEventInit, FetchEventMethods,
+ };
+ use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
++use crate::dom::bindings::codegen::Bindings::ResponseBinding::Response_Binding::ResponseMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::csp::Violation;
+ use crate::dom::event::Event;
+ use crate::dom::extendableevent::ExtendableEvent;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::headers::Guard;
++use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::readablestream::ReadableStream;
+@@ -46,6 +55,10 @@ use crate::dom::request::Request;
+ use crate::dom::response::Response;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
++use crate::fetch::fetch::FetchCallState;
++use crate::fetch::network_listener::{
++    FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing,
++};
+ use crate::realms::enter_auto_realm;
+ 
+ /// A fetch that a service worker has to handle.
+@@ -54,6 +67,7 @@ pub(crate) struct FetchForWorker {
+     request: Box<RequestBuilder>,
+     client_id: Option<ServiceWorkerClientId>,
+     resulting_client_id: Option<ServiceWorkerClientId>,
++    navigation_preload: Option<GenericCallback<GenericCallback<FetchResponseMsg>>>,
+     /// The service worker manager has a weak reference, so that it can answer if the
+     /// worker thread panics, since that does not drop anything that script owns.
+     #[conditional_malloc_size_of]
+@@ -72,6 +86,7 @@ impl From<ServiceWorkerFetch> for FetchForWorker {
+             request: fetch.request,
+             client_id: fetch.client_id,
+             resulting_client_id: fetch.resulting_client_id,
++            navigation_preload: fetch.navigation_preload,
+             response_sender: Arc::new(fetch.response_sender),
+         }
+     }
+@@ -104,6 +119,10 @@ pub(crate) struct FetchEvent {
+     event: ExtendableEvent,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-request>
+     request: Dom<Request>,
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-preloadresponse>
++    preload_response: TracedPromise,
++    /// Settles `preload_response`, if there is a navigation preload request.
++    navigation_preload: DomRefCell<Option<FetchCallState>>,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-clientid>
+     client_id: TracedDOMString,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-resultingclientid>
+@@ -128,6 +147,7 @@ pub(crate) struct FetchEvent {
+ impl FetchEvent {
+     fn new_inherited(
+         request: &Request,
++        preload_response: &RootedPromise,
+         client_id: DOMString,
+         resulting_client_id: DOMString,
+         handled: &RootedPromise,
+@@ -135,6 +155,8 @@ impl FetchEvent {
+         FetchEvent {
+             event: ExtendableEvent::new_inherited(),
+             request: Dom::from_ref(request),
++            preload_response: preload_response.to_traced(),
++            navigation_preload: DomRefCell::new(None),
+             client_id: client_id.traced(),
+             resulting_client_id: resulting_client_id.traced(),
+             handled: handled.to_traced(),
+@@ -153,6 +175,7 @@ impl FetchEvent {
+         bubbles: bool,
+         cancelable: bool,
+         request: &Request,
++        preload_response: &RootedPromise,
+         client_id: DOMString,
+         resulting_client_id: DOMString,
+         handled: &RootedPromise,
+@@ -161,6 +184,7 @@ impl FetchEvent {
+             cx,
+             Box::new(FetchEvent::new_inherited(
+                 request,
++                preload_response,
+                 client_id,
+                 resulting_client_id,
+                 handled,
+@@ -187,8 +211,10 @@ impl FetchEvent {
+             request,
+             client_id,
+             resulting_client_id,
++            navigation_preload,
+             response_sender,
+         } = fetch;
++        let url = request.url.url();
+ 
+         // Let e be the result of creating an event with FetchEvent.
+         // Let requestObject be the result of creating a Request object, given request,
+@@ -196,6 +222,7 @@ impl FetchEvent {
+         // and workerRealm.
+         // TODO: signal abort when the fetch is terminated.
+         let request = Request::from_cache(cx, global, *request);
++        let preload_response = Promise::new(cx, global);
+         let handled = Promise::new(cx, global);
+         let client_id = client_id.map(|id| id.to_string()).unwrap_or_default();
+         let resulting_client_id = resulting_client_id
+@@ -209,11 +236,13 @@ impl FetchEvent {
+             false,
+             true,
+             &request,
++            &preload_response,
+             client_id.into(),
+             resulting_client_id.into(),
+             &handled,
+         );
+         *event.response_sender.borrow_mut() = Some(response_sender);
++        event.receive_navigation_preload(cx, navigation_preload, url);
+ 
+         // Dispatch e at activeWorker’s global object.
+         event
+@@ -233,6 +262,57 @@ impl FetchEvent {
+         }
+     }
+ 
++    /// Let net send the response to the navigation preload request, if there is one.
++    fn receive_navigation_preload(
++        &self,
++        cx: &mut JSContext,
++        navigation_preload: Option<GenericCallback<GenericCallback<FetchResponseMsg>>>,
++        url: ServoUrl,
++    ) {
++        let global = self.global();
++        let preload_response = self.preload_response.root(cx);
++        let Some(navigation_preload) = navigation_preload else {
++            // Resolve preloadResponse with undefined.
++            preload_response.resolve_native(cx, &());
++            return;
++        };
++
++        // Note: many workers only look at this promise for some requests, so do not report it
++        // as unhandled.
++        preload_response.set_promise_is_handled(cx);
++
++        // Let preloadResponseObject be a new Response object associated with a new Headers
++        // object whose guard is "immutable".
++        let response = Response::new_fetch_response(cx, &global);
++        response.Headers(cx).set_guard(Guard::Immutable);
++        *self.navigation_preload.borrow_mut() = Some(FetchCallState {
++            promise: preload_response.to_traced(),
++            response: response.as_traced(),
++            locally_aborted: Cell::new(false),
++        });
++
++        let mut callback = NetworkListener::new(
++            NavigationPreloadListener {
++                event: Trusted::new(self),
++                url,
++            },
++            global.task_manager().networking_task_source().to_sendable(),
++        )
++        .into_callback();
++        let is_connected = GenericCallback::new(move |message| {
++            if let Ok(message) = message {
++                callback(message);
++            }
++        })
++        .is_ok_and(|callback| navigation_preload.send(callback).is_ok());
++        if !is_connected {
++            preload_response.reject_error(
++                cx,
++                Error::Type(c"Failed to receive the navigation preload response".to_owned()),
++            );
++        }
++    }
++
+     /// Answer the fetch, and settle the promise of the `handled` attribute. The last steps of
+     /// <https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch-algorithm>.
+     fn respond(&self, cx: &mut JSContext, response: ServiceWorkerFetchResponse) {
+@@ -400,6 +480,78 @@ impl FetchEvent {
+     }
+ }
+ 
++/// Receives the response to a navigation preload request.
++/// <https://w3c.github.io/ServiceWorker/#handle-fetch>
++struct NavigationPreloadListener {
++    event: Trusted<FetchEvent>,
++    url: ServoUrl,
++}
++
++impl FetchResponseListener for NavigationPreloadListener {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        cx: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        fetch_metadata: Result<FetchMetadata, NetworkError>,
++    ) {
++        // If navigationPreloadResponse’s type is "error", reject preloadResponse with a
++        // TypeError and terminate these substeps.
++        // Associate preloadResponseObject with navigationPreloadResponse.
++        // Resolve preloadResponse with preloadResponseObject.
++        if let Some(state) = &*self.event.root().navigation_preload.borrow() {
++            state.process_response(cx, fetch_metadata);
++        }
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        cx: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        chunk: Bytes,
++    ) {
++        if let Some(state) = &*self.event.root().navigation_preload.borrow() {
++            state.process_response_chunk(cx, chunk);
++        }
++    }
++
++    fn process_response_eof(
++        self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        response: Result<(), NetworkError>,
++        mut timing: ResourceFetchTiming,
++    ) {
++        if let Some(state) = &*self.event.root().navigation_preload.borrow() {
++            state.process_response_eof(cx, &response);
++        }
++
++        // Note: this is a resource of the worker, and not the navigation itself.
++        timing.timing_type = ResourceTimingType::Resource;
++        submit_timing(cx, global, &self, &response, &timing);
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        _: Vec<Violation>,
++    ) {
++        // Note: these are reported for the navigation request.
++    }
++}
++
++impl ResourceTimingListener for NavigationPreloadListener {
++    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
++        (InitiatorType::Navigation, self.url.clone())
++    }
++}
++
+ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+     /// <https://w3c.github.io/ServiceWorker/#dom-fetchevent-fetchevent>
+     fn Constructor(
+@@ -409,6 +561,10 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+         type_: DOMString,
+         init: &FetchEventInit,
+     ) -> Fallible<DomRoot<FetchEvent>> {
++        let preload_response = match init.preloadResponse {
++            Some(ref preload_response) => preload_response.root(cx),
++            None => Promise::new_resolved(cx, worker.upcast(), ()),
++        };
+         let handled = match init.handled {
+             Some(ref handled) => handled.root(cx),
+             None => Promise::new(cx, worker.upcast()),
+@@ -421,6 +577,7 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+             init.parent.parent.bubbles,
+             init.parent.parent.cancelable,
+             &init.request,
++            &preload_response,
+             init.clientId.clone(),
+             init.resultingClientId.clone(),
+             &handled,
+@@ -432,6 +589,11 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+         DomRoot::from_ref(&self.request)
+     }
+ 
++    /// <https://w3c.github.io/ServiceWorker/#dom-fetchevent-preloadresponse>
++    fn PreloadResponse(&self, cx: &JSContext) -> RootedPromise {
++        self.preload_response.root(cx)
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-fetchevent-clientid>
+     fn ClientId(&self) -> DOMString {
+         self.client_id.clone().root()
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index def2d8b65445b54e6324b4d8166dce0cada9f874..134f9067b2c2443e5c2118cede1e70cdbcdd6556 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -647,7 +647,7 @@ DOMInterfaces = {
+ },
+ 
+ 'FetchEvent': {
+-    'cx_no_gc': ['Handled'],
++    'cx_no_gc': ['Handled', 'PreloadResponse'],
+     'realm': ['RespondWith'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/FetchEvent.webidl b/components/script_bindings/webidls/FetchEvent.webidl
+index 9004c5147450546dbd51fced69824f3a9e73f0b3..34f7934fb36a06c46517e9d16e9b8f8e4e4f932e 100644
+--- a/components/script_bindings/webidls/FetchEvent.webidl
++++ b/components/script_bindings/webidls/FetchEvent.webidl
+@@ -9,8 +9,7 @@
+ interface FetchEvent : ExtendableEvent {
+   [Throws] constructor(DOMString type, FetchEventInit eventInitDict);
+   [SameObject] readonly attribute Request request;
+-  // TODO: depends on navigation preload.
+-  // readonly attribute Promise<any> preloadResponse;
++  readonly attribute Promise<any> preloadResponse;
+   readonly attribute DOMString clientId;
+   readonly attribute DOMString resultingClientId;
+   // TODO: a navigation does not know which client it replaces.
+@@ -22,7 +21,7 @@ interface FetchEvent : ExtendableEvent {
+ 
+ dictionary FetchEventInit : ExtendableEventInit {
+   required Request request;
+-  // Promise<any> preloadResponse;
++  Promise<any> preloadResponse;
+   DOMString clientId = "";
+   DOMString resultingClientId = "";
+   // DOMString replacesClientId = "";
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 5e9e06474603d5f9e6a88da43c7d2bddbb769c01..6970e7c8cff0e84fad860a7ab2d5e126594504ac 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -12,6 +12,7 @@ use servo_base::generic_channel::{GenericCallback, GenericSender};
+ use servo_base::id::{ServiceWorkerClientId, ServiceWorkerId, ServiceWorkerRegistrationId};
+ use servo_url::ServoUrl;
+ 
++use crate::FetchResponseMsg;
+ use crate::http_status::HttpStatus;
+ use crate::request::RequestBuilder;
+ use crate::response::{Response, ResponseType};
+@@ -97,6 +98,9 @@ pub struct ServiceWorkerFetch {
+     pub client_id: Option<ServiceWorkerClientId>,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-resultingclientid>
+     pub resulting_client_id: Option<ServiceWorkerClientId>,
++    /// The response to the navigation preload request, if there is one. The worker sends the
++    /// callback that receives it. The request is canceled if this is dropped without that.
++    pub navigation_preload: Option<GenericCallback<GenericCallback<FetchResponseMsg>>>,
+     /// Receives a single response, followed by its body if that is streamed. If it is dropped
+     /// before the end, for example because the worker is terminated, then the fetch fails with
+     /// a network error.
