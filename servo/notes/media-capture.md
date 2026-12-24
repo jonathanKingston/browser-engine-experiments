@@ -4,6 +4,8 @@ Stages 1280 to 1289 carry out the first three steps of the [media capture plan](
 
 Ten pending entries, `overconstrainederror` to `playtimeupdate`, carry out steps 4 and 5. They add fake devices for tests, constraints and settings, and a fake player. See [their results](#steps-4-and-5).
 
+Five more pending entries, `capturerevoked` to `captureprompts`, show when capture is running and let the user stop it. See [how](#showing-and-stopping-capture).
+
 **Do not use this with real devices yet.** The permission check works with fake devices, but no real camera or microphone was tried. See [what is still unsafe](#still-unsafe-with-real-devices).
 
 ## Results
@@ -112,6 +114,39 @@ These are the remaining failures in `mediacapture-streams`, `mediacapture-extens
 * A media element is told when a track of its stream is added, removed or ends. It ends in a later task, as the specification asks.
 * With GStreamer, a player that is already running does not follow tracks that are added or removed. Only the element’s own state does.
 
+## Showing and stopping capture
+
+These entries come after steps 4 and 5 and fix part of [issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475).
+
+* **`capturerevoked`.** When a document loses its permission for a camera or microphone, the device closes at once. Its tracks and their clones then get `ended`, in a later task as the specification asks. This covers `navigator.permissions.revoke()` and WebDriver. A permission that is revoked while the user is asked for the other one fails the request.
+* **`captureindicator`.** Each document tells the embedder which kinds of devices it has open, and `WebView::media_capture_state()` adds them up over its frames. servoshell shows the result in the toolbar, for all tabs of the window, and marks the tabs that capture. A page in fullscreen hides the toolbar, so the text then lies over the page. A device counts as on while its tracks are disabled, because it stays open. The fake devices count too.
+* **`capturestop`.** A click on the toolbar’s indicator stops capture in every tab of that window, with `WebView::stop_media_capture()`. It takes the permission away, so a page that wants to go on has to ask again. An earlier “no” stays.
+* **`captureframerate`.** With GStreamer, an exact frame rate went to a field called `name`, so it had no effect. Exact sizes and sample rates were written as unsigned numbers, which no device matches.
+* **`captureprompts`.** A prompt closes when its page navigates or goes away. Prompts for a location stay open as before.
+
+What is left out:
+
+* Only the document that calls `permissions.revoke()` loses the permission. Another document of the same origin keeps its own answer, as everywhere in this Servo. The indicator’s button reaches them all.
+* There is no indicator on Android and OpenHarmony, whose shells have their own interface, or in headless mode. An embedder other than servoshell has to show the state itself.
+* If a script thread crashes, the indicator stays until the tab closes. In one process, the device can still be open then.
+* The button is not available in fullscreen. Escape brings the toolbar back.
+
+The five entries were measured together on `playtimeupdate`, with the same 2,161 pages. **They should change no page, and the lost one is not theirs.** WPT has no test that revokes a permission during a capture.
+
+| Build | Pages | Assertions | Timeouts | Errors | Crashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `playtimeupdate` | 921 / 2,161 | 37,963 / 49,629 | 110 | 117 | 0 |
+| [`captureprompts`](../pending/captureprompts/focused.json.gz) | 920 / 2,161 | 37,963 / 49,629 | 111 | 117 | 0 |
+
+* `enumerateDevices-with-navigation` timed out. It is [known to vary](#pages-gained) and captures nothing. A copy with logging ran 24 times on each build with three cores kept busy. It timed out in 3 runs with the entries and in 5 without, always because `history.back()` was not followed by `pagehide`. Without the logging it timed out in 10 of 22 runs with the entries and in 5 of 34 without. Part of the load had ended early in those, so they do not compare well.
+* `RTCDataChannel-worker-GC` gained the control test that varies between runs, as above.
+
+What was checked besides:
+
+* A local page revokes permissions from script: with clones, a clone made just after, a playing video, a disabled track, a second revocation inside `ended`, and a frame that goes away before `ended`. Its six tests pass, as do the 25 from steps 4 and 5.
+* Three new embedding tests cover the state that the embedder sees, stopping from the embedder, and a prompt whose page goes away. Each passed four times. All 41 tests of that file pass, each in its own process because Servo can only start once in one.
+* servoshell was run in a window under Xvfb. The indicator showed in the toolbar, on the tab and in fullscreen, and a click on it ended both tracks. A prompt closed when its page navigated. Without the entries it stayed over the next page.
+* A new unit test covers exact values for GStreamer. No real device was used.
 ## How the permission check works
 
 * `getUserMedia` asks for the microphone and then the camera, and opens nothing until both are allowed. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
@@ -140,15 +175,12 @@ The same pages also ran on a build with the GStreamer backend. It denied every r
 
 ## Still unsafe with real devices
 
-The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, and stays that way for now, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way. [Issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475) tracks the list below.
+The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, and stays that way for now, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way. [Issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475) tracks the list below, and [five pending entries](#showing-and-stopping-capture) have shortened it.
 
-* **Nothing shows that capture is running.** This is a decision for servoshell.
 * **`enabled = false` does not turn the device off, and clones can defeat it.** With `trackenabled`, a disabled microphone is silent and a disabled camera is black. The device stays open and its light stays on. With GStreamer, a track and its clones share one source. If a page keeps an enabled clone, for example for a volume meter, the disabled original still carries sound. This was only tried with test signals. What was captured just before still arrives.
-* **`muted` is always false**, and no `mute`, `unmute` or `ended` events fire.
-* **Revoking a permission does not stop a capture that is running.**
-* **A prompt stays on screen after its page has gone.** Its answer has no effect.
+* **`muted` is always false**, and no `mute` or `unmute` events fire. A device that is unplugged does not end its tracks either.
 * **The user answers per kind, not per device.** A request for both asks twice, and the dialog does not show which device will open.
-* **GStreamer handles some constraints badly.** It writes an exact frame rate or aspect ratio to a field called `name`, so that value has no effect. It also compares `aspectRatio` with the shape of a pixel, not of the picture. Exact sizes and ranges reach the device but were not tried with one.
+* **GStreamer handles some constraints badly.** It compares `aspectRatio` with the shape of a pixel, not of the picture. Exact sizes and ranges reach the device but were not tried with one.
 * **Device lookup and opening run on the script thread.** A slow device blocks the page.
 
 ## Left out

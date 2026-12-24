@@ -1,0 +1,1 @@
+**Transition custom properties with `transition-property: all`.** Only names that were listed had transitions. Add the custom properties that differ between the two styles, so that pages without a change do no extra work.
