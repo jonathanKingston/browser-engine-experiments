@@ -1,1 +1,0 @@
-**Use peer-reflexive addresses at once.** `rtc` waits a second before it uses an address that it learned from an incoming check. That is how most peers first appear here, because the check usually arrives before their candidate.

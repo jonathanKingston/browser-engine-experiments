@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
     first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
-    multiprocess_measure, release_measure, run_summary, screenreader_measure, site_measures, site_report_measure,
-    tls_measure, webgl_measure, webgl_suite, write,
+    multiprocess_measure, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
+    site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -203,6 +203,25 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
                          {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
         self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_sanitizer_check_counts_reports_of_the_newest_stage_and_of_unpatched_servo(self):
+        def build(reports, **pages):
+            kinds = Counter(reports.values())
+            return {"pages": pages, "kinds": dict(kinds), "reports": {title: {"kind": kind} for title, kind in reports.items()}}
+
+        builds = {"base-asan": build({}, fuzz=4, wpt=5), "base-tsan": build({"a": "data race"}, fuzz=2),
+                  "old-tsan": build({}, fuzz=2), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
+                  "new-tsan": build({"a": "data race", "b": "data race", "c": "lock order"}, fuzz=2)}
+        found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual((found["count"], found["unpatched"]), (4, 1))
+        self.assertIn("stage 7 ", found["note"])
+        self.assertIn("AddressSanitizer found 1 (overflow 1) on 1,204 pages.", found["note"])
+        self.assertIn("ThreadSanitizer found 3 (data race 2, lock order 1) on 2 pages.", found["note"])
+        # A sanitizer that unpatched Servo was not built with has nothing to compare with.
+        del builds["base-asan"]
+        found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual((found["count"], found["unpatched"]), (3, 1))
+        self.assertNotIn("AddressSanitizer", found["note"])
 
     def test_webgl_suite_counts_pages_whose_runs_all_pass(self):
         rows = [{"url": "/_webgl/conformance/a.html", "chromium": "OK 2/2", "base": "OK 2/2", "old": "OK 2/2", "new": "OK 2/2"},

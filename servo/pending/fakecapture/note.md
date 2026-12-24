@@ -1,0 +1,1 @@
+**Give tests a fake microphone and camera.** `dom_media_devices_testing_fake_devices` makes both media backends offer synthetic devices and hides the real ones. It is off by default and not part of the experimental configuration. Only `wpt-prefs.json` sets it. The dummy backend has no devices without it, so `getUserMedia` then rejects. See [the notes](notes/media-capture.md).
