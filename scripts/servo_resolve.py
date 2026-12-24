@@ -361,6 +361,9 @@ def main():
     parser.add_argument("--pull-request", action="store_true",
                         help="commit the resolved stages to a new branch and open a draft")
     args = parser.parse_args()
+    if not (REBASE / "target.json").exists():
+        print("No rebase is in progress.")
+        return
     try:
         args.agent, args.env = command(args.agent, args.model, args.base_url, args.chat)
     except ValueError as error:

@@ -2699,7 +2699,7 @@ A failure goes back to the command with the brief, up to `--attempts` times. Wor
 
 ### Run it each night
 
-[`scripts/servo_rebase_nightly.sh`](../scripts/servo_rebase_nightly.sh) is one night's run on a machine with a local model. It pulls `main` and starts `muse-inference`, unless a server already answers on its port. It then runs the runner with `--chat` and `--pull-request` at low priority, and stops the server if it started it. A stop that the model resolves becomes a draft pull request. A stop it cannot resolve leaves a line in `.runs/servo-resolve/trials.jsonl` and nothing else.
+[`scripts/servo_rebase_nightly.sh`](../scripts/servo_rebase_nightly.sh) is one night's run on a machine with a local model. It pulls `main` and starts `muse-inference`, unless a server already answers on its port. It then runs the runner with `--chat` and `--pull-request` at low priority, and stops the server if it started it. A stop that the model resolves becomes a draft pull request. A stop it cannot resolve leaves a line in `.runs/servo-resolve/trials.jsonl` and nothing else. While no rebase is in progress it prints that and stops before starting the model. Committing a `rebase/target.json` to `main` is what starts the next one.
 
 Give it a clone that nothing else uses, because the runner switches branches there. On a Mac:
 

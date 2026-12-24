@@ -22,6 +22,11 @@ main() {
     out=$repo/.runs/servo-resolve
     mkdir -p "$out"
     git switch -q main && git pull -q --ff-only || exit
+    # servo/rebase exists only while a rebase is in progress.
+    if [ ! -f servo/rebase/target.json ]; then
+        echo "No rebase is in progress."
+        exit 0
+    fi
 
     # Start the model server unless one answers already. Stop only the one started here.
     if ! curl -fs -m 5 "$url/v1/models" >/dev/null; then
