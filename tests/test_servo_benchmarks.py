@@ -119,15 +119,16 @@ class Benchmarks(unittest.TestCase):
                     read([first, report("c", "chrome", **changed)])
             path = Path(directory) / "saved.json"
             path.write_text('{"motionmark": {}}')
-            save([first, second], path)
+            save([first, second], "lastpatch", path)
             saved = json.loads(path.read_text())
             self.assertEqual(set(saved), {"motionmark", "jetstream"})
+            self.assertEqual((saved["jetstream"]["date"], saved["jetstream"]["stage"]), ("2026-12-23", "lastpatch"))
             self.assertEqual(saved["jetstream"]["results"]["servo"]["tests"]["A"]["score"], 2.0)
 
     def test_saved_results_print(self):
         for suite, entry in json.loads(SAVED.read_text()).items():
             with self.subTest(suite):
-                self.assertLessEqual({"date", "source", "machine", "browsers", "results"}, entry.keys())
+                self.assertLessEqual({"date", "stage", "source", "machine", "browsers", "results"}, entry.keys())
                 self.assertEqual(entry["browsers"].keys(), entry["results"].keys())
                 self.assertIn("| Test |", table(suite, entry["results"]))
 
