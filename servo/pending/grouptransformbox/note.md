@@ -1,0 +1,1 @@
+**Resolve `transform-box` on SVG groups in images.** In an SVG image, `transform-box: fill-box` or `stroke-box` on a `<g>` still resolved `transform-origin` and percentages against the view box. Measure the group's children first and use their bounding box, as shapes already do.

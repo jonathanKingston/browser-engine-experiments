@@ -38,6 +38,12 @@ Each patch cites the specification text it follows. Tests marked with a file nam
 | 31 | Report `currentSrc` while a lazy image waits | Unit test |
 | 32 | Wait for `load` before a reftest screenshot, within the same time budget | Unit test |
 | 33 | Carry the forced palette into frames | Unit test, 1 WPT page |
+| 34 | Make boxes with layout or paint containment stacking contexts, so `content-visibility: hidden` also hides descendants with a `z-index` | Unit tests, 4 WPT pages |
+| 35 | Stop hit testing at a box that skips its contents | Unit test |
+| 36 | Paint a positioned `::before` below the later positioned children of its parent | Unit tests |
+| 37 | Let a single-line text control without a percentage size shrink in a flex or grid row | Unit test |
+| 38 | Stretch a root element that is a size query container | Unit test |
+| 39 | Pass `perspective` through anonymous boxes to the element’s children | Unit test, 1 WPT page |
 
 Drop a patch when the one it corrects is dropped or upstream handles the same case.
 
@@ -56,6 +62,8 @@ Patch 22 bounds memory, not time. On a 2048 by 2048 canvas, 200 `save()` and `cl
 Patches 26 to 31 ran on the [972 URLs](../focus/fembed.txt.gz) of `html/semantics/embedded-content` and `loading`, on the same machine. The tree before them passes 148 there, with 221 timeouts and ten skips, and no step changed those counts. Patch 29 gained four assertions in `the-img-element/current-pixel-density/pixel-density-lifecycle.html`. Patch 30 gained “data: allowed in embed” in `the-embed-element/embed-allowed-schemas.sub.window.html`. In each file the timeout moved to a later assertion that had failed. The final tree also matched the earlier results on the follow-up and canvas URLs.
 
 Patch 32 changes the WPT runner, so it ran on all four lists from this machine: the follow-up, canvas and embedded-content URLs above and the [68 URLs](../focus/fforced.txt.gz) of `forced-colors-mode`, 12,300 in all. No result changed. Its row records the follow-up list. Patch 33 ran on the forced-colors list, where 30 passed before it, and gained `forced-colors-mode-06.html`, which shows a frame.
+
+Patches 34 onward ran on that machine against a wider list of [15,404 URLs](../focus/review.txt.gz). It adds the transform, flexbox, animation, container query, sizing, display, UI and HTML rendering directories to the first list. The tree before them passes 10,265 of these, with 56 timeouts and 570 skips. Passes went from 10,265 to 10,270. Patch 34 gained four pages in `css/css-contain/` and patch 39 gained `css/css-transforms/transform-table-011.html`. Nothing else changed.
 
 Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in `css/CSS2/normal-flow/`. They expect an SVG without dimensions to fill its container. CSS 2 gives it 300 by 150. Chromium does the same, and none of the four [pinned browser lists](../README.md#scope) pass either test.
 
