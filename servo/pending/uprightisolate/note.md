@@ -1,1 +1,0 @@
-**Use the left-to-right direction in the bidi isolates of upright vertical text.** `text-orientation: upright` makes the used direction left-to-right in vertical text, but isolated, embedded and overridden boxes still used the computed `direction`. Ruby boxes are isolates, so `direction-upright-002` needs this too. Drop when upstream uses the used direction there.

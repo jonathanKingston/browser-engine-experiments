@@ -1,1 +1,0 @@
-**Keep the token for the URL of a sliced blob on the slice.** The token that lets a fetch read a blob URL was stored on the parent, which has no valid URL of its own, and then looked up on the slice. Every fetch of such a URL failed. The slice now holds it, and releases its parent when the last token goes.
