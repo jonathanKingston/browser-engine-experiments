@@ -1,6 +1,6 @@
 # WebRTC tracks and transceivers: what is missing
 
-An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Steps [1](#step-1-transceivers), [2](#step-2-local-tracks) and [3](#step-3-codecs-and-parameters) of the plan are pending entries, and the rest is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Steps [1](#step-1-transceivers), [2](#step-2-local-tracks), [3](#step-3-codecs-and-parameters) and [4](#step-4-transports-dtmf-and-statistics) of the plan are pending entries. Step 5, media, is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
 
 * Most of the gap needs no media. Of 180 pages, 100 only need the JavaScript objects and session descriptions, 29 also need a connection, and 45 need RTP to flow. The other 6 need something else.
 * `dom_webrtc_transceiver_enabled` should stay off. Without step 1 it exposes a stub that is not connected to anything, and with it no media flows yet.
@@ -253,6 +253,62 @@ Seven step 3 pages still fail:
 | `protocol/video-codecs.https.html` | H.264. |
 
 `components/webrtc` has seven new tests. Six are for libwebrtc only: capabilities, preferences, negotiated parameters, changed encodings, and simulcast in an offer and in an answer. Outside WPT, a page tried 1,000 encodings, 10,000 preferred codecs, limits from 5e-324 to 1e308, every kind of invalid `rid`, changed read-only parameters, and closing, stopping or negotiating during `setParameters()`.
+
+## Step 4: transports, DTMF and statistics
+
+Eight entries. Each follows the one before it, and the first follows `rtcparameters`:
+
+| Entry | What it adds | Pages | Assertions | Timeouts |
+| --- | --- | ---: | ---: | ---: |
+| `rtcparameters` | The step before | 190 | 2,445 | 44 |
+| `rtcmediatransports` | `transport` of senders and receivers | 201 | 2,501 | 46 |
+| `rtcbundlepolicy` | `bundlePolicy` in the backend | 202 | 2,504 | 46 |
+| `rtcdtmf` | `RTCRtpSender.dtmf` | 207 | 2,549 | 46 |
+| `rtcicerole` | `RTCIceTransport.role` is `unknown` before the answer | 207 | 2,552 | 46 |
+| `rtcendofcandidates` | An `icecandidate` event for the end of each transport’s candidates | 208 | 2,552 | 46 |
+| `rtctransportstats` | Every transport in `getStats()` | 208 | 2,551 | 46 |
+| `rtctrackstats` | `getStats()` of senders and receivers, and `getStats(track)` | 210 | 2,559 | 48 |
+| `rtcjitterbuffertarget` | `RTCRtpReceiver.jitterBufferTarget` | 211 | 2,574 | 48 |
+
+These are the same 430 pages with 3,933 assertions, after stage 1504, on libwebrtc with the preference on. Each entry has a saved comparison with the one before it, such as [that of `rtcmediatransports`](../results/controls/rtcmediatransports-libwebrtc.json.gz).
+
+* **Gained:** 21 pages, and none is lost or crashes. Of the 43 pages of step 4, 31 pass now, against 10 after step 3. The plan expected 20 to 30 more.
+* **Timeouts:** four more pages time out than after step 3, because they now get as far as waiting for media: `helper-test`, `protocol/handover-media.html`, `RTCRtpParameters-codec.html?interop-2026` and `rtp-stats-lifetime.https.html`.
+* **`rtctransportstats` gains nothing in WPT.** No page asks for the statistics of several transports. Its tests are in `components/webrtc`.
+* **Added lines:** 1,760, of which 250 are tests, where 1,500 to 2,500 were expected.
+
+The rows up to `rtctransportstats` were measured before the last correction to `rtcmediatransports`, which tracks the ICE credentials of all transports, so that `restartIce()` waits for each. The last row includes everything.
+
+Four assertions depend on timing, so the totals move by one or two: “Validate selected candidate pair”, “iceConnectionState can go to checking without explictly calling addIceCandidate”, “RTCIceTransport.role should not change when the answerer initiates an ICE restart” and, in `protocol/candidate-exchange.https.html`, “Adding callee -> caller candidates from end-of-candidates gives a connection”. Each passed on some of these builds and failed on others.
+
+`rtcicerole`, `rtcendofcandidates` and the first error of `getStats(track)` also change the default build. With `rtc` and the preference off, it passed 102 pages and 1,583 assertions before these entries, and 103 and 1,584 after. The difference is `enumerateDevices-with-navigation.https.html`, which [times out now and then](#step-3-codecs-and-parameters).
+
+What to know:
+
+* **No tone is sent yet.** `insertDTMF()` gives the tones to libwebrtc and fires the events at the right times, but libwebrtc sends them with the audio, which comes in step 5.
+* **The new `getStats()` reports are empty.** The specification selects the RTP streams of the sender or receiver and what they refer to. Without media there are none.
+* **The jitter buffer target does nothing yet.** libwebrtc has it, and uses it once media arrives.
+* **The answerer can take over the ICE role.** When it starts an ICE restart, libwebrtc makes it the controlling side. The page expects the roles to stay. A libwebrtc option for that left both sides `controlled` when tried, so it is not used.
+* **A restart follows all credentials.** `restartIce()` is finished once every transport has new credentials. With several transports, one may restart before the others.
+* **There is no `getContributingSources()` or `getSynchronizationSources()`.** Both only describe received media, so they are left for step 5.
+
+These step 4 pages still fail:
+
+| Page | Missing |
+| --- | --- |
+| `RTCConfiguration-iceTransportPolicy.html?rest` | libwebrtc [keeps a direct pair that works](webrtc-libwebrtc.md) after the policy changes to `relay`, so the wait for `failed` times out. |
+| `RTCDtlsTransport-onerror.html` | `fingerprint-failure` as the detail of the error. libwebrtc only says that DTLS failed. |
+| `RTCIceTransport.html?rest` | The ICE role above. The page also wants a `gatheringState` of `completed`, which the specification calls `complete`, and no `checking` between the answer and the first candidate. |
+| `RTCPeerConnection-addTrack.https.html` | A track added while a remote offer is being set should use the transceiver of that offer. It gets its own. |
+| `RTCPeerConnection-iceConnectionState-disconnected.https.html` | `checking` after a restart of a disconnected transport. libwebrtc goes straight to `connected`. |
+| `RTCPeerConnection-iceConnectionState.https.html` | One assertion wants no event during an ICE restart. Servo goes from `completed` to `connected`. |
+| `RTCPeerConnection-restartIce.https.html` | The page gives two bundled sections different credentials. libwebrtc uses those of the first. |
+| `RTCRtpReceiver-getContributingSources.https.html` | The method above. |
+| `RTCRtpParameters-codec.html?interop-2026`, `outbound-rtp-encoding-index.https.html` | Statistics of RTP streams, which need media. |
+| `protocol/additional-codecs.html` | H.264. |
+| `protocol/unknown-media-types-negotiation.html` | Sections with an unknown media type, which libwebrtc does not check or reuse as the page wants. |
+
+`components/webrtc` has four new tests, for libwebrtc only: bundled sections that move to one transport, a rollback that forgets new transports, the bundle policies, and statistics with several transports. All 57 tests pass with `rtc`. With libwebrtc 71 of 77 pass, and the six that fail are [the known ones](webrtc-libwebrtc.md). Outside WPT, pages tried transports through bundling, rollback, stopping and closing, a restart of only one of two transports, strange tones and durations, jitter targets from 5e-324 to 1e308, and all of it on closed connections.
 
 ## What the later areas need
 
