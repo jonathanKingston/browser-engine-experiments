@@ -47,6 +47,10 @@ Each patch cites the specification text it follows. Tests marked with a file nam
 | 40 | Rebuild a list item’s box only when the item itself is restyled, not for every change below it | Unit tests |
 | 41 | Walk the document for counters only when `counter()` or `counters()` text reads one, not for every list | Unit test |
 | 42 | Give `counter(list-item)` the list numbering, including `start`, `reversed` and `value` | Unit tests |
+| 43 | Move the cells when a row or section transform changes after first layout | Unit test |
+| 44 | Move row and section backgrounds with the transform of the row or section | Unit tests |
+| 45 | Drop a collapsed table’s stored border widths when it is rebuilt with no contents | Unit tests |
+| 46 | Send no second `animationend` when a finished CSS animation is seeked to another time past its end | Unit test |
 
 Drop a patch when the one it corrects is dropped or upstream handles the same case.
 
