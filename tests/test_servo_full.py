@@ -112,8 +112,9 @@ class FullRunTests(unittest.TestCase):
 
 class ServoRebaseTests(unittest.TestCase):
     def test_formatting_only_maps_the_named_archive_and_tree(self):
-        from servo_score import PREVIOUS, full_sources, recorded_sources
-        current = full_sources()
+        from servo_score import PREVIOUS, first_rebase_pins, full_sources, recorded_sources, source_pins
+        comparison = PREVIOUS["comparison"]
+        current = {**full_sources(), comparison: source_pins(first_rebase_pins())[comparison]}
         for name, entry in PREVIOUS["formatted_sources"].items():
             with self.subTest(name=name):
                 digest = entry["sha256"]
