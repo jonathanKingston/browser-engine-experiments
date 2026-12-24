@@ -66,7 +66,7 @@ With the preference off, the page of subresource requests sends the same request
 
 `connectionallowlistclient` was measured apart from the others, on 820 pages for service workers, navigation and this feature. Both builds had the entries through `partitionedcaches` and the four patches above. `service-worker-navigation` passes with it and half fails without it. Passing pages still went from 651 to 648, as five others lost their pass and `window-open-popup` gained one. In repeated runs, `navigation-unload-same-origin-fragment`, `same-document-traversal-cross-document-traversal` and `autofocus` also fail without the patch, as `unregister` did in the runs above. `iframe-src-204-pushState-replaceState` never failed again in 15 runs of each build. None of the five calls the function that changed.
 
-`openerpolicyreportallowlist` was measured apart too, on 562 pages for opener and embedder policies, windows, reports and this feature. Both builds had the opener policy patches and the four patches above. Every test has the same result on both, and 368 pages pass.
+`openerpolicyreportallowlist` was measured apart too, on 562 pages for opener and embedder policies, windows, reports and this feature. Both builds had the opener policy patches and the four patches above. 368 pages pass on both, and no test is lost. One result differs: in `shared-workers.https.html` for embedder policies, the `require-corp` test for a shared worker at a `blob:` URL went from failing to passing. It changes from run to run on both builds, and passed 3 of 12 repeated runs on each.
 
 These pages under `connection-allowlist` still fail:
 
