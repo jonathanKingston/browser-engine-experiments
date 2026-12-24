@@ -1,0 +1,1 @@
+**Resolve `lh` and `rlh` when `line-height` is `normal`.** Both were 0. They now use the line height of the first available font, and follow a web font when it loads. Drop when Stylo measures normal line heights for Servo.

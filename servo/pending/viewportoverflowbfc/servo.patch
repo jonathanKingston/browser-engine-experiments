@@ -1,0 +1,292 @@
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 941285d2e71423a3b93eac60c8eab578256fe868..6272805e7437bd09bbe6f1cf55631f9bf49046c5 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -1193,6 +1193,9 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+                                 // Blocks with a style for their first line are always rebuilt
+                                 // together with their contents.
+                                 Default::default(), /* first_line_styles */
++                                // Above we already returned false for the root and `<body>`,
++                                // the only ones that can propagate their overflow.
++                                FragmentFlags::empty(),
+                             )
+                         });
+                         if !matches!(
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index bdce70d14077e85dc01ebad53f9224ce839beb1b..076f5df4ab96bad42661c335081c3369f134aa71 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -27,6 +27,7 @@ use crate::dom_traversal::{
+     TraversalHandler,
+ };
+ use crate::flow::float::FloatBox;
++use crate::flow::root::BoxTree;
+ use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
+ use crate::flow::{
+     BlockContainer, BlockFormattingContext, BlockFormattingContextKind, BlockLevelBox,
+@@ -127,16 +128,16 @@ impl BlockLevelCreator {
+         propagated_data: PropagatedBoxTreeData,
+         parent_box_style: &ComputedValues,
+         first_line_styles: FirstLineStyles,
++        fragment_flags: FragmentFlags,
+     ) -> Self {
+         match contents {
+             Contents::NonReplaced(contents) => match display_inside {
+                 DisplayInside::Flow { is_list_item }
+                     // Fragment flags are just used to indicate whether the element is replaced or a widget,
+-                    // and whether it's a body or root propagating its `overflow` to the viewport. We have
++                    // and whether it's a body propagating its `overflow` to the viewport. We have
+                     // already checked that the former is not the case.
+-                    // TODO(#39932): empty flags are wrong when propagating `overflow` to the viewport.
+                     if !info.style.establishes_block_formatting_context(
+-                        FragmentFlags::empty(),
++                        fragment_flags,
+                         parent_box_style,
+                     ) =>
+                 {
+@@ -722,6 +723,15 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+         } else {
+             self.take_first_line_styles()
+         };
++        let fragment_flags = if BoxTree::is_body_propagating_overflow(
++            &self.context.style_context,
++            self.info.node,
++            info.node,
++        ) {
++            FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT
++        } else {
++            FragmentFlags::empty()
++        };
+         let kind = BlockLevelCreator::new_for_inflow_block_level_element(
+             info,
+             display_inside,
+@@ -729,6 +739,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+             propagated_data,
+             &self.info.style,
+             first_line_styles,
++            fragment_flags,
+         );
+         let job = BlockLevelJob {
+             info: info.clone(),
+diff --git a/components/layout/flow/root.rs b/components/layout/flow/root.rs
+index f885736cbc3c66830d39123840884c17408ee94e..74d3b4ac28cfbd7aa8c0aa85dcd5740df0c50663 100644
+--- a/components/layout/flow/root.rs
++++ b/components/layout/flow/root.rs
+@@ -11,6 +11,7 @@ use paint_api::display_list::AxesScrollSensitivity;
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use style::context::SharedStyleContext;
++use style::dom::OpaqueNode;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::{Display as StyleDisplay, Overflow};
+@@ -39,6 +40,8 @@ pub struct BoxTree {
+     root: BlockFormattingContext,
+     /// Whether or not the viewport should be sensitive to scrolling input events in two axes
+     pub(crate) viewport_overflow: AxesOverflow,
++    /// The element that `viewport_overflow` comes from.
++    viewport_overflow_source: Option<OpaqueNode>,
+     /// The style to use for the initial containing block.
+     pub(crate) initial_containing_block_style: ServoArc<ComputedValues>,
+ }
+@@ -63,7 +66,23 @@ impl BoxTree {
+             &style_for_writing_mode,
+         );
+ 
+-        let viewport_overflow = Self::viewport_overflow(root_element, boxes.first());
++        let viewport_overflow_source =
++            Self::viewport_overflow_source(&context.style_context, root_element);
++        if let Some((source, _)) = &viewport_overflow_source {
++            if let Some(layout_data) = source.inner_layout_data() &&
++                let Some(layout_box) = layout_data.self_box.borrow_mut().as_mut()
++            {
++                layout_box.with_base_mut(|base| {
++                    base.base_fragment_info
++                        .flags
++                        .insert(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT);
++                });
++            }
++        }
++        let viewport_overflow = viewport_overflow_source
++            .as_ref()
++            .map(|(_, overflow)| *overflow)
++            .unwrap_or_default();
+         let contents = BlockContainer::BlockLevelBoxes(boxes);
+         Self {
+             root: BlockFormattingContext::from_block_container(
+@@ -74,6 +93,7 @@ impl BoxTree {
+             // > If visible is applied to the viewport, it must be interpreted as auto.
+             // > If clip is applied to the viewport, it must be interpreted as hidden.
+             viewport_overflow: viewport_overflow.to_scrollable(),
++            viewport_overflow_source: viewport_overflow_source.map(|(source, _)| source.opaque()),
+             initial_containing_block_style,
+         }
+     }
+@@ -166,25 +186,30 @@ impl BoxTree {
+         self.initial_containing_block_style.writing_mode
+     }
+ 
+-    fn viewport_overflow(
+-        root_element: ServoLayoutNode<'_>,
+-        root_box: Option<&ArcRefCell<BlockLevelBox>>,
+-    ) -> AxesOverflow {
+-        // From <https://www.w3.org/TR/css-overflow-3/#overflow-propagation>:
+-        // > UAs must apply the overflow-* values set on the root element to the viewport when the
+-        // > root element’s display value is not none. However, when the root element is an [HTML]
+-        // > html element (including XML syntax for HTML) whose overflow value is visible (in both
+-        // > axes), and that element has as a child a body element whose display value is also not
+-        // > none, user agents must instead apply the overflow-* values of the first such child
+-        // > element to the viewport. The element from which the value is propagated must then have a
+-        // > used overflow value of visible.
+-
++    /// The element whose `overflow` applies to the viewport instead of its own box, and
++    /// the value of that property.
++    ///
++    /// From <https://www.w3.org/TR/css-overflow-3/#overflow-propagation>:
++    /// > UAs must apply the overflow-* values set on the root element to the viewport when the
++    /// > root element’s display value is not none. However, when the root element is an [HTML]
++    /// > html element (including XML syntax for HTML) whose overflow value is visible (in both
++    /// > axes), and that element has as a child a body element whose display value is also not
++    /// > none, user agents must instead apply the overflow-* values of the first such child
++    /// > element to the viewport. The element from which the value is propagated must then have a
++    /// > used overflow value of visible.
++    fn viewport_overflow_source<'dom>(
++        context: &SharedStyleContext,
++        root_element: ServoLayoutNode<'dom>,
++    ) -> Option<(ServoLayoutNode<'dom>, AxesOverflow)> {
+         // If there is no root box, the root element has `display: none`, so don't propagate.
+         // The spec isn't very clear about what value to use, but the initial value seems fine.
+         // See https://github.com/w3c/csswg-drafts/issues/12649
+-        let Some(root_box) = root_box else {
+-            return AxesOverflow::default();
+-        };
++        let root_style = root_element.style(context);
++        if *root_style.get_display() == StyleDisplay::None ||
++            root_element.is_svg_element_without_css_box()
++        {
++            return None;
++        }
+ 
+         let propagate_from_body = || {
+             // Unlike what the spec implies, we stop iterating when we find the first <body>,
+@@ -199,33 +224,52 @@ impl BoxTree {
+             // We only propagate from the <body> if it generates a box. The spec only checks for
+             // `display: none`, but other browsers don't propagate for `display: contents` either.
+             // See https://github.com/w3c/csswg-drafts/issues/12643
+-            let body_layout_data = body.inner_layout_data()?;
+-            let mut body_box = body_layout_data.self_box.borrow_mut();
+-            body_box.as_mut()?.with_base_mut(|base| {
+-                if !base.style.effective_containment().is_empty() {
+-                    return None;
+-                }
+-                base.base_fragment_info
+-                    .flags
+-                    .insert(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT);
+-                Some(AxesOverflow::from(&*base.style))
+-            })?
+-        };
+-
+-        root_box.borrow_mut().with_base_mut(|base| {
+-            let root_overflow = AxesOverflow::from(&*base.style);
+-            if root_overflow.x == Overflow::Visible &&
+-                root_overflow.y == Overflow::Visible &&
+-                base.style.effective_containment().is_empty() &&
+-                let Some(body_overflow) = propagate_from_body()
++            let body_style = body.style(context);
++            let body_display = body_style.get_display();
++            if *body_display == StyleDisplay::Contents ||
++                *body_display == StyleDisplay::None ||
++                !body_style.effective_containment().is_empty()
+             {
+-                return body_overflow;
++                return None;
+             }
+-            base.base_fragment_info
+-                .flags
+-                .insert(FragmentFlags::PROPAGATED_OVERFLOW_TO_VIEWPORT);
+-            root_overflow
+-        })
++            Some((body, AxesOverflow::from(&*body_style)))
++        };
++
++        let root_overflow = AxesOverflow::from(&*root_style);
++        if root_overflow.x == Overflow::Visible &&
++            root_overflow.y == Overflow::Visible &&
++            root_style.effective_containment().is_empty() &&
++            let Some(body) = propagate_from_body()
++        {
++            return Some(body);
++        }
++        Some((root_element, root_overflow))
++    }
++
++    /// Whether `node`, a child of `parent`, is a `<body>` whose `overflow` applies to the viewport.
++    pub(crate) fn is_body_propagating_overflow(
++        context: &SharedStyleContext,
++        parent: ServoLayoutNode<'_>,
++        node: ServoLayoutNode<'_>,
++    ) -> bool {
++        node.as_element()
++            .is_some_and(|element| element.is_body_element_of_html_element_root()) &&
++            parent.as_element().is_some_and(|element| element.is_root()) &&
++            Self::viewport_overflow_source(context, parent)
++                .is_some_and(|(source, _)| source.opaque() == node.opaque())
++    }
++
++    /// Whether the viewport has taken its `overflow` from another element, or that element
++    /// has another value now. Both affect which boxes establish a formatting context.
++    pub(crate) fn has_stale_viewport_overflow(
++        &self,
++        context: &SharedStyleContext,
++        root_element: ServoLayoutNode<'_>,
++    ) -> bool {
++        let source = Self::viewport_overflow_source(context, root_element);
++        let overflow = source.as_ref().map(|(_, overflow)| *overflow);
++        self.viewport_overflow_source != source.map(|(node, _)| node.opaque()) ||
++            self.viewport_overflow != overflow.unwrap_or_default().to_scrollable()
+     }
+ }
+ 
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 3f03cae074a4a8b79e3ced8bead945f341604648..ba9c0325c6d967cae44d11e4808728e4760bc546 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -323,6 +323,25 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
+         layout_roots,
+     );
+ 
++    // Rebuild the boxes of the root element and the `<body>` if the viewport should now
++    // take its `overflow` from the other one, or if that value has changed.
++    let mut layout_damage = layout_damage;
++    let has_stale_viewport_overflow = box_tree.as_ref().is_some_and(|box_tree| {
++        box_tree.has_stale_viewport_overflow(&layout_context.style_context, root_node)
++    });
++    if has_stale_viewport_overflow && let Some(root_element) = root_node.as_element() {
++        root_element
++            .element_data_mut()
++            .damage
++            .insert(LayoutDamage::BoxDamage.into());
++        layout_damage |= compute_damage_and_rebuild_box_tree_below_dirty_root(
++            layout_context,
++            root_node,
++            damage_from_environment,
++            layout_roots,
++        );
++    }
++
+     // We could not find a place in the middle of the tree to run box tree reconstruction,
+     // so just rebuild the whole tree.
+     if layout_damage.contains(LayoutDamage::DescendantHasBoxDamage) {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 00bb729e448eae1afe2d53907e4ccefe32edb4ec..e6c94ea24c73819e994b7495809023d8897c44e9 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -778,7 +778,7 @@ bitflags! {
+     }
+ }
+ 
+-#[derive(Clone, Copy, Debug, MallocSizeOf)]
++#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+ pub struct AxesOverflow {
+     pub x: Overflow,
+     pub y: Overflow,

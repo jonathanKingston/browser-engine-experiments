@@ -1,0 +1,1 @@
+**Keep author `::marker` rules off the markers of `::before` and `::after`.** `li::marker` also styled the marker of a generated list item inside it. Drop when upstream matches nested markers separately.
