@@ -1642,6 +1642,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1559. **Cache fonts per `@font-face` rule.** Rules that share a URL also shared a font, so each could get the `font-feature-settings`, family name or metrics of the other, depending on which loaded first. Drop when upstream Servo keeps them apart.
 1560. **Place static positions from the start side of their parent.** An absolutely positioned box in `vertical-rl` text started at the right edge and grew out of its parent, because only the inline direction was compared with the containing block. Compare the physical sides of both axes. Drop when upstream Servo does.
 1561. **Let a scrollable `<body>` report its own scrolling area in quirks mode.** `scrollWidth` and `scrollHeight` gave the viewport even when the body was potentially scrollable. Drop when upstream Servo checks it.
+1562. **Add a preference that turns off `columnflexsize`.** With `compat_flex_column_size_enabled` off, the automatic height of a column flex container follows the CSS Flexbox algorithm again. It is on by default. Drop together with `columnflexsize`.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
