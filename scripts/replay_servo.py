@@ -188,6 +188,30 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
+def sanitizer_compilers(out, triple):
+    """Write compilers that leave build scripts alone, and return the variables that name them.
+
+    mach passes the sanitizer to C code by target. Build scripts have the same one, but Cargo links
+    them without the sanitizer's runtime. Their files are outside the target's own directory.
+    A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
+    """
+    versions = (f"-{number}" for number in range(40, 18, -1))
+    suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+    # bindgen must read the headers of the libclang that it loads.
+    resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
+    found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
+    for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
+        path = out / f"sanitizer-{compiler}"
+        path.write_text(f"""#!/bin/bash
+[[ $OUT_DIR == */{triple}/* ]] && exec {compiler} "$@"
+for arg do shift; [[ $arg == -fsanitize=* ]] || set -- "$@" "$arg"; done
+exec {compiler} "$@"
+""")
+        path.chmod(0o755)
+        found[f"{variable}_{triple.replace('-', '_')}"] = str(path)
+    return found
+
+
 @contextmanager
 def local_sources(out, crates, pins=PINS):
     """Write a Cargo config for the patched sources, and leave their lock entries out for a while."""
@@ -211,13 +235,19 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False, sanitizer=None):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
     # A quick build is enough to run tests. Timings need Servo's own release settings.
     quick = {} if optimized else {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "1", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
                                   "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
+    if sanitizer:
+        # Reports name inlined functions and lines only with line tables. An incremental cache
+        # would add to a build that already needs 11 GB.
+        quick.update(CARGO_PROFILE_RELEASE_DEBUG="line-tables-only", CARGO_PROFILE_RELEASE_INCREMENTAL="false")
+        triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
+        quick.update(sanitizer_compilers(out, triple))
     env = dict(os.environ, **quick)
     if lint:
         # The series patches crown, so use the version from this stage.
@@ -231,11 +261,16 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized
             subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
                             "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
             return
-        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
+        subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
+                        "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     target = engine / "target/release"
-    binary = target / (name + "-optimized" if optimized else name)
-    shutil.copy2(target / "servoshell", binary)
+    built = target
+    if sanitizer:
+        # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
+        built = engine / "target" / triple / "release"
+    binary = target / (name + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else ""))
+    shutil.copy2(built / "servoshell", binary)
     print(binary)
 
 
@@ -255,10 +290,14 @@ def main():
                         help="check the stage with crown, Servo's rooting lint")
     parser.add_argument("--optimized", action="store_true",
                         help="build with Servo's release settings, for timings, and save STAGE-optimized")
+    parser.add_argument("--sanitizer", choices=["asan", "tsan"],
+                        help="build with AddressSanitizer or ThreadSanitizer, and save STAGE-asan or STAGE-tsan")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
     args = parser.parse_args()
+    if args.sanitizer and args.optimized:
+        parser.error("--sanitizer has its own build settings")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
@@ -269,7 +308,7 @@ def main():
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer)
 
 
 if __name__ == "__main__":

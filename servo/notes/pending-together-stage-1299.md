@@ -22,9 +22,22 @@ Pages with a lost pass or assertion also ran six times on each build, with a new
 | `linkheaderprefetch` | `link_header_prefetch_as_document_deny`\* | The same |
 | `emptyselect` | `contain-layout-select-001.tentative` | It hides the arrow with `appearance`, which Servo doesn't support. |
 | `locationhandling` | `scripted_click_location_assign_during_load` | It expects a scripted click to add a history entry, which the specification doesn't do. |
-| Not traced | `service-workers/service-worker/clients-get`\*, `clients-get-cross-origin`\* | Both time out. |
+| `layoutimageload` | `service-workers/service-worker/clients-get`\*, `clients-get-cross-origin`\* | [The tests have a race](#the-service-worker-pages), which the patch makes them lose more often. |
 
-The first nine were already in the patches' own comparisons. The two service worker pages were in none of them. Builds of the first part of the series ran them once each. Both pages pass with 92, 105, 106 and 138 patches, and time out with 137, 162 and 171. The result may depend on timing, so these runs do not name a patch.
+The first nine were already in the patches' own comparisons. The two service worker pages were in none of them.
+
+### The service worker pages
+
+Each frame in these tests posts a message as soon as a fetch finishes. The parent starts to listen only after the frame's `load` event, so an earlier message is lost and the test times out. `layoutimageload` lays out the page once more before `load`, which gives the message more time to win. New browsers ran both pages:
+
+| Build | Runs passed |
+|---|---:|
+| 184 patches | 13 of 20 |
+| 184 patches without `layoutimageload` | 20 of 20 |
+
+The race is there without the patch too. One of 24 runs failed on a build of the 132 patches before it. Fix the patch before it lands. It could skip the layout when the page has no styles that can load an image, but that is not tried.
+
+### Other results
 
 With `webdriverwidgetroot`, `emptyselect` no longer loses `get_element_shadow_root/get.py`.
 
@@ -49,15 +62,15 @@ Of 29 new timeouts, 28 came back every time.
 | Pages | Patch or batch | Cause |
 |---:|---|---|
 | 10 | `mediaduration`, which includes `iframeallow` | [The tests stopped at once without `iframe.allow`](media-elements.md). They now wait for something that is still missing. |
-| 12 | Probably `iframeallow` | Other permissions policy tests. No comparison covers the change, and no build without the patch has confirmed it. |
+| 12 | `iframeallow` for the one page traced, probably the rest | Other permissions policy tests. `usb-allowed-by-permissions-policy-attribute` starts to time out in the build that adds the patch. |
 | 2 | `offscreentransfer` | [The canvas `paint` event is missing](headers-modules-and-canvases.md). |
 | 1 | `wasmmoduleclone` | [Servo has no cross-origin isolation](headers-modules-and-canvases.md). |
 | 1 | `rtctransports` | [The handover needs a second DTLS association](webrtc-data-channels.md). |
-| 2 | Not traced | The two service worker pages above |
+| 2 | `layoutimageload` | The two service worker pages above |
 
 ## Claimed gains that still fail
 
-These pages pass in a comparison but fail in every run with all the patches. One patch may undo another. That is not traced.
+These pages pass in a comparison but fail in every run with all the patches. They also fail in every build of part of the series, so no later patch undoes them. The cause is not known.
 
 | Batch | Pages |
 |---|---|
@@ -88,7 +101,7 @@ Three pairs apply cleanly and then fail to compile, so `land_servo.py --check` d
 
 ## Since the run
 
-`main` had moved to stage 1504 when this note was written. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 78 entries were parked after `002853d321` and were not measured. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
+`main` had moved to stage 1504 when this note was written. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 78 entries were parked after `002853d321` and were not measured. Stages 1505 to 1522 then landed 18 of the 119, on the evidence of this run. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
 
 ## Replacing this run
 
