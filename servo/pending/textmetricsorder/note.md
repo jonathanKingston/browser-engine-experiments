@@ -1,1 +1,0 @@
-**Return the font box and the ink box of canvas text in the right fields.** `measureText()` passed the two pairs to `TextMetrics::new` in the wrong order, so `fontBoundingBoxAscent` and `fontBoundingBoxDescent` held the ink box and `actualBoundingBoxAscent` and `actualBoundingBoxDescent` the font’s height. See [the notes](notes/canvas-measure-text.md).

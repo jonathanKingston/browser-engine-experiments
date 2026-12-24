@@ -1,0 +1,1 @@
+**Parse markup for XML documents as XML.** `innerHTML`, `outerHTML`, `insertAdjacentHTML()` and `createContextualFragment()` used the HTML parser in XHTML and SVG documents. They now see the prefixes in scope, and throw a `SyntaxError` for markup that isn't well-formed. Undeclared prefixes still pass.

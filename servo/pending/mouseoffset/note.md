@@ -1,0 +1,1 @@
+**Measure `offsetX` and `offsetY` from the padding edge.** They subtracted the width of the target's border instead of its position, so they gave viewport coordinates. Image buttons sent the wrong coordinates for the same reason. A click from the keyboard has no position, so it reports 0. Transforms are still ignored.
