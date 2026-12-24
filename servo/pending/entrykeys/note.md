@@ -1,0 +1,1 @@
+**Give a history entry its key and ID when another document first sees it.** An entry had none until its own document read it, so the next document made up its own. After `location.replace()` from a page that never read `navigation`, `activation.from.key` differed from `activation.entry.key`.
