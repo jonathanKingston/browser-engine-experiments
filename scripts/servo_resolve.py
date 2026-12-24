@@ -413,19 +413,22 @@ def main():
             print("\n\n".join(failures), flush=True)
             text += ("\n## The last attempt failed\n\n" + "\n\n".join(failures) +
                      "\n\nThe working trees are as you left them. Fix these.\n")
-        record(out, stage["name"], args, history, time.monotonic() - started)
+        seconds = time.monotonic() - started
+        record(out, stage["name"], args, history, seconds)
         if failures:
             print(f"{stage['name']} is not resolved. The checkout is in {checkout}.")
             break
         note = accept(candidate, saved, checkout, stage)
-        done.append((stage["name"], note))
+        done.append((stage["name"], f"Attempts: {len(history):,}. Minutes: {seconds / 60:.1f}."
+                                    f"\n\n{note}"))
         print(f"Resolved {stage['name']}: {', '.join(saved)}" +
               ". Nothing has compiled it" * (not args.check), flush=True)
     if done and args.pull_request:
         checked = ("applies after the series, leaves no more later stages failing, is formatted" +
                    " and type-checks" * args.check)
-        body = (f"`scripts/servo_resolve.py` ran `{shlex.split(args.agent)[0]}` on each stage "
-                f"below. Each result {checked}." +
+        who = (f"asked `{args.model or 'a model'}` directly for" if args.chat else
+               f"ran `{Path(shlex.split(args.agent)[0]).name}` on")
+        body = (f"`scripts/servo_resolve.py` {who} each stage below. Each result {checked}." +
                 " Nothing has compiled it." * (not args.check) +
                 " The `servo-rebase` label builds the newest one and runs its saved comparison."
                 "\n\n" + "\n\n".join(f"## {name}\n\n{note}" for name, note in done) + "\n")
