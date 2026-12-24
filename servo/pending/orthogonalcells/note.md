@@ -1,1 +1,0 @@
-**Lay out table cells that are orthogonal to their table.** Give a cell in the other writing mode an available size in its own inline axis, and measure its block size for the column. Drop when upstream Servo supports orthogonal cells.

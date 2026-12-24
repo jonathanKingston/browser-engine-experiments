@@ -18,8 +18,10 @@ from blitz_overlap import STAGE
 from parity import area, changes
 import servo_advisories
 import servo_baseline
+import servo_benchmarks
 import servo_combined
 import servo_devtools
+import servo_flaky
 import servo_extra_results
 import servo_footprint
 import servo_latest
@@ -280,11 +282,74 @@ def baseline_measure(features, passed):
             "best": max(MAJOR, key=lambda product: wide["pass"][product])}
 
 
+def benchmark_measure(saved, name, index):
+    """Give the series' score in one benchmark, beside the other browsers' scores on the same machine.
+
+    A higher score is better. A browser with no score stopped in one of the tests, so it is left out.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    series = results["series"]
+    when = datetime.fromisoformat(suite["date"])
+    note = (f"Higher is better. The median of {len(series['runs'])} complete runs at stage {index[suite['stage']]:,}. "
+            f"The runs spread {series['spread']:.1%}. {suite['machine']['os']}, {when.day} {when:%B %Y}.")
+    if results.get("base", series)["score"] is None:
+        note += " Unpatched Servo has no score, because it does not finish every test."
+    return {"score": series["score"], "note": note,
+            "scores": {browser: results[browser]["score"] for browser in MAJOR if results.get(browser, {}).get("score")}}
+
+
+def benchmark_tests_measure(saved, name):
+    """Count the tests of one benchmark that run to the end, for the series and for the other browsers.
+
+    This stands in for a score that says little, as MotionMark's does on a machine with no graphics card.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    tests = set().union(*(set(result["tests"]) | set(result["failures"]) for result in results.values()))
+    ran = {browser: sum(test not in result["failures"] for test in result["tests"]) for browser, result in results.items()}
+    found = {"passed": ran["series"], "urls": len(tests)}
+    if others := {browser: ran[browser] for browser in MAJOR if browser in ran}:
+        found.update(browsers=others, best=max(others, key=others.get))
+    return found
+
+
 def devtools_measure(saved, stages):
     """Count the developer tools features that work at the newest saved stage, beside Firefox's."""
     rows = {name: servo_devtools.counts(result)["All"] for name, result in saved["browsers"].items()}
     working, tried = rows[max((name for name in rows if name in stages), key=stages.index)]
     return {"passed": working, "urls": tried, "browsers": {"firefox": rows["firefox"][0]}, "best": "firefox"}
+
+
+def flaky_measure(saved, index):
+    """Give the share of pages whose result differs between two runs of one build, at the newest stage measured.
+
+    It is the average over each pair of runs, so it stays comparable when a build is run more often.
+    """
+    def share(data):
+        return servo_flaky.rates(data)[1] / data["sample"]
+
+    def bounds(data):
+        return servo_flaky.interval(servo_flaky.rates(data)[1], data["sample"])
+
+    ours = {data["build"]: data for data in saved if "browser" not in data}
+    stage = max((name for name in ours if index.get(name)), key=index.get)
+    series = ours[stage]
+    low, high = bounds(series)
+    note = (f"Pages whose result differs between two runs of one build, in a random sample of {series['sample']:,} at stage "
+            f"{index[stage]:,}. The 95% interval is {low:.3%} to {high:.3%}.")
+    if base := ours.get("base"):
+        base_low, base_high = bounds(base)
+        note += f" Unpatched Servo: {share(base):.3%}, {base_low:.3%} to {base_high:.3%}."
+        if base_low <= high and low <= base_high:
+            note += " The two intervals overlap."
+    peers = sorted((share(data), data["browser"]["product"]) for data in saved if "browser" in data)
+    if peers:
+        note += " Runs on wpt.fyi: " + ", ".join(
+            f"{'upstream Servo' if browser == 'servo' else browser.capitalize()} {rate:.3%}" for rate, browser in peers) + "."
+    return {"value": f"{share(series):.2%} of pages", "note": note}
 
 
 def footprint_measure(saved):
@@ -368,24 +433,26 @@ def release_measure(saved):
 
 
 def sanitizer_measure(saved, index):
-    """Count the distinct reports of the sanitizer builds, for the newest stage with any and for unpatched Servo.
+    """Give the memory errors that AddressSanitizer reports at the newest stage with such a build.
 
-    Only a sanitizer that ran on both builds counts, so the two numbers compare the same checks.
+    ThreadSanitizer's reports stay in the note. Whether a race shows depends on timing, so their count is no score.
     """
-    names = {"asan": "AddressSanitizer", "tsan": "ThreadSanitizer"}
     builds = saved["builds"]
-    stage = max((name.rsplit("-", 1)[0] for name in builds if index.get(name.rsplit("-", 1)[0])), key=index.get)
-    both = [key for key in names if f"{stage}-{key}" in builds and f"base-{key}" in builds]
-    parts = []
-    for key in both:
-        build = builds[f"{stage}-{key}"]
-        kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(build["kinds"].items()))
-        found = f"{len(build['reports'])} ({kinds})" if kinds else "none"
-        parts.append(f"{names[key]} found {found} on {sum(build['pages'].values()):,} pages.")
-    note = (f"Distinct reports from builds of stage {index[stage]:,} that check memory and threads, on fuzz and WPT pages. "
-            + " ".join(parts))
-    return {"count": sum(len(builds[f"{stage}-{key}"]["reports"]) for key in both),
-            "unpatched": sum(len(builds[f"base-{key}"]["reports"]) for key in both), "note": note}
+    stage = max((name[:-5] for name in builds if name.endswith("-asan") and index.get(name[:-5])), key=index.get)
+
+    def found(build):
+        return len(builds[build]["reports"]), sum(builds[build]["pages"].values())
+
+    errors, pages = found(f"{stage}-asan")
+    note = f"Distinct AddressSanitizer reports on {pages:,} fuzz and WPT pages at stage {index[stage]:,}."
+    if "base-asan" in builds:
+        note += " Unpatched Servo had {} on {:,} pages.".format(*found("base-asan"))
+    if f"{stage}-tsan" in builds:
+        races, raced = found(f"{stage}-tsan")
+        unpatched = " and {} for unpatched Servo".format(found("base-tsan")[0]) if "base-tsan" in builds else ""
+        note += (f" ThreadSanitizer reported {races} distinct problems on {raced:,} pages{unpatched}."
+                 " Whether a race shows depends on timing.")
+    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note}
 
 
 def screenreader_measure(saved):
@@ -523,6 +590,19 @@ def combined_run(found, browsers, groups):
             "file": f"{REPOSITORY}servo/results/combined/{servo_combined.REPORT}"}, gained, lost
 
 
+def recurring_crashes(rows, latest):
+    """Return the stage the saved crash list was last examined at, and each page with what that found.
+
+    The list names the stage in its `STAGE_observation` and `STAGE_evidence` columns.
+    """
+    examined = [name.removesuffix("_observation") for name in (rows[0] if rows else ()) if name.endswith("_observation")]
+    if len(examined) != 1:
+        raise ValueError("The recurring crash list needs one observation column")
+    stage = examined[0]
+    return stage, [{"url": row["url"], "nightly": row["nightly"], "examined": row[stage], "latest": latest[row["url"]],
+                    "observation": row[f"{stage}_observation"], "evidence": row[f"{stage}_evidence"]} for row in rows]
+
+
 def build():
     servo, browsers = reference()
     index = stages()
@@ -649,7 +729,7 @@ def build():
         })
 
     with (RESULTS / "recurring.csv").open() as stream:
-        recurring = [{**row, "latest": latest_rows[row["url"]]} for row in csv.DictReader(stream)]
+        examined, recurring = recurring_crashes(list(csv.DictReader(stream)), latest_rows)
     crashes = [{"url": test, "nightly": servo[test], "estimate": landed[test],
                 "browsers": [product for product in PRODUCTS if test in browsers[product]]}
                for test in sorted(latest_rows) if latest_rows[test] == "CRASH"]
@@ -694,6 +774,9 @@ def build():
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
+        "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
+        "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
+        "flaky": flaky_measure(servo_flaky.load(), index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
         "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),
         "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],
@@ -758,7 +841,8 @@ def build():
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
-        "crashes": crashes, "recurring": recurring, "blitz": blitz,
+        "crashes": crashes, "recurring": recurring,
+        "recurring_stage": {"name": examined, "stage": index[examined]}, "blitz": blitz,
         "media": {**media, "number": index[media["stage"]]},
         "webgl": webgl,
     }

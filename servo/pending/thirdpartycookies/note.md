@@ -1,0 +1,1 @@
+**Withhold cookies from third-party contexts.** Below a cross-site document, or for a URL of another site, cookies without `Partitioned` are neither sent, stored nor exposed. RFC 6265bis recommends this. The same preference turns it off. See the [note](notes/third-party-cookies.md).

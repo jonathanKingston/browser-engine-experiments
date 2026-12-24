@@ -1,1 +1,0 @@
-**Hold the load event until layout images are decoded.** Images that only styles use, such as those of `shape-outside` or a border, could arrive after `load`. Lay out once before firing the event so they are requested. Drop when upstream Servo delays the event for style images.

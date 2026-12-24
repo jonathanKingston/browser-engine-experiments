@@ -12,7 +12,7 @@ A passing URL requires a standalone `PASS`, or `OK` with at least one subtest an
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [current replay revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) has a separate focused comparison below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
-The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Current replay uses the formatted trees. Formatting does not add WPT passes.
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Each pair is declared, not verified: no test or workflow rebuilds the recorded tree and compares it with the formatted one, so check that with rustfmt when adding a pair. Current replay uses the formatted trees, and a workflow job replays the original pin's trees. Formatting does not add WPT passes.
 
 ## Reproduce the comparison
 
@@ -571,7 +571,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result. The stage is named `filteroutsets`, but it changes only where the clip applies.
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
-491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
+491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing. Its `all-desc` case uses `div:nth-child(n)`, which matches every index and so records no dependency from this stage on: that time is the cost of skipping a selector that cannot change. The `quarter-desc` case measures the narrower restyle.
 492. **Use the computed line gap for MathML baselines.** Align the math strut with the same optional gap used by normal line height.
 493. **Carry same-origin initial history through document replacement.** Keep exposed entries when the initial blank document is replaced without sharing them across origins.
 494. **Dispatch navigation for inline frame documents.** Apply replacement rules to srcdoc loads and recheck the frame after running navigation handlers.
@@ -940,7 +940,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
 858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
 859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
-860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root. [check-root-paint.py](bench/check-root-paint.py) checks a screenshot of the [table root page](bench/root-table-background.html) on its own, and one of the [edge](bench/root-filter-edges.html) or [group](bench/root-filter-group.html) tiles against the saved Chromium 159 picture beside each page.
 861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
@@ -1603,6 +1603,46 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1520. **Combine the bounds of every run in canvas text.** `fillText()` and `strokeText()` dropped the result of the union and kept the first run’s bounds. A pattern that repeats on one axis is clipped with them, so it cut off the later runs. `measureText()` has its own code, which was right. See [the notes](notes/canvas-measure-text.md).
 1521. **Always make a fieldset establish a formatting context.** A `<fieldset>` with `display: inline`, `list-item` or a table value now uses a flow root, as HTML asks. Before, an inline one was a plain inline box, and table values made table boxes. Modern flex and grid still apply, and `-webkit-box` still doesn't (stage 740). Drop when upstream lays out the anonymous fieldset content box. The pair leaves out three crash tests that time out in some runs of the same build.
 1522. **Add a `MediaRecorder` that refuses to record.** Nothing records yet. `start()` always throws `NotSupportedError`, `isTypeSupported()` is true only for the empty string, and no event ever fires. Sites that find the interface could offer recording and then fail, so `dom_media_recorder_enabled` is off by default and on only in the WPT preferences, not with the experimental features. `BlobEvent` comes with it. The [notes](notes/webrtc-gap-recorder.md) have the plan for real recording.
+1523. **Show SVG images as video posters.** Pass the poster to layout as a cached image instead of a raster key, and size it like any other vector image. Drop when upstream Servo paints vector posters.
+1524. **Support `background-attachment: local`.** Position the layer in the scrollable overflow area and scroll it with the contents, while still clipping it to the padding box. Drop when upstream Servo parses the keyword.
+1525. **Clip SVG content to `clip-path` shapes.** Basic shapes, `path()` and reference boxes on elements inside an inline SVG were lost when it became an image. Keep them in its style and turn them into paths in usvg. Drop when usvg reads basic shapes.
+1526. **Space out border image tiles.** WebRender has no `space` repeat, so place whole tiles one by one with equal gaps when a border image asks for it. Drop when WebRender supports the mode.
+1527. **Size border images from their slices when the width is `auto`.** Use the natural size of the slice, and fall back to the border width without one. Drop when upstream Servo reads the natural size.
+1528. **Support `font-size-adjust`.** Scale each font so the chosen metric matches the requested ratio, including fallback fonts. The property is behind `layout_css_font_size_adjust_enabled`. Drop when upstream Servo has the property.
+1529. **Leave the background of inline SVG to its box.** The background was painted by the box and again by the image inside it. Drop when upstream Servo stops serializing it.
+1530. **Paint border images on borders without width.** `border-image-width` or `border-image-outset` can give the image an area even when every border is zero. Drop when upstream Servo checks the image area.
+1531. **Keep the aspect ratio of rounded background tiles.** When `background-repeat: round` changes one side of a tile and the other is `auto`, scale both. Drop when upstream Servo follows the rounding rules.
+1532. **Hold the load event until layout images are decoded.** Images that only styles use, such as those of `shape-outside` or a border, could arrive after `load`. Lay out once before firing the event so they are requested, unless the document has no author styles, `background` attributes or inline SVG. Drop when upstream Servo delays the event for style images.
+1533. **Clip boxes to any shapes of a `clipPath` element.** Take the union of its rectangles, circles, ellipses, lines, polygons and paths, each with its own `clip-rule`. Drop when upstream Servo clips to more than one shape.
+1534. **Resolve fragment-only `clip-path` URLs in the document.** `url(#clip)` always means the current document, but a `<base>` element or an external stylesheet changed what it matched. Stylo now reports such URLs instead of logging an error. Drop when upstream Servo resolves local URLs.
+1535. **Lay out table cells that are orthogonal to their table.** Give a cell in the other writing mode an available size in its own inline axis, and measure its block size for the column. Drop when upstream Servo supports orthogonal cells.
+1536. **Align the middle of inline boxes in vertical text.** Half the x-height counts from the alphabetic baseline, which is not the one that upright lines align to. Drop when upstream Servo uses the dominant baseline.
+1537. **Support `text-overflow`.** Replace the text that passes the end of a line with an ellipsis or a string when painting. Selection, hit testing and the scrollable area keep the whole text. The start of the line and atomic inlines are still clipped. The property is behind `layout_css_text_overflow_enabled`. An editor with the caret in the line shows all of its text. Boxes with scroll bars are left alone, because the text would stay hidden after scrolling. Drop when upstream Servo has the property.
+1538. **Size columns of flex items from their flex base sizes.** An automatic height is the sum of the hypothetical sizes, as in other engines, and a wrapping container takes the longest line. Drop when upstream Servo matches.
+1539. **Paint column rules above the border.** A rule wider than its gap covers the border of its container. Drop when upstream Servo paints column rules.
+1540. **Clip replaced contents to the curve of the content box.** With padding and a `border-radius`, images were rounded at the padding edge. HTML asks for `overflow-clip-margin: content-box`. Drop when upstream Servo has the same rule.
+1541. **Support `x` and `y` on images.** Both give the border edge in the document without transforms, or zero without a box. Drop when upstream Servo has the attributes.
+1542. **Break content across columns without height.** A row with a height of zero kept everything in the first column. Use at least a pixel for each column, as other engines do. Drop when upstream Servo has a minimum.
+1543. **Flatten transforms inside boxes that end a 3D rendering context.** WebRender flattens at reference frames, so a transform inside a plain table in a `preserve-3d` box still reached the outer scene. Drop when upstream Servo gives such boxes a frame.
+1544. **Scroll fixed backgrounds with transformed boxes.** `background-attachment: fixed` means `scroll` for a box with a transform on itself or an ancestor. The root is the exception. Drop when upstream Servo follows CSS Transforms.
+1545. **Ignore the `display` of `<br>`.** Other engines always break the line, whether it is a block or an inline block. An author value for `content` still makes it an ordinary element. Drop when upstream Servo does the same.
+1546. **Fit vector border images without a size to their area.** An SVG with only a `viewBox` was cut at its default size, which put the slices in the wrong place. Drop when upstream Servo uses the default sizing algorithm.
+1547. **Size gradient border images from their slices.** With `border-image-width: auto`, other engines use the slices even for a gradient or color. CSS Backgrounds asks for the border width, so `compat_border_image_auto_width_enabled` turns this off. Drop when upstream Servo does the same, or the specification is followed elsewhere.
+1548. **Support the `grid`, `overflow-block`, `overflow-inline` and `update` media features.** Taken from the Gecko side of Stylo, with the same answers. Drop when Stylo shares them.
+1549. **Reject a dangling comma in an SVG transform.** The list is invalid with a comma before the first function or after the last one. Drop when svgtypes rejects it.
+1550. **Read the color from the `background` shorthand in SVG images.** usvg only knew `background-color`. Drop when usvg reads the shorthand.
+1551. **Copy pattern tiles that land on whole pixels.** Filtering blurred the edges inside a tile that needed no scaling. Drop when resvg does this.
+1552. **Join nested clipped children of a `clipPath`.** Two children with clips of their own cancelled out where they overlapped. Drop when resvg joins them.
+1553. **Lay out SVG images without a size in their viewport.** An image without a `viewBox` was drawn at 300 by 150 pixels and stretched, which turned circles into ellipses. Parse it again for the size it is drawn at, so its percentages use that size. Drop when upstream Servo passes the viewport to usvg.
+1554. **Keep the size of capitals next to synthetic small caps.** Only the letters that small capitals replace become smaller, and not digits or capitals. Drop when upstream Servo does the same.
+1555. **Support every value of `font-variant-caps`.** Turn on the features that each value names, with the fallbacks to small capitals and synthesis from CSS Fonts. The new values are behind `layout_css_font_variant_caps_all_values_enabled`. Drop when upstream Servo has them.
+1556. **Fix the tag of contextual swashes.** `swash()` turned on `cwsh`, which is not a feature. The tag is `cswh`. Drop when upstream Servo has the right one.
+1557. **Give capitalized digraphs their titlecase form.** `text-transform: capitalize` turns `Ǆ` into `ǅ`, as in other browsers. CSS Text only changes lowercase letters, so `compat_titlecase_digraphs_enabled` turns this off. Drop when upstream Servo does the same, or the page changes.
+1558. **Shape a leading joiner with the letter after it.** A zero width joiner at the start of a text took the first font of the list, so the letter lost its joined form when it came from another one. Drop when upstream Servo picks one font for both.
+1559. **Cache fonts per `@font-face` rule.** Rules that share a URL also shared a font, so each could get the `font-feature-settings`, family name or metrics of the other, depending on which loaded first. Drop when upstream Servo keeps them apart.
+1560. **Place static positions from the start side of their parent.** An absolutely positioned box in `vertical-rl` text started at the right edge and grew out of its parent, because only the inline direction was compared with the containing block. Compare the physical sides of both axes. Drop when upstream Servo does.
+1561. **Let a scrollable `<body>` report its own scrolling area in quirks mode.** `scrollWidth` and `scrollHeight` gave the viewport even when the body was potentially scrollable. Drop when upstream Servo checks it.
+1562. **Add a preference that turns off `columnflexsize`.** With `compat_flex_column_size_enabled` off, the automatic height of a column flex container follows the CSS Flexbox algorithm again. It is on by default. Drop together with `columnflexsize`.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1793,7 +1833,7 @@ Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/resul
 | Full run, `svgroot` | 1,041 / 2,267 (45.92%) | 1,226 | 154 | 3 |
 | Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
 
-The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
+The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md). The [progress report](../blitz/results/servo.md) continues this table through the newest full run, so `blitz_overlap.py --check` fails after a full run until the report is written again.
 
 ### Timing and layout
 
@@ -1993,6 +2033,14 @@ rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
 python3 scripts/replay_servo.py --out "$out" --lint
 ```
 
+To check parked entries before they land, name them. Their pending dependencies and the rest of each batch are included. Without a name, this checks the end of the series:
+
+```sh
+python3 scripts/land_servo.py --lint --out "$out" STAGE...
+```
+
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs the same check as a separate job when a pull request gets the `servo-build` label, or when started by hand. It covers the end of the series and the entries that the pull request changes, and fails if the lint finds an error. That does not block a merge.
+
 `--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
 
 Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
@@ -2003,6 +2051,7 @@ Fix a report by borrowing the value, rooting it or marking its type as traced. A
 | `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
 | `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
 | `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
+
 ### Borrows held across a collection
 
 Tracing borrows every traced `DomRefCell` and `RefCell`, so a `borrow_mut()` guard that is still alive when a call collects panics. That needs a collection at exactly that point, which a test run seldom gives, and the lint does not look for it. [servo#51038](https://github.com/servo/servo/issues/51038) is an example: the guard in `if let Some(id) = cell.borrow_mut().take() { … }` lasts for the whole body. `safe_borrow_mut()` makes the compiler reject these. List the plain `borrow_mut()` calls that are left when a patch touches `components/script`:
@@ -2073,6 +2122,141 @@ git merge origin/main
 
 A branch cut before the last Servo rebase needs rebasing first.
 
+## Find the stages behind a test or file
+
+```sh
+python3 scripts/servo_index.py --url css/css-sizing/contain-intrinsic-size/animation/contain-intrinsic-size-interpolation.html
+python3 scripts/servo_index.py --file components/layout/flow/columns.rs
+python3 scripts/servo_index.py --expected > .runs/expected.tsv
+```
+
+`--url` lists the saved comparisons that ran a URL, oldest first, with its status before and after each. The last line is the newest saved status. `--file` lists the stages that patch a source file, in series order. `--expected` prints every saved URL with its newest status and the comparisons that changed it. A comparison shared by a batch is named `first..last`.
+
+Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
+
+## Check drift from upstream
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift
+```
+
+This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It writes the tree after each pinned stage through a Git index, then carries each stage onto the new revisions with a three-way merge of those trees. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another full revision.
+
+Each stage applies unchanged, needs a three-way merge because the lines around its hunks moved, is already upstream, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
+
+The report also covers:
+
+* The Rust toolchain, and patched crates whose locked version changed. A stage that patches such a crate is left out.
+* Saved URLs whose Servo expectation file changed. Servo keeps one only for a test that does not fully pass. Where Servo removed it, upstream may have caught up with the stage that changed the URL.
+* Saved URLs whose WPT test file changed or was removed. Changes to references and shared resources are not traced to the tests that load them.
+
+`drift.json` keeps every row. `affected.txt` lists the URLs to run again on the new revisions. These are the URLs above, and those changed by a stage that patches a file upstream also changed.
+
+The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps the report files and the refreshed series for 30 days. A conflict does not fail the run.
+
+### Refresh the series
+
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+
+The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
+
+```sh
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build
+```
+
+For a conflict, `series/conflict` holds the stage as a patch that applies after the series and leaves Git's conflict markers in the files. The first side of each marker is upstream with the earlier stages. The second is the stage as pinned. Resolve them, save the result as a patch under the stage's own file names in a separate directory, and name the same revisions again:
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt REVISION --resolved DIR
+```
+
+A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+### Rebase in progress
+
+[rebase/target.json](rebase/target.json) names the Servo and WPT revisions that the series is being moved to, and [rebase/patches](rebase/patches) holds the stages resolved against them. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
+
+To resolve the stop, check out the refreshed series and apply the conflicting stage to the working trees. Use `-stylo.patch` in the Stylo checkout when the stage has one.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new
+git -C .runs/servo-new/servo apply "$PWD/.runs/servo-drift/series/conflict/patches/STAGE.patch"
+```
+
+Edit the files, then save the unstaged changes as the stage's resolved patches. This runs the check again and prints the next stop.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift --save .runs/servo-new
+```
+
+Restore both working trees with `git restore .` before replaying the longer series.
+
+* Read what upstream did to the lines first, with `git -C .runs/servo-drift/servo diff PIN TARGET -- FILE`. Both revisions are already fetched.
+* Resolve the stage and not only its markers. A hunk that merged can still call something upstream changed. Only a build finds those.
+* Where upstream now does part of the stage's job, take upstream's side and shrink the patch. A repository left without changes is saved as a patch with no diff, which drops that file from the stage.
+* Keep what later stages use. `servo_index.py --file` lists them. The count of stages that fail after a conflict should not grow.
+* Format the changed files with the settings in `scripts/check_patch_format.py`.
+* Add an entry to [rebase/notes.md](rebase/notes.md) with what upstream changed, what the resolution does and what to recheck.
+
+### Hand a stop to a model
+
+```sh
+python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
+
+`--model` and `--base-url` point Claude Code at another model, or at a local server that speaks its API. That needs no account. For a model in LM Studio, load it with a large context first, because the brief and the files it reads are long:
+
+```sh
+lms load zai-org/glm-4.7-flash --context-length 100000
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --model zai-org/glm-4.7-flash --base-url http://localhost:1234
+```
+
+`--chat` needs no coding agent. It asks a model for replacement code directly, through any server that speaks the OpenAI chat API:
+
+```sh
+~/muse-glimmer/venv/bin/muse-inference serve --port 8765 --concurrency 1
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --chat http://127.0.0.1:8765 --model glimmer_1_5
+```
+
+[`scripts/servo_resolve_chat.py`](../scripts/servo_resolve_chat.py) does the work. The model runs nothing and opens no file:
+
+1. It shows the model one conflict at a time, with the lines around it and what the stage and upstream each did to that file. The model's fenced answer replaces the conflict.
+2. It runs `./check`. On a failure it sends the compiler's output, the code at each place it names and the stage's diff. The model answers with `FILE`, `FIND` and `REPLACE` edits. An edit applies only to a file the stage changes, and only where its `FIND` text appears once.
+3. It repeats step 2 up to `--rounds` times, six by default, then writes `note.md` from the model's account of each step.
+
+Each stop adds a line to `trials.jsonl` in the output directory: the command, the model, the attempts, the minutes, what each attempt failed and whether the result was kept.
+
+The command's work is judged afterwards, whatever it reports:
+
+* No conflict marker is left, and something of the stage remains.
+* The saved patches apply after the refreshed series.
+* No more later stages fail than before.
+* `rustfmt` accepts the changed lines, with the check and settings of `scripts/check_patch_format.py`.
+* `./mach check` passes with the checked-out Stylo and prints no compiler warning. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency, which took under two minutes on an 18-core Mac. The command can run the same check as `./check`. The series is checked once before the stage is applied, and a failure there stops the run.
+
+`--no-check` skips the type check on a machine that cannot build Servo. Nothing then compiles the work before it is saved, so build it before trusting it. In one trial without the check, a local model's resolution of `orthogonal` passed every other gate while calling `ConstraintSpace::new` with an argument missing.
+
+A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
+
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+
+```
+17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+```
+
+The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
+
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+
+## Look for memory errors and data races
+
+`replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
+
 ## Time page loads on recorded sites
 
 Live sites change between visits, so two loads of one cannot be compared. Firefox's performance tests load recorded copies instead. [`scripts/servo_pageload.py`](../scripts/servo_pageload.py) replays the same recordings to Servo, Chrome and Firefox and times each load. [The saved run](results/pageload/README.md) has the results. This is a separate test from the sample of popular sites, which counts the sites that load. This one times a fixed set of pages.
@@ -2112,6 +2296,8 @@ python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
 python3 scripts/servo_peers.py
 python3 scripts/servo_peers.py --check
+python3 scripts/blitz_overlap.py
+python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
 
@@ -2135,7 +2321,11 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 
 The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
-The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows the count. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
+
+The JetStream and MotionMark scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' JetStream score beside Chrome's. The MotionMark scores come from a machine without a GPU, so they only compare Servo builds with each other. The dashboard's MotionMark check counts the tests that run to the end instead. `scripts/servo_benchmarks.py` runs both, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+
+The pages whose result changes between runs of one build are in `results/flaky/`, for the newest stage measured, unpatched Servo and four browsers' runs on wpt.fyi. A readiness check on the dashboard shows the share for the series. `scripts/servo_flaky.py` picks the sample and saves the runs, and [the note](notes/flaky-results.md) has the method.
 
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 

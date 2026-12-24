@@ -35,7 +35,9 @@ Each frame in these tests posts a message as soon as a fetch finishes. The paren
 | 184 patches | 13 of 20 |
 | 184 patches without `layoutimageload` | 20 of 20 |
 
-The race is there without the patch too. One of 24 runs failed on a build of the 132 patches before it. Fix the patch before it lands. It could skip the layout when the page has no styles that can load an image, but that is not tried.
+The race is there without the patch too. One of 24 runs failed on a build of the 132 patches before it.
+
+`layoutimageload` landed with a fix. It skips the layout in a document without author styles, `background` attributes or inline SVG, because nothing there can ask layout for an image. The frames in these tests have none of those. At stage 1561, `quirksbodyscroll`, `clients-get` passed 23 of 24 runs and `clients-get-cross-origin` all 24. Stage 1504 also fails about one run in 20. A frame with styles can still lose the race more often.
 
 ### Other results
 
@@ -70,7 +72,9 @@ Of 29 new timeouts, 28 came back every time.
 
 ## Claimed gains that still fail
 
-These pages pass in a comparison but fail in every run with all the patches. They also fail in every build of part of the series, so no later patch undoes them. The cause is not known.
+These pages pass in a comparison but fail in every run with all the patches. They also fail in every build of part of the series, so no later patch undoes them.
+
+The `quirksbodyscroll` comparison came from Linux. A new one on macOS, on stage 1522, gains `clip-path-union-trailing-moveto`. `shapeimage` gained `shape-image-029` there too, but it left the batch because the pending `shapeoutsideimage` does the same. `plaintextalign` left for `bidiplaintext`. It did not gain `dir_auto-pre-mixed`. `text-overflow-027` differs from its reference by two pixels at the edge of the ellipsis. The other three were not looked at.
 
 | Batch | Pages |
 |---|---|
@@ -101,7 +105,7 @@ Three pairs apply cleanly and then fail to compile, so `land_servo.py --check` d
 
 ## Since the run
 
-`main` had moved to stage 1504 when this note was written. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 78 entries were parked after `002853d321` and were not measured. Stages 1505 to 1522 then landed 18 of the 119, on the evidence of this run. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
+`main` had moved to stage 1504 when this note was written. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 78 entries were parked after `002853d321` and were not measured. Stages 1505 to 1522 then landed 18 of the 119, on the evidence of this run. Stages 1523 to 1561 landed 39 of the 41 in the `quirksbodyscroll` batch, rebased and measured again. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
 
 ## Replacing this run
 
