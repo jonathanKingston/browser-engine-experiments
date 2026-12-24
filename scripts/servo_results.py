@@ -33,7 +33,7 @@ def read(paths, stage):
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
         # So can running pages in content processes or in a sanitizer build.
-        for key in ("harness", "multiprocess", "asan"):
+        for key in ("harness", "multiprocess", "sanitizer"):
             if key in info:
                 host[key] = info[key]
         if platform and host != platform:

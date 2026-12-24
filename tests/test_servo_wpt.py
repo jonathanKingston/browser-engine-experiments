@@ -139,13 +139,13 @@ class RunInfoTest(unittest.TestCase):
     def test_a_sanitizer_run_uses_its_own_build_and_says_so(self):
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory).resolve() / "raw.log"
-            info, _, options = self.start("--asan", "--raw-log", raw)
-            self.assertTrue(info["asan"])
+            info, _, options = self.start("--sanitizer", "asan", "--raw-log", raw)
+            self.assertEqual(info["sanitizer"], "asan")
             self.assertTrue(options[options.index("--binary") + 1].endswith("/base-asan"))
             self.assertEqual(options[options.index("--timeout-multiplier") + 1], "4")
-            options = self.start("--asan", "--timeout-multiplier", "1", "--raw-log", raw.with_name("two.log"))[2]
+            options = self.start("--sanitizer", "asan", "--timeout-multiplier", "1", "--raw-log", raw.with_name("two.log"))[2]
             self.assertEqual(options[options.index("--timeout-multiplier") + 1], "1.0")
-        self.assertNotIn("asan", self.start()[0])
+        self.assertNotIn("sanitizer", self.start()[0])
         self.assertNotIn("--timeout-multiplier", self.start()[2])
 
     def test_only_content_processes_of_the_build_count(self):

@@ -131,9 +131,9 @@ def main():
                              "each reftest with an unexpected result")
     parser.add_argument("--processes", type=int)
     parser.add_argument("--timeout-multiplier", type=float,
-                        help="lengthen WPT's timeouts, by 4 for --asan unless this says otherwise")
-    parser.add_argument("--asan", action="store_true",
-                        help="run STAGE-asan, which needs --raw-log to keep the sanitizer's reports")
+                        help="lengthen WPT's timeouts, by 4 for --sanitizer unless this says otherwise")
+    parser.add_argument("--sanitizer", choices=["asan", "tsan"],
+                        help="run STAGE-asan or STAGE-tsan, which needs --raw-log to keep the sanitizer's reports")
     parser.add_argument("--multiprocess", action="store_true",
                         help="run pages in content processes, and keep the browser's output beside the report")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -148,9 +148,9 @@ def main():
     else:
         wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
-    binary = engine / "target/release" / (args.stage + ("-asan" if args.asan else ""))
-    if args.asan and not args.raw_log:
-        parser.error("--asan needs --raw-log")
+    binary = engine / "target/release" / (args.stage + (f"-{args.sanitizer}" if args.sanitizer else ""))
+    if args.sanitizer and not args.raw_log:
+        parser.error("--sanitizer needs --raw-log")
     if not binary.is_file():
         parser.error(f"Build {args.stage} first")
     log = args.report.resolve().with_suffix(".log")
@@ -179,10 +179,10 @@ def main():
     ]
     if args.multiprocess:
         options += ["--binary-arg=--multiprocess", "--log-raw", str(log)]
-    if args.asan:
+    if args.sanitizer:
         os.environ.update(servo_sanitizer.environment(os.environ))
     # A sanitizer build is slower, and naming the frames of a report takes seconds more.
-    multiplier = args.timeout_multiplier or (4 if args.asan else None)
+    multiplier = args.timeout_multiplier or (4 if args.sanitizer else None)
     if multiplier:
         options += ["--timeout-multiplier", str(multiplier)]
     if args.raw_log:
@@ -219,8 +219,8 @@ def main():
             info["harness"] = args.harness
         if args.multiprocess:
             info["multiprocess"] = True
-        if args.asan:
-            info["asan"] = True
+        if args.sanitizer:
+            info["sanitizer"] = args.sanitizer
         return info
 
     wpttest.get_run_info = pinned_run_info

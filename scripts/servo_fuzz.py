@@ -511,8 +511,8 @@ def run(binary, html, timeout, prefs=()):
                 if code is not None:
                     outcome = f"EXIT {code}"
                     break
-                if servo_sanitizer.reports(text):
-                    continue  # The browser exits once the report is complete.
+                if servo_sanitizer.reports(text) and DONE not in text:
+                    continue  # AddressSanitizer ends the browser after its report. ThreadSanitizer lets it go on.
                 if signature(text):
                     outcome = "PANIC"
                     time.sleep(.5)

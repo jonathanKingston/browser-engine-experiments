@@ -1,7 +1,7 @@
-"""Count the distinct reports of an AddressSanitizer build in the logs of fuzz and WPT runs.
+"""Count the distinct reports of a sanitizer build in the logs of fuzz and WPT runs.
 
-Build with `replay_servo.py --asan`, then run `servo_fuzz.py` on the STAGE-asan binary and
-`servo_wpt.py --asan`. This reads what they left behind:
+Build with `replay_servo.py --sanitizer asan`, then run `servo_fuzz.py` on the STAGE-asan binary
+and `servo_wpt.py --sanitizer asan`. The other sanitizer is `tsan`, for data races. This reads what they left behind:
 
     python3 scripts/servo_sanitizer.py --stage STAGE --fuzz .runs/fuzz-STAGE --wpt .runs/wpt-STAGE.raw
 
@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import shutil
 
-from servo_score import PINS, RESULTS
+from servo_score import DATA, PINS, RESULTS
 
 SAVED = RESULTS / "sanitizer.json"
 # These keep the build close to an ordinary one. A huge allocation returns null, which Servo handles
@@ -22,6 +22,7 @@ SAVED = RESULTS / "sanitizer.json"
 # both runners stop the browser instead.
 OPTIONS = ("allocator_may_return_null=1", "detect_leaks=0", "allow_user_segv_handler=1",
            "detect_stack_use_after_return=0", "strip_path_prefix=/")
+SUPPRESSIONS = DATA / "bench" / "tsan-suppressions.txt"
 KINDS = {
     "use after free": ("heap-use-after-free", "stack-use-after-return", "stack-use-after-scope", "use-after-poison"),
     "overflow": ("heap-buffer-overflow", "stack-buffer-overflow", "stack-buffer-underflow", "global-buffer-overflow",
@@ -32,6 +33,7 @@ KINDS = {
     "stack overflow": ("stack-overflow",),
     "crash": ("SEGV", "BUS", "ILL", "FPE", "ABRT"),
     "data race": ("data race",),
+    "lock order": ("lock-order-inversion",),
     "leak": ("Direct leak", "Indirect leak"),
 }
 START = re.compile(r"(?:ERROR: AddressSanitizer: |WARNING: ThreadSanitizer: |^(?=(?:Direct|Indirect) leak of ))(.*)", re.M)
@@ -45,11 +47,11 @@ ROOT = re.compile(r"^.*/(?=(?:components|ports)/|(?:style|selectors|servo_arc)/)
 
 def environment(environ):
     """Return the sanitizer's settings, with the caller's own options last so that they win."""
-    found = {"ASAN_OPTIONS": ":".join([*OPTIONS, *filter(None, [environ.get("ASAN_OPTIONS")])])}
     symbolizer = environ.get("ASAN_SYMBOLIZER_PATH") or shutil.which("llvm-symbolizer")
-    if symbolizer:
-        found["ASAN_SYMBOLIZER_PATH"] = symbolizer
-    return found
+    options = {"ASAN_OPTIONS": OPTIONS, "TSAN_OPTIONS": (f"suppressions={SUPPRESSIONS}",)}
+    return {variable: ":".join([*ours, *([f"external_symbolizer_path={symbolizer}"] if symbolizer else []),
+                                *filter(None, [environ.get(variable)])])
+            for variable, ours in options.items()}
 
 
 def place(frame):
@@ -138,7 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stage", required=True, choices=["base", *(p["name"] for p in PINS["patches"])])
     parser.add_argument("--fuzz", type=Path, nargs="*", default=[], help="output directories of servo_fuzz.py")
-    parser.add_argument("--wpt", type=Path, nargs="*", default=[], help="raw logs of servo_wpt.py --asan")
+    parser.add_argument("--wpt", type=Path, nargs="*", default=[], help="raw logs of servo_wpt.py --sanitizer")
     parser.add_argument("--save", action="store_true", help=f"write this build's counts to {SAVED.name}")
     args = parser.parse_args()
     if not args.fuzz and not args.wpt:
