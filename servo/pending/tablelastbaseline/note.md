@@ -1,1 +1,0 @@
-**Use the last row for the last baseline of a table.** A table without baseline-aligned text in its last row took its last baseline from the first row, so an inline block with a table sat too low. Drop when upstream synthesizes the last baseline from the last row.

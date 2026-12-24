@@ -1,0 +1,574 @@
+Subject: [PATCH] servo: Keep partitioned cookies for each top-level site
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 3dc3d4afccc4686e10eef9131a237ce8c56c70c5..566a98ad180d633d0a0bb816068bc24f4099275d 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -675,6 +675,8 @@ pub struct Preferences {
+     /// default), then `rustls-platform-verifier` will be used, except on Android where
+     /// `rust-webpki` is always used.
+     pub network_use_webpki_roots: bool,
++    /// Keep cookies with the `Partitioned` attribute in a jar for each top-level site.
++    pub network_third_party_cookie_blocking_enabled: bool,
+     /// The maximum content size we will forward for preallocation, defaults to 5MB
+     pub network_max_content_length: u64,
+     /// Experimental option. If enabled servo will attempt to optimize thread placement
+@@ -948,6 +950,7 @@ impl Preferences {
+             network_http_cache_size: 5000,
+             network_local_directory_listing_enabled: true,
+             network_use_webpki_roots: false,
++            network_third_party_cookie_blocking_enabled: true,
+             network_max_content_length: 5 * 1024 * 1024,
+             perf_thread_boost_enabled: true,
+             session_history_max_length: 20,
+diff --git a/components/net/cookie.rs b/components/net/cookie.rs
+index c1563569ac375e65aa1880349c55e78a493f11ec..3ef029369180a2029d69c270afd3f9432538c72c 100644
+--- a/components/net/cookie.rs
++++ b/components/net/cookie.rs
+@@ -12,7 +12,7 @@ use std::time::SystemTime;
+ use cookie::Cookie;
+ use log::{Level, debug, log_enabled};
+ use malloc_size_of_derive::MallocSizeOf;
+-use net_traits::cookie_context::CookieContext;
++use net_traits::cookie_context::{CookieContext, CookiePartitionKey};
+ use net_traits::pub_domains::is_pub_domain;
+ use net_traits::{CookieSource, ends_with_ignore_ascii_case};
+ use nom::branch::alt;
+@@ -40,6 +40,10 @@ pub struct ServoCookie {
+     pub creation_time: SystemTime,
+     pub last_access: SystemTime,
+     pub expiry_time: Option<SystemTime>,
++    /// The partition of a cookie with the `Partitioned` attribute. `None` for all other cookies, and
++    /// for those that were saved before cookies had partitions.
++    #[serde(default)]
++    pub partition: Option<CookiePartitionKey>,
+ }
+ 
+ impl ServoCookie {
+@@ -282,6 +286,7 @@ impl ServoCookie {
+             creation_time: SystemTime::now(),
+             last_access: SystemTime::now(),
+             expiry_time,
++            partition: None,
+         })
+     }
+ 
+@@ -344,7 +349,7 @@ impl ServoCookie {
+         &self,
+         url: &ServoUrl,
+         source: CookieSource,
+-        _context: &CookieContext,
++        context: &CookieContext,
+     ) -> bool {
+         if log_enabled!(Level::Debug) {
+             debug!(
+@@ -387,8 +392,11 @@ impl ServoCookie {
+         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
+             return false;
+         }
++        // A partitioned cookie is only for the partition it was set in.
++        if self.partition.is_some() && self.partition != context.partition_key(url) {
++            return false;
++        }
+         // TODO: Apply same site checks
+-        // TOOD: Apply Partitioning checks
+ 
+         true
+     }
+diff --git a/components/net/cookie_storage.rs b/components/net/cookie_storage.rs
+index ab2d14f001939c541ed039194ff1888be441b8b6..e0c6870b064b5b0499d3b03d24e2db49efc4ad0b 100644
+--- a/components/net/cookie_storage.rs
++++ b/components/net/cookie_storage.rs
+@@ -16,14 +16,15 @@ use hyper_serde::Serde;
+ use itertools::Itertools;
+ use log::{info, warn};
+ use malloc_size_of_derive::MallocSizeOf;
+-use net_traits::cookie_context::CookieContext;
+-use net_traits::pub_domains::reg_suffix;
++use net_traits::cookie_context::{CookieContext, CookiePartitionKey};
++use net_traits::pub_domains::{Site, reg_suffix};
+ use net_traits::{
+     CookieAsyncResponse, CookieChange, CookieChangeType, CookieData, CookieSource, SiteDescriptor,
+ };
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::CookieStoreId;
++use servo_config::pref;
+ use servo_url::ServoUrl;
+ 
+ use crate::cookie::ServoCookie;
+@@ -153,6 +154,7 @@ impl CookieStorage {
+                 let existing_path = c.cookie.path().as_ref().unwrap().to_owned();
+ 
+                 c.cookie.name() == cookie.cookie.name() &&
++                    c.partition == cookie.partition &&
+                     c.cookie.secure().unwrap_or(false) &&
+                     (ServoCookie::domain_match(new_domain, existing_domain) ||
+                         ServoCookie::domain_match(existing_domain, new_domain)) &&
+@@ -166,11 +168,13 @@ impl CookieStorage {
+ 
+         // Step 23. If the cookie store contains a cookie with the same name,
+         // domain, host-only-flag, and path as the newly-created cookie:
++        // Note: Cookies in different partitions are different cookies.
+         let position = cookies.iter().position(|c| {
+             c.cookie.domain() == cookie.cookie.domain() &&
+                 c.host_only == cookie.host_only &&
+                 c.cookie.path() == cookie.cookie.path() &&
+-                c.cookie.name() == cookie.cookie.name()
++                c.cookie.name() == cookie.cookie.name() &&
++                c.partition == cookie.partition
+         });
+ 
+         if let Some(ind) = position {
+@@ -194,6 +198,7 @@ impl CookieStorage {
+         }
+     }
+ 
++    /// Delete the cookies of these sites, and those that other sites have in partitions of them.
+     pub fn delete_cookies_for_sites(&mut self, sites: &Vec<String>) {
+         // Note: We assume the number of sites is smaller than the number of
+         // entries in the cookies map. If this assumption stops holding in
+@@ -205,8 +210,14 @@ impl CookieStorage {
+             // This is safe because higher-level cookie accessors always call
+             // `remove_expired_cookies_for_url` / `remove_all_expired_cookies`.
+             // Consider whether we should instead delete the entries directly.
+-            if let Some(cookies) = self.cookies_map.get_mut(site) {
+-                for cookie in cookies.iter_mut() {
++            self.expire_cookies_for_host(site);
++        }
++    }
++
++    fn expire_cookies_for_host(&mut self, reg_host: &str) {
++        for (host, cookies) in self.cookies_map.iter_mut() {
++            for cookie in cookies.iter_mut() {
++                if host == reg_host || is_partitioned_by_host(cookie, reg_host) {
+                     cookie.set_expiry_time_in_past();
+                 }
+             }
+@@ -223,12 +234,7 @@ impl CookieStorage {
+ 
+     pub fn clear_storage(&mut self, url: Option<&ServoUrl>) {
+         if let Some(url) = url {
+-            let domain = reg_host(url.host_str().unwrap_or(""));
+-            if let Some(cookies) = self.cookies_map.get_mut(&domain) {
+-                for cookie in cookies.iter_mut() {
+-                    cookie.set_expiry_time_in_past();
+-                }
+-            }
++            self.expire_cookies_for_host(&reg_host(url.host_str().unwrap_or("")));
+         } else {
+             self.cookies_map.clear();
+         }
+@@ -251,13 +257,29 @@ impl CookieStorage {
+         mut cookie: ServoCookie,
+         url: &ServoUrl,
+         source: CookieSource,
+-        _context: &CookieContext,
++        context: &CookieContext,
+     ) {
+         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
+         if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+             return;
+         }
+ 
++        // https://www.ietf.org/archive/id/draft-cutler-httpbis-partitioned-cookies-01.html#section-2.1
++        // > If the cookie-attribute-list contains an attribute with an attribute-name of
++        // > "Partitioned" [..]
++        if pref!(network_third_party_cookie_blocking_enabled) &&
++            cookie.cookie.partitioned().unwrap_or(false)
++        {
++            // Ignore the cookie if it is not secure, or if there is no partition to keep it in.
++            if !cookie.cookie.secure().unwrap_or(false) {
++                return;
++            }
++            cookie.partition = context.partition_key(url);
++            if cookie.partition.is_none() {
++                return;
++            }
++        }
++
+         let Ok(old_cookie) = self.remove(&cookie, url, source) else {
+             // This new cookie is not allowed to overwrite an existing one.
+             return;
+@@ -291,15 +313,24 @@ impl CookieStorage {
+         let domain = reg_host(cookie.cookie.domain().as_ref().unwrap_or(&""));
+         let cookies = self.cookies_map.entry(domain).or_default();
+ 
+-        if cookies.len() == self.max_per_host {
+-            let old_len = cookies.len();
++        // Note: Each partition has its own limit, so that a page can't evict the cookies that a site
++        // has elsewhere by embedding it.
++        let count = |cookies: &[ServoCookie]| {
++            cookies
++                .iter()
++                .filter(|other| other.partition == cookie.partition)
++                .count()
++        };
++        if count(cookies) >= self.max_per_host {
+             changes.extend(evict_expired_cookies(cookies));
+ 
+             // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt
+-            if cookies.len() == old_len {
+-                let Some(evicted) =
+-                    evict_one_cookie(cookie.cookie.secure().unwrap_or(false), cookies)
+-                else {
++            if count(cookies) >= self.max_per_host {
++                let Some(evicted) = evict_one_cookie(
++                    cookie.cookie.secure().unwrap_or(false),
++                    cookie.partition.as_ref(),
++                    cookies,
++                ) else {
+                     return;
+                 };
+ 
+@@ -512,13 +543,32 @@ fn reg_host(url: &str) -> String {
+     reg_suffix(url).to_lowercase()
+ }
+ 
++/// Whether this cookie is in a partition whose top-level site has the given registrable domain.
++fn is_partitioned_by_host(cookie: &ServoCookie, host: &str) -> bool {
++    match cookie
++        .partition
++        .as_ref()
++        .map(CookiePartitionKey::top_level_site)
++    {
++        Some(Site::Tuple {
++            host: top_level_host,
++            ..
++        }) => reg_host(&top_level_host.to_string()) == host,
++        _ => false,
++    }
++}
++
+ fn is_cookie_expired(cookie: &ServoCookie) -> bool {
+     matches!(cookie.expiry_time, Some(date_time) if date_time <= SystemTime::now())
+ }
+ 
+-fn evict_one_cookie(is_secure_cookie: bool, cookies: &mut Vec<ServoCookie>) -> Option<ServoCookie> {
++fn evict_one_cookie(
++    is_secure_cookie: bool,
++    partition: Option<&CookiePartitionKey>,
++    cookies: &mut Vec<ServoCookie>,
++) -> Option<ServoCookie> {
+     // Remove non-secure cookie with oldest access time
+-    if let Some((index, _)) = get_oldest_accessed(false, cookies) {
++    if let Some((index, _)) = get_oldest_accessed(false, partition, cookies) {
+         return Some(cookies.remove(index));
+     }
+ 
+@@ -526,7 +576,7 @@ fn evict_one_cookie(is_secure_cookie: bool, cookies: &mut Vec<ServoCookie>) -> O
+     if !is_secure_cookie {
+         return None;
+     }
+-    let (index, _) = get_oldest_accessed(true, cookies)?;
++    let (index, _) = get_oldest_accessed(true, partition, cookies)?;
+     Some(cookies.remove(index))
+ }
+ 
+@@ -544,11 +594,13 @@ fn evict_expired_cookies(cookies: &mut Vec<ServoCookie>) -> Vec<ServoCookieChang
+ 
+ fn get_oldest_accessed(
+     is_secure_cookie: bool,
++    partition: Option<&CookiePartitionKey>,
+     cookies: &mut [ServoCookie],
+ ) -> Option<(usize, SystemTime)> {
+     let mut oldest_accessed = None;
+     for (i, c) in cookies.iter().enumerate() {
+         if (c.cookie.secure().unwrap_or(false) == is_secure_cookie) &&
++            c.partition.as_ref() == partition &&
+             oldest_accessed
+                 .as_ref()
+                 .is_none_or(|(_, current_oldest_time)| c.last_access < *current_oldest_time)
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index 284a53ad4215c8e116c6bce553cc706eb9cda311..a0b153e4f5a70a006a19bc8f9ebdae3e7d57faee 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -8,7 +8,8 @@ use net::cookie::ServoCookie;
+ use net::cookie_storage::CookieStorage;
+ use net_traits::CookieSource;
+ use net_traits::cookie_context::CookieContext;
+-use servo_url::ServoUrl;
++use net_traits::storage_key::AncestorSites;
++use servo_url::{ImmutableOrigin, ServoUrl};
+ use time::macros::datetime;
+ 
+ #[test]
+@@ -728,3 +729,179 @@ fn test_expired_cookie_does_not_evict_cookie_when_storage_is_full() {
+         Some("extra1=bar; extra2=bar; extra3=bar; extra4=bar; extra5=bar")
+     );
+ }
++
++fn origin(url: &str) -> ImmutableOrigin {
++    ServoUrl::parse(url).unwrap().origin()
++}
++
++/// The context of a document whose ancestors have these URLs, starting with the top-level one.
++fn embedded_by(ancestors: &[&str]) -> CookieContext {
++    CookieContext::with_ancestors(ancestors.iter().fold(None, |sites, url| {
++        Some(AncestorSites::for_child_of(&origin(url), sites.as_ref()))
++    }))
++}
++
++fn set_cookie(storage: &mut CookieStorage, url: &ServoUrl, context: &CookieContext, value: &str) {
++    let source = CookieSource::HTTP;
++    if let Some(cookie) = ServoCookie::from_cookie_string(value, url, source) {
++        storage.push(cookie, url, source, context);
++    }
++}
++
++fn cookies(storage: &mut CookieStorage, url: &ServoUrl, context: &CookieContext) -> String {
++    storage.remove_expired_cookies_for_url(url);
++    storage
++        .cookies_for_url(url, CookieSource::HTTP, context)
++        .unwrap_or_default()
++}
++
++#[test]
++fn test_partitioned_cookies_are_kept_for_each_top_level_site() {
++    let mut storage = CookieStorage::new(5);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let top_level = CookieContext::top_level();
++    let in_a = embedded_by(&["https://a.example/"]);
++    let in_b = embedded_by(&["https://b.example/"]);
++    let nested_in_itself = embedded_by(&["https://widget.example/", "https://a.example/"]);
++
++    set_cookie(
++        &mut storage,
++        &url,
++        &top_level,
++        "id=top; Secure; Partitioned",
++    );
++    set_cookie(&mut storage, &url, &in_a, "id=a; Secure; Partitioned");
++    set_cookie(&mut storage, &url, &in_b, "id=b; Secure; Partitioned");
++    set_cookie(
++        &mut storage,
++        &url,
++        &nested_in_itself,
++        "id=nested; Secure; Partitioned",
++    );
++
++    assert_eq!(cookies(&mut storage, &url, &top_level), "id=top");
++    assert_eq!(cookies(&mut storage, &url, &in_a), "id=a");
++    assert_eq!(cookies(&mut storage, &url, &in_b), "id=b");
++    assert_eq!(cookies(&mut storage, &url, &nested_in_itself), "id=nested");
++
++    // Other pages of the top-level site and same-site ancestors share the partition.
++    let deeper_in_a = embedded_by(&["https://www.a.example:8443/", "https://a.example/"]);
++    assert_eq!(cookies(&mut storage, &url, &deeper_in_a), "id=a");
++    let same_site = embedded_by(&["https://www.widget.example/"]);
++    assert_eq!(cookies(&mut storage, &url, &same_site), "id=top");
++
++    // So does a WebSocket connection.
++    let socket = ServoUrl::parse("wss://widget.example/").unwrap();
++    assert_eq!(cookies(&mut storage, &socket, &top_level), "id=top");
++
++    // Deleting a cookie only affects its own partition.
++    set_cookie(
++        &mut storage,
++        &url,
++        &in_a,
++        "id=; Secure; Partitioned; Max-Age=0",
++    );
++    assert_eq!(cookies(&mut storage, &url, &in_a), "");
++    assert_eq!(cookies(&mut storage, &url, &in_b), "id=b");
++}
++
++#[test]
++fn test_partitioned_cookies_need_secure_and_a_partition() {
++    let mut storage = CookieStorage::new(5);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let in_a = embedded_by(&["https://a.example/"]);
++    set_cookie(&mut storage, &url, &in_a, "id=a; Partitioned");
++    assert_eq!(cookies(&mut storage, &url, &in_a), "");
++
++    let in_opaque = embedded_by(&["data:text/html,"]);
++    set_cookie(&mut storage, &url, &in_opaque, "id=a; Secure; Partitioned");
++    assert_eq!(cookies(&mut storage, &url, &in_opaque), "");
++}
++
++#[test]
++fn test_partitioned_cookies_have_their_own_limit() {
++    let mut storage = CookieStorage::new(2);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let top_level = CookieContext::top_level();
++    let in_a = embedded_by(&["https://a.example/"]);
++
++    set_cookie(&mut storage, &url, &top_level, "one=1; Secure");
++    set_cookie(&mut storage, &url, &top_level, "two=2; Secure");
++    for name in ["a", "b", "c"] {
++        let cookie = format!("{name}=1; Secure; Partitioned");
++        set_cookie(&mut storage, &url, &in_a, &cookie);
++    }
++    assert_eq!(cookies(&mut storage, &url, &top_level), "one=1; two=2");
++    assert_eq!(cookies(&mut storage, &url, &in_a), "b=1; c=1");
++
++    set_cookie(&mut storage, &url, &top_level, "three=3; Secure");
++    assert_eq!(cookies(&mut storage, &url, &top_level), "two=2; three=3");
++}
++
++#[test]
++fn test_clearing_a_site_clears_partitioned_cookies() {
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let in_a = embedded_by(&["https://www.a.example/"]);
++    let in_b = embedded_by(&["https://b.example/"]);
++    let cleared = |clear: &dyn Fn(&mut CookieStorage)| {
++        let mut storage = CookieStorage::new(5);
++        set_cookie(&mut storage, &url, &in_a, "id=a; Secure; Partitioned");
++        set_cookie(&mut storage, &url, &in_b, "id=b; Secure; Partitioned");
++        clear(&mut storage);
++        cookies(&mut storage, &url, &in_a) + &cookies(&mut storage, &url, &in_b)
++    };
++
++    // As the site that has the cookies, and as the site that the partition is for.
++    assert_eq!(
++        cleared(&|storage| storage.delete_cookies_for_sites(&vec!["widget.example".to_owned()])),
++        ""
++    );
++    assert_eq!(
++        cleared(&|storage| storage.delete_cookies_for_sites(&vec!["a.example".to_owned()])),
++        "id=b"
++    );
++    let a = ServoUrl::parse("https://a.example/").unwrap();
++    assert_eq!(cleared(&|storage| storage.clear_storage(Some(&a))), "id=b");
++    assert_eq!(cleared(&|storage| storage.clear_storage(None)), "");
++}
++
++#[test]
++fn test_saved_cookies_with_and_without_partitions() {
++    let mut storage = CookieStorage::new(5);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let in_a = embedded_by(&["https://a.example/"]);
++    let in_address = embedded_by(&["https://[::1]/"]);
++    let top_level = CookieContext::top_level();
++    set_cookie(&mut storage, &url, &top_level, "id=top; Secure");
++    set_cookie(&mut storage, &url, &in_a, "id=a; Secure; Partitioned");
++    set_cookie(
++        &mut storage,
++        &url,
++        &in_address,
++        "id=address; Secure; Partitioned",
++    );
++
++    let directory = tempfile::tempdir().unwrap();
++    let file = "cookie_jar.json";
++    servo_base::write_json_to_file(&storage, directory.path(), file);
++    let mut loaded: CookieStorage = servo_base::read_json_from_file(directory.path(), file)
++        .ok()
++        .unwrap();
++    assert_eq!(cookies(&mut loaded, &url, &top_level), "id=top");
++    assert_eq!(cookies(&mut loaded, &url, &in_a), "id=a");
++    assert_eq!(cookies(&mut loaded, &url, &in_address), "id=address");
++
++    // A cookie saved before there were partitions has no such field.
++    let mut storage = CookieStorage::new(5);
++    set_cookie(&mut storage, &url, &top_level, "id=top; Secure");
++    servo_base::write_json_to_file(&storage, directory.path(), file);
++    let path = directory.path().join(file);
++    let saved = std::fs::read_to_string(&path).unwrap();
++    let start = saved.rfind(",\n        \"partition\": null").unwrap();
++    let end = start + ",\n        \"partition\": null".len();
++    std::fs::write(&path, format!("{}{}", &saved[..start], &saved[end..])).unwrap();
++    let mut loaded: CookieStorage = servo_base::read_json_from_file(directory.path(), file)
++        .ok()
++        .unwrap();
++    assert_eq!(cookies(&mut loaded, &url, &top_level), "id=top");
++}
+diff --git a/components/script/dom/cookiestore/cookiestore.rs b/components/script/dom/cookiestore/cookiestore.rs
+index b01d9b3acf7b72481a022340b0d9e0fe6e039295..b28d84eb9bbe6d8acd853a7330cd42cb0d2baf22 100644
+--- a/components/script/dom/cookiestore/cookiestore.rs
++++ b/components/script/dom/cookiestore/cookiestore.rs
+@@ -718,6 +718,19 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+             return p;
+         };
+ 
++        // `partitioned` is true for a deletion by name alone, which is about any cookie with that
++        // name. The one without the `Partitioned` attribute is a different cookie.
++        let mut unpartitioned_cookie = cookie.clone();
++        unpartitioned_cookie.set_partitioned(false);
++        let _ = global
++            .resource_threads()
++            .send(CoreResourceMsg::SetCookiesForUrl(
++                creation_url.clone(),
++                vec![Serde(unpartitioned_cookie)],
++                NonHTTP,
++                global.cookie_context(),
++            ));
++
+         // 6. Run the following steps in parallel:
+         let res = global
+             .resource_threads()
+diff --git a/components/shared/net/cookie_context.rs b/components/shared/net/cookie_context.rs
+index 83ae66cc1c69cde6d6f497919633594d00aaf05b..3b54628dfbf0ec489d3876c5af31dbb63151ad0d 100644
+--- a/components/shared/net/cookie_context.rs
++++ b/components/shared/net/cookie_context.rs
+@@ -4,10 +4,29 @@
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+-use servo_url::ServoUrl;
++use servo_config::pref;
++use servo_url::origin::Scheme;
++use servo_url::{ImmutableOrigin, ServoUrl};
+ 
++use crate::pub_domains::Site;
+ use crate::storage_key::AncestorSites;
+ 
++/// The [partition](https://www.ietf.org/archive/id/draft-cutler-httpbis-partitioned-cookies-01.html)
++/// of a cookie with the `Partitioned` attribute.
++#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
++pub struct CookiePartitionKey {
++    top_level_site: Site,
++    /// Whether the document or one of its ancestors does not have the top-level site. This keeps
++    /// a cross-site frame from embedding the top-level site with the cookies that it uses itself.
++    is_third_party: bool,
++}
++
++impl CookiePartitionKey {
++    pub fn top_level_site(&self) -> &Site {
++        &self.top_level_site
++    }
++}
++
+ /// What the cookie store has to know about a request or a caller, other than its URL.
+ ///
+ /// Script fills this in, so a compromised content process can claim to be in any context.
+@@ -34,6 +53,38 @@ impl CookieContext {
+     pub fn is_third_party(&self, url: &ServoUrl) -> bool {
+         self.ancestor_sites
+             .as_ref()
+-            .is_some_and(|ancestor_sites| ancestor_sites.is_third_party(&url.origin()))
++            .is_some_and(|ancestor_sites| ancestor_sites.is_third_party(&http_origin(url)))
++    }
++
++    /// The partition for the `Partitioned` cookies of `url`. `None` if there is none to use, because
++    /// the preference is off or the top-level document has an opaque origin.
++    pub fn partition_key(&self, url: &ServoUrl) -> Option<CookiePartitionKey> {
++        if !pref!(network_third_party_cookie_blocking_enabled) {
++            return None;
++        }
++        let top_level_site = match &self.ancestor_sites {
++            Some(ancestor_sites) => ancestor_sites.top_level_site().clone(),
++            None => Site::from_origin(&http_origin(url)),
++        };
++        if matches!(top_level_site, Site::Opaque(_)) {
++            return None;
++        }
++        Some(CookiePartitionKey {
++            top_level_site,
++            is_third_party: self.is_third_party(url),
++        })
++    }
++}
++
++/// The origin of a URL, with the HTTP scheme that a `ws` or `wss` URL is fetched with.
++fn http_origin(url: &ServoUrl) -> ImmutableOrigin {
++    match url.origin() {
++        ImmutableOrigin::Tuple(Scheme::Ws, host, port) => {
++            ImmutableOrigin::Tuple(Scheme::Http, host, port)
++        },
++        ImmutableOrigin::Tuple(Scheme::Wss, host, port) => {
++            ImmutableOrigin::Tuple(Scheme::Https, host, port)
++        },
++        origin => origin,
+     }
+ }

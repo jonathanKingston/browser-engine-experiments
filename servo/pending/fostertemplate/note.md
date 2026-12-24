@@ -1,1 +1,0 @@
-**Foster-parent nodes into the contents of a template.** Script can move a table into a `<template>` during parsing. Nodes that the parser moves out of that table became children of the template element.

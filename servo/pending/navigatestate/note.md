@@ -1,1 +1,0 @@
-**Keep the `state` of `navigation.navigate()` and `navigation.reload()` across documents.** The load carries the serialized state to the first entry of the new document, if that has the origin of the URL that was asked for. State that holds platform objects, such as a `Blob`, is still lost.

@@ -1,1 +1,0 @@
-**Keep an outside list marker beside a spanning first child.** In `<li style="column-count: 2"><h3 style="column-span: all">`, the marker made a row of its own above the heading and pushed it down a line. The marker now goes in the row of the heading and lines up with it. Needs `layout_css_columns_enabled`. Drop when upstream Servo has multi-column layout.

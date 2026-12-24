@@ -1,1 +1,0 @@
-**Refuse to define properties over a collection's own.** `defineProperty` on an `HTMLCollection` or `NodeList` hid supported indexes and names behind an expando. The part for indexes is the same as `indexedsetter`. Interfaces with unforgeable members, such as `HTMLDocument`, still accept names.

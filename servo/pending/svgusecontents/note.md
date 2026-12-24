@@ -1,1 +1,0 @@
-**Measure everything that a `<use>` element draws.** `getBBox()` was empty for a `<use>` of a group, symbol or nested `<svg>`, and for `<switch>`. It now follows them, and applies the nested viewport.
