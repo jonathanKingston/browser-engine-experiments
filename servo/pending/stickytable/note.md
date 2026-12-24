@@ -1,0 +1,1 @@
+**Keep sticky table parts within their table.** Rows, row groups and the grid limited the sticky cells, rows and headers in them, so a sticky header cell never moved. Their containing block is the table wrapper box. Drop when upstream does the same.
