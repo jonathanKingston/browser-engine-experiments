@@ -1,0 +1,1 @@
+**Measure `ch` and `ic` in upright vertical text for fonts without vertical metrics.** Such a font advances each glyph by its line height, but the units used the font size, so `height: 5ch` was shorter than five zeros. Drop when upstream reads the same advance.
