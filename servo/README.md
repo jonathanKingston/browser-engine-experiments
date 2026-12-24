@@ -2282,6 +2282,8 @@ python3 scripts/land_servo.py --check --out .runs/servo STAGE
 
 Entries measured apart can change the same lines, so their patches then fit in only one order. Put `"lands_after": "NAME"` in the later entry's `stage.json`. Leave `after` alone, because it names the stage the entry was measured on.
 
+If the entry it was measured on is dropped, point `after` at the one before that. Add a `recorded_sources` record, like those in `pins.json`, with the two stages and trees that were measured.
+
 Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
 
 ```
