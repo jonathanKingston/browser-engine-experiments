@@ -1,1 +1,0 @@
-**Scroll `window.find()` to the match.** It scrolled to the element around the match, so a match in a tall paragraph could stay off screen. Use the scrolling of text fragments, which asks layout for the rectangles of the text. A match that is already fully visible does not scroll. [Sharing the search](notes/idle-find-event-timing.md#sharing-the-search).

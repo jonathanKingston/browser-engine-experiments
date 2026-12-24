@@ -629,3 +629,48 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [stickypadding](focused/stickypadding.json.gz) on `stickycontentbox` (recorded trees) | 871 / 1,081 (80.57%) | 876 / 1,081 (81.04%) | 5 | 0 | 4 | 0 | 146 | 0 | 0 | 0 | 0 | 0 |
 | [subgridrelease – flowkeywords](focused/flowkeywords.json.gz) on `mediarecorder` (recorded trees) | 3,923 / 4,425 (88.66%) | 3,950 / 4,425 (89.27%) | 28 | 1 | 1 | 1 | 232 | 0 | 0 | 0 | 0 | 0 |
 | [timerclear](focused/timerclear.json.gz) on `svgcsstransform` (recorded trees) | 2,445 / 2,834 (86.27%) | 2,445 / 2,834 (86.27%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtctransports](focused/rtctransports.json.gz) on `rtcbuffer` (recorded trees) | 63 / 430 (14.65%) | 68 / 430 (15.81%) | 5 | 0 | 4 | 0 | 78 | 1 | 0 | 0 | 1 | 0 |
+| [rtcselectedpair](focused/rtcselectedpair.json.gz) on `rtctransports` (recorded trees) | 68 / 430 (15.81%) | 70 / 430 (16.28%) | 2 | 0 | 1 | 0 | 33 | 0 | 0 | 0 | 1 | 0 |
+| [rtcchannelid](focused/rtcchannelid.json.gz) on `rtcselectedpair` (recorded trees) | 70 / 430 (16.28%) | 70 / 430 (16.28%) | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [rtcmaxmessagesize](focused/rtcmaxmessagesize.json.gz) on `rtcchannelid` (recorded trees) | 70 / 430 (16.28%) | 71 / 430 (16.51%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [rtcgeneratecertificate](focused/rtcgeneratecertificate.json.gz) on `rtcmaxmessagesize` (recorded trees) | 71 / 430 (16.51%) | 72 / 430 (16.74%) | 1 | 0 | 1 | 0 | 34 | 0 | 0 | 0 | 0 | 0 |
+| [rtcremotecertificates](focused/rtcremotecertificates.json.gz) on `rtcgeneratecertificate` (recorded trees) | 72 / 430 (16.74%) | 72 / 430 (16.74%) | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 1 |
+| [rtccertificateclone](focused/rtccertificateclone.json.gz) on `rtcremotecertificates` (recorded trees) | 72 / 430 (16.74%) | 73 / 430 (16.98%) | 1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [rtcicerestart](focused/rtcicerestart.json.gz) on `rtccertificateclone` (recorded trees) | 73 / 430 (16.98%) | 74 / 430 (17.21%) | 1 | 0 | 1 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
+| [rtcgetstats](focused/rtcgetstats.json.gz) on `rtcicerestart` (recorded trees) | 74 / 430 (17.21%) | 77 / 430 (17.91%) | 3 | 0 | 2 | 0 | 31 | 0 | 0 | 0 | 0 | 0 |
+| [rtcdatachanneltransfer](focused/rtcdatachanneltransfer.json.gz) on `rtcgetstats` (recorded trees) | 77 / 430 (17.91%) | 80 / 430 (18.60%) | 3 | 0 | 1 | 0 | 48 | 0 | 0 | 0 | 0 | 1 |
+| [rtccsp](focused/rtccsp.json.gz) on `rtcdatachanneltransfer` (recorded trees) | 80 / 430 (18.60%) | 82 / 430 (19.07%) | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 1 | 0 |
+| [rtcdtlsfailure](focused/rtcdtlsfailure.json.gz) on `rtccsp` (recorded trees) | 82 / 430 (19.07%) | 83 / 430 (19.30%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [rtcunload](focused/rtcunload.json.gz) on `rtcdtlsfailure` (recorded trees) | 83 / 430 (19.30%) | 85 / 430 (19.77%) | 2 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 1 |
+| [rtcansweredids](focused/rtcansweredids.json.gz) on `rtcunload` (recorded trees) | 85 / 430 (19.77%) | 86 / 430 (20.00%) | 1 | 0 | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 0 |
+| [rtcrelayonly](focused/rtcrelayonly.json.gz) on `rtcansweredids` (recorded trees) | 86 / 430 (20.00%) | 86 / 430 (20.00%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [rtcpranswer](focused/rtcpranswer.json.gz) on `rtcrelayonly` (recorded trees) | 86 / 430 (20.00%) | 87 / 430 (20.23%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [messageportstart](focused/messageportstart.json.gz) on `rtcpranswer` (recorded trees) | 87 / 430 (20.23%) | 87 / 430 (20.23%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [rtcrestartanswer](focused/rtcrestartanswer.json.gz) on `messageportstart` (recorded trees) | 87 / 430 (20.23%) | 87 / 430 (20.23%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcmediasections](focused/rtcmediasections.json.gz) on `rtcrestartanswer` (recorded trees) | 87 / 430 (20.23%) | 87 / 430 (20.23%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [rtclibtransports](focused/rtclibtransports.json.gz) on `rtcmediasections` (recorded trees) | 88 / 430 (20.47%) | 88 / 430 (20.47%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 |
+| [rtcreusedid – rtcdtlsrole](focused/rtcdtlsrole.json.gz) on `rtclibtransports` (recorded trees) | 101 / 430 (23.49%) | 102 / 430 (23.72%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [observerinitorder – rtclibplatforms](focused/rtclibplatforms.json.gz) on `rtcdtlsrole` (recorded trees) | 1,113 / 1,678 (66.33%) | 1,113 / 1,678 (66.33%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [compattable](focused/compattable.json.gz) on `svgcsstransform` (recorded trees) | 2,978 / 3,678 (80.97%) | 2,978 / 3,678 (80.97%) | 3 | 3 | 2 | 1 | 7 | 23 | 0 | 0 | 5 | 0 |
+| [sharedtextsearch – findscroll](focused/findscroll.json.gz) on `svgcsstransform` (recorded trees) | 554 / 793 (69.86%) | 554 / 793 (69.86%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [inheritcontroller – partitionedcaches](focused/partitionedcaches.json.gz) on `svgcsstransform` (recorded trees) | 10,693 / 13,651 (78.33%) | 10,766 / 13,651 (78.87%) | 82 | 9 | 52 | 3 | 224 | 87 | 0 | 1 | 2 | 4 |
+| [historysandbox – remotenavigation](focused/remotenavigation.json.gz) on `svgcsstransform` (recorded trees) | 1,860 / 2,326 (79.97%) | 1,882 / 2,326 (80.91%) | 25 | 3 | 17 | 2 | 45 | 3 | 0 | 0 | 0 | 0 |
+| [numberkeys – selectkeys](focused/selectkeys.json.gz) on `svgcsstransform` (recorded trees) | 3,469 / 4,384 (79.13%) | 3,473 / 4,384 (79.22%) | 4 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [inertlinks – connectionallowlistnavigation](focused/connectionallowlistnavigation.json.gz) on `svgcsstransform` (recorded trees) | 3,479 / 4,343 (80.11%) | 3,506 / 4,343 (80.73%) | 33 | 6 | 2 | 3 | 170 | 17 | 0 | 0 | 3 | 1 |
+| [connectionallowlistclient](focused/connectionallowlistclient.json.gz) on `connectionallowlistnavigation` (recorded trees) | 651 / 820 (79.39%) | 648 / 820 (79.02%) | 2 | 5 | 0 | 3 | 2 | 8 | 0 | 0 | 1 | 0 |
+| [workerendmessages](focused/workerendmessages.json.gz) on `partitionedcaches` (recorded trees) | 1,392 / 1,677 (83.01%) | 1,391 / 1,677 (82.95%) | 0 | 1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 |
+| [svgtexture](focused/svgtexture.json.gz) on `compressedteximage3d` (recorded trees) | 734 / 1,008 (72.82%) | 734 / 1,008 (72.82%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [editingattributes – emptysystemid](focused/emptysystemid.json.gz) on `svgcsstransform` (recorded trees) | 3,860 / 5,117 (75.43%) | 3,899 / 5,117 (76.20%) | 40 | 1 | 28 | 0 | 1,568 | 1 | 0 | 0 | 0 | 0 |
+| [measuredirection](focused/measuredirection.json.gz) on `textrunbounds` (recorded trees) | 3,103 / 4,209 (73.72%) | 3,106 / 4,209 (73.79%) | 3 | 0 | 3 | 0 | 33 | 25 | 0 | 0 | 0 | 0 |
+| [capturerange](focused/capturerange.json.gz) on `rtclibtransports` (recorded trees) | 96 / 425 (22.59%) | 96 / 425 (22.59%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [streamencoder](focused/streamencoder.json.gz) on `capturerange` (recorded trees) | 96 / 425 (22.59%) | 96 / 425 (22.59%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [nestedfixedreuse](focused/nestedfixedreuse.json.gz) on `mediarecorder` (recorded trees) | 2,854 / 3,298 (86.54%) | 2,854 / 3,298 (86.54%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [overconstrainederror – playtimeupdate](focused/playtimeupdate.json.gz) on `mediarecorder` (recorded trees) | 905 / 2,161 (41.88%) | 921 / 2,161 (42.62%) | 16 | 0 | 2 | 0 | 211 | 1 | 0 | 0 | 0 | 0 |
+| [unscaledimages](focused/unscaledimages.json.gz) on `opfssync` (recorded trees) | 3,539 / 5,626 (62.90%) | 3,539 / 5,626 (62.90%) | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [sharedfont](focused/sharedfont.json.gz) on `svgcsstransform` (recorded trees) | 3,996 / 5,538 (72.16%) | 3,999 / 5,538 (72.21%) | 3 | 0 | 1 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
+| [textemphasis](focused/textemphasis.json.gz) on `svgcsstransform` (recorded trees) | 690 / 1,053 (65.53%) | 698 / 1,053 (66.29%) | 8 | 0 | 3 | 0 | 70 | 0 | 0 | 0 | 0 | 0 |
+| [margintrim](focused/margintrim.json.gz) on `svgcsstransform` (recorded trees) | 11,026 / 13,365 (82.50%) | 11,078 / 13,365 (82.89%) | 53 | 1 | 41 | 0 | 42 | 1 | 0 | 0 | 0 | 0 |
+| [animatedscreenshot – viewtransitionpaint](focused/viewtransitionpaint.json.gz) on `svgcsstransform` (recorded trees) | 1,402 / 2,217 (63.24%) | 1,727 / 2,217 (77.90%) | 325 | 0 | 303 | 0 | 476 | 2 | 0 | 0 | 2 | 6 |
+| [viewtransitionrule – traversalswap](focused/traversalswap.json.gz) on `viewtransitionpaint` (recorded trees) | 1,727 / 2,217 (77.90%) | 1,801 / 2,217 (81.24%) | 76 | 2 | 72 | 1 | 115 | 0 | 0 | 0 | 1 | 0 |
+| [viewtransitioninput](focused/viewtransitioninput.json.gz) on `traversalswap` (recorded trees) | 1,801 / 2,217 (81.24%) | 1,803 / 2,217 (81.33%) | 3 | 1 | 2 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [topanchormode](focused/topanchormode.json.gz) on `timerclear` (recorded trees) | 1,077 / 1,261 (85.41%) | 1,077 / 1,261 (85.41%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

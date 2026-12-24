@@ -1,1 +1,0 @@
-**Add the top-level site to storage keys.** A key also has the top-level site if the document or any of its ancestors is cross-site, as in Chrome. The Storage specification has only the origin, so `compat_storage_partitioning_enabled` turns this off. Nothing uses it yet.

@@ -1,1 +1,0 @@
-**Step number inputs with the arrow keys.** Up and Down moved the text cursor or did nothing. They now step the value and fire `beforeinput`, `input` and `change`, as in other browsers. With `step=any` they step by one. [Behavior and measurements](notes/library-trial.md#keyboard-patches).
