@@ -12,7 +12,7 @@ A passing URL requires a standalone `PASS`, or `OK` with at least one subtest an
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [current replay revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) has a separate focused comparison below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
-The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Current replay uses the formatted trees. Formatting does not add WPT passes.
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Each pair is declared, not verified: no test or workflow rebuilds the recorded tree and compares it with the formatted one, so check that with rustfmt when adding a pair. Current replay uses the formatted trees, and a workflow job replays the original pin's trees. Formatting does not add WPT passes.
 
 ## Reproduce the comparison
 
@@ -546,7 +546,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 463. **Refresh text segments when line breaking changes.** Recompute segment boundaries when the line-break policy changes dynamically.
 464. **Propagate flex item baselines from the content box.** Include the final block offset when exposing a child baseline to its container.
 465. **Choose flex baselines in visual line order.** Use the lines at the flow edges when wrapping is reversed.
-466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group.
+466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group. The patch removes upstream's `TODO: check inline-axis is parallel to main axis, check no auto cross margins` and does only the second half, so the axis check is [still to do](#upstream-comments-that-stages-466-520-and-522-remove).
 467. **Measure flex baselines from the correct cross edge.** Convert the item’s block-relative distance to the container’s cross direction.
 468. **Align first and last flex baseline groups separately.** Calculate the extent of each group and keep its baseline relative to the line.
 469. **Expose Navigation API navigate and reload methods.** Keep method promises and the supplied info value alive until the matching navigation commits or fails.
@@ -600,9 +600,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 517. **Expose unresolved duration on document timelines.** Return the nullable duration defined for timelines without a fixed end.
 518. **Retain the animation identifier and supplied timeline.** Root the supplied timeline while reading script-controlled keyframe options.
 519. **Validate effect timing through the existing timing update path.** Use the same defaults, easing parser and range checks during construction and updates.
-520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value.
+520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value. The rewritten `GetComputedTiming` [loses upstream's quoted specification text](#upstream-comments-that-stages-466-520-and-522-remove).
 521. **Preserve nullable WebIDL union elements in native sequences.** Wrap the element type before constructing the native sequence type.
-522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames.
+522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames. The rewritten keyframe code [loses upstream's numbered specification steps](#upstream-comments-that-stages-466-520-and-522-remove).
 523. **Connect keyframe effects to targets and pseudo-elements.** Validate pseudo selectors when constructing or retargeting an effect.
 524. **Expose effect and iteration composite operations.** Retain the selected compositing modes across effect updates.
 525. **Copy keyframe effect timing and declarations.** Preserve specified CSS values when constructing an effect from an existing one.
@@ -1603,6 +1603,46 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1520. **Combine the bounds of every run in canvas text.** `fillText()` and `strokeText()` dropped the result of the union and kept the first run’s bounds. A pattern that repeats on one axis is clipped with them, so it cut off the later runs. `measureText()` has its own code, which was right. See [the notes](notes/canvas-measure-text.md).
 1521. **Always make a fieldset establish a formatting context.** A `<fieldset>` with `display: inline`, `list-item` or a table value now uses a flow root, as HTML asks. Before, an inline one was a plain inline box, and table values made table boxes. Modern flex and grid still apply, and `-webkit-box` still doesn't (stage 740). Drop when upstream lays out the anonymous fieldset content box. The pair leaves out three crash tests that time out in some runs of the same build.
 1522. **Add a `MediaRecorder` that refuses to record.** Nothing records yet. `start()` always throws `NotSupportedError`, `isTypeSupported()` is true only for the empty string, and no event ever fires. Sites that find the interface could offer recording and then fail, so `dom_media_recorder_enabled` is off by default and on only in the WPT preferences, not with the experimental features. `BlobEvent` comes with it. The [notes](notes/webrtc-gap-recorder.md) have the plan for real recording.
+1523. **Show SVG images as video posters.** Pass the poster to layout as a cached image instead of a raster key, and size it like any other vector image. Drop when upstream Servo paints vector posters.
+1524. **Support `background-attachment: local`.** Position the layer in the scrollable overflow area and scroll it with the contents, while still clipping it to the padding box. Drop when upstream Servo parses the keyword.
+1525. **Clip SVG content to `clip-path` shapes.** Basic shapes, `path()` and reference boxes on elements inside an inline SVG were lost when it became an image. Keep them in its style and turn them into paths in usvg. Drop when usvg reads basic shapes.
+1526. **Space out border image tiles.** WebRender has no `space` repeat, so place whole tiles one by one with equal gaps when a border image asks for it. Drop when WebRender supports the mode.
+1527. **Size border images from their slices when the width is `auto`.** Use the natural size of the slice, and fall back to the border width without one. Drop when upstream Servo reads the natural size.
+1528. **Support `font-size-adjust`.** Scale each font so the chosen metric matches the requested ratio, including fallback fonts. The property is behind `layout_css_font_size_adjust_enabled`. Drop when upstream Servo has the property.
+1529. **Leave the background of inline SVG to its box.** The background was painted by the box and again by the image inside it. Drop when upstream Servo stops serializing it.
+1530. **Paint border images on borders without width.** `border-image-width` or `border-image-outset` can give the image an area even when every border is zero. Drop when upstream Servo checks the image area.
+1531. **Keep the aspect ratio of rounded background tiles.** When `background-repeat: round` changes one side of a tile and the other is `auto`, scale both. Drop when upstream Servo follows the rounding rules.
+1532. **Hold the load event until layout images are decoded.** Images that only styles use, such as those of `shape-outside` or a border, could arrive after `load`. Lay out once before firing the event so they are requested, unless the document has no author styles, `background` attributes or inline SVG. Drop when upstream Servo delays the event for style images.
+1533. **Clip boxes to any shapes of a `clipPath` element.** Take the union of its rectangles, circles, ellipses, lines, polygons and paths, each with its own `clip-rule`. Drop when upstream Servo clips to more than one shape.
+1534. **Resolve fragment-only `clip-path` URLs in the document.** `url(#clip)` always means the current document, but a `<base>` element or an external stylesheet changed what it matched. Stylo now reports such URLs instead of logging an error. Drop when upstream Servo resolves local URLs.
+1535. **Lay out table cells that are orthogonal to their table.** Give a cell in the other writing mode an available size in its own inline axis, and measure its block size for the column. Drop when upstream Servo supports orthogonal cells.
+1536. **Align the middle of inline boxes in vertical text.** Half the x-height counts from the alphabetic baseline, which is not the one that upright lines align to. Drop when upstream Servo uses the dominant baseline.
+1537. **Support `text-overflow`.** Replace the text that passes the end of a line with an ellipsis or a string when painting. Selection, hit testing and the scrollable area keep the whole text. The start of the line and atomic inlines are still clipped. The property is behind `layout_css_text_overflow_enabled`. An editor with the caret in the line shows all of its text. Boxes with scroll bars are left alone, because the text would stay hidden after scrolling. Drop when upstream Servo has the property.
+1538. **Size columns of flex items from their flex base sizes.** An automatic height is the sum of the hypothetical sizes, as in other engines, and a wrapping container takes the longest line. Drop when upstream Servo matches.
+1539. **Paint column rules above the border.** A rule wider than its gap covers the border of its container. Drop when upstream Servo paints column rules.
+1540. **Clip replaced contents to the curve of the content box.** With padding and a `border-radius`, images were rounded at the padding edge. HTML asks for `overflow-clip-margin: content-box`. Drop when upstream Servo has the same rule.
+1541. **Support `x` and `y` on images.** Both give the border edge in the document without transforms, or zero without a box. Drop when upstream Servo has the attributes.
+1542. **Break content across columns without height.** A row with a height of zero kept everything in the first column. Use at least a pixel for each column, as other engines do. Drop when upstream Servo has a minimum.
+1543. **Flatten transforms inside boxes that end a 3D rendering context.** WebRender flattens at reference frames, so a transform inside a plain table in a `preserve-3d` box still reached the outer scene. Drop when upstream Servo gives such boxes a frame.
+1544. **Scroll fixed backgrounds with transformed boxes.** `background-attachment: fixed` means `scroll` for a box with a transform on itself or an ancestor. The root is the exception. Drop when upstream Servo follows CSS Transforms.
+1545. **Ignore the `display` of `<br>`.** Other engines always break the line, whether it is a block or an inline block. An author value for `content` still makes it an ordinary element. Drop when upstream Servo does the same.
+1546. **Fit vector border images without a size to their area.** An SVG with only a `viewBox` was cut at its default size, which put the slices in the wrong place. Drop when upstream Servo uses the default sizing algorithm.
+1547. **Size gradient border images from their slices.** With `border-image-width: auto`, other engines use the slices even for a gradient or color. CSS Backgrounds asks for the border width, so `compat_border_image_auto_width_enabled` turns this off. Drop when upstream Servo does the same, or the specification is followed elsewhere.
+1548. **Support the `grid`, `overflow-block`, `overflow-inline` and `update` media features.** Taken from the Gecko side of Stylo, with the same answers. Drop when Stylo shares them.
+1549. **Reject a dangling comma in an SVG transform.** The list is invalid with a comma before the first function or after the last one. Drop when svgtypes rejects it.
+1550. **Read the color from the `background` shorthand in SVG images.** usvg only knew `background-color`. Drop when usvg reads the shorthand.
+1551. **Copy pattern tiles that land on whole pixels.** Filtering blurred the edges inside a tile that needed no scaling. Drop when resvg does this.
+1552. **Join nested clipped children of a `clipPath`.** Two children with clips of their own cancelled out where they overlapped. Drop when resvg joins them.
+1553. **Lay out SVG images without a size in their viewport.** An image without a `viewBox` was drawn at 300 by 150 pixels and stretched, which turned circles into ellipses. Parse it again for the size it is drawn at, so its percentages use that size. Drop when upstream Servo passes the viewport to usvg.
+1554. **Keep the size of capitals next to synthetic small caps.** Only the letters that small capitals replace become smaller, and not digits or capitals. Drop when upstream Servo does the same.
+1555. **Support every value of `font-variant-caps`.** Turn on the features that each value names, with the fallbacks to small capitals and synthesis from CSS Fonts. The new values are behind `layout_css_font_variant_caps_all_values_enabled`. Drop when upstream Servo has them.
+1556. **Fix the tag of contextual swashes.** `swash()` turned on `cwsh`, which is not a feature. The tag is `cswh`. Drop when upstream Servo has the right one.
+1557. **Give capitalized digraphs their titlecase form.** `text-transform: capitalize` turns `Ǆ` into `ǅ`, as in other browsers. CSS Text only changes lowercase letters, so `compat_titlecase_digraphs_enabled` turns this off. Drop when upstream Servo does the same, or the page changes.
+1558. **Shape a leading joiner with the letter after it.** A zero width joiner at the start of a text took the first font of the list, so the letter lost its joined form when it came from another one. Drop when upstream Servo picks one font for both.
+1559. **Cache fonts per `@font-face` rule.** Rules that share a URL also shared a font, so each could get the `font-feature-settings`, family name or metrics of the other, depending on which loaded first. Drop when upstream Servo keeps them apart.
+1560. **Place static positions from the start side of their parent.** An absolutely positioned box in `vertical-rl` text started at the right edge and grew out of its parent, because only the inline direction was compared with the containing block. Compare the physical sides of both axes. Drop when upstream Servo does.
+1561. **Let a scrollable `<body>` report its own scrolling area in quirks mode.** `scrollWidth` and `scrollHeight` gave the viewport even when the body was potentially scrollable. Drop when upstream Servo checks it.
+1562. **Add a preference that turns off `columnflexsize`.** With `compat_flex_column_size_enabled` off, the automatic height of a column flex container follows the CSS Flexbox algorithm again. It is on by default. Drop together with `columnflexsize`.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -2283,7 +2323,7 @@ The known security advisories for the crates in Servo's `Cargo.lock` are in `res
 
 The distinct reports of the AddressSanitizer and ThreadSanitizer builds are in `results/sanitizer.json`, for the newest stage that has such builds and for unpatched Servo. A readiness check on the dashboard shows AddressSanitizer's count, with ThreadSanitizer's in its note. `python3 scripts/servo_sanitizer.py --stage STAGE --sanitizer asan --fuzz DIR --wpt RAW --save` counts a build's reports again.
 
-The JetStream scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' score beside Chrome's. `scripts/servo_benchmarks.py` runs the benchmark, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
+The JetStream and MotionMark scores are in `results/benchmarks.json`, for the newest stage measured, unpatched Servo and Chrome on one machine. A readiness check on the dashboard shows the series' JetStream score beside Chrome's. The MotionMark scores come from a machine without a GPU, so they only compare Servo builds with each other. The dashboard's MotionMark check counts the tests that run to the end instead. `scripts/servo_benchmarks.py` runs both, and [the note](notes/jetstream-and-motionmark.md) has the commands and the scores of each test.
 
 The pages whose result changes between runs of one build are in `results/flaky/`, for the newest stage measured, unpatched Servo and four browsers' runs on wpt.fyi. A readiness check on the dashboard shows the share for the series. `scripts/servo_flaky.py` picks the sample and saves the runs, and [the note](notes/flaky-results.md) has the method.
 
@@ -2355,11 +2395,43 @@ Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred
 
 The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135.
 
-All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
+All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The result file names the trees pinned when it was saved, so [the historical pins](previous.json) keep the measured ones beside them, under `measured` in the `canvasmath` record. Those two trees are not in the repository and cannot be rebuilt from it. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
 
 The [paired rerun](results/batches/siblingsubtree-canvasmath-losses.json.gz) covered all 97 pages that lost a pass at either level or newly reported an error, timeout or crash. Fourteen of 28 page losses and 59 of 135 assertion losses repeated. Another 30 assertion losses appeared on the rerun. Thirteen previous crash reports cleared and eight new ones appeared, for nine total. Only the history traversal crash repeated among the eight new reports.
 
 Later focused checks recovered the file input and popover inside clamped lines, the flex baseline during font loading and two shape gradient cases. Dynamic MathML operator spacing and an SVG paragraph background still need corrections. The [support table](results/progress.md) keeps every original full result, including failures subsequently resolved in focused runs.
+
+No bisect over stages 394–531 was run for the fourteen page losses that repeated. This is what each page did in the later full runs, through `svgimagesize` at stage 1210. Thirteen pass there.
+
+| Page | After stage 531 | At stage 1210 |
+|---|---|---|
+| `mathml/presentation-markup/operators/mo-form-dynamic.html` | Fails at 531 and 638, passes from 819. Stage 448 kept an operator's inferred form in a box that stage 491 began to reuse. Stage 739 rebuilds such operators with their row. | PASS |
+| `css/css-overflow/line-clamp/line-clamp-034.html`, `line-clamp-037.html`, `line-clamp-form-fieldset-001.tentative.html`, `line-clamp-form-input-001.tentative.html`, `line-clamp-with-popover-001.html` | Fail at 531 only, pass from 638. | PASS |
+| `css/compositing/mix-blend-mode/mix-blend-mode-paragraph-background-image.html` | Fails at 531 and 638, passes from 819. Its SVG background has no dimensions and covered 2,178 of the tile's 10,000 pixels until the correction recorded with the checks through stage 823. | PASS |
+| `css/css-flexbox/flex-baseline-overflow-hidden.html` | A failing assertion at 531 only. The baseline was read while the font loaded. | PASS |
+| `css/css-shapes/shape-outside/shape-image/gradients/shape-outside-radial-gradient-003.html` and `-004.html` | A failing assertion at 531 only. | PASS |
+| `IndexedDB/idbtransaction-oncomplete.any.sharedworker.html` | A failing assertion at 531, 846 and 894, passes at 638, 819, 825 and 1210. Unstable. | PASS |
+| `html/semantics/forms/the-input-element/show-picker-does-not-focus.html` | ERROR at 531 and 819, passes at the other five. Unstable. | PASS |
+| `infrastructure/testdriver/click_iframe.html` | A failing assertion at 265, 531, 638 and 825, passes at 394, 819 and from 846. Unstable, and already so before stage 394. | PASS |
+| `intersection-observer/v2/delay-without-track-visibility.html` | Passes at 819 and 846 and fails one assertion at 531, 638, 825, 894 and 1210. Unstable. | OK, with "'delay' throttles the frequency of notifications without trackVisibility" failing |
+
+Each of the four unstable pages changed result at least twice across these runs. Three of them did so between `scrollsettle` and `containershorthand`, which are six stages apart. A page like that can lose its pass in two runs of one build pair without a patch in 394–531 being the cause, and a bisect would need repeats of each build to say more. The last one counts notifications against a timer.
+
+### Web Animations stages before the preference was on
+
+Stages 518–529, 535–545 and 552–557 are behind `dom_web_animations_enabled`. The runner used the standard preferences, which left it off until stage 691 added it to the experimental profile. So the focused pairs of those stages show no change, such as [`animationprogress`](results/focused/animationprogress.json.gz) at 6 / 50 before and after, and no saved pair has the feature on at both ends of them. The three [controls that force the preference](results/controls/historyobjects-cssdetachgroups-pref.json.gz) start at stage 566, after all of them.
+
+The [`scrollsettle` full run](results/full/scrollsettle.json.xz) at stage 819 is the first to measure these stages with the feature on. Between the full runs at 638 and 819, `web-animations` went from 35 to 169 of 209 URLs, `css/css-animations` from 121 to 189 of 220 and `css/css-transitions` from 86 to 129 of 151. The [1,278-page animation check](results/batches/svgeventoffsets-scrollsettle.json.gz) from stage 690 to 819 spans the switch. Both measure the stages together with everything else up to 819. What each of the earlier patches changes on its own was never measured.
+
+### Upstream comments that stages 466, 520 and 522 remove
+
+Three patches delete upstream comments that their change does not make wrong:
+
+- 466 removes `// TODO: check inline-axis is parallel to main axis, check no auto cross margins` from `components/layout/flexbox/layout.rs` and implements only the auto margin half.
+- 520 removes the quoted specification text in `AnimationEffect::GetComputedTiming`, and a `FIXME` about placeholder values.
+- 522 removes the numbered steps of the keyframe algorithms it rewrites, and the note that says where the implementation departs from them.
+
+They are not restored in place. A comment is part of the source tree, so putting one back changes the Servo tree hash of that stage and of every later one, more than a thousand in all. Each saved focused pair and full run is checked against those hashes. The only re-pin the reader accepts without a new measurement is a pair of trees that differ by formatting, and a comment is not formatting. Restore them when a patch is next rewritten for another reason, or when it is prepared for upstream. No later patch puts any of them back.
 
 ### History object restoration
 
@@ -2375,7 +2447,7 @@ The [matched repeat](results/batches/canvasmath-svgsubpixels.json.gz) covers 51 
 
 Two balanced text cases ignored clamping when a prefixed declaration was also present. Both recovered by stage 665. Two skew cases with invalid units recovered after the change to SVG transform parsing. A table caption check still depends on whether different boxes see the same font while Ahem loads. Its widths agree once fonts settle. Initial MathML spacing checks are also sensitive to font delivery on both sides of this comparison.
 
-All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`. Replay includes Rust formatting changes verified by comparing the formatted sources.
+All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`, kept under `measured` in the `svgsubpixels` record of [the historical pins](previous.json). Replay includes Rust formatting changes verified by comparing the formatted sources.
 
 ### Focused checks through stage 823
 

@@ -9,12 +9,13 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, build, burndown, by_age, by_removal,
-    devtools_measure, estimate,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, build, burndown,
+    by_age, by_removal, devtools_measure, estimate,
     first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
-    multiprocess_measure, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
+    multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
+from servo_dashboard import TEMPLATE
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
 
@@ -144,6 +145,19 @@ class DashboardTests(unittest.TestCase):
                          "Ubuntu 24.04, 23 December 2026. Unpatched Servo has no score, because it does not finish every test.")
         # A benchmark with no saved runs leaves its check without data.
         self.assertEqual(benchmark_measure({"jetstream": suite}, "motionmark", {"new": 7}), {})
+
+    def test_benchmark_tests_check_counts_the_tests_that_run_to_the_end(self):
+        def result(tests, **failures):
+            return {"score": None, "tests": {test: {"score": 1} for test in tests}, "failures": failures}
+
+        suite = {"results": {"series": result(["a", "b", "c"]), "chrome": result(["a", "b", "c"]),
+                             # A test that failed in some runs still has a score, and one that never ran has none.
+                             "base": result(["a", "b"], b={"runs": 1}, c={"runs": 5})}}
+        self.assertEqual(benchmark_tests_measure({"motionmark": suite}, "motionmark"),
+                         {"passed": 3, "urls": 3, "browsers": {"chrome": 3}, "best": "chrome"})
+        suite["results"]["series"] = suite["results"].pop("base")
+        self.assertEqual(benchmark_tests_measure({"motionmark": suite}, "motionmark")["passed"], 1)
+        self.assertEqual(benchmark_tests_measure({}, "motionmark"), {})
 
     def test_baseline_check_counts_the_widely_available_features_with_pages(self):
         features = {"grid": {"level": "high", "mapped": 2, "javascript": False, "tests": ["a", "b"]},
@@ -292,6 +306,18 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("0 of 3,663 differ, on 404 pages at stage 1,300 (b). Its pages leave out the known differences. "
                       "4 of 21 tab test cases failed.", found["note"])
 
+    def test_crash_list_names_the_stage_it_was_examined_at(self):
+        rows = [{"url": "a.html", "nightly": "CRASH", "later": "TIMEOUT", "other": "PASS",
+                 "later_evidence": "log", "later_observation": "Hung"}]
+        self.assertEqual(recurring_crashes(rows, {"a.html": "PASS"}), ("later", [{
+            "url": "a.html", "nightly": "CRASH", "examined": "TIMEOUT", "latest": "PASS",
+            "observation": "Hung", "evidence": "log"}]))
+        with self.assertRaisesRegex(ValueError, "one observation"):
+            recurring_crashes([{"url": "a.html", "nightly": "CRASH"}], {})
+        # The page takes the stage from the data, so it shows another one without a change.
+        self.assertNotIn("svgroot", TEMPLATE.read_text().split('<details id="recurring">')[1].split("</details>")[0])
+        self.assertNotRegex(TEMPLATE.read_text(), r"r\.svgroot")
+
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
@@ -368,7 +394,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual({row["last"] if row["first"] == row["last"] else f"{row['first']} – {row['last']}":
                           [row[key] for key in ("before", "after", "gains", "losses", "priority_gains",
                                                 "priority_losses", "sub_gains", "sub_losses",
-                                                "left_crash", "new_crash")]
+                                                "left_crash", "new_crash", "new_timeout", "new_error")]
                           for row in data["focused"]},
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("focused.md", "| [").items()})
@@ -433,6 +459,8 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("fetch('data.json')", page)
             saved = json.loads((Path(folder) / "data.json").read_text())
             self.assertEqual(saved["runs"][-1]["passed"], latest["passed"])
+        self.assertEqual(data["recurring_stage"], {"name": "svgroot", "stage": 159})
+        self.assertEqual(set(data["recurring"][0]), {"url", "nightly", "examined", "latest", "observation", "evidence"})
 
 
 if __name__ == "__main__":

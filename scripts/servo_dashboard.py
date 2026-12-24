@@ -300,6 +300,22 @@ def benchmark_measure(saved, name, index):
             "scores": {browser: results[browser]["score"] for browser in MAJOR if results.get(browser, {}).get("score")}}
 
 
+def benchmark_tests_measure(saved, name):
+    """Count the tests of one benchmark that run to the end, for the series and for the other browsers.
+
+    This stands in for a score that says little, as MotionMark's does on a machine with no graphics card.
+    """
+    if not (suite := saved.get(name)):
+        return {}
+    results = suite["results"]
+    tests = set().union(*(set(result["tests"]) | set(result["failures"]) for result in results.values()))
+    ran = {browser: sum(test not in result["failures"] for test in result["tests"]) for browser, result in results.items()}
+    found = {"passed": ran["series"], "urls": len(tests)}
+    if others := {browser: ran[browser] for browser in MAJOR if browser in ran}:
+        found.update(browsers=others, best=max(others, key=others.get))
+    return found
+
+
 def devtools_measure(saved, stages):
     """Count the developer tools features that work at the newest saved stage, beside Firefox's."""
     rows = {name: servo_devtools.counts(result)["All"] for name, result in saved["browsers"].items()}
@@ -540,6 +556,7 @@ def focused(index, priority, inventory):
             "priority_gains": delta["priority+"], "priority_losses": delta["priority-"],
             "sub_gains": delta["sub+"], "sub_losses": delta["sub-"],
             "left_crash": delta["crash-"], "new_crash": delta["crash+"],
+            "new_timeout": delta["timeout+"], "new_error": delta["error+"],
         })
         if record := measured[-1].get("recorded_sources"):
             rows[-1].update(measured_base=record["stages"][0], replay_base=previous)
@@ -572,6 +589,19 @@ def combined_run(found, browsers, groups):
             "priority_gains": len(gained & groups["priority"]),
             "priority_losses": len(lost & groups["priority"]),
             "file": f"{REPOSITORY}servo/results/combined/{servo_combined.REPORT}"}, gained, lost
+
+
+def recurring_crashes(rows, latest):
+    """Return the stage the saved crash list was last examined at, and each page with what that found.
+
+    The list names the stage in its `STAGE_observation` and `STAGE_evidence` columns.
+    """
+    examined = [name.removesuffix("_observation") for name in (rows[0] if rows else ()) if name.endswith("_observation")]
+    if len(examined) != 1:
+        raise ValueError("The recurring crash list needs one observation column")
+    stage = examined[0]
+    return stage, [{"url": row["url"], "nightly": row["nightly"], "examined": row[stage], "latest": latest[row["url"]],
+                    "observation": row[f"{stage}_observation"], "evidence": row[f"{stage}_evidence"]} for row in rows]
 
 
 def build():
@@ -700,7 +730,7 @@ def build():
         })
 
     with (RESULTS / "recurring.csv").open() as stream:
-        recurring = [{**row, "latest": latest_rows[row["url"]]} for row in csv.DictReader(stream)]
+        examined, recurring = recurring_crashes(list(csv.DictReader(stream)), latest_rows)
     crashes = [{"url": test, "nightly": servo[test], "estimate": landed[test],
                 "browsers": [product for product in PRODUCTS if test in browsers[product]]}
                for test in sorted(latest_rows) if latest_rows[test] == "CRASH"]
@@ -746,6 +776,7 @@ def build():
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
         "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
+        "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
         "flaky": flaky_measure(servo_flaky.load(), index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
         "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),
@@ -811,7 +842,8 @@ def build():
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
-        "crashes": crashes, "recurring": recurring, "blitz": blitz,
+        "crashes": crashes, "recurring": recurring,
+        "recurring_stage": {"name": examined, "stage": index[examined]}, "blitz": blitz,
         "media": {**media, "number": index[media["stage"]]},
         "webgl": webgl,
     }

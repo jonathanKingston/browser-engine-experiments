@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
 from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
-from servo_results import comparisons, encode, load_pair, main, read, render, save_pair, summary
+from servo_results import HEADER, comparisons, encode, load_pair, main, read, render, save_pair, summary
 from servo_score import DATA, PINS, RESULTS
 from setup import git
 
@@ -133,7 +133,17 @@ class ServoResultsTests(unittest.TestCase):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
         after = {"a": ["TIMEOUT", []], "b": ["FAIL", []], "c": ["CRASH", []]}
         row = summary("set", before, after, set())
-        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 |"))
+        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 | 1 | 0 |"))
+
+    def test_new_timeouts_and_errors_have_their_own_columns(self):
+        # None of these pages passed before, so no URL or subtest column moves.
+        before = {"a": ["OK", [["one", "FAIL"]]], "b": ["FAIL", []], "c": ["TIMEOUT", []], "d": ["ERROR", []],
+                  "e": ["TIMEOUT", []]}
+        after = {"a": ["TIMEOUT", [["one", "FAIL"]]], "b": ["ERROR", []], "c": ["TIMEOUT", []], "d": ["TIMEOUT", []],
+                 "e": ["FAIL", []]}
+        row = summary("set", before, after, set())
+        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 |"), row)
+        self.assertEqual(len(row.split("|")), len(HEADER[0].split("|")))
 
     def test_saved_series(self):
         self.assertEqual(render(), (RESULTS / "focused.md").read_text())
