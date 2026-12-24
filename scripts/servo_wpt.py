@@ -114,6 +114,7 @@ def panics(log):
 
 def main():
     # wptrunner workers put a different setup.py on sys.path.
+    import servo_sanitizer
     from servo_score import PINS, source_pins
     from setup import check_wpt
 
@@ -129,6 +130,10 @@ def main():
                         help="also keep wptrunner's raw log, which holds the screenshots of "
                              "each reftest with an unexpected result")
     parser.add_argument("--processes", type=int)
+    parser.add_argument("--timeout-multiplier", type=float,
+                        help="lengthen WPT's timeouts, by 4 for --sanitizer unless this says otherwise")
+    parser.add_argument("--sanitizer", choices=["asan", "tsan"],
+                        help="run STAGE-asan or STAGE-tsan, which needs --raw-log to keep the sanitizer's reports")
     parser.add_argument("--multiprocess", action="store_true",
                         help="run pages in content processes, and keep the browser's output beside the report")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -143,7 +148,9 @@ def main():
     else:
         wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
-    binary = engine / "target/release" / args.stage
+    binary = engine / "target/release" / (args.stage + (f"-{args.sanitizer}" if args.sanitizer else ""))
+    if args.sanitizer and not args.raw_log:
+        parser.error("--sanitizer needs --raw-log")
     if not binary.is_file():
         parser.error(f"Build {args.stage} first")
     log = args.report.resolve().with_suffix(".log")
@@ -172,6 +179,12 @@ def main():
     ]
     if args.multiprocess:
         options += ["--binary-arg=--multiprocess", "--log-raw", str(log)]
+    if args.sanitizer:
+        os.environ.update(servo_sanitizer.environment(os.environ))
+    # A sanitizer build is slower, and naming the frames of a report takes seconds more.
+    multiplier = args.timeout_multiplier or (4 if args.sanitizer else None)
+    if multiplier:
+        options += ["--timeout-multiplier", str(multiplier)]
     if args.raw_log:
         options += ["--log-raw", str(args.raw_log.resolve())]
     if args.urls:
@@ -206,6 +219,8 @@ def main():
             info["harness"] = args.harness
         if args.multiprocess:
             info["multiprocess"] = True
+        if args.sanitizer:
+            info["sanitizer"] = args.sanitizer
         return info
 
     wpttest.get_run_info = pinned_run_info
