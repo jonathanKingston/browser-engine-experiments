@@ -141,15 +141,15 @@ These are pages 301 to 600 of the oldest `css/` tests that Chrome and Safari pas
 
 - `css-overflow/`: `text-overflow-010.html`, `text-overflow-012.html`, `text-overflow-022.html`
 
-**2: The `hyphens` property and hyphens at soft hyphens. Covered by #598.**
+**3: The `hyphens` property and hyphens at soft hyphens. Covered by #598.**
 
+- `css-text/parsing/`: `hyphens-valid.html`
 - `css-text/hyphens/`: `hyphens-shaping-002.html`, `shy-styling-001.html`
 
-**6: Language line breaks, breaks after `nowrap`, control characters and whitespace beside `::first-letter`.**
+**5: Language line breaks, breaks after `nowrap`, control characters and whitespace beside `::first-letter`.**
 
 - `css-text/word-break/`: `word-break-normal-bo-000.html`
 - `css-pseudo/`: `first-letter-and-whitespace.html`
-- `css-text/parsing/`: `hyphens-valid.html`
 - `css-text/white-space/`: `white-space-wrap-after-nowrap-001.html`, `control-chars-00C.html`
 - `css-text/line-breaking/`: `line-breaking-018.html`
 
