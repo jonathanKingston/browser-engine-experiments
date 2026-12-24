@@ -1,1 +1,0 @@
-**List dedicated and shared workers as service worker clients.** `matchAll()`, `get()` and `claim()` only saw documents. The constellation now lists a worker once it has checked the origin, and tells the service worker manager when the worker ends.

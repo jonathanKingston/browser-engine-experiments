@@ -1,1 +1,0 @@
-**Check navigations against `Connection-Allowlist`.** Links, forms, scripts and middle clicks use the list of the page that starts them, for top-level windows too. A new window starts with the policies of its opener. [Causes and measurements](notes/connection-allowlist.md).

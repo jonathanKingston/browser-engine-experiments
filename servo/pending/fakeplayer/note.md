@@ -1,1 +1,0 @@
-**Play fake devices in the dummy media backend.** The player sends a test picture at the size and rate of the track, and moves on in real time. It plays nothing else, so a page can’t pass with media that never arrived. Clones get a source of their own. See [the notes](notes/media-capture.md).

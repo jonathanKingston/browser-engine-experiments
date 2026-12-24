@@ -1,1 +1,0 @@
-**Send input to the root element while a transition waits.** Rendering stops while the update callback of a view transition runs, and Servo held back input with it. A callback that waited for a click or a pointer event timed out. Handle input without rendering and target the root element.

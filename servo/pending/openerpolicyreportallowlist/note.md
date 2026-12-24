@@ -1,0 +1,1 @@
+**Check opener policy reports against the `Connection-Allowlist` of the page that asked for them.** They had no policies, so a report could go to an endpoint outside the page's list. [Causes and measurements](notes/connection-allowlist.md).

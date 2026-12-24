@@ -1,0 +1,1 @@
+**Keep the font size and the link when typing replaces a selection.** The typed text was wrapped in `<font size="7">`, because `insertText` compared nothing before it restored the font size and could not read a size in pixels. It now only restores a font size or a link that has changed, as the specification says. Send upstream.

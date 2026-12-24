@@ -1,1 +1,0 @@
-**Claim `blob:` URL workers with their creator.** No scope matches a `blob:` URL, so `claim()` left them out although they inherit a service worker from their creator. This differs from the specification, so `compat_blob_worker_claim_enabled` turns it off.

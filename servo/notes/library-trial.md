@@ -235,6 +235,8 @@ Servo draws an inline SVG as one picture, so the elements inside it have styles 
 
 `svg-geometry` now passes in every app. In WPT, 819 more assertions pass and none are lost. `a.target-dynamic-update.html` failed before and now times out: it gets as far as clicking a link drawn by `<use>`.
 
+The entries were refitted to stage 1756 and measured there again, on the same 5,801 WPT pages: 4,657 pass before and 4,692 after, with 818 more assertions and none lost. The link page still times out. The other rows are from stage 1522.
+
 We also compared 11 pages with Chromium at 5,929 points each. Six match at every point. The other five differ at 499 points in all: 388 for `clip-path: circle()`, and the rest along edges. In 300 random SVGs that a script then changed, no position or hit differed from a fresh copy of the page.
 
 `Charts-observable-plot`, `React-Stockcharts-SVG` and `TodoMVC-JavaScript-ES5-Complex-DOM` in Speedometer took the same time before and after, within the spread of five runs. A hit test looks at every element of the SVG under the point. With 10,000 circles it takes about 4 ms in a quick build, and with 10,000 stroked rectangles about 7 ms.
