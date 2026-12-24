@@ -9,7 +9,7 @@ sys.path.insert(0, str(HERE.parent / "scripts"))
 from servo_score import PINS
 
 # Their ancestors come with them.
-NAMES = ["observerinit", "rtcparameters", "rtclibnotices"]
+NAMES = ["observerinit", "rtcparameters", "rtclibplatforms", "rtclibnotices"]
 
 
 def main():
