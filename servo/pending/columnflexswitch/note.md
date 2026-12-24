@@ -1,1 +1,0 @@
-**Let a preference turn off web compatible column flex sizing.** `columnflexsize` departs from the size that CSS Flexbox gives an automatically tall column. Without `compat_flex_column_size_enabled`, the size follows the specification again. The default does not change. Drop with `columnflexsize`.
