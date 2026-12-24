@@ -429,7 +429,10 @@ RELAYOUT = """
   const reset=()=>all.forEach(e=>{if(e.scrollTop)e.scrollTop=0;if(e.scrollLeft)e.scrollLeft=0});
   scrollTo(0,0);reset();await F();reset();L();
   const before=snap(),root=document.documentElement;
-  root.style.display='none';L();await F();root.style.display='';L();reset();scrollTo(0,0);L();
+  // A frame decides which content-visibility: auto contents are skipped. One without boxes
+  // forgets that, and the layout from scratch would then skip other contents.
+  const auto=all.some(e=>getComputedStyle(e).contentVisibility=='auto');
+  root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
   const after=snap(),near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
   const i=before.findIndex((b,n)=>!b.every((v,k)=>near(v,after[n][k])));
   if(i>=0)console.log('FUZZ-DIFF '+all[i].localName+' '+(all[i].id||'-')+' '+before[i].map(Math.round)+' -> '+after[i].map(Math.round));
