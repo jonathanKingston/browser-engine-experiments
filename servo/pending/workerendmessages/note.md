@@ -1,1 +1,0 @@
-**Send the messages of a service worker before it is terminated.** A worker reported the end of an event at once, while `MessagePort.postMessage()` sends from a task. If a newer worker was waiting, the old one could be terminated in between, and its last messages were lost. Report the end of an event from the same task queue.

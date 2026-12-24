@@ -1,1 +1,0 @@
-**Upload compressed data to 2D array textures.** Add `compressedTexImage3D` and `compressedTexSubImage3D` from arrays, for S3TC only. The forms that read a pixel buffer are still missing. Results are in [the WebGL 3D texture note](notes/webgl-3d-textures.md). Drop when upstream Servo implements it.

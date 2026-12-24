@@ -1,1 +1,0 @@
-**Restore the scroll position of a document that is loaded again.** Keep the position and the `scrollRestoration` mode of each entry when the document is discarded, and restore them before its `load` event.

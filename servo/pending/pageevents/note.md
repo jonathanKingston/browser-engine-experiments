@@ -1,1 +1,0 @@
-**Fire `pageswap` and `pagereveal`.** Add both events and their constructors. `pagereveal` fires once each time a document becomes active, before its first animation frame. `pageswap` fires just before `pagehide` and describes a navigation of the same origin with a `NavigationActivation`. Both are behind `dom_view_transitions_enabled`.

@@ -1,1 +1,0 @@
-**Upload pixel buffers to 3D textures.** Check the range that the layout covers against the size of the buffer. The driver applies the row length and image height, which are reset afterwards. Results are in [the WebGL 3D texture note](notes/webgl-3d-textures.md). Drop when upstream Servo implements it.

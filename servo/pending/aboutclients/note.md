@@ -1,1 +1,0 @@
-**List `about:blank` and `about:srcdoc` documents as service worker clients.** The constellation takes their origin from the pipeline that made them, since that of the URL is opaque. [Window clients](notes/service-worker-clients.md#window-clients).

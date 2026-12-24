@@ -1,1 +1,0 @@
-**Accept a preload response after a redirect.** The preload request kept the URLs that led to it, so its response looked redirected and the page failed to load. Other browsers leave those URLs out, although the specification does not.
