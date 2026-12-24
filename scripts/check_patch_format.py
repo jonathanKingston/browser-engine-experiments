@@ -89,10 +89,14 @@ def check_series(repo, revision, patches, servo=False):
         def git(*options):
             return subprocess.check_output(["git", *options], cwd=repo, env=env, text=True)
 
+        manifests = {}
+
         def manifest(path):
-            found = subprocess.run(["git", "show", ":" + path], cwd=repo, env=env, text=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            return found.stdout if found.returncode == 0 else None
+            if path not in manifests:
+                found = subprocess.run(["git", "show", ":" + path], cwd=repo, env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                manifests[path] = found.stdout if found.returncode == 0 else None
+            return manifests[path]
 
         def diagnostics(blob, path, patch):
             if not blob.strip("0"):
@@ -110,6 +114,7 @@ def check_series(repo, revision, patches, servo=False):
         checked = 0
         for patch, expected in patches:
             git("apply", "--cached", "--whitespace=error-all", patch)
+            manifests.clear()  # A patch can add a crate or change its edition.
             changes = git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
                           "--diff-filter=AM", "-z", tree, "--", "*.rs").split("\0")
             tree = git("write-tree").strip()
