@@ -1,0 +1,1 @@
+**Resolve percentages of orthogonal flows against the fallback size.** In a parent with an indefinite block size, `width` or `height` in percent became `auto`. It now uses the viewport, like the available space. Drop when upstream does the same.

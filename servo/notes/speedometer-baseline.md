@@ -90,6 +90,19 @@ This [pending patch](../pending/siblinginvalidation/note.md) restyles only the d
 * **What is left:** Backbone still takes about 10% longer than unpatched Servo, and jQuery about 13%. These include `formvalidity` and `svgstyle`, which this patch doesn't touch.
 * The machine, build settings and Speedometer version are [the same kind](#how-it-was-measured) as before, in a random browser order each round. [The rounds](../bench/compare/siblinginvalidation) are saved.
 
+## `layoutimageload`
+
+Stage 1532 lays out some documents once more before their `load` event. This moves work out of the timed step of `TodoMVC-Preact-Complex-DOM`, so **the better time of that suite is not a speed-up**. The two Preact suites were timed with and without the patch on 24 December 2026, for 30 rounds. The build was stage 1504 with the 39 patches that later landed as stages 1523 to 1561.
+
+| Suite | Suite time | Whole run | Noise, whole run |
+|---|---|---|---|
+| `TodoMVC-Preact-Complex-DOM` | 0.833 (0.813–0.853) | 1.015 (1.004–1.027) | 1.009 (0.996–1.021) |
+| `TodoMVC-Preact` | 0.993 (0.970–1.016) | 0.997 (0.984–1.011) | 1.015 (0.997–1.034) |
+
+* **Whole run** is the time until the page reports its results. The patch makes it at most slightly longer.
+* **Noise** compares two copies of the build without the patch.
+* The machine and flags are [the same kind](#how-it-was-measured) as before. The times for each round are not saved, and the other suites weren't timed.
+
 ## Four fixes together
 
 Stage 1562, `columnflexswitch`, was timed with and without four pending patches on 24 December 2026: [`linkparse`](../pending/linkparse/note.md), [`sheetorder`](../pending/sheetorder/note.md), [`siblinginvalidation`](../pending/siblinginvalidation/note.md) and [`neverinvalid`](../pending/neverinvalid/note.md). The affected suites ran for 16 rounds and the rest for five.
@@ -157,7 +170,7 @@ One difference from Chromium remains. For one unbroken line of text, `getClientR
 
 ### `React-Stockcharts-SVG`
 
-Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. From its code, stage 351, `svgmutation`, is what redraws it. That stage was not switched off to confirm it.
+Servo draws an inline SVG by serialising it into an image. Every forced layout after a change serialises the whole chart again, even when a script only wants a measurement and nothing is painted. Unpatched Servo does this only when the `<svg>` element itself or its child list changes, so it never redraws this chart after a pan or a zoom. Stage 351, `svgmutation`, is part of the cause. With that stage's extra invalidation switched off, an iteration serialises 17 times instead of 27 and takes 0.797 (0.788–0.806) of the time. What causes the other repeats wasn't traced.
 
 A trial build kept the serialising until the next rendering update. It cut 27 serialisations in an iteration to 4. Five runs of six iterations gave:
 
@@ -168,6 +181,18 @@ A trial build kept the serialising until the next rendering update. It cut 27 se
 | Trial against unpatched | 1.373 (1.350–1.395) |
 
 Some of the last figure is the redrawing that unpatched Servo leaves out. The rest wasn't split up.
+
+[`svgserializelate`](../pending/svgserializelate/note.md) is the patch that came out of the trial. It also serialises 4 times in an iteration. Against stage 1562:
+
+| Suite | Rounds × iterations | Suite time |
+|---|---|---|
+| `React-Stockcharts-SVG` | 5 × 6 | 0.578 (0.566–0.588) |
+| `React-Stockcharts-SVG`, again | 7 × 6 | 0.590 (0.556–0.640) |
+| `Charts-observable-plot` | 5 × 5 | 0.992 (0.980–1.003) |
+| `TodoMVC-Backbone` | 7 × 5 | 1.008 (0.991–1.025) |
+| `TodoMVC-jQuery` | 7 × 2 | 0.978 (0.966–0.990) |
+
+The patch shouldn't affect the two TodoMVC suites, so the jQuery figure is probably noise.
 
 ### WebComponents loading
 
