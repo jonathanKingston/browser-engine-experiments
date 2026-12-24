@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from land_servo import pending
+from land_servo import materialize, pending
 from replay_servo import CRATES, local_sources
 from servo_pending import PENDING, metadata
 from servo_score import DATA, PINS
@@ -70,22 +70,11 @@ def choose(commit=None):
     return runs
 
 
-def materialize(out, trees):
-    """Write the trees to worktrees, because the replay only resumes from landed stages."""
-    root = out / "webrtc"
-    for repo, tree in trees.items():
-        path = root / repo
-        if not path.exists():
-            git(out / repo, "worktree", "add", "--detach", "--no-checkout", path, "HEAD")
-        git(path, "read-tree", "--reset", "-u", tree)
-    return root
-
-
 def test(out, names):
     entries, stages = pending(out, names)
     print("Testing the series with", *([entry["name"] for entry in entries] or ["no entries"]), flush=True)
     trees = (stages or PINS["patches"])[-1]["trees"]
-    root = materialize(out, trees)
+    root = materialize(out, trees, "webrtc")
     env = dict(os.environ, CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
                CARGO_TARGET_DIR=str(out / "webrtc-target"))
     with local_sources(root, [key for key in CRATES if key in trees]) as config:
