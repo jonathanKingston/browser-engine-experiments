@@ -10,6 +10,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import time
 
 from check_patch_format import check_series
 from replay_servo import CRATES, SOURCES, local_sources, prepare
@@ -191,11 +193,17 @@ def brief(stage, entry, position, revisions, note, later, check):
     return "\n".join(lines)
 
 
-def command(agent=None, model=None, server=None):
+def command(agent=None, model=None, server=None, chat=None):
     """Return the command to run and its environment. A local server needs no account."""
-    if agent and (model or server):
-        raise ValueError("--model and --base-url only change the default command")
+    if agent and (model or server or chat):
+        raise ValueError("--model, --base-url and --chat only change the default command")
+    if chat and server:
+        raise ValueError("--chat asks a model directly, and --base-url is for Claude Code")
     env = dict(os.environ)
+    if chat:
+        # No coding agent: this script shows the model each conflict and applies its answer.
+        agent = shlex.join([sys.executable, str(ROOT / "scripts/servo_resolve_chat.py"),
+                            "--url", chat])
     if server:
         env.update(ANTHROPIC_BASE_URL=server, ANTHROPIC_AUTH_TOKEN="local")
     if not agent:
@@ -300,6 +308,16 @@ def accept(candidate, saved, checkout, stage, rebase=REBASE):
     return text
 
 
+def record(out, name, options, history, seconds):
+    """Add one line to trials.jsonl for the stop: who tried, how long, and what each try failed."""
+    entry = {"when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "stage": name,
+             "command": "chat" if options.chat else Path(shlex.split(options.agent)[0]).name,
+             "model": options.model, "type_check": options.check, "attempts": len(history),
+             "minutes": round(seconds / 60, 1), "failed": history, "kept": not history[-1]}
+    with (out / "trials.jsonl").open("a") as stream:
+        stream.write(json.dumps(entry) + "\n")
+
+
 def branch(name):
     return "rebase/" + name
 
@@ -325,7 +343,11 @@ def main():
     parser.add_argument("--agent",
                         help="command that reads the brief on standard input and edits the "
                              "checkout it starts in, in place of Claude Code")
-    parser.add_argument("--model", help="model for Claude Code to use")
+    parser.add_argument("--model", help="model for Claude Code or --chat to use")
+    parser.add_argument("--chat", metavar="URL",
+                        help="ask a model for replacement code directly, with no coding agent. "
+                             "The server speaks the OpenAI chat API, such as muse-inference at "
+                             "http://127.0.0.1:8765")
     parser.add_argument("--base-url",
                         help="server for Claude Code to use that speaks Claude's API, such as "
                              "LM Studio at http://localhost:1234")
@@ -340,7 +362,7 @@ def main():
                         help="commit the resolved stages to a new branch and open a draft")
     args = parser.parse_args()
     try:
-        args.agent, args.env = command(args.agent, args.model, args.base_url)
+        args.agent, args.env = command(args.agent, args.model, args.base_url, args.chat)
     except ValueError as error:
         parser.error(str(error))
     out = args.out.resolve()
@@ -379,16 +401,19 @@ def main():
             upstream_diff(out / "drift", stage, PINS, report["upstream"]))
         text = brief(stage, entry, position, report["upstream"], stage_note(position),
                      later_stages(stage, stages, patched_files()), args.check)
+        started, history = time.monotonic(), []
         for number in range(1, args.attempts + 1):
             print(f"{stage['name']}: attempt {number:,}", flush=True)
             candidate, saved, failures = attempt(out, checkout, stage, pins, text,
                                                  conflicts(report), revisions, args,
                                                  REBASE / "patches")
+            history.append([failure.split("\n")[0] for failure in failures])
             if not failures:
                 break
             print("\n\n".join(failures), flush=True)
             text += ("\n## The last attempt failed\n\n" + "\n\n".join(failures) +
                      "\n\nThe working trees are as you left them. Fix these.\n")
+        record(out, stage["name"], args, history, time.monotonic() - started)
         if failures:
             print(f"{stage['name']} is not resolved. The checkout is in {checkout}.")
             break
