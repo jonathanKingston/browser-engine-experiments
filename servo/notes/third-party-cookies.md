@@ -76,37 +76,40 @@ The permission belongs to the pair of top-level and embedded site. A page that q
 
 ## Results
 
-These numbers are from stage 1299. The entries have since moved to the end of the service worker entries on stage 1504, and are being measured again there.
-
-All 3,372 pages of these directories, the sandboxing pages included, ran on three builds of stage 1299 with one content process:
+All 3,372 pages of these directories, the sandboxing pages included, ran on the entries' base at stage 1504 with one content process:
 
 | Directory | Before | `cookiecontext` | All entries | All, preference off |
 |---|---:|---:|---:|---:|
 | `/storage-access-api/` | 81 | 81 | 120 | 109 |
 | `/cookies/` | 1,113 | 1,113 | 1,114 | 1,113 |
 | `/cookiestore/` | 635 | 635 | 635 | 635 |
-| `/service-workers/` | 2,932 | 2,932 | 2,936 | 2,935 |
-| `/fetch/` | 11,986 | 11,985 | 11,984 | 11,984 |
-| `/websockets/` | 1,694 | 1,693 | 1,692 | 1,694 |
-| `/html/anonymous-iframe/` | 25 | 25 | 25 | 25 |
-| All pages | 21,621 | 21,619 | 21,663 | 21,653 |
+| `/service-workers/` | 3,120 | 3,119 | 3,121 | 3,120 |
+| `/fetch/` | 12,055 | 12,055 | 12,052 | 12,054 |
+| `/websockets/` | 1,697 | 1,697 | 1,696 | 1,697 |
+| `/html/anonymous-iframe/` | 20 | 20 | 20 | 20 |
+| All pages | 21,900 | 21,901 | 21,940 | 21,928 |
 
-The numbers are passing assertions. "Before" is `partitionedworkers`. Between `cookiecontext` and all entries, 51 are gained and 7 lost. Of these, 44 gains and three losses are due to the entries:
+The numbers are passing assertions. "Before" is `partitionedcaches`. Between `cookiecontext` and all entries, 47 are gained and 8 lost. Of these, 44 gains and three losses are due to the entries:
 
 - 39 gains are in `/storage-access-api/`, three in `/cookies/`, one is the third-party part of the service worker page for partitioned cookies, and one is a page that sets the `storage-access` permission.
 - All three losses expect a cookie on another site to be stored, which is what blocking stops. Two are the `;domain=not-web-platform.test` cases of `/cookies/prefix/__secure.header.https.html`, and one is `/websockets/cookies/cross-origin-cookie-set.html`.
 
-The other changes come and go. `clients-get`, `clients-get-cross-origin`, `performance-timeline`, `send-redirect`, `redirect-keepalive`, the duplicate header pages, a `require-corp` shared worker case and the three `stale-while-revalidate` pages fail in some runs of the build without the entries too. In the last three, the server counts the second request before its response is in the cache. `h1-parsing` and a back/forward cache page with a WebSocket each failed once, and passed on every build in three repeats. `waiting` failed once on the first build, and passed four repeats.
+The other five losses come and go. Each page ran six more times on all four:
+
+- `redirect-keepalive` loses two. It timed out in four of the six repeats without the entries, and in two with them.
+- The page with duplicate `Content-Disposition` headers also failed once without the entries.
+- `h1-parsing` failed once, and passed all 24 repeats.
+- `srcdoc-lifecycle-crash` waits for a promise that [may never settle](storage-access.md#a-promise-that-may-never-settle). It timed out in all 24 repeats.
 
 With the preference off, the gains in `/storage-access-api/` come from the permission, which WebDriver can now set. No loss there is due to the entries.
 
 Most of what still fails in `/storage-access-api/` needs access to other stores or the Storage Access Headers. Four assertions need `PermissionStatus.name`, which Servo does not have for any permission.
 
-With several content processes, the 404 pages of [the multiprocess check](multiprocess.md#checking-a-batch) gave the same results in the second of two runs. In the first, `update-not-allowed` timed out. The `/storage-access-api/` and `/cookies/` pages match one process. Nine `/cookiestore/` pages time out at a cookie without a name, and do so without the entries as well. That is the known [upstream bug](multiprocess.md).
+With several content processes, the 404 pages of [the multiprocess check](multiprocess.md#checking-a-batch) agree with one process. `update-not-allowed` timed out in one of the two runs, as it did before at stage 1299. The tab test gives the expected results except for `device-ids`, which also fails without the entries, because `sharedids` came after stage 1504. At stage 1299, the `/storage-access-api/` and `/cookies/` pages matched one process too. Nine `/cookiestore/` pages timed out there at a cookie without a name, with and without the entries. That is the known [upstream bug](multiprocess.md).
 
 ### The local page
 
-[`third-party-cookies.sub.https.html`](../cookies/third-party-cookies.sub.https.html) checks what WPT misses: nested frames, redirects through another site, `about:blank` and sandboxed frames, workers, the limit for each partition, and WebSockets. All 13 checks pass, with one content process and with several. Without the entries, or with the preference off, 12 fail, because they expect blocking.
+[`third-party-cookies.sub.https.html`](../cookies/third-party-cookies.sub.https.html) checks what WPT misses: nested frames, redirects through another site, `about:blank` and sandboxed frames, workers, navigations that a service worker handles, the limit for each partition, and WebSockets. All 17 checks pass, with one content process and with several. Without the entries, or with the preference off, 16 fail, because they expect blocking.
 
 To run it, copy the directory to `cookies/local` in a separate WPT checkout, and run `/cookies/local/third-party-cookies.sub.https.html` there with a new manifest. The pinned manifest doesn't have it.
 
