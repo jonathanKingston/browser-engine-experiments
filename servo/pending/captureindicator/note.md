@@ -1,1 +1,0 @@
-**Show when a camera or microphone is on.** Servo tells the embedder which kinds of devices its pages use. servoshell shows it in the toolbar, on the tab and over pages in fullscreen. See [the notes](notes/media-capture.md).

@@ -1,0 +1,1 @@
+**Keep the current font for bidi control characters.** These are invisible, but Servo looked for a font with a glyph for each. Such a font could make the line taller, and split the text around it into separate runs. On macOS that costs `grouping-pre-reftest-001` its pass. Drop when upstream does the same. `servo/bench/bidi-control-font.html` tests it.

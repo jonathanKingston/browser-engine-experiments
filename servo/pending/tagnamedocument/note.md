@@ -1,1 +1,0 @@
-**Keep the matching rules of a `getElementsByTagName()` list.** Moving the root to an XML document changed which names an existing list matched. The rules now come from the document at the time of the call.

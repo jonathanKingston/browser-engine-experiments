@@ -1,0 +1,394 @@
+Subject: [PATCH] layout: paint background-clip: text through a mask of the text
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 6b70b57e420c09762a0c62aa841d24f9506bd103..f4b276933ead04b9c4b2ee4513b263bb84571f3c 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -65,6 +65,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.backdrop-filter.enabled",
+         preferences.layout_css_backdrop_filter_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.background-clip.text.enabled",
++        preferences.layout_css_background_clip_text_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.columns.enabled",
+         preferences.layout_css_columns_enabled
+@@ -555,6 +559,7 @@ pub struct Preferences {
+     pub layout_css_aspect_ratio_enabled: bool,
+     pub layout_css_at_scope_enabled: bool,
+     pub layout_css_backdrop_filter_enabled: bool,
++    pub layout_css_background_clip_text_enabled: bool,
+     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
+     pub layout_css_columns_enabled: bool,
+     pub layout_css_contain_enabled: bool,
+@@ -878,6 +883,7 @@ impl Preferences {
+             layout_css_aspect_ratio_enabled: false,
+             layout_css_at_scope_enabled: false,
+             layout_css_backdrop_filter_enabled: false,
++            layout_css_background_clip_text_enabled: false,
+             layout_css_columns_enabled: false,
+             layout_css_contain_enabled: false,
+             layout_css_container_queries_enabled: false,
+diff --git a/components/fonts/color_glyph_painter.rs b/components/fonts/color_glyph_painter.rs
+index 588125b94518a2d8535926a3d29ee6203c3e44c8..5dfda51eec60063481e1d0e8f2ca343ffa64249c 100644
+--- a/components/fonts/color_glyph_painter.rs
++++ b/components/fonts/color_glyph_painter.rs
+@@ -336,6 +336,16 @@ fn paint_graph(font: &skrifa::Font, glyph_id: GlyphId) -> Option<ColorGlyph<'_>>
+         .get_with_version(glyph_id, ColorGlyphVersion::ColrV1)
+ }
+ 
++/// The outline of a glyph in font units, with an upward y axis.
++pub(crate) fn glyph_outline(font: &skrifa::Font, glyph_id: GlyphId) -> Option<BezPath> {
++    let mut path = OutlinePath(BezPath::new());
++    font.outline_glyphs()
++        .get(glyph_id)?
++        .draw(&DrawOptions::new(), Default::default(), &mut path)
++        .ok()?;
++    Some(path.0)
++}
++
+ /// Find out how large a glyph is and what it takes to paint it.
+ pub(crate) fn measure_glyph(font: &skrifa::Font, glyph_id: GlyphId) -> MeasuredColorGlyph {
+     let mut size = GraphSize::default();
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 95a08d27f582f0850181ed96ca8c254d04b755ba..1d537fb8590448f72e6353797f3f2559be5d2c76 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -50,11 +50,13 @@ use style::values::computed::{
+     FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric, FontWeight,
+ };
+ use unicode_script::Script;
++use vello_cpu::kurbo::{Affine, BezPath};
+ use webrender_api::{
+     FontInstanceFlags, FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions,
+     FontVariation, SyntheticItalics,
+ };
+ 
++use crate::color_glyph_painter::glyph_outline;
+ use crate::color_glyphs::{ColorGlyphs, default_palette_colors};
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
+@@ -1039,6 +1041,16 @@ impl Font {
+         lookup().unwrap_or_default()
+     }
+ 
++    /// The outline of a glyph at the size of this font, with the origin on the baseline and
++    /// a downward y axis. Synthetic bold and oblique are not applied.
++    pub fn glyph_outline(&self, id: GlyphId) -> Option<BezPath> {
++        let font = self.skrifa_font();
++        let scale =
++            self.horizontal_metrics().em_size.to_f64_px() / font.units_per_em().max(1) as f64;
++        let outline = glyph_outline(font, id.into())?;
++        Some(Affine::scale_non_uniform(scale, -scale) * outline)
++    }
++
+     /// Retrieve just the cached ink bounds for an already shaped glyph.
+     pub fn math_glyph_ink(&self, id: GlyphId) -> Option<MathInkMetrics> {
+         if id == 0 || id >= self.skrifa_font().num_glyphs() {
+diff --git a/components/layout/display_list/background.rs b/components/layout/display_list/background.rs
+index 19b14e1679a6fcde3d94a1eb522070da600fc73d..576697c5ff48d6be57df72c050b7469208eeca08 100644
+--- a/components/layout/display_list/background.rs
++++ b/components/layout/display_list/background.rs
+@@ -42,13 +42,47 @@ pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
+     &values[layer_index % values.len()]
+ }
+ 
++/// Which layers of a background to paint.
++#[derive(Clone, Copy, PartialEq)]
++pub(super) enum BackgroundLayers {
++    All,
++    /// Those with `background-clip: text`, which are painted through a mask of the text.
++    ClippedToText,
++    NotClippedToText,
++}
++
+ pub(super) struct BackgroundPainter<'a> {
+     pub style: &'a ComputedValues,
+     pub positioning_area_override: Option<units::LayoutRect>,
+     pub painting_area_override: Option<units::LayoutRect>,
++    pub layers: BackgroundLayers,
+ }
+ 
+ impl<'a> BackgroundPainter<'a> {
++    /// Whether the layer is clipped to the text of the element.
++    pub(super) fn clips_to_text(&self, layer_index: usize) -> bool {
++        let clip = &self.style.get_background().background_clip.0;
++        matches!(
++            get_cyclic(clip, layer_index),
++            Clip::Text | Clip::BorderAreaText
++        )
++    }
++
++    /// Whether any layer is clipped to the text of the element.
++    pub(super) fn has_layer_clipped_to_text(&self) -> bool {
++        let layer_count = self.style.get_background().background_image.0.len();
++        (0..layer_count).any(|layer_index| self.clips_to_text(layer_index))
++    }
++
++    /// Whether this painter paints the layer.
++    pub(super) fn paints_layer(&self, layer_index: usize) -> bool {
++        match self.layers {
++            BackgroundLayers::All => true,
++            BackgroundLayers::ClippedToText => self.clips_to_text(layer_index),
++            BackgroundLayers::NotClippedToText => !self.clips_to_text(layer_index),
++        }
++    }
++
+     fn attachment(
+         &self,
+         fragment_builder: &super::BuilderForBoxFragment,
+@@ -175,7 +209,11 @@ impl<'a> BackgroundPainter<'a> {
+             Clip::BorderBox | Clip::StrokeBox | Clip::ViewBox | Clip::NoClip => {
+                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
+             },
+-            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
++            // The mask of the text is on the stacking context around these layers.
++            Clip::Text | Clip::BorderAreaText => {
++                fragment_builder.border_edge_clip(builder, state, force_clip_creation)
++            },
++            Clip::BorderArea => {
+                 unreachable!("Should be disabled behind a pref")
+             },
+         }
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 2c5cab1a45ebe6c9a423517eab7d9928013df275..5c4f4f4446faf848667c31fe64f3f32b39f6623e 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -11,15 +11,15 @@ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, LazyLock};
+ 
+ use app_units::{AU_PER_PX, Au};
+-use clip::Clip;
+ pub(crate) use clip::ClipId;
++use clip::{Clip, ClipMask};
+ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+ use fonts::{
+     ColorGlyphLayerColor, Font, FontContext, FontMetrics, FontPaletteValues, GlyphInfo,
+     ShapedTextSlice, TypographicMode,
+ };
+ use gradient::WebRenderGradient;
+-use kurbo::Affine;
++use kurbo::{Affine, BezPath, Shape};
+ use layout_api::{LayoutImageDestination, ReflowStatistics, SnapshotAreas, WritingModeExt};
+ use net_traits::image_cache::{
+     Image as CachedImage, ImageCacheRequest, RasterizationSize, VectorImageMetadata,
+@@ -72,7 +72,7 @@ use wr::LineOrientation;
+ use wr::units::LayoutVector2D;
+ 
+ use crate::context::{ImageResolver, ResolveImageError, ResolvedImage};
+-use crate::display_list::background::BackgroundPainter;
++use crate::display_list::background::{BackgroundLayers, BackgroundPainter};
+ use crate::display_list::conversions::FilterToWebRender;
+ pub(crate) use crate::display_list::conversions::ToWebRender;
+ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+@@ -1641,6 +1641,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+             style: &source_style,
+             painting_area_override: Some(painting_area),
+             positioning_area_override: None,
++            layers: BackgroundLayers::All,
+         };
+         fragment_builder.build_background_image(self, state, &painter);
+     }
+@@ -2529,13 +2530,33 @@ impl<'a> BuilderForBoxFragment<'a> {
+         state: &TraversalState,
+         painter: &BackgroundPainter,
+     ) {
++        // Layers with `background-clip: text` show only through the text, so they are
++        // painted in a group that has the text as its mask. That group is above the other
++        // layers, whatever the order of the layers.
++        if painter.layers == BackgroundLayers::All && painter.has_layer_clipped_to_text() {
++            let with_layers = |layers| BackgroundPainter {
++                style: painter.style,
++                painting_area_override: painter.painting_area_override,
++                positioning_area_override: painter.positioning_area_override,
++                layers,
++            };
++            let painter = with_layers(BackgroundLayers::NotClippedToText);
++            self.build_background_for_painter(builder, state, &painter);
++            if self.push_text_mask(builder, state) {
++                let painter = with_layers(BackgroundLayers::ClippedToText);
++                self.build_background_for_painter(builder, state, &painter);
++                builder.wr().pop_stacking_context();
++            }
++            return;
++        }
++
+         let b = painter.style.get_background();
+         let background_color = painter.style.resolve_color(&b.background_color);
+-        if background_color.alpha > 0.0 {
+-            // https://drafts.csswg.org/css-backgrounds/#background-color
+-            // “The background color is clipped according to the background-clip
+-            //  value associated with the bottom-most background image layer.”
+-            let layer_index = b.background_image.0.len() - 1;
++        // https://drafts.csswg.org/css-backgrounds/#background-color
++        // “The background color is clipped according to the background-clip
++        //  value associated with the bottom-most background image layer.”
++        let layer_index = b.background_image.0.len() - 1;
++        if background_color.alpha > 0.0 && painter.paints_layer(layer_index) {
+             let bounds = painter.painting_area(self, builder, layer_index);
+             let common = painter.common_properties(self, builder, state, layer_index, bounds);
+             builder
+@@ -2553,6 +2574,62 @@ impl<'a> BuilderForBoxFragment<'a> {
+         self.build_background_image(builder, state, painter);
+     }
+ 
++    /// Start a stacking context that shows its contents only through the text of this
++    /// box, for `background-clip: text`. Returns false if there is no text.
++    /// <https://drafts.csswg.org/css-backgrounds-4/#valdef-background-clip-text>
++    fn push_text_mask(&self, builder: &mut DisplayListBuilder, state: &TraversalState) -> bool {
++        let Some(tag) = self.fragment.base.tag else {
++            return false;
++        };
++        let origin = self.fragment.content_rect().origin + self.containing_block_origin.to_vector();
++        let mut path = BezPath::new();
++        add_text_outlines(&self.fragment.children, origin, &mut path);
++        let bounds = path.bounding_box();
++        if bounds.is_zero_area() {
++            return false;
++        }
++
++        let clip = Clip {
++            id: ClipId(builder.clip_map.len()),
++            radii: wr::BorderRadius::zero(),
++            rect: units::LayoutRect::new(
++                units::LayoutPoint::new(bounds.x0 as f32, bounds.y0 as f32),
++                units::LayoutPoint::new(bounds.x1 as f32, bounds.y1 as f32),
++            ),
++            // The text of a scroll container moves with its contents.
++            parent_scroll_node_id: self
++                .fragment
++                .generated_scroll_tree_node_id()
++                .unwrap_or(state.spatial_id),
++            parent_clip_id: state.clip_id,
++            mask: Some(Arc::new(ClipMask {
++                node: tag.node,
++                origin: self.border_rect.min,
++                paths: vec![(
++                    path,
++                    style::values::generics::basic_shape::FillRule::Nonzero,
++                )],
++            })),
++            mask_image: None,
++        };
++        builder.add_clip_to_display_list(&clip);
++        let clip_chain_id = builder.stacking_context_clip_chain_id(clip.id);
++        let spatial_id = builder.spatial_id(state.spatial_id);
++        builder.wr().push_stacking_context(
++            spatial_id,
++            PrimitiveFlags::default(),
++            (clip_chain_id != ClipChainId::INVALID).then_some(clip_chain_id),
++            TransformStyle::Flat,
++            MixBlendMode::Normal,
++            &[],
++            &[],
++            RasterSpace::Screen,
++            StackingContextFlags::empty(),
++            None,
++        );
++        true
++    }
++
+     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+         // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
+ 
+@@ -2613,6 +2690,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+                             .translate(self.containing_block_origin.to_vector())
+                             .to_webrender(),
+                     ),
++                    layers: BackgroundLayers::All,
+                 };
+                 self.build_background_for_painter(builder, state, &painter);
+             }
+@@ -2622,6 +2700,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+             style: self.fragment.style(),
+             painting_area_override: None,
+             positioning_area_override: None,
++            layers: BackgroundLayers::All,
+         };
+         self.build_background_for_painter(builder, state, &painter);
+     }
+@@ -2672,6 +2751,9 @@ impl<'a> BuilderForBoxFragment<'a> {
+         let node = self.fragment.base.tag.map(|tag| tag.node);
+         // Reverse because the property is top layer first, we want to paint bottom layer first.
+         for (index, image) in b.background_image.0.iter().enumerate().rev() {
++            if !painter.paints_layer(index) {
++                continue;
++            }
+             let Ok(resolved_image) = builder.image_resolver.resolve_image(
+                 node,
+                 image,
+@@ -3436,6 +3518,60 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
+     )
+ }
+ 
++/// Add the outlines of the text in `fragments` and their in-flow and floated descendants
++/// to `path`. `origin` is the origin of their containing block. Glyphs that are upright
++/// or sideways in vertical text are left out.
++fn add_text_outlines(fragments: &[Fragment], origin: PhysicalPoint<Au>, path: &mut BezPath) {
++    for fragment in fragments {
++        match fragment {
++            Fragment::Box(fragment) | Fragment::Float(fragment)
++                if !fragment
++                    .style()
++                    .get_box()
++                    .position
++                    .is_absolutely_positioned() =>
++            {
++                let origin = fragment.content_rect().origin + origin.to_vector();
++                add_text_outlines(&fragment.children, origin, path);
++            },
++            Fragment::Positioning(fragment) => {
++                let origin = fragment.base.rect().origin + origin.to_vector();
++                add_text_outlines(&fragment.children, origin, path);
++            },
++            Fragment::Text(fragment) => {
++                let orientation = fragment.orientation;
++                let Some(shaped_text_slice) = fragment
++                    .shaped_text_slice
++                    .as_ref()
++                    .filter(|_| orientation == TypesetOrientation::Horizontal)
++                else {
++                    continue;
++                };
++                let metrics = fragment.font.metrics(fragment.style().typographic_mode());
++                let rect = fragment.base.rect().translate(origin.to_vector());
++                let baseline_origin = orientation.line_left_and_line_over_corner(&rect) +
++                    orientation.line_under_offset_to_physical(metrics.ascent);
++                let mut glyphs = Vec::new();
++                collect_glyphs(
++                    &mut glyphs,
++                    shaped_text_slice,
++                    baseline_origin,
++                    orientation,
++                    fragment.justification_adjustment,
++                    None,
++                );
++                for glyph in glyphs {
++                    if let Some(outline) = fragment.font.glyph_outline(glyph.index) {
++                        let offset = (f64::from(glyph.point.x), f64::from(glyph.point.y));
++                        path.extend(Affine::translate(offset) * outline);
++                    }
++                }
++            },
++            _ => {},
++        }
++    }
++}
++
+ /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given
+ /// `shaped_text_slice`. Return the largest advance encountered.
+ fn collect_glyphs(
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 9f554900a9c033197ca6ee61ffc20d870d73841d..58589015c07f3b043e3d6eda87a29417236f64fe 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -72,6 +72,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_aspect_ratio_enabled",
+     "layout_css_at_scope_enabled",
+     "layout_css_backdrop_filter_enabled",
++    "layout_css_background_clip_text_enabled",
+     "layout_css_columns_enabled",
+     "layout_css_contain_enabled",
+     "layout_css_container_queries_enabled",

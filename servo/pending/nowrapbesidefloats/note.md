@@ -1,1 +1,0 @@
-**Leave `nowrap` lines beside floats.** Chrome, Safari and WPT don't move the lines of a `nowrap` block below a float when they don't fit. CSS 2 does. `compat_nowrap_beside_floats_enabled` turns this off. Drop if upstream does the same.

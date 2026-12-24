@@ -1,0 +1,445 @@
+Subject: [PATCH] servo: Skip the boxes that a hit test cannot reach
+
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+index b1d0257c0c5a58f76aba9db7ec1765f65ed35dec..1baa54957a8c52944d84ff61e5ae4bdeb39185fc 100644
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -25,7 +25,9 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
+ use crate::display_list::clip::{Clip, ClipId};
+ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
+ use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
+-use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
++use crate::fragment_tree::{
++    BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment,
++};
+ use crate::geom::PhysicalRect;
+ use crate::style_ext::ComputedValuesExt;
+ 
+@@ -56,6 +58,8 @@ pub(crate) struct HitTest<'a> {
+     captured_clips: Vec<ClipId>,
+     /// The number of enclosing stacking contexts that a view transition paints into images.
+     captured_ancestors: usize,
++    /// Whether to leave out the boxes whose bounds do not contain the point.
++    skips_boxes: bool,
+ }
+ 
+ impl<'a> HitTest<'a> {
+@@ -63,6 +67,7 @@ impl<'a> HitTest<'a> {
+         flags: HitTestFlags,
+         stacking_context_tree: &'a StackingContextTree,
+         point_to_test: LayoutPoint,
++        skips_boxes: bool,
+     ) -> HitTestResult {
+         let mut hit_test = Self {
+             flags,
+@@ -74,6 +79,7 @@ impl<'a> HitTest<'a> {
+             clip_hit_test_results: FxHashMap::default(),
+             captured_clips: Default::default(),
+             captured_ancestors: 0,
++            skips_boxes,
+         };
+ 
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
+@@ -219,6 +225,28 @@ impl PaintTraversalHandler for HitTest<'_> {
+         self.captured_ancestors = ancestors;
+     }
+ 
++    fn skips_box(&mut self, state: &TraversalState, fragment: &BoxFragment) -> bool {
++        // The root element is hit anywhere in the viewport.
++        if !self.skips_boxes || fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT) {
++            return false;
++        }
++        // The bounds describe contents that share the spatial node of the box, or that
++        // a clip keeps inside it.
++        if fragment
++            .generated_scroll_tree_node_id()
++            .is_some_and(|id| id != state.spatial_id) &&
++            fragment.generated_clip_id().is_none()
++        {
++            return false;
++        }
++        let epoch = self.stacking_context_tree.hit_test_epoch;
++        let Some(bounds) = fragment.hit_test_bounds(epoch) else {
++            return false;
++        };
++        self.location_in_spatial_node(state.spatial_id)
++            .is_some_and(|(point, _)| !bounds.can_contain(state.origin, point))
++    }
++
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
+         if self.captured_ancestors > 0 {
+             return;
+diff --git a/components/layout/display_list/hit_test_bounds.rs b/components/layout/display_list/hit_test_bounds.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..af66e75212dab3defeb04358044068db4544519e
+--- /dev/null
++++ b/components/layout/display_list/hit_test_bounds.rs
+@@ -0,0 +1,180 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The area outside of which a hit test can find neither a box nor anything that the
++//! paint traversal reaches through it.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use app_units::{Au, MAX_AU};
++use webrender_api::units::LayoutPoint;
++
++use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags};
++use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec};
++
++/// `Au` sums are clamped, so the order of the terms matters once a sum gets near the
++/// limit. The traversal adds offsets from the root down and the bounds from the leaves
++/// up. Below this limit both give the same result.
++const LIMIT: Au = Au(MAX_AU.0 / 4);
++
++/// Identifies one stacking context tree. Bounds are kept on the fragments, which can
++/// outlive the tree, so they are only valid for the tree that they were computed for.
++pub(crate) fn next_hit_test_epoch() -> u64 {
++    // Zero marks a fragment without bounds.
++    static LAST_EPOCH: AtomicU64 = AtomicU64::new(0);
++    LAST_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
++}
++
++/// A rectangle in the coordinates of the parent fragment's content rectangle.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct HitTestBounds {
++    min: PhysicalPoint<Au>,
++    max: PhysicalPoint<Au>,
++}
++
++impl HitTestBounds {
++    fn at(point: PhysicalPoint<Au>) -> Self {
++        Self {
++            min: point,
++            max: point,
++        }
++    }
++
++    fn include_point(&mut self, point: PhysicalPoint<Au>) {
++        self.min = self.min.min(point);
++        self.max = self.max.max(point);
++    }
++
++    /// Empty and negative rectangles count too. A hit test cannot find them, but their
++    /// position still says where the sums stay clear of the limit.
++    fn include_rect(&mut self, rect: PhysicalRect<Au>) {
++        self.include_point(rect.origin);
++        self.include_point(rect.origin + rect.size);
++    }
++
++    fn include(&mut self, other: &Self, offset: PhysicalVec<Au>) {
++        self.include_point(other.min + offset);
++        self.include_point(other.max + offset);
++    }
++
++    /// `None` if the edges are too far out to trust.
++    fn checked(self) -> Option<Self> {
++        let in_range = |value: Au| value.abs() <= LIMIT;
++        (in_range(self.min.x) &&
++            in_range(self.min.y) &&
++            in_range(self.max.x) &&
++            in_range(self.max.y))
++        .then_some(self)
++    }
++
++    /// Whether a hit test at `point` can find something in these bounds, when their
++    /// parent's content rectangle is at `origin` in the coordinates of the point.
++    pub(crate) fn can_contain(&self, origin: PhysicalPoint<Au>, point: LayoutPoint) -> bool {
++        // See `LIMIT`. The origin is a sum from the root down.
++        if origin.x.abs() > LIMIT * 2 || origin.y.abs() > LIMIT * 2 {
++            return true;
++        }
++        let offset = origin.to_vector();
++        let (min, max) = (self.min + offset, self.max + offset);
++        let (min_x, min_y) = (min.x.to_f32_px(), min.y.to_f32_px());
++        let (max_x, max_y) = (max.x.to_f32_px(), max.y.to_f32_px());
++        // The test of each fragment converts its own rectangle to `f32`, which rounds
++        // by an amount that grows with the coordinates.
++        let largest = [min_x, min_y, max_x, max_y, point.x, point.y]
++            .into_iter()
++            .fold(0f32, |largest, value| largest.max(value.abs()));
++        let slack = 1. + largest * 16. * f32::EPSILON;
++        // Written so that a point which is not a number is never ruled out.
++        !(point.x < min_x - slack ||
++            point.x > max_x + slack ||
++            point.y < min_y - slack ||
++            point.y > max_y + slack)
++    }
++}
++
++impl BoxFragment {
++    /// The bounds of this box for the stacking context tree with this epoch, or `None`
++    /// if a hit test can find the box or its contents anywhere.
++    pub(crate) fn hit_test_bounds(&self, epoch: u64) -> Option<HitTestBounds> {
++        if self.hit_test_bounds_epoch.load(Ordering::Relaxed) != epoch {
++            // A negative width stands for no bounds.
++            let rect = self.calculate_hit_test_bounds(epoch).map_or_else(
++                || PhysicalRect::new(PhysicalPoint::zero(), PhysicalSize::new(Au(-1), Au(0))),
++                |bounds| PhysicalRect::new(bounds.min, (bounds.max - bounds.min).to_size()),
++            );
++            self.hit_test_bounds.set(rect);
++            self.hit_test_bounds_epoch.store(epoch, Ordering::Relaxed);
++        }
++        let rect = self.hit_test_bounds.get();
++        (rect.size.width >= Au(0)).then(|| HitTestBounds {
++            min: rect.origin,
++            max: rect.origin + rect.size,
++        })
++    }
++
++    fn calculate_hit_test_bounds(&self, epoch: u64) -> Option<HitTestBounds> {
++        // The contents of a replaced element that does not clip them, such as an
++        // inline SVG, can be anywhere. The element is then reported for any point.
++        if self.base.flags.contains(FragmentFlags::IS_REPLACED) &&
++            self.style().get_box().overflow_x == style::values::computed::Overflow::Visible
++        {
++            return None;
++        }
++
++        // The contents of a scroll container move with its scroll offset, and its clip
++        // keeps them inside its padding box. A box that is not a stacking context only
++        // gets a spatial node with such a clip, but nothing here enforces that.
++        if self.generated_scroll_tree_node_id().is_some() &&
++            self.generated_clip_id().is_none() &&
++            self.stacking_context_type().is_none()
++        {
++            return None;
++        }
++
++        let mut contents = HitTestBounds::at(PhysicalPoint::zero());
++        for child in &self.children {
++            child.include_in_hit_test_bounds(&mut contents, epoch)?;
++        }
++        let contents = contents.checked()?;
++
++        let content_origin = self.content_rect().origin;
++        let mut bounds = HitTestBounds::at(content_origin);
++        bounds.include_rect(self.border_rect());
++        bounds.include(&contents, content_origin.to_vector());
++        bounds.checked()
++    }
++}
++
++impl Fragment {
++    /// Add the area in which a hit test can find this fragment or its contents to the
++    /// bounds of its parent. `None` if that is anywhere.
++    fn include_in_hit_test_bounds(&self, bounds: &mut HitTestBounds, epoch: u64) -> Option<()> {
++        match self {
++            Fragment::LayoutRoot(layout_root) => {
++                return layout_root
++                    .inner()
++                    .include_in_hit_test_bounds(bounds, epoch);
++            },
++            Fragment::Box(fragment) | Fragment::Float(fragment) => {
++                bounds.include(&fragment.hit_test_bounds(epoch)?, PhysicalVec::zero());
++            },
++            Fragment::Positioning(fragment) => {
++                let mut contents = HitTestBounds::at(PhysicalPoint::zero());
++                for child in &fragment.children {
++                    child.include_in_hit_test_bounds(&mut contents, epoch)?;
++                }
++                bounds.include(
++                    &contents.checked()?,
++                    fragment.base.rect().origin.to_vector(),
++                );
++            },
++            Fragment::Text(fragment) => bounds.include_rect(fragment.base.rect()),
++            // A hit test finds the boxes of these, not their contents.
++            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
++            Fragment::Image(_) |
++            Fragment::IFrame(_) => {},
++        }
++        Some(())
++    }
++}
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 8cf2da6ab63809cedb6119f19314447ed3d3a52a..953ba3f2cbf85baf9e7f8b1101ce3e0830e79de0 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -103,6 +103,7 @@ mod custom_highlight;
+ mod emphasis_marks;
+ pub(crate) mod gradient;
+ mod hit_test;
++mod hit_test_bounds;
+ mod mask;
+ mod paint_timing_handler;
+ pub(crate) mod paint_traversal;
+diff --git a/components/layout/display_list/paint_traversal.rs b/components/layout/display_list/paint_traversal.rs
+index b95cbb157acc2c60791b9223adc575182575ab87..6472fe3fcb029cff79a939e660b79b6cb10c6ff5 100644
+--- a/components/layout/display_list/paint_traversal.rs
++++ b/components/layout/display_list/paint_traversal.rs
+@@ -114,7 +114,8 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // > and canvas.
+         let root_fragment = root_fragment
+             .as_ref()
+-            .map(|root_fragment| root_fragment.with_style());
++            .map(|root_fragment| root_fragment.with_style())
++            .filter(|root_fragment| !self.handler.skips_box(&state, root_fragment));
+         if let Some(root_fragment) = &root_fragment &&
+             !root_fragment.is_inline_box()
+         {
+@@ -200,6 +201,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // > paint a stacking container given the descendant and canvas.
+         if old_float_length < self.floats.len() {
+             for (state, float_fragment) in &self.floats.split_off(old_float_length) {
++                if self.handler.skips_box(state, float_fragment) {
++                    continue;
++                }
+                 let float_fragment = &float_fragment.with_style();
+                 self.handle_box(state, float_fragment);
+                 self.traverse_stacking_context_inner(state, float_fragment);
+@@ -250,6 +254,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         root: &BoxFragmentWithStyle<'_>,
+         is_block_level: bool,
+     ) {
++        if self.handler.skips_box(state, root) {
++            return;
++        }
+         let old_outlines_length = self.outlines.len();
+ 
+         // > Step 4: If root is a block-level box, paint a block’s decorations given root
+@@ -286,6 +293,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 );
+             },
+             Fragment::Box(box_fragment) => {
++                // Ask before reading the style. The other passes get the same answer,
++                // so let them run.
++                if self.handler.skips_box(state, box_fragment) {
++                    return true;
++                }
+                 let box_fragment = &box_fragment.with_style();
+ 
+                 // The stacking context tree traversal doesn't descend into collapsed block-level
+@@ -422,6 +434,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 at_root_of_stacking_context,
+             ),
+             Fragment::Box(box_fragment) => {
++                if self.handler.skips_box(state, box_fragment) {
++                    return;
++                }
+                 // The stacking context tree traversal doesn't descend into collapsed block-level
+                 // fragments, so it is important not to do this here either.
+                 if box_fragment
+@@ -482,12 +497,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 &layout_root_fragment.inner(),
+                 line_box_rect,
+             ),
+-            Fragment::Box(box_fragment) => self.traverse_box_in_a_line_box(
+-                state,
+-                &box_fragment.with_style(),
+-                line_box_rect,
+-                false, /* at_stacking_context_root */
+-            ),
++            Fragment::Box(box_fragment) => {
++                if self.handler.skips_box(state, box_fragment) {
++                    return;
++                }
++                self.traverse_box_in_a_line_box(
++                    state,
++                    &box_fragment.with_style(),
++                    line_box_rect,
++                    false, /* at_stacking_context_root */
++                )
++            },
+             Fragment::Text(text_fragment) => {
+                 self.handler.visit_text(state, line_box_rect, text_fragment);
+             },
+@@ -617,6 +637,12 @@ pub(crate) trait PaintTraversalHandler {
+         stacking_context_state: Self::StackingContextState,
+     );
+ 
++    /// Whether the handler has no use for this box, nor for anything that the traversal
++    /// reaches through it. The traversal still visits the stacking contexts and the
++    /// positioned boxes inside the box, which it finds in the stacking context tree.
++    fn skips_box(&mut self, _state: &TraversalState, _fragment: &BoxFragment) -> bool {
++        false
++    }
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
+     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
+     fn visit_image(
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 6d8e8c4e565a5174804ec350e994e9ec07157967..80a0720a7f6b274f2444b1ace520225dc7316302 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -321,6 +321,9 @@ pub(crate) struct StackingContextTree {
+ 
+     /// The viewport offset included in the layout of fixed boxes that follow an anchor.
+     anchor_viewport_offset: PhysicalVec<Au>,
++
++    /// Identifies this tree to the hit test bounds that are kept on its fragments.
++    pub hit_test_epoch: u64,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -403,6 +406,7 @@ impl StackingContextTree {
+             sticky_frames: Default::default(),
+             scroll_snap_data: Default::default(),
+             anchor_viewport_offset,
++            hit_test_epoch: super::hit_test_bounds::next_hit_test_epoch(),
+         };
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 324d6e3ba68c895c564afb74c1617d1ed388c272..7fe5651ee622581de9c0d42104886fd4981d111b 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+ use app_units::{Au, MAX_AU, MIN_AU};
+ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+@@ -251,6 +251,12 @@ pub(crate) struct BoxFragment {
+     scrollable_overflow: SyncPhysicalRectAu,
+     scrollable_overflow_is_up_to_date: AtomicBool,
+ 
++    /// The area outside of which a hit test can find neither this box nor its contents,
++    /// for the stacking context tree that [`Self::hit_test_bounds_epoch`] identifies.
++    pub(crate) hit_test_bounds: SyncPhysicalRectAu,
++    #[ignore_malloc_size_of = "Has no heap allocation"]
++    pub(crate) hit_test_bounds_epoch: AtomicU64,
++
+     pub background_mode: BackgroundMode,
+ 
+     /// Rare data that not all kinds of [`BoxFragment`] would have.
+@@ -311,6 +317,8 @@ impl BoxFragment {
+             baselines: Baselines::default(),
+             scrollable_overflow: Default::default(),
+             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
++            hit_test_bounds: Default::default(),
++            hit_test_bounds_epoch: AtomicU64::new(0),
+             background_mode: BackgroundMode::Normal,
+             rare_data,
+             block_level_layout_info: None,
+@@ -343,6 +351,8 @@ impl BoxFragment {
+             baselines: self.baselines,
+             scrollable_overflow: Default::default(),
+             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
++            hit_test_bounds: Default::default(),
++            hit_test_bounds_epoch: AtomicU64::new(0),
+             background_mode: self.background_mode.clone(),
+             rare_data: BoxFragmentRareData::new(specific_layout_info),
+             block_level_layout_info: self.block_level_layout_info.clone(),
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 7c30b8f99ad280a7ce40fe80eff432f7d0e19cd3..e47f5a103be614b5f94a5cb7d014fe073405ea4c 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1075,7 +1075,11 @@ impl Layout for LayoutThread {
+             self.stacking_context_tree
+                 .borrow_mut()
+                 .as_mut()
+-                .map(|tree| HitTest::run(flags, tree, point))
++                .map(|tree| {
++                    // The fragments can be newer than a tree that is due to be rebuilt.
++                    let skips_boxes = !self.need_new_stacking_context_tree.get();
++                    HitTest::run(flags, tree, point, skips_boxes)
++                })
+                 .unwrap_or_default()
+         })
+     }

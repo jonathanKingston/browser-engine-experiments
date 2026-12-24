@@ -1,1 +1,0 @@
-**Block responses from other sites that a page can’t use.** HTML in an `<img>`, for example, no longer reaches the page’s process. Turn off `compat_opaque_response_blocking_enabled` to follow the current Fetch Standard, which has no such check. See [the notes](notes/opaque-response-blocking.md).

@@ -1,1 +1,0 @@
-**Size a block from its definite block size and aspect ratio.** A block with `height: 100px; aspect-ratio: 1` was stretched to its container. When the block size is definite, the ratio now gives the inline size, unless `justify-self` asks for something else. Drop when upstream stops stretching these boxes. The pair leaves out six pages that change between runs of one build.

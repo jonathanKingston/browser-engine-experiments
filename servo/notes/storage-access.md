@@ -17,7 +17,7 @@ A state set through WebDriver reaches same-origin documents in the same script t
 
 ## Third-party cookies
 
-When `storageaccess` was measured, Servo sent and exposed the same cookies in every frame, so it treated every pair of sites as allowed: `hasStorageAccess()` returned true and `requestStorageAccess()` resolved. It rejects documents that are not fully active, insecure contexts, opaque origins and sandboxed frames without `allow-storage-access-by-user-activation`. Permissions Policy is missing from Servo, so that check is a TODO. The preference `dom_storage_access_enabled` was off by default and on in the experimental configuration. The pending `storageaccessdefault` turns it on by default.
+When `storageaccess` was measured, Servo sent and exposed the same cookies in every frame, so it treated every pair of sites as allowed: `hasStorageAccess()` returned true and `requestStorageAccess()` resolved. It rejects documents that are not fully active, insecure contexts, opaque origins and sandboxed frames without `allow-storage-access-by-user-activation`. Permissions Policy is missing from Servo, so that check is a TODO. The preference `dom_storage_access_enabled` was off by default and on in the experimental configuration. `storageaccessdefault` turns it on by default.
 
 [Third-party cookies](third-party-cookies.md) describes the pending entries that withhold them. They also add the `storage-access` permission, which WebDriver used to reject, and make both methods give real answers. With `network_third_party_cookie_blocking_enabled` off, the behaviour is the one described here.
 

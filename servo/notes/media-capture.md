@@ -4,7 +4,7 @@ Stages 1280 to 1289 carry out the first three steps of the [media capture plan](
 
 Ten pending entries, `overconstrainederror` to `playtimeupdate`, carry out steps 4 and 5. They add fake devices for tests, constraints and settings, and a fake player. See [their results](#steps-4-and-5).
 
-Five more pending entries, `capturerevoked` to `captureprompts`, show when capture is running and let the user stop it. See [how](#showing-and-stopping-capture).
+Five more, `capturerevoked` to `captureprompts`, show when capture is running and let the user stop it. See [how](#showing-and-stopping-capture).
 
 **Do not use this with real devices yet.** The permission check works with fake devices, but no real camera or microphone was tried. See [what is still unsafe](#still-unsafe-with-real-devices).
 
@@ -136,7 +136,7 @@ The five entries were measured together on `playtimeupdate`, with the same 2,161
 | Build | Pages | Assertions | Timeouts | Errors | Crashes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `playtimeupdate` | 921 / 2,161 | 37,963 / 49,629 | 110 | 117 | 0 |
-| [`captureprompts`](../pending/captureprompts/focused.json.gz) | 920 / 2,161 | 37,963 / 49,629 | 111 | 117 | 0 |
+| [`captureprompts`](../results/focused/captureprompts.json.gz) | 920 / 2,161 | 37,963 / 49,629 | 111 | 117 | 0 |
 
 * `enumerateDevices-with-navigation` timed out. It is [known to vary](#pages-gained) and captures nothing. A copy with logging ran 24 times on each build with three cores kept busy. It timed out in 3 runs with the entries and in 5 without, always because `history.back()` was not followed by `pagehide`. Without the logging it timed out in 10 of 22 runs with the entries and in 5 of 34 without. Part of the load had ended early in those, so they do not compare well.
 * `RTCDataChannel-worker-GC` gained the control test that varies between runs, as above.

@@ -1,1 +1,0 @@
-**Add DTMF to WebRTC, on libwebrtc:** `RTCRtpSender.dtmf`, with `insertDTMF()`, `toneBuffer` and `tonechange` events. The tones are heard once tracks are sent. All of it needs `dom_webrtc_transceiver_enabled`, which is off, and the `libwebrtc` feature. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

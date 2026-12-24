@@ -1,1 +1,0 @@
-**Show the licenses of the prebuilt libwebrtc on `servo:license`.** `cargo about` only knows about crates, so builds with the `libwebrtc` feature add the `LICENSE.md` of the archive to the page. The default build does not change. See [the licenses](notes/webrtc-libwebrtc-platforms.md#licenses).
