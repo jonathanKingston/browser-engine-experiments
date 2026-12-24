@@ -40,9 +40,17 @@ These are the ways an old result could be seen, and what prevents each.
 
 ### The scroll size that differs
 
-I reduced one of the 18 pages to a `hidden="until-found"` box with ten descendants. After the sixth round of changes `scrollHeight` of the box is 255 before the entry and 273 after it. Neither is the value of a layout from scratch at that point, which is 244 in both builds. Once script has asked for the geometry of the other elements, with no change in between, both builds answer 277, and so does a layout from scratch after the next frame. The box and all its descendants have the same rectangles in both builds throughout.
+I reduced one of the 18 pages to a `hidden="until-found"` box with ten descendants. The value that differs is `scrollHeight` of that box, at the first query after script gives an element inside it `content-visibility: hidden` and then `display: inline`. A layout from scratch at that point gives 244 in both builds.
 
-So the old value was not a settled one either, and the two builds reach the same value by different numbers of reflows. I did not find which input changes between those reflows. It is not the positioned children and not the script-set `contain-intrinsic-size`: the difference stays when either is removed. This is open.
+| Script changes kept | Before | After | From scratch |
+|---|---:|---:|---:|
+| all | 255 | 273 | 244 |
+| without `content-visibility: hidden` on the inner element | 255 | 255 | 244 |
+| without the `overflow` change on the inner element | 255 | 240 | 240 |
+
+The build before the entry is already wrong here in every row, so the scrollable area of a skipping box was not reliable after incremental layout before this entry. The entry is right in one row where the old build is wrong, and wrong by a different amount in another. The rectangles of the box and of all its descendants are the same in both builds and match a layout from scratch. After the next frame both builds agree with each other and with a layout from scratch.
+
+I did not find the cause. It is not the positioned children and not the script-set `contain-intrinsic-size`: the difference stays when either is removed. This is open, and `content-visibility-check.py` does not yet compare scroll sizes with a layout from scratch at every step.
 
 ## Timings
 
