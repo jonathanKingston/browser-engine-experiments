@@ -1,1 +1,0 @@
-**Observe the intersection of elements inside an SVG.** `IntersectionObserver` never reported a shape. It now uses the shape's client rectangle, and the outer `<svg>` as its container. It doesn't clip to a `clip-path` or a nested viewport.

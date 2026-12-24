@@ -1,1 +1,0 @@
-**Accept the SVG 1.1 parts of an `svgView()` fragment.** A fragment with `zoomAndPan()` or `viewTarget()` was rejected whole, so its `viewBox()` was lost. SVG 2 dropped both from the grammar. Check their syntax and ignore them; anything else unknown still rejects the fragment.

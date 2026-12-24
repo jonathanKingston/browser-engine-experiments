@@ -1,16 +1,16 @@
 diff --git a/components/net/connector.rs b/components/net/connector.rs
-index ff9081a2899051f1463fbbbb30b094ac5052c9c6..1f0bf5d49e9fdba4bb656b5a3a3edc30b25f1a3c 100644
+index 0f4aa6181f39c6d6f6142f86018c71532cbf833b..e8d9203e8482b8df2a1396facd2876707e37be5d 100644
 --- a/components/net/connector.rs
 +++ b/components/net/connector.rs
-@@ -33,6 +33,7 @@ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
- use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+@@ -35,6 +35,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_base::cross_process_instant::CrossProcessInstant;
  use servo_config::pref;
  use tokio::net::TcpStream;
 +use tokio::sync::{OwnedSemaphorePermit, Semaphore};
  use tower::Service;
  
  use crate::async_runtime::spawn_task;
-@@ -45,6 +46,10 @@ pub const ALPN_H2: &str = "h2";
+@@ -47,6 +48,10 @@ pub const ALPN_H2: &str = "h2";
  
  const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
  
@@ -21,7 +21,7 @@ index ff9081a2899051f1463fbbbb30b094ac5052c9c6..1f0bf5d49e9fdba4bb656b5a3a3edc30
  #[derive(Clone)]
  pub struct ServoHttpConnector {
      inner: HyperHttpConnector,
-@@ -103,14 +108,58 @@ impl Service<Destination> for ServoHttpConnector {
+@@ -105,14 +110,58 @@ impl Service<Destination> for ServoHttpConnector {
  
  type BoxError = Box<dyn std::error::Error + Send + Sync>;
  
@@ -81,53 +81,91 @@ index ff9081a2899051f1463fbbbb30b094ac5052c9c6..1f0bf5d49e9fdba4bb656b5a3a3edc30
      }
  }
  
-@@ -123,6 +172,8 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
- pub struct InstrumentedStream<T> {
+@@ -126,6 +175,8 @@ pub struct InstrumentedStream<T> {
      inner: MaybeHttpsStream<T>,
      tls_info: RefCell<Option<TlsHandshakeInfo>>,
+     connection_timing_info: ConnectionTimingInfo,
 +    /// Counts this connection towards the [`ConnectionLimit`] until it closes.
 +    _permit: OwnedSemaphorePermit,
  }
  
  impl<T: Unpin> Unpin for InstrumentedStream<T> {}
-@@ -178,11 +229,12 @@ impl<T> InstrumentedStream<T>
- where
-     T: Connection + hyper::rt::Read + hyper::rt::Write + Unpin,
- {
--    fn from_maybe_https_stream(stream: MaybeHttpsStream<T>) -> Self {
-+    fn from_maybe_https_stream(stream: MaybeHttpsStream<T>, permit: OwnedSemaphorePermit) -> Self {
+@@ -184,12 +235,14 @@ where
+     fn from_maybe_https_stream(
+         stream: MaybeHttpsStream<T>,
+         connection_timing_info: ConnectionTimingInfo,
++        permit: OwnedSemaphorePermit,
+     ) -> Self {
          match stream {
              MaybeHttpsStream::Http(inner) => Self {
                  inner: MaybeHttpsStream::Http(inner),
                  tls_info: RefCell::new(None),
+                 connection_timing_info,
 +                _permit: permit,
              },
              MaybeHttpsStream::Https(tls_stream) => {
                  let (_tcp, tls) = tls_stream.inner().get_ref();
-@@ -191,6 +243,7 @@ where
-                 Self {
+@@ -199,6 +252,7 @@ where
                      inner: MaybeHttpsStream::Https(tls_stream),
                      tls_info: RefCell::new(Some(tls_info)),
+                     connection_timing_info,
 +                    _permit: permit,
                  }
              },
          }
-@@ -291,10 +344,12 @@ where
+@@ -300,29 +354,34 @@ where
      }
  
      fn call(&mut self, dst: Destination) -> Self::Future {
+-        // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
+-        // Step 3. Let timingInfo be a new connection timing info.
+-
+-        // From: <https://fetch.spec.whatwg.org/#create-a-connection>
+-        // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
+-        //
+-        // TODO: Revisit when domain lookup start and end are implemented. Fetch
+-        // performs domain lookup before setting the connection start time, but the
+-        // inner connector performs DNS here, so this timestamp currently includes it.
+-        let mut connection_timing_info = ConnectionTimingInfo {
+-            // Fetch defaults these to 0 until their steps run.
+-            domain_lookup_start_time: None,
+-            connection_start_time: Some(CrossProcessInstant::now()),
+-            connection_end_time: None,
+-            secure_connection_start_time: None,
+-        };
 -        let future = self.inner.call(dst);
 +        let limit = self.limit.clone();
 +        let future = self.inner.call(dst.clone());
          Box::pin(async move {
++            // The wait for a permit is not part of the connection.
 +            let permit = limit.acquire(dst).await?;
++
++            // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
++            // Step 3. Let timingInfo be a new connection timing info.
++
++            // From: <https://fetch.spec.whatwg.org/#create-a-connection>
++            // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
++            //
++            // TODO: Revisit when domain lookup start and end are implemented. Fetch
++            // performs domain lookup before setting the connection start time, but the
++            // inner connector performs DNS here, so this timestamp currently includes it.
++            let mut connection_timing_info = ConnectionTimingInfo {
++                // Fetch defaults these to 0 until their steps run.
++                domain_lookup_start_time: None,
++                connection_start_time: Some(CrossProcessInstant::now()),
++                connection_end_time: None,
++                secure_connection_start_time: None,
++            };
              let stream = future.await.map_err(|error| -> BoxError { error })?;
--            Ok(InstrumentedStream::from_maybe_https_stream(stream))
-+            Ok(InstrumentedStream::from_maybe_https_stream(stream, permit))
+             connection_timing_info.connection_end_time = Some(CrossProcessInstant::now());
+             Ok(InstrumentedStream::from_maybe_https_stream(
+                 stream,
+                 connection_timing_info,
++                permit,
+             ))
          })
      }
- }
-@@ -391,7 +446,7 @@ where
+@@ -420,7 +479,7 @@ where
      F: Future<Output = ()> + 'static + std::marker::Send,
  {
      fn execute(&self, fut: F) {
@@ -136,7 +174,7 @@ index ff9081a2899051f1463fbbbb30b094ac5052c9c6..1f0bf5d49e9fdba4bb656b5a3a3edc30
      }
  }
  
-@@ -690,10 +745,7 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+@@ -719,10 +778,7 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
          .timer(TokioTimer::new())
          // This is necessary for hyper to reap unused idle keep-alive connections.
          .pool_timer(TokioTimer::new())

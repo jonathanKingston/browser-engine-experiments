@@ -20,15 +20,18 @@ A column is as wide as its base or its widest annotation. A spanning annotation 
 - `::first-line` styles in annotations. The bases do get them.
 - Underlines from an ancestor leave out the space added beside a base.
 
-Four tests get worse:
+Five tests get worse:
 
 - `css-ruby/ruby-justification-001` wants the second base right after the first one below a wide spanning annotation. The specification [divides the space equally](https://drafts.csswg.org/css-ruby-1/#interlinear-inline), and so do we.
 - `css-overflow/line-clamp/line-clamp-026` wants annotations to stay inside a tall line. Firefox and Safari fail it too.
 - `css-ruby/pseudo-first-line` changes the color and side of annotations with `::first-line`. Firefox and Safari fail it too.
 - `css-ruby/break-within-bases/overflow-wrap-break-word` loses two assertions, which Firefox and Safari fail too. They need line breaks inside a base.
+- `css-ruby/ruby-intrinsic-isize-002` fails with a font that kerns a space and an "A", such as Times on macOS or Liberation Serif. The reference has plain text, so Servo kerns it. CSS Ruby [forces `isolate`](https://drafts.csswg.org/css-ruby-1/#bidi) on a base, and [shaping stops](https://drafts.csswg.org/css-text-3/#boundary-shaping) at such a boundary. Stage 1756 has the same width for a `span` with `unicode-bidi: isolate`. The page passes with the default font on Linux.
 
 `html/rendering/bidi-rendering/unicode-bidi-ua-rules` loses two assertions, because it wants `unicode-bidi: normal` on `ruby` and `rt`. CSS Ruby [forces `isolate`](https://drafts.csswg.org/css-ruby-1/#bidi) on them, and Firefox fails both too.
 
 ## Checks
 
 Pages made random ruby trees and applied random script changes to them, such as new text, moved elements and other styles. They compared the boxes and text with a fresh layout of the same tree. Some of the pages used `::first-line`, `::first-letter` or `text-wrap: balance`. None of about 50,000 trees differed or crashed. Leaving out one style change on purpose made the page report differences.
+
+`servo/bench/ruby-caret.html` moves the caret out of annotations. Outside a `ruby`, the anonymous ruby box also holds the annotations, and it used to become its own parent. Looking for the paragraph around the caret then never ended.

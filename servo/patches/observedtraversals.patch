@@ -1,0 +1,177 @@
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 55711a15ec1e373b315823d0e8228f1d14d95f60..6a39cc941963e822b890dae320377bba4202827b 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -6464,7 +6464,13 @@ where
+                 },
+                 _ => None,
+             };
+-            self.update_pipeline_history_state(pipeline_id, history_state_id, url, traversal_id);
++            self.update_pipeline_history_state(
++                pipeline_id,
++                history_state_id,
++                url,
++                traversal_id,
++                traversal_request.source == HistoryTraversalSource::Embedder,
++            );
+         }
+ 
+         self.notify_history_changed(webview_id);
+@@ -6798,6 +6804,7 @@ where
+         history_state_id: Option<HistoryStateId>,
+         url: ServoUrl,
+         traversal_id: Option<TraversalId>,
++        user_initiated: bool,
+     ) {
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.history_state_id = history_state_id;
+@@ -6808,6 +6815,7 @@ where
+             history_state_id,
+             url,
+             traversal_id,
++            user_initiated,
+         );
+         self.send_message_to_pipeline(pipeline_id, msg, "History state updated after closure");
+     }
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index ced489b66e62dc531de74d781c50c98a49797312..69b1c35fb942a232caac98675bc5df3584cfdfa9 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -245,8 +245,16 @@ impl History {
+         state_id: Option<HistoryStateId>,
+         mut url: ServoUrl,
+         traversal_id: Option<TraversalId>,
++        user_initiated: bool,
+     ) {
+-        let event = traversal_id.and_then(|id| self.navigation.take_traversal(id));
++        // The user, another frame or a step across several frames can bring this document
++        // to another entry. Its script has seen no navigate event for that yet.
++        let event = traversal_id
++            .and_then(|id| self.navigation.take_traversal(id))
++            .or_else(|| {
++                self.navigation
++                    .observe_traversal(cx, &self.window, state_id, user_initiated)
++            });
+         let intercepted = event.as_ref().is_some_and(|event| event.intercepted());
+         let destination = self.navigation.traversal_target(state_id);
+         let scroll = destination.and_then(|(index, _)| self.navigation.scroll_for_entry(index));
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 08c68230b6a4686321181f1a405d40d56b4c881b..9b85fc92c3ac61918c05adef245edc8cd1bd5394 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -842,6 +842,60 @@ impl NavigationHistory {
+         navigation.ongoing.get()
+     }
+ 
++    /// Fire the navigate event of a traversal that this document did not ask for. The
++    /// history step is already applied, so the event cannot cancel or delay it.
++    /// <https://html.spec.whatwg.org/multipage/#fire-a-traverse-navigate-event>
++    pub(super) fn observe_traversal(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        state_id: Option<HistoryStateId>,
++        user_initiated: bool,
++    ) -> Option<DomRoot<NavigateEvent>> {
++        let navigation = self.navigation.get()?;
++        let target = || {
++            let (index, _) = self.traversal_target(state_id)?;
++            (index != self.current.get() && !Self::disabled(window)).then_some(index)
++        };
++        target()?;
++        let global = navigation.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        // This traversal replaces a navigation that is still in progress. Its abort
++        // handlers can remove the destination.
++        self.abort_ongoing(cx);
++        let index = target()?;
++        let entry = self.entry(cx, window, index);
++        let url = entry.url().clone();
++        let current_url = window.Document().url();
++        let destination =
++            NavigationDestination::new(cx, window, url.clone(), Some(&entry), entry.state(), true);
++        let event = NavigateEvent::new(
++            cx,
++            window,
++            NavigationType::Traverse,
++            &destination,
++            History::can_have_url_rewritten(&current_url, &url),
++            current_url.is_equal_excluding_fragments(&url) &&
++                current_url.fragment() != url.fragment(),
++            NavigationSource {
++                user_initiated,
++                ..Default::default()
++            },
++        );
++        event
++            .upcast::<Event>()
++            .init_event(Atom::from("navigate"), false, false);
++        if !navigation.dispatch_navigate(cx, &event) {
++            return None;
++        }
++        if event.intercepted() {
++            navigation.start_transition(cx, window, NavigationType::Traverse, &destination)?;
++            event.commit();
++        }
++        Some(event)
++    }
++
+     pub(crate) fn traversal_failed(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index f190c9afffea0da90e1a51549ec43f9992a81454..3e4c6a2956cdc27b597a5c7ec3fc3eef0ab24de6 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2237,12 +2237,14 @@ impl ScriptThread {
+                 history_state_id,
+                 url,
+                 traversal_id,
++                user_initiated,
+             ) => self.handle_update_history_state_msg(
+                 cx,
+                 pipeline_id,
+                 history_state_id,
+                 url,
+                 traversal_id,
++                user_initiated,
+             ),
+             ScriptThreadMessage::NavigationTraversalFailed(pipeline_id, traversal_id, error) => {
+                 let window = self.documents.borrow().find_window(pipeline_id);
+@@ -3747,13 +3749,14 @@ impl ScriptThread {
+         history_state_id: Option<HistoryStateId>,
+         url: ServoUrl,
+         traversal_id: Option<TraversalId>,
++        user_initiated: bool,
+     ) {
+         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
+             return warn!("update history state after pipeline {pipeline_id} closed.",);
+         };
+         window
+             .History(cx)
+-            .activate_state(cx, history_state_id, url, traversal_id);
++            .activate_state(cx, history_state_id, url, traversal_id, user_initiated);
+     }
+ 
+     fn handle_remove_history_states(
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index d2bf3e99a9e7a60ccc45954502c728a3e5d80bd3..a64f05af3bae5f1dd3fa1afa390388308d9afe58 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -280,12 +280,14 @@ pub enum ScriptThreadMessage {
+     },
+     /// Report Content Security Policy violations of a navigation in an iframe of this pipeline.
+     ReportCspViolations(PipelineId, Vec<Violation>),
+-    /// Updates the history state and url of a given pipeline.
++    /// Updates the history state and url of a given pipeline. The last value is whether
++    /// the user started the traversal in the interface of the browser.
+     UpdateHistoryState(
+         PipelineId,
+         Option<HistoryStateId>,
+         ServoUrl,
+         Option<TraversalId>,
++        bool,
+     ),
+     /// The Navigation API request could no longer be applied to the joint history.
+     NavigationTraversalFailed(PipelineId, TraversalId, NavigationTraversalError),

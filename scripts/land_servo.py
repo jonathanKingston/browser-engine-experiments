@@ -267,7 +267,9 @@ def plan(out, entries, sources=None, measured=True):
                 first, base, _ = group[0]
                 stage["focused_sha256"] = entry["focused_sha256"]
                 # A clean replay on a different base is not the original measurement.
-                if (first["after"], first["before"], entry["trees"]) != (base["name"], base["trees"], trees):
+                if "recorded_sources" in entry:
+                    stage["recorded_sources"] = entry["recorded_sources"]
+                elif (first["after"], first["before"], entry["trees"]) != (base["name"], base["trees"], trees):
                     stage["recorded_sources"] = {
                         "sha256": stage["focused_sha256"], "stages": [first["after"], name],
                         "before": first["before"], "after": entry["trees"],

@@ -1,1 +1,0 @@
-**Tell each page which of its own frames has focus.** With frames two levels deep, the outer pages got the id of a frame that wasn't theirs. They dropped their focus instead, so `document.activeElement` went back to the body.
