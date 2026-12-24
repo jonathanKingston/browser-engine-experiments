@@ -10,11 +10,16 @@ These are pages 301 to 600 of the oldest `css/` tests that Chrome and Safari pas
 - `css-typed-om/the-stylepropertymap/properties/`: `overflow-anchor.html`
 - `css-scroll-anchoring/parsing/`: `overflow-anchor-computed.html`, `overflow-anchor-valid.html`
 
-**7: `text-decoration-skip-ink` and `text-underline-position`.**
+**4: `text-decoration-skip-ink`. Covered by #598.**
 
 - `css-text-decor/`: `text-decoration-skip-ink.html`
-- `css-typed-om/the-stylepropertymap/properties/`: `text-decoration-skip-ink.html`, `text-underline-position.html`
-- `css-text-decor/parsing/`: `text-decoration-skip-ink-computed.html`, `text-decoration-skip-ink-valid.html`, `text-underline-position-computed.html`, `text-underline-position-valid.html`
+- `css-typed-om/the-stylepropertymap/properties/`: `text-decoration-skip-ink.html`
+- `css-text-decor/parsing/`: `text-decoration-skip-ink-computed.html`, `text-decoration-skip-ink-valid.html`
+
+**3: `text-underline-position`.**
+
+- `css-typed-om/the-stylepropertymap/properties/`: `text-underline-position.html`
+- `css-text-decor/parsing/`: `text-underline-position-computed.html`, `text-underline-position-valid.html`
 
 **4: `resize`.**
 
@@ -75,6 +80,10 @@ These are pages 301 to 600 of the oldest `css/` tests that Chrome and Safari pas
 
 ## Typed OM: 12
 
+**1: `hyphens`. Covered by #598.**
+
+- `css-typed-om/the-stylepropertymap/properties/`: `hyphens.html`
+
 **3: Lists and integers: `calc(2 + 3)` is simplified to one number, which the test comments allow.**
 
 - `css-typed-om/the-stylepropertymap/properties/`: `column-count.html`, `orphans.html`, `widows.html`
@@ -83,10 +92,10 @@ These are pages 301 to 600 of the oldest `css/` tests that Chrome and Safari pas
 
 - `css-typed-om/the-stylepropertymap/properties/`: `animation-timing-function.html`, `transition-timing-function.html`
 
-**7: Other single values that are returned, accepted or refused differently.**
+**6: Other single values that are returned, accepted or refused differently.**
 
 - `css-typed-om/stylevalue-serialization/`: `cssStyleValue-cssom.html`
-- `css-typed-om/the-stylepropertymap/properties/`: `pointer-events.html`, `font.html`, `grid-start-end.html`, `grid.html`, `hyphens.html`, `shape-image-threshold.html`
+- `css-typed-om/the-stylepropertymap/properties/`: `pointer-events.html`, `font.html`, `grid-start-end.html`, `grid.html`, `shape-image-threshold.html`
 
 ## Layout and text: 49
 
@@ -132,13 +141,16 @@ These are pages 301 to 600 of the oldest `css/` tests that Chrome and Safari pas
 
 - `css-overflow/`: `text-overflow-010.html`, `text-overflow-012.html`, `text-overflow-022.html`
 
-**8: Soft hyphens, language line breaks, breaks after `nowrap`, control characters and whitespace beside `::first-letter`.**
+**3: The `hyphens` property and hyphens at soft hyphens. Covered by #598.**
+
+- `css-text/parsing/`: `hyphens-valid.html`
+- `css-text/hyphens/`: `hyphens-shaping-002.html`, `shy-styling-001.html`
+
+**5: Language line breaks, breaks after `nowrap`, control characters and whitespace beside `::first-letter`.**
 
 - `css-text/word-break/`: `word-break-normal-bo-000.html`
 - `css-pseudo/`: `first-letter-and-whitespace.html`
-- `css-text/parsing/`: `hyphens-valid.html`
 - `css-text/white-space/`: `white-space-wrap-after-nowrap-001.html`, `control-chars-00C.html`
-- `css-text/hyphens/`: `hyphens-shaping-002.html`, `shy-styling-001.html`
 - `css-text/line-breaking/`: `line-breaking-018.html`
 
 **3: Percentage gaps and padding in intrinsic grid sizes.**
