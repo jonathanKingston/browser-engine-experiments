@@ -55,11 +55,15 @@ The rule itself is unchanged, so there is no new difference from a specification
 
 | Pages | `quirksbodyscroll` | `mathlinegap`, with all six entries | Assertions that changed |
 |---|---:|---:|---:|
-| `mathml`, 635 pages | 617 | 617 | 0 of 5,313 |
+| `mathml`, 635 pages | 617 | 617 | 1 of 5,313 |
 | `css/css-inline`, `css/CSS2/floats`, `floats-clear`, `linebox` and `css/css-contain/container-queries`, 1,048 pages | 870 | 870 | 0 of 2,750 |
 | The 810 table pages | 775 | 775 | 1 of 2,170 |
 
 The one row is in `css/css-tables/caption-orthogonal-margin-in-table-block-axis.html`, which goes from pass to fail, and the saved comparison records it. It isn't a loss. The page measures two tables one after the other while Ahem is still loading, and expects widths that differ by 80 px. With the font in neither or in both the difference is 80 px on every build. The failing run reports 76 px: 136 px for the first table in the fallback font, and 60 px for the second in Ahem, 4 px wider than the 56 px it has in the fallback. So the font arrived between the two measurements. Which builds see that is fixed for each binary and doesn't follow the patches: in seven or more runs each, `quirksbodyscroll` passes all, `mathwidefraction` fails all, `mathspacecontainer`, which contains it, passes all, and `mathlinegap` fails all. None of the entries touches tables or font loading.
+
+The saved comparison also has one assertion of `mathml/presentation-markup/operators/mo-lspace-rspace-with-positive-scriptlevel.html` going from fail to pass. It isn't a gain. The page passes now and then on both builds: alone, once in four runs on `quirksbodyscroll` and never in four on `mathlinegap`, and among the 635 pages it failed on the first build with all six and passed twice on the reformatted one, which differs only in line breaks.
+
+The patches were reformatted after the first measurement, with no other change, and the build with all six was measured again. The table and the saved comparison are from that second build.
 
 ## Changes from script
 
