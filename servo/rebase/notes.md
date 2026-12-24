@@ -22,7 +22,7 @@ Resolved by `glimmer_1_5` through `servo_resolve.py --chat` in one attempt and 5
 
 With that change, a build on an 18-core Mac matches the saved comparison on all 1,332 URLs: the same 321 pages gained and the same 4 lost. The `absolute` stage built after it also matches its saved comparison on 2,394 URLs.
 
-The build workflow's Linux runner differs from the saved comparison on 7 more pages, and it differs on the same 7 when it builds the stage on the old pin, so they are not from the rebase:
+The build workflow's Linux runner differs from the saved comparison on 8 more pages, and it differs on the same 8 when it builds the stage on the old pin, so they are not from the rebase:
 
 * `ch-units-vrl-003.html`, `ch-units-vrl-004.html` and `sideways-lr-main-axis.html` fail after the stage there.
 * `sizing-orthog-vlr-in-htb-019.xht`, `sizing-orthog-vrl-in-htb-019.xht`, `float-rgt-orthog-htb-in-vlr-003.xht` and `float-rgt-orthog-htb-in-vrl-003.xht` compare against an absolutely positioned orthogonal box, and pass there once `absolute` is applied.
