@@ -1,0 +1,1 @@
+**Let the `content` property replace an image button.** `content: url(…)` on an `<input type=image>` now shows that image, as it does on an `<img>` and on other elements. The button was a widget, which skipped the property, so it drew nothing. Other form controls are unchanged. This pair ran on Linux x86_64.
