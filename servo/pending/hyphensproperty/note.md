@@ -1,0 +1,1 @@
+**Support `hyphens` and `hyphenate-character`.** `hyphens: none` stops breaks at soft hyphens, and `hyphenate-character` replaces the hyphen that is drawn. There are no hyphenation dictionaries, so `auto` only breaks at soft hyphens, like `manual`. Set `layout_css_hyphens_enabled` to turn the properties on. It is on with experimental features. Drop when upstream supports them.
