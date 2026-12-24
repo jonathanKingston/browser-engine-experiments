@@ -1,0 +1,1 @@
+**Reify a single specified `border-image-repeat` keyword as `CSSKeywordValue`.** Two different keywords still give a plain `CSSStyleValue`. So does the computed value, which is always a pair. Drop when Stylo does the same.

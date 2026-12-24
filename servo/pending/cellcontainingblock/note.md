@@ -1,0 +1,1 @@
+**Position absolute boxes against their table cell.** A cell with `position: relative`, a transform or layout containment didn’t hold its absolute children, so they moved to the next ancestor. Fits with `relativecells`, which moves the cell itself. Drop when upstream lays them out with the cell.

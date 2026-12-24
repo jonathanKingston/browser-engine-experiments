@@ -1,0 +1,1 @@
+**Leave table rows and row groups out of hit testing.** `elementsFromPoint` listed them, though other browsers report only cells, captions and the table. A hit on an anonymous cell still gives the row or row group around it. Drop when upstream does the same.
