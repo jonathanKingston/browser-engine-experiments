@@ -4,7 +4,7 @@ This is an investigation of the media capture pages that fail with WebRTC on. No
 
 `getUserMedia` never asks for permission. Servo already has what a check needs, and an open upstream draft, [servo#49989](https://github.com/servo/servo/pull/49989), adds one. Do not use this configuration with real devices until a check lands.
 
-Steps 1 to 3 of the plan are now pending stages. See [Media capture](media-capture.md) for their results.
+Steps 1 to 3 of the plan are now in the series, and steps 4 and 5 are pending entries. See [Media capture](media-capture.md) for their results.
 
 ## What was measured
 

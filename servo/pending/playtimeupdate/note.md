@@ -1,0 +1,1 @@
+**Don’t report progress before playback starts.** `play()` ran the steps for a new position without one, so it could fire `timeupdate` too early. Forget the last position when an element loads something else.
