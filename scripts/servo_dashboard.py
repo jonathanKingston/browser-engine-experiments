@@ -28,6 +28,7 @@ import servo_modes
 import servo_pageload
 import servo_privacy
 import servo_releases
+import servo_sanitizer
 import servo_screenreader
 import servo_site_reports
 import servo_sites
@@ -366,6 +367,27 @@ def release_measure(saved):
     return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
 
 
+def sanitizer_measure(saved, index):
+    """Count the distinct reports of the sanitizer builds, for the newest stage with any and for unpatched Servo.
+
+    Only a sanitizer that ran on both builds counts, so the two numbers compare the same checks.
+    """
+    names = {"asan": "AddressSanitizer", "tsan": "ThreadSanitizer"}
+    builds = saved["builds"]
+    stage = max((name.rsplit("-", 1)[0] for name in builds if index.get(name.rsplit("-", 1)[0])), key=index.get)
+    both = [key for key in names if f"{stage}-{key}" in builds and f"base-{key}" in builds]
+    parts = []
+    for key in both:
+        build = builds[f"{stage}-{key}"]
+        kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(build["kinds"].items()))
+        found = f"{len(build['reports'])} ({kinds})" if kinds else "none"
+        parts.append(f"{names[key]} found {found} on {sum(build['pages'].values()):,} pages.")
+    note = (f"Distinct reports from builds of stage {index[stage]:,} that check memory and threads, on fuzz and WPT pages. "
+            + " ".join(parts))
+    return {"count": sum(len(builds[f"{stage}-{key}"]["reports"]) for key in both),
+            "unpatched": sum(len(builds[f"base-{key}"]["reports"]) for key in both), "note": note}
+
+
 def screenreader_measure(saved):
     """Count the checks that reach the platform's accessibility interface with Servo's tree on, beside Chrome's."""
     return {"passed": saved["series"]["passed"], "urls": saved["series"]["total"],
@@ -678,6 +700,7 @@ def build():
                                        [patch["name"] for patch in PINS["patches"]]),
         "privacy": privacy_measure(json.loads(servo_privacy.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
+        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index),
         "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
         "tls": tls_measure(servo_tls.load()),
