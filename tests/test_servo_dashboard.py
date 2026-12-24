@@ -9,8 +9,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, write,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
+    first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
+    multiprocess_measure, release_measure, run_summary, screenreader_measure, site_measures, site_report_measure,
+    tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -127,6 +129,95 @@ class DashboardTests(unittest.TestCase):
         found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
                  {"kind": "unmaintained", "builds": ["base", "patched"]}]
         self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
+
+    def test_baseline_check_counts_the_widely_available_features_with_pages(self):
+        features = {"grid": {"level": "high", "mapped": 2, "javascript": False, "tests": ["a", "b"]},
+                    "flex": {"level": "high", "mapped": 1, "javascript": False, "tests": ["c"]},
+                    "array": {"level": "high", "mapped": 0, "javascript": True, "tests": []},
+                    "popover": {"level": "low", "mapped": 1, "javascript": False, "tests": ["d"]}}
+        passed = {"servo": {"a", "d"}, "chrome": {"a", "b", "c"}, "firefox": {"a", "b", "c", "d"}, "safari": {"c"}}
+        found = baseline_measure(features, passed)
+        # Half of a feature's pages are enough, and a feature with no page is left out.
+        self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best")},
+                         {"passed": 1, "urls": 2, "browsers": {"chrome": 2, "firefox": 2, "safari": 1}, "best": "chrome"})
+        self.assertIn("newly available ones Servo passes 1 of 1. Another 1 features have no page", found["note"])
+
+    def test_developer_tools_check_counts_the_newest_saved_stage(self):
+        def panel(*reasons):
+            return {"Console": {str(number): list(runs) for number, runs in enumerate(reasons)}}
+
+        works, fails = ["", "", ""], ["no answer", "no answer", ""]
+        saved = {"browsers": {"base": panel(works, fails, fails), "a": panel(works, fails, fails),
+                              "b": panel(works, works, fails), "firefox": panel(works, works, works)}}
+        self.assertEqual(devtools_measure(saved, ["a", "b", "c"]),
+                         {"passed": 2, "urls": 3, "browsers": {"firefox": 3}, "best": "firefox"})
+
+    def test_footprint_check_gives_the_memory_of_a_blank_page(self):
+        def samples(page, key, values):
+            return [{"page": page, "status": "ok", "browser": name, key: value}
+                    for name, value in values.items() for _ in range(3)]
+
+        saved = {"machine": {"cores": 4},
+                 "sizes": {"servo": {"gzip": 75.3e6}, "chrome": {"gzip": 175e6}},
+                 "samples": [*samples("blank", "peak_mb", {"servo": 206.3, "chrome": 387.9, "firefox": 499.8}),
+                             *samples("images", "peak_mb", {"servo": 469.6, "chrome": 456.7, "firefox": 518.5}),
+                             *samples("start", "paint_ms", {"servo": 116.2, "chrome": 223.9})]}
+        found = footprint_measure(saved)
+        self.assertEqual(found["value"], "206 MB with a blank page")
+        self.assertIn("Chrome uses 388 MB and Firefox 500 MB. A page of images takes Servo 470 MB and Chrome 457 MB. "
+                      "A blank page paints 116 ms after launch, Chrome's after 224 ms. "
+                      "The whole build compressed is 75 MB, Chrome's 175 MB.", found["note"])
+
+    def test_isolation_check_counts_what_holds_at_the_newest_saved_stage(self):
+        def result(browser, build, mode, apart, locked):
+            return {"browser": browser, "build": build, "modes": {mode: {
+                "separation": {"tabs": apart, "frames": True}, "protection": {"filter": locked, "network": None}}}}
+
+        saved = [result("chromium", "159", "default", True, True), result("servo", "old", "multiprocess", True, True),
+                 result("servo", "new", "multiprocess", False, False), result("servo", "nightly-1", "multiprocess", True, True)]
+        self.assertEqual(isolation_measure(saved, ["old", "middle", "new"]),
+                         {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome"})
+
+    def test_screen_reader_check_counts_the_series_with_accessibility_on(self):
+        saved = {"series": {"passed": 36, "total": 155}, "series-default": {"passed": 0, "total": 155},
+                 "nightly": {"passed": 30, "total": 155}, "chrome": {"passed": 150, "total": 155}}
+        self.assertEqual(screenreader_measure(saved),
+                         {"passed": 36, "urls": 155, "browsers": {"chrome": 150}, "best": "chrome"})
+
+    def test_tls_check_counts_the_cases_that_match_chrome(self):
+        rows = {name: {"matches": matches} for name, matches in (("servo", 27), ("base", 26), ("chrome", 43), ("firefox", 39))}
+        # Chrome matches itself in every case, so Firefox is the one to compare with.
+        self.assertEqual(tls_measure({"counts": {"cases": 43, "browsers": rows}}),
+                         {"passed": 27, "urls": 43, "browsers": {"chrome": 43, "firefox": 39}, "best": "firefox"})
+
+    def test_privacy_check_counts_the_checks_that_apply_and_stays_preliminary(self):
+        def results(partitioning, https):
+            return {"results": {"supercookies": {str(number): {"outcome": outcome} for number, outcome in enumerate(partitioning)},
+                                "https": {str(number): {"outcome": outcome} for number, outcome in enumerate(https)}}}
+
+        saved = {"preliminary": True, "browsers": {
+            "servo": results(["pass", "fail", "unsupported"], ["fail", "fail"]),
+            "chrome": results(["pass", "pass", "fail"], ["pass", "fail"])}}
+        found = privacy_measure(saved)
+        # A check Servo cannot run is left out of its total.
+        self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
+                         {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
+        self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_webgl_suite_counts_pages_whose_runs_all_pass(self):
+        rows = [{"url": "/_webgl/conformance/a.html", "chromium": "OK 2/2", "base": "OK 2/2", "old": "OK 2/2", "new": "OK 2/2"},
+                # One failing run of several is not a pass, and neither is a page with no assertions.
+                {"url": "/_webgl/conformance/b.html", "chromium": "OK 1/1", "base": "OK 1/1", "old": "OK 1/1",
+                 "new": "OK 1/1;TIMEOUT 0/1"},
+                {"url": "/_webgl/conformance2/c.html", "chromium": "OK 3/3", "base": "ERROR 0/0", "old": "OK 3/3", "new": "OK 3/3"},
+                {"url": "/_webgl/deqp/d.html", "chromium": "TIMEOUT 0/4", "base": "OK 4/4", "old": "OK 4/4", "new": "OK 4/4"}]
+        about = {"date": "2026-12-23", "renderer": "Software."}
+        suite = webgl_suite(rows, about, {"base": 0, "old": 3, "new": 7})
+        self.assertEqual(suite, {**about, "stage": "new", "number": 7, "parts": [
+            {"name": "Outside deqp", "pages": 3, "servo": 2, "base": 2, "chromium": 3},
+            {"name": "deqp", "pages": 1, "servo": 1, "base": 1, "chromium": 0}]})
+        # The readiness check leaves deqp out.
+        self.assertEqual(webgl_measure(suite), {"passed": 2, "urls": 3, "browsers": {"chrome": 3}, "best": "chrome"})
 
     def test_release_and_site_report_checks_read_the_saved_counts(self):
         self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})

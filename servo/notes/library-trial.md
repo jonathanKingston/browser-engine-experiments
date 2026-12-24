@@ -120,10 +120,10 @@ Then the gaps that nobody has claimed, starting with those that break navigation
 
 5. **`popstate` after a reload.** Patched by `popstate`. `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
 6. **Stylesheets whose `media` changes while they load.** Patched by `linkmedia`. Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
-7. **`Range.getClientRects()` inside one text node.** Patched by `rangetextrects`. CodeMirror stops with an error. Page: `range-text-rect`.
-8. **`adoptedStyleSheets`.** Claimed by `adoptedstylesheets` (#432) in `servo/pending`. Not yet checked with our page. Page: `adopted-stylesheets`.
-9. **Number and range inputs with the keyboard.** Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
-10. **Closed `<select>` with the keyboard.** Pages: `select-type-letters`, `select-arrow-key`. Needs a WPT page.
+7. **`Range.getClientRects()` inside one text node.** Patched by `rangetextrects`. CodeMirror stopped with an error. Stage 1321, `rangerects`, fixes that and `range-text-rect`. The entry adds partly selected text and text cursors. Pages: `range-text-rect`, `range-caret-rect`.
+8. **`adoptedStyleSheets`.** Done by `adoptedstylesheets` (#432) in `servo/pending`. Page: `adopted-stylesheets`.
+9. **Number and range inputs with the keyboard.** Patched by `numberkeys` and `rangekeys`. Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
+10. **Closed `<select>` with the keyboard.** Patched by `selectkeys`. Pages: `select-type-letters`, `select-arrow-key`, `select-choice-is-valid`. Needs a WPT page.
 11. **Positions and hit testing of shapes inside `<svg>`.** Probably the largest item here. Pages: `svg-shape-rect`, `svg-shape-hit`.
 
 Then the gaps that one library or test suite showed:
@@ -131,7 +131,7 @@ Then the gaps that one library or test suite showed:
 12. **`innerHTML` and `<noscript>`.** First of these because it can defeat a sanitizer. Page: `noscript-in-inner-html`. Needs a WPT page.
 13. **Nonces set with `script.nonce`.** Pages: `nonce-property`, `nonce-attribute`.
 14. **Computed width of `border-box` elements.** Fixes 9 jQuery tests. Page: `border-box-computed-width`.
-15. **A `<style>` added to a styled shadow tree.** `shadowstylechange` (#432) may cover it. Not yet checked with our page. Page: `style-added-to-styled-shadow`. Needs a WPT page.
+15. **A `<style>` added to a styled shadow tree.** Done by `shadowstylechange` (#432) in `servo/pending`. Page: `style-added-to-styled-shadow`. Needs a WPT page.
 16. **Repeated headers in `getAllResponseHeaders()`.** Patched by `xhrheaders`. Page: `repeated-response-header`.
 17. **`parsererror` from `DOMParser`.** Page: `xml-parse-error`.
 18. **Width of `<col span>`.** Page: `col-span-width`. Needs a WPT page.
@@ -183,8 +183,39 @@ A step fails if it fails three times in a row. The reduced pages, the two Speedo
 * **`linkmedia`:** the sheet takes the current `media` attribute when it finishes loading. Twenty-three cases match Chromium. They change, remove or empty the attribute during and after the load, change `href` too, move or remove the link, or fail to load. This gap and the `popstate` one are also in the unpatched pin.
 * **`rangetextrects`:** ranges now have rectangles for selected text, and for selected elements whose parent is not selected. Ranges over elements used to include everything after the range. Three differences from Chromium remain:
     * Text in `::first-letter` is left out.
-    * A collapsed range in white space that is not rendered, or a range that holds only a line break, has no rectangle.
+    * A range that holds only a line break, or text that has no box at all, has no rectangle.
     * Each text node searches the fragments of its container. A range over 3,000 lines in one element took 460 ms, and 27 ms in Chromium.
+
+## Keyboard patches
+
+`numberkeys`, `rangekeys` and `selectkeys` cover items 9 and 10. They are one batch, built on stage 1504. The last column of the first table also has the five entries above and the seven of #432 that end in `adoptedstylesheets`.
+
+| Steps passed | Stage 1504 | With all 15 pending entries |
+| --- | ---: | ---: |
+| React, of 41 | 34 | 40 |
+| Vue, of 38 | 33 | 37 |
+| Svelte, of 38 | 31 | 37 |
+| Angular, of 38 | 32 | 37 |
+| jQuery, of 34 | 26 | 33 |
+| Reduced pages, of 27 | 7 | 20 |
+
+A step fails if it fails three times in a row. The one step that still fails in every app is `svg-geometry` (item 11). The two Speedometer suites, `Editor-CodeMirror` and `React-Stockcharts-SVG`, pass on both builds. jQuery’s `css`, `effects` and `traversing` modules have the same four failures on both, all in computed widths (item 14).
+
+The keyboard batch ran 5,873 WPT pages on each build. The saved comparison has the 4,384 of them for forms, focus, input events, editing, selection and widgets. There, 3,469 pages passed before and 3,473 after, with six more assertions and no losses. The other pages are for navigation, style sheets and layout. Those with a loss failed now and then without the patches too, in eight more runs of each build.
+
+We compared 95 cases with Chromium. 80 match exactly, up from 16. Some of the others only differ in how a number is written or in which steps fire `beforeinput`. These differ in what the keys do:
+
+* Ctrl, Alt and Meta with an arrow key do not change a number or range input. Chromium ignores those keys and steps.
+* Down in an empty number input with a positive minimum does nothing, as `stepDown()` does. Chromium goes to the minimum.
+* If the minimum of a number input is above its maximum, the value does not change.
+* Typing `e` in a `<select>` does not find `Élan`.
+* Typing skips options with `display: none`. Chromium selects them.
+* The arrow keys do nothing in date inputs, which are plain text fields in Servo.
+* With `appearance: base-select`, the arrow keys change the selection. Chromium opens the menu.
+
+List boxes, with `multiple` or a `size` above one, do not take keys yet. The embedder handles the keys of an open menu.
+
+`rangetextrects` was refitted to stage 1504. Its first rebase did not compile. A text cursor after the last box of its text now has a rectangle, for example after white space that has collapsed. On a blank line in `<pre>` that is the end of the line before, where Chromium returns nothing. On 614 pages for ranges, selection and CSSOM View, 472 passed before and 475 after. The gains are `getBoundingClientRect-newline.html`, `range-bounding-client-rect-with-nested-text.html` and `anchor-scroll-js-expose.html`. The last one also passed in eight later runs without the patch, so do not count it. One assertion is lost, in `getBoundingClientRect-shy.html`. It passed because the old rectangle covered the whole word, which happened to have the expected width. Servo’s text fragments leave out the hyphen.
 
 ## Run it again
 

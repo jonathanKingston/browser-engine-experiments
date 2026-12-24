@@ -1,0 +1,1 @@
+**Partition Cache Storage by storage key.** A cross-site frame and its workers get caches of their own for each top-level site. This needs `partitionedworkers`, or the workers of such a frame would still share the caches of the first party.

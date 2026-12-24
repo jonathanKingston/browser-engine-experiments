@@ -37,7 +37,7 @@ Only stages 919 and 936 were built. The stages between them were not compiled on
 
 The entries `workerexposure`, `workerimportfailed`, `urlpatterncase`, `clearsitedata` and `xhruploadworker` fix gaps that were left in this area. On wpt.fyi, Chrome and Firefox both pass only one page listed here, `update-recovery`, so the patches follow the specifications where they can.
 
-Two release builds ran 1,375 pages on Linux x86_64 with four processes: service workers, workers, XHR, the File API, `Clear-Site-Data`, URLs and URL patterns. The unpatched build passes 1,169 pages and 23,642 assertions, the patched one 1,177 and 23,663. No page or assertion is lost, and neither build crashes. The [saved pair](../pending/xhruploadworker/focused.json.gz) lists eight gained pages. Every changed page ran three more times on each build, with a new browser every time, and six of the eight repeat every time:
+Two release builds ran 1,375 pages on Linux x86_64 with four processes: service workers, workers, XHR, the File API, `Clear-Site-Data`, URLs and URL patterns. The unpatched build passes 1,169 pages and 23,642 assertions, the patched one 1,177 and 23,663. No page or assertion is lost, and neither build crashes. The [saved pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/14bc7350784153b5602651f8dc98658d6273227e/servo/pending/xhruploadworker/focused.json.gz) lists eight gained pages. Every changed page ran three more times on each build, with a new browser every time, and six of the eight repeat every time:
 
 | Entry | Pages gained |
 |---|---|
