@@ -2,7 +2,7 @@
 
 Five entries fix the items of [issue 206](https://github.com/jonathanKingston/browser-engine-experiments/issues/206), and `mathlinegap` fixes the third item of [issue 117](https://github.com/jonathanKingston/browser-engine-experiments/issues/117). Both issues were traced through the source without a build. This note has what the builds show.
 
-The entries were first built on the series through `quirksbodyscroll`, on Linux x86-64. `mathlinegap` was then [corrected on macOS](#the-correction-on-macos), and the saved comparison is from that build, on the series through `timerclear`. The pin without patches has no MathML layout, so none of the faults exists there: the page below stops at its first MathML element.
+The entries were first built on the series through `quirksbodyscroll`, on Linux x86-64. `mathlinegap` was then [corrected on macOS](#the-correction-on-macos), and the saved comparison is from that build, on the series through `timerclear`. The patches also apply at stage 1756, with a new flag bit for `mathunfloated`, but haven't been built there. The pin without patches has no MathML layout, so none of the faults exists there: the page below stops at its first MathML element.
 
 ## What was wrong
 
