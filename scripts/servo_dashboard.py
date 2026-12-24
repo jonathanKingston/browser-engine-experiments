@@ -722,7 +722,8 @@ def build():
     patch_rows = []
     for number, (title, note) in sorted(notes().items()):
         stage = PINS["patches"][number - 1]
-        files = stage["files"]
+        # A stage that upstream made unnecessary has no patch, and its note says so.
+        files = stage["files"] or {"servo": "README.md"}
         patch_rows.append({
             "stage": number, "name": stage["name"], "title": title, "note": note,
             "file": REPOSITORY + "servo/" + files.get("servo", next(iter(files.values()))),

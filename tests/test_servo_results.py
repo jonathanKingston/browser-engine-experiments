@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
+from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, locked_crate, prepare, verify
 from servo_results import HEADER, comparisons, encode, load_pair, main, read, render, save_pair, summary
-from servo_score import DATA, PINS, RESULTS
+from servo_score import DATA, PINS, REBASES, RESULTS, archived_pins
 from setup import git
 
 
@@ -150,12 +150,14 @@ class ServoResultsTests(unittest.TestCase):
         previous = None
         seen = {"base"}
         sources = set(SOURCES)
+        # A rebase can drop the patch of a stage that upstream made unnecessary.
+        archived = {stage["name"] for rebase in REBASES for stage in archived_pins(rebase)["patches"]}
         for stage in PINS["patches"]:
             self.assertNotIn(stage["name"], seen)
             seen.add(stage["name"])
             sources.update(CRATES.keys() & stage["files"].keys())
             self.assertEqual(set(stage["trees"]), sources)
-            self.assertTrue(stage["files"])
+            self.assertTrue(stage["files"] or stage["name"] in archived)
             for repo, tree in stage["trees"].items():
                 self.assertRegex(tree, r"^[0-9a-f]{40}$")
                 if previous:
@@ -196,7 +198,8 @@ class ServoResultsTests(unittest.TestCase):
         rev = PINS["stylo"]
         stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
         prefix = stylo * len(STYLO)
-        for key, crate in CRATES.items():
+        for key in CRATES:
+            crate = locked_crate(key)
             with self.subTest(key=key):
                 package = crate.header() + crate.source()
                 other = b'\nname = "example"\nversion = "1.0.0"\n' + crate.source()
@@ -214,8 +217,8 @@ class ServoResultsTests(unittest.TestCase):
         rev = PINS["stylo"]
         stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
         keys = {"taffy": "taffy", "xml5ever": "xml5ever/xml5ever", "usvg": "usvg/crates/usvg"}
-        headers = b"".join(CRATES[k].header() for k in keys)
-        original = stylo * len(STYLO) + b"".join(CRATES[k].header() + CRATES[k].source() for k in keys)
+        headers = b"".join(locked_crate(k).header() for k in keys)
+        original = stylo * len(STYLO) + b"".join(locked_crate(k).header() + locked_crate(k).source() for k in keys)
         lock.write_bytes(original)
 
         def check_build(args, **kwargs):

@@ -391,8 +391,9 @@ def rebase_table(rebase=None):
         comparison, filename = rebase["comparison"], rebase["report"]
         heading = f"Focused rebase comparison: {old[:10]} → {new[:10]}"
         suites = rebase["suites"]
-        note = ("All four builds use macOS arm64, the same release settings, dummy media and "
-                "experimental WPT options. Selections overlap and are not a full-suite score.")
+        note = (f"All four builds use {rebase.get('platform', 'macOS arm64')}, the same release "
+                "settings, dummy media and experimental WPT options. "
+                "Selections overlap and are not a full-suite score.")
     lines = [
         f"## {heading}", "",
         f"Both patched builds stop at `{comparison}`. "
