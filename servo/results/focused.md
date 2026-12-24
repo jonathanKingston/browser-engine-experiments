@@ -587,3 +587,15 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [svgboxpref](focused/svgboxpref.json.gz) on `svgcopycsp` (recorded trees) | 2,006 / 2,793 (71.82%) | 2,006 / 2,793 (71.82%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [svgpercenttransform](focused/svgpercenttransform.json.gz) on `svgboxpref` (recorded trees) | 2,006 / 2,793 (71.82%) | 2,021 / 2,793 (72.36%) | 15 | 0 | 13 | 0 | 0 | 0 | 0 | 0 |
 | [svgcsstransform](focused/svgcsstransform.json.gz) on `svgpercenttransform` (recorded trees) | 2,021 / 2,793 (72.36%) | 2,021 / 2,793 (72.36%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcsendlimit](focused/rtcsendlimit.json.gz) on `svgimagesize` (recorded trees) | 58 / 430 (13.49%) | 58 / 430 (13.49%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtclibwebrtc](focused/rtclibwebrtc.json.gz) on `rtcsendlimit` (recorded trees) | 58 / 430 (13.49%) | 58 / 430 (13.49%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcupdate](focused/rtcupdate.json.gz) on `rtclibwebrtc` (recorded trees) | 58 / 430 (13.49%) | 61 / 430 (14.19%) | 3 | 0 | 2 | 0 | 35 | 0 | 0 | 0 |
+| [rtcnomination](focused/rtcnomination.json.gz) on `rtcupdate` (recorded trees) | 52 / 430 (12.09%) | 53 / 430 (12.33%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [rtcbuffer](focused/rtcbuffer.json.gz) on `rtcnomination` (recorded trees) | 53 / 430 (12.33%) | 54 / 430 (12.56%) | 1 | 0 | 1 | 0 | 21 | 0 | 0 | 0 |
+| [shadowdocument – adoptedstylesheets](focused/adoptedstylesheets.json.gz) on `dropwdframepaint` (recorded trees) | 1,679 / 2,339 (71.78%) | 1,707 / 2,339 (72.98%) | 28 | 0 | 19 | 0 | 107 | 0 | 0 | 0 |
+| [webdriverwidgetroot](focused/webdriverwidgetroot.json.gz) on `dropwdframepaint` (recorded trees) | 28 / 44 (63.64%) | 28 / 44 (63.64%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [sharedids](focused/sharedids.json.gz) on `capturedeviceids` (recorded trees) | 91 / 670 (13.58%) | 92 / 670 (13.73%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [textmetricsorder](focused/textmetricsorder.json.gz) on `svgimagesize` (recorded trees) | 3,091 / 4,209 (73.44%) | 3,103 / 4,209 (73.72%) | 12 | 0 | 12 | 0 | 61 | 0 | 0 | 0 |
+| [textrunbounds](focused/textrunbounds.json.gz) on `textmetricsorder` (recorded trees) | 3,103 / 4,209 (73.72%) | 3,103 / 4,209 (73.72%) | 0 | 0 | 0 | 0 | 0 | 37 | 0 | 0 |
+| [fieldsetdisplay](focused/fieldsetdisplay.json.gz) on `capturedeviceids` (recorded trees) | 2,550 / 3,641 (70.04%) | 2,556 / 3,641 (70.20%) | 6 | 0 | 5 | 0 | 11 | 0 | 0 | 0 |
+| [mediarecorder](focused/mediarecorder.json.gz) on `capturedeviceids` (recorded trees) | 742 / 2,161 (34.34%) | 815 / 2,161 (37.71%) | 73 | 0 | 54 | 0 | 582 | 0 | 0 | 0 |

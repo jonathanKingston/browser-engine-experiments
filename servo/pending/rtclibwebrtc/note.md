@@ -1,1 +1,0 @@
-**Add libwebrtc as an optional WebRTC backend.** The Cargo feature `libwebrtc` replaces `rtc` with a prebuilt library, which tracks and media need. It is off by default. See [the results and how to build it](notes/webrtc-libwebrtc.md).

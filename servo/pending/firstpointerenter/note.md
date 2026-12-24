@@ -1,0 +1,1 @@
+**Send enter events when the pointer first reaches a page.** Without a previous target, no `pointerenter` or `mouseenter` was sent at all. The matching leave events were missing when the pointer left the page.
