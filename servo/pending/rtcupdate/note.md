@@ -1,1 +1,0 @@
-**Update `rtc` to 0.21.5.** Offers whose media sections have different ICE credentials work, and SCTP sends a whole window at once. Give up a failed DTLS handshake after about 8 seconds. Drop the pin once Servo depends on a newer release.
