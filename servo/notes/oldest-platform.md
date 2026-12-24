@@ -32,14 +32,14 @@ Some dates need care, and the last column of the ranking marks them:
 
 ## Discounted as likely to be dropped
 
-Seven pages are left out. The sources below come from search results that summarized the linked pages. I couldn't open the pages from the build environment.
+Seven pages are left out. I read each source below on 24 December 2026.
 
 | Feature | Pages | Reason | Source |
 | --- | ---: | --- | --- |
-| Handlers for `unload` | 4 | Chrome has been turning the event off for all pages, and says it wants to remove it. | [Deprecating the unload event](https://developer.chrome.com/docs/web-platform/deprecating-unload) |
-| Setting `document.domain` | 2 | Deprecated in Chrome, which planned to turn it off by default. I found no final removal notice. | [document.domain Setting is Deprecated](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/security/document-domain.md) |
-| Synchronous `XMLHttpRequest` in documents | 1 | The specification says it is being removed from the platform. The page tests a tentative policy for blocking it. | [XMLHttpRequest, synchronous flag](https://xhr.spec.whatwg.org/#sync-warning) |
-| XSLT | 0 | [Chrome is removing it](https://developer.chrome.com/docs/web-platform/deprecating-xslt), and says Firefox and WebKit plan to as well. No page on the list uses it. The two that mention `xml-stylesheet` load CSS. | |
+| Handlers for `unload` | 4 | Chrome 155, from October 2026, no longer fires the event by default. A page has to opt back in. | [Deprecating the unload event](https://developer.chrome.com/docs/web-platform/deprecating-unload) |
+| Setting `document.domain` | 2 | Deprecated in Chrome. Its page gives version 106 as a tentative date for turning it off by default, and doesn't say if that happened. This is the weakest case of the three. | [document.domain Setting is Deprecated](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/security/document-domain.md) |
+| Synchronous `XMLHttpRequest` in documents | 1 | The specification says it is being removed from the platform, over many years. The page tests a tentative policy for blocking it. | [XMLHttpRequest, synchronous flag](https://xhr.spec.whatwg.org/#sync-warning) |
+| XSLT | 0 | [Chrome planned to turn it off in version 158](https://developer.chrome.com/docs/web-platform/deprecating-xslt), in November 2026, and says Firefox and WebKit plan to remove it as well. No page on the list uses it. The two that mention `xml-stylesheet` load CSS. | |
 | Mutation events | 0 | No page on the list uses them. | |
 
 The seven pages:
