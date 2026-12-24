@@ -59,7 +59,8 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(files, pins["patch_sha256"].keys())
         reused = replaced = 0
         for file, digest in pins["patch_sha256"].items():
-            if hashlib.sha256((DATA / file).read_bytes()).hexdigest() == digest:
+            path = DATA / file
+            if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
                 self.assertEqual(hashlib.sha256(patch_bytes(pins, file)).hexdigest(), digest, file)
                 reused += 1
             else:
@@ -222,8 +223,9 @@ class HistoryTests(unittest.TestCase):
         self.rebase["comparison"] = early
         pins = archived_pins(self.rebase)
         self.assertNotEqual(pins["patches"][-1]["name"], early)
+        first_new = pins_for_revision(self.rebase["to"])
         report = json.loads(gzip.decompress((RESULTS / self.rebase["report"]).read_bytes()))
-        report["sources"] = [source_pins(p)[stage] for p in (pins, PINS) for stage in ("base", early)]
+        report["sources"] = [source_pins(p)[stage] for p in (pins, first_new) for stage in ("base", early)]
         raw = json.dumps(report).encode()
         path = self.directory / "earlier.json.gz"
         path.write_bytes(gzip.compress(raw))
