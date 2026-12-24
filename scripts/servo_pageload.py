@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from servo_score import DATA, PINS, RESULTS
+from servo_score import DATA, PINS, REBASES, RESULTS
 # The sample of popular sites already talks to a WebDriver server.
 from servo_sites import command as send, free_port
 from setup import ROOT, git
@@ -546,8 +546,10 @@ def check(result, pins):
         raise ValueError(f"{result['servo']['stage']} is not a landed stage")
     if not result["servo"]["optimized"]:
         raise ValueError("A saved run times a build from replay_servo.py --build --optimized")
-    if result["servo"]["revision"] != PINS["servo"] or result["browsers"] != list(NAMES):
-        raise ValueError("A saved run times Servo at the current pin beside Chrome and Firefox")
+    # A run keeps the pin that it measured when the series moves to another one.
+    if (result["servo"]["revision"] not in (PINS["servo"], *(rebase["from"] for rebase in REBASES)) or
+            result["browsers"] != list(NAMES)):
+        raise ValueError("A saved run times Servo at a pin of the series beside Chrome and Firefox")
     expected = [(site["name"], name, index) for site in pins["sites"] for name in NAMES
                 for index in range(result["rounds"])]
     if result["rounds"] < 3 or sorted(expected) != sorted(

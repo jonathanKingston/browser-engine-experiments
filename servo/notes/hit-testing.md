@@ -78,6 +78,16 @@ It is stale in the same way as the bounds and guarded the same way: it carries t
 
 Both entries were measured again on the series through `timerclear`, after the seven `sticky…` stages changed how sticky boxes get their spatial nodes. `hittestcull` needed no change beyond its context lines.
 
+### Refit to stage 1756
+
+The view transition stages changed the lines around both entries, but the entries needed no other change. They now follow the `svghit` entries and `svgserializelate`, and were checked together with them:
+
+- The double-run build on 270 fuzzer pages (seeds 500 to 529 of each kind): 1,053,064 hit tests agree, none differ.
+- [`hit-test-transitions.html`](../bench/hit-test-transitions.html) hit tests before, during and after four view transitions, with SVG shapes drawn outside their box: 47,128 agree, none differ. `hit-test-edges.html` (6,724) and `hit-test-sticky.html` (11,858) also agree everywhere.
+- WPT, the 1,054 pages above and all of `css/css-view-transitions`, 1,607 in all: 1,089 pass before, 1,088 with `hittestcull` and 1,088 with `hittestindex`. The two pages that changed, `new-content-is-inline.html` and `old-content-captures-clip-path.html`, also vary in 8 repeats without these entries.
+
+The timings below were not repeated.
+
 ### Checks
 
 - The double-run build on 540 fuzzer pages, on the series through `columnflexswitch`: 2,106,164 hit tests agree, none differ. The same with the search on for every box with 2 or more children: 2,106,164 agree, none differ.
