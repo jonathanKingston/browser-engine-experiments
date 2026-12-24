@@ -111,6 +111,7 @@ Both backends at the end of the pending WebRTC entries, after stage 1504, on the
 
 Of the 271 pages under `webrtc/`, `rtc` passes 66 and libwebrtc 128. Of the 178 there that Chrome and Safari both pass, `rtc` passes 50 and libwebrtc 102.
 
+* **Repeated:** a second libwebrtc run passed `protocol/handover-datachannel.html` too, and lost nothing.
 * **Lost:** no page, and nine assertions. Six check that wrong `sendEncodings` throw, and passed because `addTransceiver()` was missing. Two no longer run, because their pages now wait for media in an earlier test. The last is in `RTCDataChannel-worker-GC.html`, which [passes at random](webrtc-data-channels.md) with either backend.
 * **Timeouts:** 31 more pages time out, because they get further and then wait for media or for what later steps add. Six no longer do.
 * **The default build** does not change. It gave the same results before and after the two entries, except for `enumerateDevices-with-navigation.https.html`, which passes in some runs only.
