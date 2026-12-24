@@ -1,6 +1,22 @@
 # Rebase notes
 
-The target is Servo `158dd1a988` with Stylo `231ee85f10`. Each entry covers one resolved stage.
+The target is Servo `158dd1a988` with Stylo `231ee85f10`, and `usvg` and `resvg` 0.51. All 1,756 stages apply. The last one passes `mach check` and builds, with no compiler warning that the unpatched target doesn't have.
+
+Entries cover the stages whose changes differ from the pinned patch. The stages [listed at the end](#only-the-context-moved) make the same changes and only needed new line positions.
+
+## Dropped
+
+Upstream now does the whole job of these stages. Their patches are empty.
+
+| Stage | What upstream has |
+|---|---|
+| `windowfeaturetrue` | The same reading of `true` in window features. |
+| `streamlocked` | A stream stays locked after a reader takes all its bytes. |
+| `audiocompressor` | `DynamicsCompressorNode`. |
+| `touchactions` | The `touch-action` property and its use when panning. We took our stage from Servo's pull request. |
+| `fieldsizing` | The `field-sizing` property. We took our stage from Servo's pull request. |
+| `markerdirection` | The marker angles in `resvg` 0.51. |
+| `dialogpopover` | The same fix, in servo/servo#51070. |
 
 ## sizing
 
@@ -26,3 +42,147 @@ Resolved by a model that was shown each conflict and each compiler message in tu
 * `servo/components/layout/flow/mod.rs`, line 2,644: Kept the stage's `flow_stretch_sizes`, orthogonal swapping, and local `content_box_sizes`/`padding_border_sums`, and kept upstream's `container_writing_mode` argument to `preferred_aspect_ratio`.
 * `servo/components/layout/formatting_contexts.rs`, line 410: Kept upstream's `preferred_aspect_ratio` call with `containing_block_writing_mode` and the stage's orthogonal-vs-inline dispatch for `constraint_space`.
 * Fix 1: Upstream added a `containing_block_writing_mode` argument to `ConstraintSpace::new`, but the stage's `orthogonal_content_sizes` still called it with three arguments, so it now passes `containing_block.style.writing_mode`.
+
+## absolute
+
+Upstream now passes the writing mode of the containing block to `preferred_aspect_ratio`, which swaps the axes itself. The stage no longer swaps them. Recheck an orthogonal positioned box with a ratio and uneven padding.
+
+## skipping
+
+Stylo enables `content-visibility` in Servo behind `layout.css.content-visibility.enabled`. The Stylo half is dropped, and Servo sets that preference from `layout_css_contain_enabled`.
+
+## remembered
+
+The stage passes the layout context to `contained_size`. Upstream reads the containment of a replaced box in the target writing mode, so `ReplacedContents::contained_size` becomes `own_axis`, which only maps the axis.
+
+## New arguments for ratios and constraint spaces
+
+`preferred_aspect_ratio` and `ConstraintSpace::new` take the writing mode of the containing block. `flowratio`, `griditems`, `orthorepeat`, `trybounds`, `ratiowidth`, `cellpercent`, `gridrepeatlimits` and `orthogonalcells` pass it on. `cellpercent` passes the one it already uses for the cell's padding.
+
+## shapepref
+
+Stylo has a preference for each shape property. The stage sets `layout.css.shape-outside.enabled` and adds none of its own.
+
+## columnbreak
+
+Stylo put the break properties behind `layout.css.break-properties.enabled`. The stage removes that condition, as it did the Gecko one.
+
+## svgexecution
+
+Upstream moved the code that marks the scripts in a parsed fragment from `range.rs` to `element.rs`. The stage changes it there.
+
+## iframenocontent
+
+Upstream dropped the check for a navigation in progress beside the condition that the stage changes.
+
+## registryfragment
+
+`Element::parse_fragment` takes the caller's parser options. The registry is one more argument after them.
+
+## sanitizerdocument
+
+Upstream applies the sanitizer in `Element::parse_fragment` too. That caller now uses the stage's `Sanitizer::for_parsing`.
+
+## idbrollbackbase
+
+Upstream dropped `parking_lot` from the storage crate. The stage still needs it, so it adds the dependency again.
+
+## SVG parsing
+
+`usvg` 0.51 takes the font and image resolvers as an argument of their own. `intrinsicdimensions`, `imageviewbox`, `zerodimensions`, `viewpaint`, `svgimageview`, `svgembedviewport`, `svgviewfragment`, `svguserunits`, `svgclipshapes`, `svgimagesize`, `svgtarget` and `svgnosize` put their own arguments after the resolvers. `usvg` also checks the size of an image's view box, so `svgimagesize` lost that part.
+
+`filtercss` uses the new names of the interpolation colour spaces. `patternpixels` names version 0.51 of `usvg`.
+
+## spacechange
+
+Upstream no longer clones the inherited text styles before it compares them. The stage did that too.
+
+## editinghtml
+
+`Element::parse_fragment` takes the caller's options. The insertHTML command passes empty unsafe options, which keep the old behaviour. `editinginline`, `editingplaintext`, `editablecutpaste` and `pastehtml` follow.
+
+## navtraverse, navapproval
+
+Upstream replaced `WebDriverLoadStatus` with `LoadStatus` and rewrote the replies that wait for a navigation. The stages keep their own changes beside those.
+
+## boxminimum
+
+Upstream names the main axis in the writing mode of the container. Overflow is read in the item's own writing mode, so the stage computes that axis. Recheck an orthogonal scroll container as a flex item.
+
+## radiogroups
+
+Upstream now updates the group that a radio button leaves, by searching the tree again. The stage's index of groups by name does that without a search, so it still replaces upstream's code. Compare the two on time before keeping it at the next rebase.
+
+## connectionlimit
+
+Upstream records the start of a connection. The stage starts that clock after the wait for a free connection, which isn't part of the connection.
+
+## redirecttiming
+
+Upstream left a note that the secure connection time isn't cleared after a failed timing check, because navigations share it. The stage handles that, so the note goes.
+
+## smallcaps, canvasglyphalpha
+
+The lock file names the versions of `harfrust` and `skrifa`, because upstream has two of each.
+
+## svgfontcache
+
+Upstream keeps the fonts of all SVGs in one database and hands out a key for each. The stage no longer rebuilds a database for every image. It still clears the resolved fonts when web fonts change, reuses the key of a font that is in the database, and offers a fallback font once.
+
+## rtcnegotiation
+
+Upstream added the current and pending descriptions and the `connectionstatechange` handler. The stage keeps the state changes themselves.
+
+## rtctrickle
+
+Upstream has the rest of the trickle support. The stage only adds `canTrickleIceCandidates`.
+
+## orientationnone
+
+Stylo has a preference for `image-orientation`. The stage turns it on by default.
+
+## responseurllist, responseinternal
+
+Upstream keeps a response's network metadata for the cache. The stages use it instead of their own copy.
+
+## cacheput, cachematch, cachestoragematch, cacheconstellation
+
+Upstream wrote its own `put` and `delete`, and gives each cache an ID and one queue of events. The stages use the IDs and events, and keep these parts of ours:
+
+* A batch is applied as one operation, so `addAll` and `put` replace several entries together or not at all.
+* Script reads the whole body before it sends the entry. Upstream asks the network process to keep it instead. Nothing sets `retain_response_for_cache` any more.
+* The constellation starts the storage thread and closes caches by storage key.
+
+Recheck a cache that is deleted while a `Cache` object still points to it, and an opaque response in a cache.
+
+## importedscripttiming
+
+The stage moves the timing out of `Metadata`. Upstream's `Response::from_metadata` read it, and now starts with empty timing.
+
+## workerpreload
+
+`ChannelFetchTaskTarget` has private fields now, so the stage calls its constructor.
+
+## workerrequestbody
+
+Upstream leaves out a body without a source when it clones a request. The stage keeps that check.
+
+## websocketh2
+
+Only the layout of the lines that `connectionlimit` touches changed.
+
+## barprop
+
+Upstream added the `BarProp` interface. The stage keeps what that lacks:
+
+* A popup stays one when its page moves to another script thread, because the constellation keeps the flag for each web view.
+* `menubar` returns its own object. Upstream returns the one for `locationbar`.
+* The rules for a window without an opener and for a discarded window. `compat_window_bars_enabled` still controls them.
+
+## viewtransitioninput
+
+An import that the stage added is there already.
+
+## Only the context moved
+
+`inlinebasis`, `shapecommands`, `registrydefault`, `registryadoption`, `registrylazy`, `backgroundtiles`, `svgboxgeometry`, `svgmedium`, `navactivationbase`, `animationqueriesupstream`, `svgtransformhints`, `editinginline`, `scrollcss`, `vectorcsspixels`, `collectionattributes`, `streamiterator`, `disconnecterrors`, `clippolygon`, `maskeffects`, `workerfetchwhole`, `workerregistrations`, `workercontroller`, `responsestart`, `timingbodysizes`, `clientids`, `workersoftupdate`, `rtctrickle`, `autostatechange`, `scrollsnap`, `editablecutpaste`, `clipboardhtml`, `weblocksthread`, `originagentcluster`, `canvasemoji`, `adoptedclear`, `deviceupdatefeatures`, `popupname`, `rtctransports`, `rtcicerestart`, `rtcgetstats`, `compattable`, `windowclientnavigate`, `clientworkers`, `workertimingallow`, `viewtransitionapi`.
