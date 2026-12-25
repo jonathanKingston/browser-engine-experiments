@@ -1,1 +1,0 @@
-**Accept images in `light-dark()`.** Stylo had them behind a preference, which is now `layout_css_light_dark_images_enabled`. `none` becomes a transparent image there, so a list item gets no bullet. Drop when upstream does this.
