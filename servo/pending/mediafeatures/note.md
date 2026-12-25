@@ -1,0 +1,1 @@
+**Support four more media features.** `color-gamut` matches `srgb`. `forced-colors` and `inverted-colors` are `none`, because Servo has neither. `scripting` is `enabled` or `none`, by whether the document can run script. Drop when upstream supports these media features.

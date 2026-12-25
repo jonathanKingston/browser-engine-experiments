@@ -1,0 +1,1 @@
+**Test huge `:nth-child()` arguments without overflow.** `:nth-child(n - 2147483648)` subtracted 32-bit integers and matched nothing. The test now uses 64 bits. Drop when upstream uses wider integers.

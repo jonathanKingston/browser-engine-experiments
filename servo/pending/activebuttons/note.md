@@ -1,0 +1,1 @@
+**Match `:active` for any mouse button.** Servo set the active element only for the primary button, so `:active` never matched while the middle or right button was down. Other browsers match it for each button, and the HTML spec does not limit it to one. Drop when upstream makes every button activate an element.

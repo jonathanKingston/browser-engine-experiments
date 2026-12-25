@@ -1,0 +1,1 @@
+**Expose `@page` rules to script.** `@page` rules were dropped by the parser. They are now in `cssRules` as a `CSSPageRule` with `selectorText` and `style`. They do not affect printing yet, and margin rules such as `@top-left` are still dropped. Drop when upstream implements `CSSPageRule`.
