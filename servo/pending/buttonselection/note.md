@@ -1,0 +1,1 @@
+**Report `user-select: auto` for buttons.** The user agent style sheet gave `<button>` the value `none`, which script can see. Other browsers have `auto`, and only stop a selection from starting in a button. Servo now does the same, so a selection from outside can include the text of a button. Drop when upstream removes `user-select: none` from its style for buttons.
