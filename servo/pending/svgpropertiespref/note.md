@@ -1,0 +1,1 @@
+**Turn on the SVG properties of Stylo.** `clip-rule`, `paint-order`, `shape-rendering`, `stop-color`, `stop-opacity`, `text-anchor`, `vector-effect` and `color-interpolation` were behind a preference that Servo never set, so rules in the page could not set them. They now also reach the copy of an inline SVG that Servo draws. Drop when upstream sets the preference.
