@@ -1,0 +1,1 @@
+**Correct details of the WebAssembly interfaces.** `Table.set()` has a length of 1 and `Exception` one of 2, `Exception.stack` is enumerable, the setter of `Global.value` works without an argument, and `Module.customSections()` doesn't match a name with an unpaired surrogate.
