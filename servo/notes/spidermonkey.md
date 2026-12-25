@@ -31,3 +31,4 @@ All of test262 was run in a small program that links the engine, without modules
 | 34 | `tco-*`: proper tail calls. The language requires them, but only Safari has them. |
 | 37 | The test harness. It fails a page on `unhandledrejection`, unless the `load` event has ended the test first. HTML queues the rejection first. See [the notes on test262](atomics.md#pages-still-failing). With [a fixed wrapper](../harness/README.md#unhandled-rejections-in-test262) they pass. |
 | 1 | `Intl.DateTimeFormat` with `era`, which needs newer data for the calendars in ICU. |
+| 2 | `wasm/jsapi/functions/entry*.html`: a start function that runs in a task of its own has no entry settings object. The realm would have to come from the outermost frame, which SpiderMonkey doesn't report to Servo. |
