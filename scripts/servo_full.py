@@ -4,10 +4,13 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
+import subprocess
 
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
-from servo_score import FULL, PINS, check_inventory, full_sources, local_runs, machine, reference, targets
+from servo_score import (
+    FULL, PINS, ROOT, check_inventory, full_sources, local_runs, machine, reference, targets,
+)
 
 
 def record(stage, paths, directory=FULL):
@@ -46,19 +49,90 @@ def record(stage, paths, directory=FULL):
     index.write_text(json.dumps(history, indent=2) + "\n")
 
 
+def since(old, new=PINS):
+    """Return the last stage of an earlier series that the current one still has, and the newest."""
+    names = {stage["name"] for stage in new["patches"]}
+    kept = [stage["name"] for stage in old["patches"] if stage["name"] in names]
+    return kept[-1] if kept else "base", new["patches"][-1]["name"]
+
+
+def losses(before, after):
+    """Yield lost passes, and pages that now crash, time out or stop with an error."""
+    for change in changes(before, after):
+        _, _, occurrence, old, new = change
+        if old == "PASS" or not occurrence and new in ("CRASH", "TIMEOUT", "ERROR"):
+            yield change
+
+
+def shards(paths, stages):
+    """Read the same shards of two builds."""
+    before, platform = read(paths[0], stages[0])
+    after, other = read(paths[1], stages[1])
+    if platform != other:
+        raise ValueError("Different platforms in a full comparison")
+    same_urls(before, after)
+    return before, after, platform
+
+
+def compare(stages, directory):
+    """Compare two builds on every page, and check each loss against the repeats of its page."""
+    before, after, platform = shards([sorted(directory.glob(f"{s}-[1-6].json")) for s in stages], stages)
+    check_inventory(before)
+    again = [sorted(directory.glob(f"{s}-[1-6]-again.json")) for s in stages]
+    repeated = set()
+    pages = set()
+    if any(again):
+        first, second, host = shards(again, stages)
+        if host != platform:
+            raise ValueError("Repeats on another platform")
+        pages = set(first)
+        repeated = {change[:3] for change in losses(first, second)}
+    found = list(losses(before, after))
+    if {change[0] for change in found} != pages:
+        raise ValueError("The repeats don't hold the pages with losses")
+    return before, after, [(*change, change[:3] in repeated) for change in found]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--save", metavar="STAGE")
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--summary", action="store_true")
+    group.add_argument("--since", metavar="REVISION",
+                       help="print the last stage at an earlier commit and the newest one")
+    group.add_argument("--lost", nargs=2, metavar=("BEFORE", "AFTER"),
+                       help="print the pages to repeat, from a report of one shard for each stage")
+    group.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"),
+                       help="compare STAGE-N.json and STAGE-N-again.json in a folder, without saving")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
+    if args.since:
+        shown = subprocess.check_output(["git", "show", f"{args.since}:servo/pins.json"], cwd=ROOT)
+        print(*since(json.loads(shown)))
+        return
+    if args.lost:
+        if len(args.reports) != 2:
+            parser.error("Pass one report for each stage")
+        before, after, _ = shards([[path] for path in args.reports], args.lost)
+        for test in sorted({change[0] for change in losses(before, after)}):
+            print("/" + test)
+        return
+    if args.compare:
+        if len(args.reports) != 1:
+            parser.error("Pass the folder that holds the reports")
+        before, after, found = compare(args.compare, args.reports[0])
+        priority, _ = targets(reference()[1])
+        print(*HEADER, sep="\n")
+        print(summary(" to ".join(args.compare), before, after, priority))
+        for change in found:
+            print(json.dumps(change, ensure_ascii=False))
+        return
     if args.save:
         record(args.save, args.reports)
         return
     if args.reports:
-        parser.error("Pass reports with --save")
+        parser.error("Pass reports with --save, --lost or --compare")
     if args.summary:
         priority, _ = targets(reference()[1])
         print(*HEADER, sep="\n")
