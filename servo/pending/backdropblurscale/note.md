@@ -1,0 +1,1 @@
+**Blur the backdrop in the coordinate system of the element.** The radius of `backdrop-filter: blur()` ignored transforms on the element, so a box at twice its size had half the blur it should have. WebRender now maps the radius for each frame, so it follows animated transforms. A transform with perspective keeps the unscaled radius. Drop when upstream WebRender does this.

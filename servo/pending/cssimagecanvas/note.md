@@ -1,0 +1,1 @@
+**Draw a `CSSImageValue` to a canvas.** `drawImage()` and `createPattern()` threw for an image from `computedStyleMap()`. An image from another origin taints the canvas, as an image element does. SVG images now draw from paint worklets too. A value without a URL, such as a gradient, still throws. Drop when upstream draws these values.
