@@ -1,0 +1,592 @@
+diff --git a/components/net/fetch/opaque_response_blocking.rs b/components/net/fetch/opaque_response_blocking.rs
+index 78cec768d..5ee2dfa85 100644
+--- a/components/net/fetch/opaque_response_blocking.rs
++++ b/components/net/fetch/opaque_response_blocking.rs
+@@ -12,13 +12,13 @@ use std::collections::VecDeque;
+ use std::sync::LazyLock;
+ use std::sync::atomic::Ordering;
+ 
+-use encoding_rs::{Encoding, UTF_8};
++use encoding_rs::Encoding;
+ use http::header::CONTENT_RANGE;
+ use http::{HeaderValue, StatusCode};
+ use mime::Mime;
+ use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
+ use net_traits::mime_classifier::MimeClassifier;
+-use net_traits::request::{MediaRequestState, Request};
++use net_traits::request::{MediaRequestState, Request, RequestInitiatorType};
+ use net_traits::response::{Response, ResponseBody};
+ use parking_lot::Mutex;
+ use servo_arc::Arc;
+@@ -29,6 +29,7 @@ use tokio::sync::mpsc::unbounded_channel;
+ use crate::async_runtime::spawn_task;
+ use crate::fetch::methods::{Data, DoneChannel, FetchContext};
+ use crate::fetch::script_sniffer::{ScriptSniffer, ScriptSnifferResult};
++use crate::script_parser::is_valid_script;
+ 
+ /// How much of a response is sniffed. Most signatures need far less, but AAC in ADTS takes a whole
+ /// frame and the start of the next.
+@@ -134,9 +135,12 @@ fn is_blocklisted_and_never_sniffed(mime_type: &Mime) -> bool {
+ ///
+ /// This waits for as much of the body as it needs. The messages about the body that arrive
+ /// meanwhile are back in `done_chan` afterwards.
++///
++/// Note: for `fetch()`, this does not wait for the whole body, since that can be a stream without an
++/// end. Such a response passes, but its body stays here until the parser has seen all of it.
+ pub(crate) async fn opaque_response_safelist_check(
+     request: &Request,
+-    response: &Response,
++    response: &mut Response,
+     done_chan: &mut DoneChannel,
+     context: &FetchContext,
+ ) -> bool {
+@@ -197,7 +201,11 @@ pub(crate) async fn opaque_response_safelist_check(
+     let mut body = BodyPeeker::new(response, done_chan);
+     let is_safelisted =
+         check_body(&mut body, request, mime_type.as_ref(), nosniff, media_urls).await;
++    let withheld_encoding = body.withheld_encoding;
+     body.finish(done_chan);
++    if let Some(encoding) = withheld_encoding {
++        withhold_body(response, done_chan, encoding);
++    }
+     is_safelisted.unwrap_or(false)
+ }
+ 
+@@ -257,7 +265,7 @@ async fn check_body(
+ 
+     // Step 15. Return the result of determining if response is JavaScript and not JSON given
+     // request and response.
+-    body.is_script(mime_type).await
++    body.is_script(request, mime_type).await
+ }
+ 
+ /// Replace the body of a response that the page may know about, but not read.
+@@ -273,6 +281,55 @@ pub(crate) fn remove_body(
+     response.body = Arc::new(Mutex::new(ResponseBody::Empty));
+ }
+ 
++/// Keep a body until all of it is there, and then only give it to the page if it is a script.
++///
++/// Otherwise the page gets an empty body. It can't tell the difference.
++fn withhold_body(
++    response: &mut Response,
++    done_chan: &mut DoneChannel,
++    encoding: &'static Encoding,
++) {
++    let Some((loader_sender, mut loader_receiver)) = done_chan.take() else {
++        return;
++    };
++    let (sender, receiver) = unbounded_channel();
++    *done_chan = Some((sender.clone(), receiver));
++    let body = Arc::new(Mutex::new(ResponseBody::Empty));
++    let loaded_body = std::mem::replace(&mut response.body, body.clone());
++    spawn_task(async move {
++        // The end of the messages is a message, so the channel must not close before it.
++        let _loader_sender = loader_sender;
++        let mut messages = Vec::new();
++        let end = loop {
++            let message = tokio::select! {
++                message = loader_receiver.recv() => message.unwrap_or(Data::Cancelled),
++                _ = sender.closed() => return,
++            };
++            match message {
++                // As in `BodyPeeker`, the body must not stop at the limit.
++                Data::Payload(bytes, _) => messages.push(Data::Payload(bytes, None)),
++                Data::ContentLength(_) => messages.push(message),
++                Data::Done | Data::Cancelled | Data::Error(_) => break message,
++            }
++        };
++        if matches!(end, Data::Done) {
++            let source = match &*loaded_body.lock() {
++                ResponseBody::Done(bytes) | ResponseBody::Receiving(bytes) => {
++                    encoding.decode(bytes).0.into_owned()
++                },
++                ResponseBody::Empty => String::new(),
++            };
++            if is_valid_script(source).await.unwrap_or(true) {
++                *body.lock() = loaded_body.lock().clone();
++                for message in messages {
++                    let _ = sender.send(message);
++                }
++            }
++        }
++        let _ = sender.send(end);
++    });
++}
++
+ /// Stop loading a body that nothing reads, since it can be large or never end.
+ pub(crate) fn stop_loading_body(
+     request: &Request,
+@@ -348,6 +405,8 @@ struct BodyPeeker<'a> {
+     channel: DoneChannel,
+     messages: Vec<Data>,
+     is_complete: bool,
++    /// The encoding of a possible script, if the page has to wait for its body.
++    withheld_encoding: Option<&'static Encoding>,
+ }
+ 
+ impl<'a> BodyPeeker<'a> {
+@@ -358,6 +417,7 @@ impl<'a> BodyPeeker<'a> {
+             is_complete: channel.is_none(),
+             channel,
+             messages: Vec::new(),
++            withheld_encoding: None,
+         }
+     }
+ 
+@@ -420,20 +480,19 @@ impl<'a> BodyPeeker<'a> {
+         }
+     }
+ 
+-    /// Determine if the response is JavaScript and not JSON.
++    /// [Determine if response is JavaScript and not JSON](https://github.com/whatwg/fetch/pull/1755).
+     ///
+-    /// Note: the standard would parse the whole body as a script. Net has no JavaScript parser, and
+-    /// it would be a bad place to give one the content of any site. This only blocks what
+-    /// certainly isn't a script, which mostly takes no more than the start of the body.
+-    async fn is_script(&mut self, mime_type: &Mime) -> Result<bool, BodyError> {
++    /// Note: the parser is only for a response that the start does not rule out already, since it
++    /// needs the whole body.
++    async fn is_script(&mut self, request: &Request, mime_type: &Mime) -> Result<bool, BodyError> {
+         const PIECE_LENGTH: usize = 16 * 1024;
+ 
+-        // Without a charset, the page uses an encoding that this does not know.
+         let encoding = mime_type
+             .get_param(mime::CHARSET)
+-            .and_then(|charset| Encoding::for_label(charset.as_str().as_bytes()));
+-        let mut decoder = encoding.unwrap_or(UTF_8).new_decoder();
+-        let mut sniffer = ScriptSniffer::new(encoding.is_some());
++            .and_then(|charset| Encoding::for_label(charset.as_str().as_bytes()))
++            .unwrap_or(request.no_cors_script_fallback_encoding);
++        let mut decoder = encoding.new_decoder();
++        let mut sniffer = ScriptSniffer::default();
+         let mut text = String::new();
+         let mut position = 0;
+         loop {
+@@ -453,13 +512,28 @@ impl<'a> BodyPeeker<'a> {
+             });
+             position += length;
+             match sniffer.push(&text) {
+-                ScriptSnifferResult::MaybeScript => return Ok(true),
++                ScriptSnifferResult::MaybeScript => break,
+                 ScriptSnifferResult::NotScript => return Ok(false),
+                 ScriptSnifferResult::NeedsMore if length > 0 => {},
+-                ScriptSnifferResult::NeedsMore if self.is_complete => return Ok(sniffer.finish()),
++                ScriptSnifferResult::NeedsMore if self.is_complete => {
++                    if !sniffer.finish() {
++                        return Ok(false);
++                    }
++                    break;
++                },
+                 ScriptSnifferResult::NeedsMore => self.load_more().await?,
+             }
+         }
++
++        if !self.is_complete && request.initiator_type == RequestInitiatorType::Fetch {
++            self.withheld_encoding = Some(encoding);
++            return Ok(true);
++        }
++        while !self.is_complete {
++            self.load_more().await?;
++        }
++        let source = self.with_bytes(|bytes| encoding.decode(bytes).0.into_owned());
++        Ok(is_valid_script(source).await.unwrap_or(true))
+     }
+ 
+     /// Give the messages back, followed by the ones that are still to come.
+diff --git a/components/net/fetch/script_sniffer.rs b/components/net/fetch/script_sniffer.rs
+index 9ed647c93..03b149b2b 100644
+--- a/components/net/fetch/script_sniffer.rs
++++ b/components/net/fetch/script_sniffer.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! Tells whether a text can be JavaScript and is not JSON, without a JavaScript parser.
++//! Tells whether a text can be JavaScript and is not JSON, mostly from its start.
+ 
+ /// What a [`ScriptSniffer`] can tell from the text so far.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -17,29 +17,20 @@ pub enum ScriptSnifferResult {
+ 
+ /// Reads a text piece by piece, for as long as it can be JSON or has only had comments.
+ ///
+-/// This errs on the side of JavaScript. A text that is not JSON only has to start like a script,
+-/// so later syntax errors go unnoticed.
++/// This errs on the side of JavaScript. A text that is not JSON only has to start like a script.
++/// Later syntax errors are for the parser to find.
++#[derive(Default)]
+ pub struct ScriptSniffer {
+     json: JsonParser,
+     start: ScriptStart,
+-    /// Whether the text was decoded with the encoding that the page will use.
+-    is_encoding_certain: bool,
+ }
+ 
+ impl ScriptSniffer {
+-    pub fn new(is_encoding_certain: bool) -> Self {
+-        Self {
+-            json: Default::default(),
+-            start: ScriptStart::Statement,
+-            is_encoding_certain,
+-        }
+-    }
+-
+     /// Read more of the text. After a result other than [`ScriptSnifferResult::NeedsMore`], there
+     /// is no need to read any further.
+     pub fn push(&mut self, text: &str) -> ScriptSnifferResult {
+         for character in text.chars() {
+-            self.start = self.start.next(character, self.is_encoding_certain);
++            self.start = self.start.next(character);
+             self.json.push(character);
+             if self.start == ScriptStart::SyntaxError || self.json.has_top_level_key {
+                 return ScriptSnifferResult::NotScript;
+@@ -65,9 +56,10 @@ impl ScriptSniffer {
+ }
+ 
+ /// Where a text is before its first statement.
+-#[derive(Clone, Copy, PartialEq)]
++#[derive(Clone, Copy, Default, PartialEq)]
+ enum ScriptStart {
+     /// A statement can start here.
++    #[default]
+     Statement,
+     /// After the `{` of what can be an empty block. `{}&&` is a common prefix of JSON that is not
+     /// meant to run as a script.
+@@ -85,7 +77,7 @@ enum ScriptStart {
+ }
+ 
+ impl ScriptStart {
+-    fn next(self, character: char, is_encoding_certain: bool) -> Self {
++    fn next(self, character: char) -> Self {
+         match self {
+             Self::Statement => match character {
+                 _ if is_script_whitespace(character) => self,
+@@ -96,8 +88,6 @@ impl ScriptStart {
+                 ')' | ']' | '}' | ',' | ':' | '=' | '>' | '*' | '%' | '&' | '|' | '^' | '?' => {
+                     Self::SyntaxError
+                 },
+-                // These can also be the result of a wrong encoding.
+-                '\0' | char::REPLACEMENT_CHARACTER if !is_encoding_certain => Self::Plausible,
+                 char::REPLACEMENT_CHARACTER => Self::SyntaxError,
+                 _ if character.is_ascii_control() => Self::SyntaxError,
+                 _ => Self::Plausible,
+@@ -121,7 +111,6 @@ impl ScriptStart {
+             Self::BlockComment { .. } => Self::BlockComment {
+                 after_star: character == '*',
+             },
+-            Self::HtmlComment(_) if character == '\0' && !is_encoding_certain => Self::Plausible,
+             Self::HtmlComment(rest) => match rest.strip_prefix(character) {
+                 Some("") => Self::LineComment,
+                 Some(rest) => Self::HtmlComment(rest),
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 282dee59e..b9cd30df3 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1139,15 +1139,22 @@ pub(crate) async fn http_fetch(
+             }
+             // Otherwise, if the opaque-response-safelist check given request and response returns
+             // false, then:
+-            else if !opaque_response_safelist_check(request, &fetch_result, done_chan, context)
+-                .await
++            else if !opaque_response_safelist_check(
++                request,
++                &mut fetch_result,
++                done_chan,
++                context,
++            )
++            .await
+             {
+                 // If request’s initiator type is "fetch", then set response’s body to null.
+                 // Otherwise, return a network error.
+                 // Note: a prefetch is also not an error, since its `load` event fires whatever the
+-                // response is. The cache does not keep it either way.
++                // response is. The cache does not keep it either way. The same goes for the preload
++                // of a font without CORS, which no page can use.
+                 if request.initiator_type == RequestInitiatorType::Fetch ||
+-                    request.initiator == Initiator::Prefetch
++                    request.initiator == Initiator::Prefetch ||
++                    request.destination == Destination::Font
+                 {
+                     remove_body(request, &mut fetch_result, done_chan, context);
+                 } else {
+diff --git a/components/net/tests/opaque_response_blocking.rs b/components/net/tests/opaque_response_blocking.rs
+index 1e47a7e7b..deb7463f3 100644
+--- a/components/net/tests/opaque_response_blocking.rs
++++ b/components/net/tests/opaque_response_blocking.rs
+@@ -3,25 +3,30 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::time::Duration;
+ 
++use content_security_policy::Violation;
++use encoding_rs::WINDOWS_1252;
+ use http::header::{CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
+ use http::{HeaderMap, StatusCode};
+ use http_body_util::combinators::BoxBody;
+ use http_body_util::{BodyExt, StreamBody};
+ use hyper::body::{Bytes, Frame, Incoming};
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
++use net::async_runtime::spawn_blocking_task;
+ use net::fetch::methods::FetchContext;
++use net::script_parser::set_script_parser_launcher;
+ use net::test::HttpState;
+ use net::test_util::Server;
+-use net_traits::NetworkError;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+     Destination, Initiator, MediaRequestState, Origin, Referrer, Request, RequestBuilder,
+     RequestInitiatorType,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
++use net_traits::{FetchTaskTarget, NetworkError, ScriptParserRequest};
++use servo_base::generic_channel::{self, GenericSender};
+ use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_url::ImmutableOrigin;
+ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+@@ -64,8 +69,29 @@ fn serve(
+     )
+ }
+ 
++/// Start a stand-in for the parser, since the real one is not in net.
++fn launch_script_parser() -> Option<GenericSender<ScriptParserRequest>> {
++    static HAS_CRASHED: AtomicBool = AtomicBool::new(false);
++
++    let (sender, receiver) = generic_channel::channel::<ScriptParserRequest>()?;
++    std::thread::spawn(move || {
++        while let Ok(request) = receiver.recv() {
++            let source = request.source;
++            if source.contains("crash always") ||
++                source.contains("crash once") && !HAS_CRASHED.swap(true, Ordering::SeqCst)
++            {
++                return;
++            }
++            let is_valid = !source.contains("error") && !source.contains('\u{FFFD}');
++            request.result_sender.send(is_valid).unwrap();
++        }
++    });
++    Some(sender)
++}
++
+ /// A no-CORS request from another origin.
+ fn request(url: &UrlWithBlobClaim) -> RequestBuilder {
++    set_script_parser_launcher(launch_script_parser);
+     RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+         .origin(ImmutableOrigin::new_opaque())
+         .pipeline_id(Some(TEST_PIPELINE_ID))
+@@ -137,6 +163,10 @@ fn test_mime_types() {
+         ("text/html", OGG, false),
+         ("text/html", HTML, true),
+         ("text/html", b"run()", false),
++        ("text/html", b"run() error", true),
++        ("text/html", b"run() // crash always", true),
++        ("text/html", b"run() // crash once", false),
++        ("text/html", b"run()", false),
+         ("application/json", b"{\"a\": 1}", true),
+         ("application/json", b"[1, 2]", true),
+         ("application/json; charset=utf-16le", b"[\x001\0]\0", true),
+@@ -411,6 +441,120 @@ fn test_body_in_pieces() {
+     assert_eq!(body(&response), PNG);
+ }
+ 
++/// A syntax error can be anywhere.
++#[test]
++fn test_script_in_pieces() {
++    for (end, expected) in [(b" error".as_slice(), true), (b" + 1", false)] {
++        let (server, url, sender, _) = serve_stream("text/html");
++        let handle = std::thread::spawn(move || {
++            for piece in [b"run()", end] {
++                std::thread::sleep(Duration::from_millis(20));
++                sender.send(piece).unwrap();
++            }
++        });
++        let response = with_timeout(move || fetch(request(&url).build()));
++        handle.join().unwrap();
++        let _ = server.close();
++        assert_eq!(is_blocked(&response), expected);
++        if !expected {
++            assert_eq!(body(&response), b"run() + 1");
++        }
++    }
++}
++
++/// Sends `None` for the response, and then the chunks of its body.
++struct MessageTarget {
++    sender: std::sync::mpsc::Sender<Option<Vec<u8>>>,
++    is_blocked: bool,
++}
++
++impl FetchTaskTarget for MessageTarget {
++    fn process_request_body(&mut self, _: &Request) {}
++    fn process_response(&mut self, _: &Request, _: &Response) {
++        self.sender.send(None).unwrap();
++    }
++    fn process_response_chunk(&mut self, _: &Request, chunk: Bytes) {
++        self.sender.send(Some(chunk.to_vec())).unwrap();
++    }
++    fn process_response_eof(&mut self, _: &Request, _: &Response) {}
++    fn process_csp_violations(&mut self, _: &Request, _: Vec<Violation>) {}
++    fn process_response_length_hint(&mut self, _: &Request, _: usize) {
++        assert!(
++            !self.is_blocked,
++            "This would tell the page about the response"
++        );
++    }
++}
++
++/// `fetch()` can read a stream without an end, so it must not wait for the parser.
++#[test]
++fn test_fetch_of_script_in_pieces() {
++    for (end, expected) in [
++        (b" error".as_slice(), b"".as_slice()),
++        (b" + 1", b"run() + 1"),
++    ] {
++        let (server, url, sender, _) = serve_stream("text/html");
++        sender.send(b"run()").unwrap();
++        let request = request(&url)
++            .initiator_type(RequestInitiatorType::Fetch)
++            .build();
++        let (target_sender, target_receiver) = std::sync::mpsc::channel();
++        let target = MessageTarget {
++            sender: target_sender,
++            is_blocked: expected.is_empty(),
++        };
++        let handle = std::thread::spawn(move || {
++            let context = new_fetch_context(None, None, None);
++            spawn_blocking_task(async move {
++                let mut target = target;
++                net::fetch::methods::fetch(request, &mut target, &context).await
++            })
++        });
++        let timeout = Duration::from_secs(10);
++        assert_eq!(target_receiver.recv_timeout(timeout), Ok(None));
++        sender.send(end).unwrap();
++        drop(sender);
++        let response = handle.join().unwrap();
++        let _ = server.close();
++        assert!(!is_blocked(&response));
++        assert_eq!(body(&response), expected);
++        let chunks: Vec<u8> = target_receiver.iter().flatten().flatten().collect();
++        assert_eq!(chunks, expected);
++    }
++}
++
++#[test]
++fn test_font_preload() {
++    let (server, url) = serve(200, &[(CONTENT_TYPE, "font/woff2")], b"wOF2 error");
++    let response = fetch(request(&url).destination(Destination::Font).build());
++    let _ = server.close();
++    assert!(!is_blocked(&response));
++    assert!(body(&response).is_empty());
++}
++
++#[test]
++fn test_script_encoding() {
++    for (content_type, is_windows_1252, expected) in [
++        ("text/html", false, true),
++        ("text/html", true, false),
++        ("text/html; charset=windows-1252", false, false),
++        ("text/html; charset=utf-8", true, true),
++        ("text/html; charset=unknown", true, false),
++    ] {
++        let (server, url) = serve(200, &[(CONTENT_TYPE, content_type)], b"run('\xE9')");
++        let mut request = request(&url);
++        if is_windows_1252 {
++            request = request.no_cors_script_fallback_encoding(WINDOWS_1252);
++        }
++        assert_eq!(
++            is_blocked(&fetch(request.build())),
++            expected,
++            "{content_type} {is_windows_1252}"
++        );
++        let _ = server.close();
++    }
++}
++
+ /// A body that never ends must not keep a response from being blocked.
+ #[test]
+ fn test_endless_body() {
+diff --git a/components/net/tests/script_sniffer.rs b/components/net/tests/script_sniffer.rs
+index b8bdc9113..552450d78 100644
+--- a/components/net/tests/script_sniffer.rs
++++ b/components/net/tests/script_sniffer.rs
+@@ -4,9 +4,9 @@
+ 
+ use net::fetch::script_sniffer::{ScriptSniffer, ScriptSnifferResult};
+ 
+-fn is_script_with_encoding(text: &str, is_encoding_certain: bool) -> bool {
++fn is_script(text: &str) -> bool {
+     let whole = {
+-        let mut sniffer = ScriptSniffer::new(is_encoding_certain);
++        let mut sniffer = ScriptSniffer::default();
+         match sniffer.push(text) {
+             ScriptSnifferResult::NeedsMore => sniffer.finish(),
+             result => result == ScriptSnifferResult::MaybeScript,
+@@ -14,7 +14,7 @@ fn is_script_with_encoding(text: &str, is_encoding_certain: bool) -> bool {
+     };
+ 
+     // How the text arrives must not matter.
+-    let mut sniffer = ScriptSniffer::new(is_encoding_certain);
++    let mut sniffer = ScriptSniffer::default();
+     let mut buffer = [0; 4];
+     let in_pieces = text
+         .chars()
+@@ -28,10 +28,6 @@ fn is_script_with_encoding(text: &str, is_encoding_certain: bool) -> bool {
+     whole
+ }
+ 
+-fn is_script(text: &str) -> bool {
+-    is_script_with_encoding(text, true)
+-}
+-
+ #[test]
+ fn test_scripts() {
+     for text in [
+@@ -117,6 +113,8 @@ fn test_syntax_errors_are_not_scripts() {
+         "%PDF-1.7",
+         "=1",
+         "\u{1}binary",
++        "\u{FFFD} = 1",
++        "\0r\0u\0n",
+         "[1, 2",
+         "[{\"a\": 1}",
+         "{",
+@@ -128,20 +126,6 @@ fn test_syntax_errors_are_not_scripts() {
+     }
+ }
+ 
+-#[test]
+-fn test_wrong_encoding_is_not_a_syntax_error() {
+-    for text in [
+-        "\u{FFFD} = 1",
+-        "\0r\0u\0n\0(\0)",
+-        "\0<\0!\0-\0-\0\n\0r\0u\0n",
+-        "<\0!\0-\0-\0\n\0r\0u\0n\0",
+-    ] {
+-        assert!(!is_script_with_encoding(text, true), "{text:?}");
+-        assert!(is_script_with_encoding(text, false), "{text:?}");
+-    }
+-    assert!(!is_script_with_encoding("[\"\u{FFFD}\"]", false));
+-}
+-
+ /// The verdict on a long text should not take all of it.
+ #[test]
+ fn test_stops_early() {
+@@ -152,12 +136,12 @@ fn test_stops_early() {
+         ("[1, 2", ScriptSnifferResult::NeedsMore),
+         ("/* run", ScriptSnifferResult::NeedsMore),
+     ] {
+-        assert_eq!(ScriptSniffer::new(true).push(text), expected, "{text:?}");
++        assert_eq!(ScriptSniffer::default().push(text), expected, "{text:?}");
+     }
+ 
+     let nested = "[".repeat(1_000_000);
+     assert_eq!(
+-        ScriptSniffer::new(true).push(&nested),
++        ScriptSniffer::default().push(&nested),
+         ScriptSnifferResult::NeedsMore
+     );
+     assert!(!is_script(&nested));
