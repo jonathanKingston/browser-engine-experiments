@@ -1,0 +1,1 @@
+**Clip positioned boxes of a table with the `overflow` of the table.** The table wrapper is their containing block, but `overflow` applies to the grid in it, so they were never clipped. Drop when upstream Servo does this.
