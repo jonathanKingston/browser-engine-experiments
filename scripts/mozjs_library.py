@@ -53,6 +53,7 @@ def tag(tree):
 
 
 def prepare(out, revision, found):
+    out.parent.mkdir(parents=True, exist_ok=True)
     checkout(out, CRATES["mozjs"].repo, revision)
     for path, tree in found:
         git(out, "apply", "--index", "--whitespace=error-all", path.resolve())
