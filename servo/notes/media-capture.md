@@ -195,9 +195,33 @@ Checked besides:
 * An embedding test covers the delay, clones made while the device is off, a hidden tab, and stopping a track then.
 * **No real device was opened.** Whether its light goes out, and how long a camera takes to start again, is not known.
 
+### The prompt
+
+* **`capturepromptredraw`.** The prompt of an idle page stayed invisible until something else repainted servoshell’s window. **Enter allowed it all the same.** The window is now repainted when a prompt opens. This helps every permission, not only capture.
+* **`captureoneprompt`.** A request for both kinds asks once, and the answer counts for both. If the user has answered for one kind, the prompt is about the other. If they refused one, the request fails without a prompt. An embedder sees the new `PermissionFeature::CameraAndMicrophone`.
+* **`capturedevicename`.** The devices are chosen before the user is asked, without opening them. The prompt names them, and exactly those open. If one was unplugged meanwhile, the request fails, rather than opening another. A constraint that no device meets is still only reported after the user has agreed, so a page cannot use it to learn about the devices. An embedder gets the names from `PermissionRequest::capture_device_names()`.
+
+The specification encourages one prompt for both kinds. It requires the browser to say whether the answer counts for one device or for all of that kind. Here it counts for all until the page goes away, and the dialog says so:
+
+> Do you want to let https://example.com use your camera and microphone?
+>
+> Camera: Fake camera<br>Microphone: Fake microphone
+>
+> Until the page closes, it can also use your other cameras and microphones without asking again.
+
+No WPT result changed on the [same 2,161 pages](#revoking-and-the-indicator). WPT answers permissions without a prompt. The 306 pages about capture and permissions also give the same results with `--multiprocess` before and after all eight entries.
+
+Checked besides, in a window under Xvfb, with and without `--multiprocess`:
+
+* One Enter answers a request for both, where it took two before.
+* The prompt appears on an idle page. It did not before.
+* The camera is revoked while the prompt asks for the microphone. The request fails even though the user then allows it.
+* The prompt goes away when its page navigates and when its frame is removed. This already worked. With `--webdriver` it stays, because servoshell then hands such messages to WebDriver instead of the window.
+* An embedding test covers both, one, refused and remembered answers, and a unit test the text.
+
 ## How the permission check works
 
-* `getUserMedia` asks for the microphone and then the camera, and opens nothing until both are allowed. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
+* `getUserMedia` [asks once](#the-prompt) for the microphone and camera that it needs, and opens nothing until the user agrees. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
 * A request for neither audio nor video rejects with a `TypeError`.
 * A dismissed prompt, or an embedder that does not handle the request, counts as a denial. An embedder that keeps the request without answering leaves the promise pending and opens nothing.
 * If the page navigates or its frame goes away while a prompt is open, a late answer is ignored. The answers for its camera and microphone go back to “prompt”, also in its workers.
@@ -227,7 +251,7 @@ The preference `dom_media_devices_enabled` is what keeps pages away from real de
 
 * **Disabling a track was only tried with test signals.** [Two entries](#disabled-tracks) close the device then and keep clones apart. What was captured just before still arrives.
 * **A device that is unplugged does not end its tracks**, and does not mute them either.
-* **The user answers per kind, not per device.** A request for both asks twice, and the dialog does not show which device will open.
+* **The user answers per kind, not per device.** The dialog [names the device](#the-prompt) that will open and says that the others can follow without another question.
 * **GStreamer handles some constraints badly.** It compares `aspectRatio` with the shape of a pixel, not of the picture. Exact sizes and ranges reach the device but were not tried with one.
 * **Device lookup and opening run on the script thread.** A slow device blocks the page.
 
