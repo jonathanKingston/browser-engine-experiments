@@ -88,3 +88,22 @@ The 32 crashtests that use testdriver, run in one process, went from 23 passes t
 Two [page pairs](../notes/webdriver-input-sources.md#reused-ids-between-crashtests) show the effect with and without the Servo fix.
 
 Reftests that send actions have the same gap. This patch leaves them alone. It also applies on top of `h2flow`, but `--harness` takes one patch at a time. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.
+
+## Unhandled rejections in test262
+
+`unhandledrejections.patch` fixes WPT's wrapper for test262, not Servo. The wrapper fails a page on `unhandledrejection`, unless the page's `load` event has already ended the test. test262's [rules for hosts](https://github.com/tc39/test262/blob/main/INTERPRETING.md) only make an uncaught exception a failure, and some tests leave a rejected promise unhandled on purpose. HTML queues the rejection before the end of parsing, on the same task source, so a browser that follows it fails those tests. The patch removes the listener.
+
+It has its own [manifest](unhandledrejections.json) at the same WPT pin. It changes `resources/test262/test262-reporter.js` and the README beside it, and adds `infrastructure/test262/unhandled-rejection.js`. WPT's [BSD license](LICENSE.wpt) applies.
+
+```sh
+wpt=.runs/servo-wpt-test262
+python3 scripts/replay_servo_harness.py --harness unhandledrejections --out "$wpt"
+"$python" scripts/servo_wpt.py --out .runs/servo-pair --wpt "$wpt" --harness unhandledrejections \
+  --stage selectors --urls .runs/servo-pair/urls.txt --report .runs/servo-pair/selectors.json
+```
+
+The test is a page, so there is no `--test`. It passes with the patch. With only the test added, it fails with "This rejection is unhandled on purpose". WPT's 20 other pages about its wrapper, in `infrastructure/test262`, give the results that WPT expects.
+
+On Linux with the pending batch `bitmapcolorconversion`, 5,378 test262 pages went from 5,053 passes to 5,105. Nothing was lost. The recorded runs, on the unmodified wrapper, show how uneven those 52 pages are: Safari passes 37, Chrome 9, and Firefox and Ladybird none. A test with the `async` flag that never finishes, because of an unhandled rejection, now times out instead of failing.
+
+The full score and the recorded runs of the other browsers use the unmodified wrapper, so this doesn't change them. Pages gained by changing the wrapper aren't engine gains. Drop the patch when the WPT pin includes a fix.
