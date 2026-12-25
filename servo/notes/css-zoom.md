@@ -25,6 +25,7 @@ The [matched pair](../results/focused/zoomtypedom.json.gz) covers 2,862 URLs, in
 
 These cases remain:
 
+- Images without a specified size keep their unzoomed natural size. The pending `naturalzoom` patch changes that.
 - Lengths inside a registered `<image>` value can include the zoom.
 - A transition that starts while another one runs can use an unzoomed start value.
 - `offsetX` and `offsetY` have not been checked.
