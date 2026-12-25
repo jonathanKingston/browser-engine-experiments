@@ -38,6 +38,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from replay_servo import process_flags
 from servo_fuzz import signature
 from servo_score import DATA, PINS, RESULTS
 
@@ -106,12 +107,12 @@ def record(chrome, urls, folder, limit):
     (folder / "index.json").write_text(json.dumps(index, indent=1) + "\n")
 
 
-def replay(folder, url, temp):
+def replay(folder, url, temp, **extra):
     """Start a proxy that answers from a site's recording. Return it with its port and certificate."""
     port = free_port()
     settings = {"recording": recording(folder, url), "tally": f"{temp}/tally.json", "confdir": folder / "mitmproxy",
                 # Make certificates from the host a browser asks for, without asking the real site.
-                "connection_strategy": "lazy", "upstream_cert": "false"}
+                "connection_strategy": "lazy", "upstream_cert": "false", **extra}
     # mitmdump is often installed beside this interpreter, in a virtual environment.
     mitmdump = shutil.which("mitmdump", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
     tally = Path(settings["tally"])
@@ -153,7 +154,7 @@ def launch(name, binary, port, temp, proxy=None):
                    "prefs": {"network.proxy.allow_hijacking_localhost": True} if proxy else {}}
         return [DRIVERS[name], "--port", str(port)], {"moz:firefoxOptions": options, **through}
     # The fuzzer's flags. It also starts a browser for each page, and a panic ends the process.
-    return [str(binary), f"--webdriver={port}", "--headless", "--hard-fail", "--temporary-storage",
+    return [str(binary), *process_flags(binary), f"--webdriver={port}", "--headless", "--hard-fail", "--temporary-storage",
             "--enable-experimental-web-platform-features", "--config-dir", f"{temp}/config",
             "--window-size", f"{width}x{height}",
             *([f"--certificate-path={proxy[1]}", f"--pref=network_http_proxy_uri=http://{address}",

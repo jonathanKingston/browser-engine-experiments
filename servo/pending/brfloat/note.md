@@ -1,0 +1,1 @@
+**Ignore `float` and `display` on `<br>` and `<wbr>`.** A floated `<br>` no longer broke the line, and `<wbr>` with `display: block` made a box. Other browsers ignore these. Drop when upstream treats them as line breaks only.

@@ -3,8 +3,8 @@
 This is step 0 of [the plan for tracks](webrtc-gap-tracks.md#plan): the peer connection and data channels that Servo already has, on libwebrtc instead of `rtc`. It adds no API and no media.
 
 * **Result:** libwebrtc passes 59 of the 430 WebRTC and statistics pages, and `rtc` passes 49. That meets the condition in the plan.
-* **State:** a Cargo feature, `libwebrtc`, that is off by default. `rtc` stays the default, and the default build only gains the limit on `send()`. [The switch for the scored builds](webrtc-libwebrtc-platforms.md#default) is prepared.
-* **Still to decide:** whether data channels move to libwebrtc for good. Tracks need the same connection as the data channels, so the alternative is to keep both backends.
+* **State:** [the default for the scored builds](webrtc-libwebrtc-platforms.md#default) from `rtclibnotices` on. In Servo it is a Cargo feature, `libwebrtc`, that is off unless a build asks for it. Below, “the default build” is the one without it, as it was when these entries were measured.
+* **`rtc` stays** for platforms without a prebuilt library, and `--webrtc rtc` selects it.
 
 ## Entries
 
@@ -137,5 +137,5 @@ Those runs found that `connectionState` often [skipped `connecting`](webrtc-gstr
 
 * A connection between two machines.
 * Any target but Linux x86_64.
-* The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
+* The licence position. The archive has notices that a distributed build must include, and H.264 is an entry of its own.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.

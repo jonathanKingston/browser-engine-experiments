@@ -1,0 +1,1 @@
+**Give an empty `<object>` and `<embed>` their size.** An `<embed>` with a `type` and no `src` had no box. An `<object>` without data or fallback content ignored its `width` and `height`. The second differs from the HTML specification, like Chrome and Safari, and `compat_empty_object_size_enabled` turns it off. Drop when upstream does this.

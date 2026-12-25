@@ -1,0 +1,391 @@
+Subject: [PATCH] layout: rebuild only the marker when a counter renumbers a list item
+
+diff --git a/components/layout/counters.rs b/components/layout/counters.rs
+index e149cb020ebcb303debc845e287d99add16c3842..787e94c4130f1b5794a17ea65524c7331becb30c 100644
+--- a/components/layout/counters.rs
++++ b/components/layout/counters.rs
+@@ -7,7 +7,7 @@
+ 
+ use std::sync::LazyLock;
+ 
+-use layout_api::{LayoutElement, LayoutNode, PseudoElementChain};
++use layout_api::{LayoutDamage, LayoutElement, LayoutNode, PseudoElementChain};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script::layout_dom::ServoLayoutNode;
+ use smallvec::SmallVec;
+@@ -21,7 +21,9 @@ use style::selector_parser::{PseudoElement, RestyleDamage};
+ use style::values::computed::{Contain, Content, ContentItem};
+ use web_atoms::local_name;
+ 
++use crate::context::LayoutContext;
+ use crate::counter_style::{MAX_COUNTER_BYTES, counter_text};
++use crate::dom::NodeExt;
+ use crate::dom_traversal::{NodeAndStyleInfo, quotation_mark};
+ use crate::lists::marker_string;
+ use crate::style_ext::ComputedValuesExt;
+@@ -64,12 +66,15 @@ impl CounterValues {
+ 
+     /// A counter change can affect a following sibling outside the style
+     /// traversal's dirty root. Mark only paths to changed generated content.
+-    pub(crate) fn update(
++    ///
++    /// Returns the list items whose marker has new text when the rest of their generated
++    /// content is as before. They are not damaged yet, see [`rebuild_marker`].
++    pub(crate) fn update<'dom>(
+         &mut self,
+-        root: ServoLayoutNode,
++        root: ServoLayoutNode<'dom>,
+         dirty_root: OpaqueNode,
+         context: &SharedStyleContext,
+-    ) {
++    ) -> Vec<ServoLayoutNode<'dom>> {
+         self.dirty_descendants.clear();
+         self.involved.clear();
+         let mut pass = CounterPass {
+@@ -79,6 +84,8 @@ impl CounterValues {
+             values: self,
+             state: Default::default(),
+             involved: 0,
++            rebuilding: false,
++            changed_markers: Vec::new(),
+         };
+         pass.visit(root, 0, 0);
+         // Only reversed counters without an explicit start depend on later
+@@ -95,8 +102,11 @@ impl CounterValues {
+                     .into_iter(),
+                 ..Default::default()
+             };
++            // This visits every box again, and finds the same changes or others.
++            pass.changed_markers.clear();
+             pass.visit(root, 0, 0);
+         }
++        pass.changed_markers
+     }
+ 
+     pub(crate) fn clear_damage(&mut self) {
+@@ -407,7 +417,20 @@ impl CounterState {
+     }
+ }
+ 
+-struct CounterPass<'a> {
++/// Give a list item the new text of its marker. If the marker is outside, it has a box of
++/// its own, and only that gets new contents. Otherwise the list item is built again.
++pub(crate) fn rebuild_marker(context: &LayoutContext, list_item: ServoLayoutNode) {
++    let damage = if list_item.rebuild_outside_marker(context) {
++        LayoutDamage::Relayout.into()
++    } else {
++        RestyleDamage::reconstruct()
++    };
++    if let Some(element) = list_item.as_element() {
++        element.element_data_mut().damage |= damage;
++    }
++}
++
++struct CounterPass<'a, 'dom> {
+     context: &'a SharedStyleContext<'a>,
+     previous: Output,
+     dirty_root: OpaqueNode,
+@@ -415,9 +438,12 @@ struct CounterPass<'a> {
+     state: CounterState,
+     /// How many of the elements visited so far take part in counters or quotes.
+     involved: usize,
++    /// Whether the boxes of the element being visited are about to be built again.
++    rebuilding: bool,
++    changed_markers: Vec<ServoLayoutNode<'dom>>,
+ }
+ 
+-impl CounterPass<'_> {
++impl<'dom> CounterPass<'_, 'dom> {
+     fn record(&mut self, node: ServoLayoutNode, text: GeneratedText) -> bool {
+         if !self.state.automatic.is_empty() {
+             return false;
+@@ -482,7 +508,7 @@ impl CounterPass<'_> {
+         self.record(node, text) || marker_changed
+     }
+ 
+-    fn visit(&mut self, node: ServoLayoutNode, depth: usize, boundary: usize) -> bool {
++    fn visit(&mut self, node: ServoLayoutNode<'dom>, depth: usize, boundary: usize) -> bool {
+         let Some(element) = node.as_element() else {
+             return false;
+         };
+@@ -493,6 +519,10 @@ impl CounterPass<'_> {
+             // The box that this node had before still needs to go.
+             return node.opaque() == self.dirty_root;
+         }
++        // As for the damage that `ElementDamageSet::isolate_incoming_damage` passes down.
++        let rebuilding = self.rebuilding;
++        self.rebuilding = LayoutDamage::from(data.damage).contains(LayoutDamage::BoxDamage) ||
++            (rebuilding && !node.isolates_damage_for_damage_propagation());
+         let involved = self.involved;
+         if involves_counters(&data.styles) {
+             self.involved += 1;
+@@ -539,8 +569,8 @@ impl CounterPass<'_> {
+         let contains_style =
+             establishes_scope && style.effective_containment().contains(Contain::STYLE);
+         let boundary = if contains_style { depth } else { boundary };
+-        let mut changed = display.is_list_item() && self.marker(node, depth, boundary);
+-        changed |= self.pseudo(node, PseudoElement::Before, depth, boundary);
++        let marker_changed = display.is_list_item() && self.marker(node, depth, boundary);
++        let mut changed = self.pseudo(node, PseudoElement::Before, depth, boundary);
+         let mut descendants = false;
+         for child in node.flat_tree_children().filter(|child| child.is_element()) {
+             descendants |= self.visit(child, depth, boundary);
+@@ -572,9 +602,13 @@ impl CounterPass<'_> {
+             self.values.involved.insert(node.opaque());
+         }
+         drop(data);
+-        if changed {
++        if changed || (marker_changed && self.rebuilding) {
+             element.element_data_mut().damage |= RestyleDamage::reconstruct();
++        } else if marker_changed {
++            // The marker can often be built again without the rest of the list item.
++            self.changed_markers.push(node);
+         }
+-        descendants || changed || node.opaque() == self.dirty_root
++        self.rebuilding = rebuilding;
++        descendants || changed || marker_changed || node.opaque() == self.dirty_root
+     }
+ }
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 3fb08ef6b356153b7a422976827e011bcf9806d7..3d4d9b092f061a873c40f6789b83e03d6b0ebaa9 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -25,6 +25,7 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+ use style::context::SharedStyleContext;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
++use style::properties::longhands::list_style_position::computed_value::T as ListStylePosition;
+ use style::selector_parser::PseudoElement;
+ use style::values::computed::ContainerType;
+ use style::values::specified::box_::{
+@@ -46,6 +47,7 @@ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::fragment_tree::{Fragment, FragmentFlags};
+ use crate::geom::PhysicalSize;
+ use crate::layout_box_base::LayoutBoxBase;
++use crate::lists::make_marker;
+ use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, NaturalSizes, VideoInfo};
+ use crate::sizing::ContentSizes;
+ use crate::style_ext::{
+@@ -733,6 +735,14 @@ pub(crate) trait NodeExt<'dom> {
+         layout_context: &LayoutContext,
+     ) -> bool;
+ 
++    /// Build the contents of the outside `::marker` of this list item again, for when
++    /// only the text of the marker has changed. The marker box and the rest of the list
++    /// item stay as they are.
++    ///
++    /// Returns `false` if the list item has no outside marker to build again, such as when
++    /// the marker is part of the first line of the list item.
++    fn rebuild_outside_marker(&self, layout_context: &LayoutContext) -> bool;
++
+     /// Whether or not the style of this node indicates that it should be absolutely
+     /// positioned.
+     fn is_absolutely_positioned(&self) -> bool;
+@@ -1354,6 +1364,40 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+         rebuilt
+     }
+ 
++    fn rebuild_outside_marker(&self, layout_context: &LayoutContext) -> bool {
++        let Some(marker_box) = self.inner_layout_data().and_then(|layout_data| {
++            let marker_data = layout_data.pseudo_layout_data(PseudoElement::Marker)?;
++            let marker_box = marker_data.borrow().self_box.clone();
++            Some(marker_box)
++        }) else {
++            return false;
++        };
++        let marker_box = marker_box.borrow();
++        let Some(layout_box @ LayoutBox::BlockLevel(block_level)) = &*marker_box else {
++            return false;
++        };
++        {
++            let mut block_level = block_level.borrow_mut();
++            let BlockLevelBox::OutsideMarker(outside_marker) = &mut *block_level else {
++                return false;
++            };
++            let info = NodeAndStyleInfo::new(*self, self.style(&layout_context.style_context));
++            if !info.style.get_box().display.is_list_item() {
++                return false;
++            }
++            let Some((marker_info, contents)) = make_marker(layout_context, &info) else {
++                return false;
++            };
++            if *marker_info.style.get_list_style_position() != ListStylePosition::Outside {
++                return false;
++            }
++            outside_marker.rebuild(layout_context, &marker_info, contents);
++        }
++        // The new contents don't have a parent yet.
++        layout_box.attached_to_tree(layout_box.downgrade());
++        true
++    }
++
+     fn is_absolutely_positioned(&self) -> bool {
+         self.as_element().is_some_and(|element| {
+             element
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index 887c7c99b48aab8c57f2c427148cd77f84654c47..0d7f4f3da6e417c079b10c838825e0219de4b7e7 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -1031,32 +1031,19 @@ impl BlockLevelJob<'_> {
+             BlockLevelCreator::OutsideMarker {
+                 contents,
+                 list_item_style,
+-            } => {
+-                let contents = NonReplacedContents::OfPseudoElement(contents);
+-                let block_container = BlockContainer::construct(
+-                    context,
+-                    info,
+-                    contents,
+-                    self.propagated_data,
+-                    false, /* is_list_item */
+-                    FirstLineStyles::default(),
+-                    None, /* first_letter */
+-                );
+-                // An outside ::marker must establish a BFC, and can't contain floats.
+-                let block_formatting_context = BlockFormattingContext {
+-                    contents: block_container,
+-                    contains_floats: false,
+-                    kind: BlockFormattingContextKind::new(context, info),
+-                };
+-                ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
+-                    context: IndependentFormattingContext::new(
+-                        LayoutBoxBase::new(info.into(), info.style.clone()),
+-                        IndependentFormattingContextContents::Flow(block_formatting_context),
++            } => ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
++                context: IndependentFormattingContext::new(
++                    LayoutBoxBase::new(info.into(), info.style.clone()),
++                    OutsideMarker::construct_contents(
++                        context,
++                        info,
++                        contents,
+                         self.propagated_data,
+                     ),
+-                    list_item_style,
+-                }))
+-            },
++                    self.propagated_data,
++                ),
++                list_item_style,
++            })),
+             BlockLevelCreator::AnonymousTable { table_block } => table_block,
+         };
+         self.box_slot
+@@ -1065,6 +1052,49 @@ impl BlockLevelJob<'_> {
+     }
+ }
+ 
++impl OutsideMarker {
++    fn construct_contents(
++        context: &LayoutContext,
++        info: &NodeAndStyleInfo<'_>,
++        contents: Vec<PseudoElementContentItem>,
++        propagated_data: PropagatedBoxTreeData,
++    ) -> IndependentFormattingContextContents {
++        let contents = NonReplacedContents::OfPseudoElement(contents);
++        let block_container = BlockContainer::construct(
++            context,
++            info,
++            contents,
++            propagated_data,
++            false, /* is_list_item */
++            FirstLineStyles::default(),
++            None, /* first_letter */
++        );
++        // An outside ::marker must establish a BFC, and can't contain floats.
++        IndependentFormattingContextContents::Flow(BlockFormattingContext {
++            contents: block_container,
++            contains_floats: false,
++            kind: BlockFormattingContextKind::new(context, info),
++        })
++    }
++
++    /// Build the contents again for a marker that still has the same style, such as when
++    /// a counter gave it another number. The box stays where it is in the list item.
++    pub(crate) fn rebuild(
++        &mut self,
++        context: &LayoutContext,
++        info: &NodeAndStyleInfo<'_>,
++        contents: Vec<PseudoElementContentItem>,
++    ) {
++        let propagated_data = self.context.propagated_data;
++        self.context.replace_contents(Self::construct_contents(
++            context,
++            info,
++            contents,
++            propagated_data,
++        ));
++    }
++}
++
+ impl IntermediateBlockContainer {
+     fn finish<'dom>(
+         self,
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index 747e0b44d47f8b40d4fd971bd5e0fd196e400752..c2a87ef2f575781f678365bb6a3587460822628f 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -143,6 +143,14 @@ impl IndependentFormattingContext {
+         }
+     }
+ 
++    /// Replace the contents with new ones for the same box, such as the new text of a
++    /// list marker, and forget what was laid out or measured for the old ones.
++    pub(crate) fn replace_contents(&mut self, contents: IndependentFormattingContextContents) {
++        self.contents = contents;
++        self.base.clear_fragments_and_dirty_fragment_cache();
++        *self.base.cached_inline_content_size.borrow_mut() = None;
++    }
++
+     pub(crate) fn rebuild(
+         &mut self,
+         layout_context: &LayoutContext,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 8822ded53d6b711b6b1a1616c4fdc78beba9a748..a41d3d2f1f1500baa99b253232ae094f44e9e62d 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -46,6 +46,7 @@ use profile_traits::time::{
+     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
+ };
+ use profile_traits::{path, time_profile};
++use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
+ use script::layout_dom::{
+@@ -109,7 +110,7 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
+ use crate::context::{
+     AutoVisibilityBoxes, CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes,
+ };
+-use crate::counters::{CounterValues, affects_counters};
++use crate::counters::{CounterValues, affects_counters, rebuild_marker};
+ use crate::display_list::{
+     CapturedNodes, ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest,
+     PaintTimingHandler, ScrollSnapState, SnapshotAreaCollector, StackingContextTree, TextHighlight,
+@@ -2318,11 +2319,19 @@ impl LayoutThread {
+     ) -> ReflowPhasesRun {
+         let root_node = root_element.as_node().layout_node();
+         let dirty_root = if counters_changed {
+-            layout_context.counter_values.update(
++            let changed_markers = layout_context.counter_values.update(
+                 root_node,
+                 dirty_root.opaque(),
+                 &layout_context.style_context,
+             );
++            // Renumbering a long list changes every marker after the first one.
++            let layout_context = &*layout_context;
++            let rebuild = |list_item: &ServoLayoutNode| rebuild_marker(layout_context, *list_item);
++            if let Some(pool) = rayon_pool {
++                pool.install(|| changed_markers.par_iter().for_each(rebuild));
++            } else {
++                changed_markers.iter().for_each(rebuild);
++            }
+             root_node
+         } else {
+             layout_context.counter_values.clear_damage();
+@@ -2572,7 +2581,6 @@ impl LayoutThread {
+         let Some(fragment_tree) = &*self.fragment_tree.borrow() else {
+             return false;
+         };
+-
+         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+         let old_scroll_offsets = stacking_context_tree
+             .as_ref()

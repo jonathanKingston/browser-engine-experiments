@@ -1,0 +1,1 @@
+**Draw an SVG `<image>` element to a canvas.** [`drawImage()`, `createPattern()`](https://html.spec.whatwg.org/multipage/canvas.html#canvasimagesource), `createImageBitmap()` and `VideoFrame` accept an `SVGImageElement`. It taints the canvas under the same rules as an `<img>`, because both load through the same code. Drop when upstream Servo accepts one.

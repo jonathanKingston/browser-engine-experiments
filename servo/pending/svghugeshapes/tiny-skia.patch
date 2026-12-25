@@ -1,0 +1,193 @@
+Subject: [PATCH] tiny-skia: Keep pixels inside the canvas for huge shapes
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 89e02df1b00c31677b9fa12da268271e23bba287..49558a61f503ef96dddcc4b7872f46dcde9b89e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,7 +21,7 @@ bytemuck = { version = "1.24", features = ["aarch64_simd"] }
+ cfg-if = "1"
+ log = "0.4"
+ png = { version = "0.18", optional = true }
+-tiny-skia-path = { version = "0.12.0", path = "path", default-features = false }
++tiny-skia-path = { version = "0.12.0", default-features = false }
+ 
+ [features]
+ default = ["std", "simd", "png-format"]
+diff --git a/src/scan/hairline.rs b/src/scan/hairline.rs
+index c5875d94a4c7f47e517e282adfca3dc49ccb0bf0..6e15b71eea8cf0768cae7d8b27081012db3bf55a 100644
+--- a/src/scan/hairline.rs
++++ b/src/scan/hairline.rs
+@@ -42,6 +42,15 @@ fn hair_line_rgn(points: &[Point], clip: Option<&ScreenIntRect>, blitter: &mut d
+ 
+     let clip_bounds = clip.map(|c| c.to_rect());
+ 
++    // In some cases, probably due to precision/rounding issues,
++    // a pixel can be just outside the image, which will lead to panic,
++    // because we would be accessing pixels outside the current memory buffer.
++    // This is tiny-skia specific issue. Skia handles this part differently.
++    let is_inside = |x: i32, y: i32| {
++        let clip = clip.map(|c| c.to_int_rect());
++        x >= 0 && y >= 0 && clip.map_or(true, |c| x < c.right() && y < c.bottom())
++    };
++
+     for i in 0..points.len() - 1 {
+         let mut pts = [Point::zero(); 2];
+ 
+@@ -59,6 +68,11 @@ fn hair_line_rgn(points: &[Point], clip: Option<&ScreenIntRect>, blitter: &mut d
+             }
+         }
+ 
++        // Huge coordinates overflow, and what is not a number can't be clipped.
++        if pts.iter().any(|p| p.x.is_nan() || p.y.is_nan()) {
++            continue;
++        }
++
+         let mut x0 = fdot6::from_f32(pts[0].x);
+         let mut y0 = fdot6::from_f32(pts[0].y);
+         let mut x1 = fdot6::from_f32(pts[1].x);
+@@ -92,20 +106,9 @@ fn hair_line_rgn(points: &[Point], clip: Option<&ScreenIntRect>, blitter: &mut d
+             #[allow(clippy::precedence)]
+             let mut start_y = fdot6::to_fdot16(y0) + (slope * ((32 - x0) & 63) >> 6);
+ 
+-            // In some cases, probably due to precision/rounding issues,
+-            // `start_y` can become equal to the image height,
+-            // which will lead to panic, because we would be accessing pixels outside
+-            // the current memory buffer.
+-            // This is tiny-skia specific issue. Skia handles this part differently.
+-            let max_y = if let Some(clip_bounds) = clip_bounds {
+-                fdot16::from_f32(clip_bounds.bottom())
+-            } else {
+-                i32::MAX
+-            };
+-
+             debug_assert!(ix0 < ix1);
+             loop {
+-                if ix0 >= 0 && start_y >= 0 && start_y < max_y {
++                if is_inside(ix0, start_y >> 16) {
+                     blitter.blit_h(ix0 as u32, (start_y >> 16) as u32, LENGTH_U32_ONE);
+                 }
+ 
+@@ -137,7 +140,7 @@ fn hair_line_rgn(points: &[Point], clip: Option<&ScreenIntRect>, blitter: &mut d
+ 
+             debug_assert!(iy0 < iy1);
+             loop {
+-                if start_x >= 0 && iy0 >= 0 {
++                if is_inside(start_x >> 16, iy0) {
+                     blitter.blit_h((start_x >> 16) as u32, iy0 as u32, LENGTH_U32_ONE);
+                 }
+ 
+diff --git a/src/scan/path_aa.rs b/src/scan/path_aa.rs
+index 174522f50b307c84c99bfbe0d23aed749d5c23ae..e060ee3bea03511c2e304aad7bf1c570b039bea0 100644
+--- a/src/scan/path_aa.rs
++++ b/src/scan/path_aa.rs
+@@ -145,6 +145,8 @@ struct BaseSuperBlitter<'a> {
+     curr_y: i32,
+     /// Initial y coordinate (top of bounds).
+     top: i32,
++    /// The y coordinate below the last row, in supersampled coordinates.
++    super_bottom: u32,
+ }
+ 
+ impl<'a> BaseSuperBlitter<'a> {
+@@ -164,6 +166,7 @@ impl<'a> BaseSuperBlitter<'a> {
+             super_left: sect.left() << SHIFT,
+             curr_y: (sect.top() << SHIFT) as i32 - 1,
+             top: sect.top() as i32,
++            super_bottom: sect.bottom() << SHIFT,
+         })
+     }
+ }
+@@ -222,15 +225,23 @@ impl Blitter for SuperBlitter<'_> {
+         let iy = (y >> SHIFT) as i32;
+         debug_assert!(iy >= self.base.curr_iy);
+ 
+-        // hack, until I figure out why my cubics (I think) go beyond the bounds
+-        match x.checked_sub(self.base.super_left) {
+-            Some(n) => x = n,
+-            None => {
+-                width = LengthU32::new(x + width.get()).unwrap();
+-                x = 0;
+-            }
++        // Huge coordinates overflow, and can put a row below the bounds.
++        if y >= self.base.super_bottom {
++            return;
+         }
+ 
++        // Rounding can put an edge outside the bounds, on either side. An edge that is left of the
++        // canvas has a negative position, stored as unsigned.
++        let super_left = i64::from(self.base.super_left);
++        let super_width = i64::from(self.base.width.get()) << SHIFT;
++        let row_start = i64::from(x as i32) - super_left;
++        let row_stop = (row_start + i64::from(width.get())).min(super_width);
++        x = row_start.max(0) as u32;
++        width = match LengthU32::new((row_stop - i64::from(x)).max(0) as u32) {
++            Some(width) => width,
++            None => return,
++        };
++
+         debug_assert!(y as i32 >= self.base.curr_y);
+         if self.base.curr_y != y as i32 {
+             self.offset_x = 0;
+@@ -243,6 +254,11 @@ impl Blitter for SuperBlitter<'_> {
+             self.base.curr_iy = iy;
+         }
+ 
++        // Edges can also be out of order. `runs` only looks for the start after `offset_x`.
++        if ((x >> SHIFT) as usize) < self.offset_x {
++            self.offset_x = 0;
++        }
++
+         let start = x;
+         let stop = x + width.get();
+ 
+diff --git a/tests/integration/fill.rs b/tests/integration/fill.rs
+index 4737f488ea1e51c12654082e89902aeec3f46110..745ddfbb3e0e07259260201a4ffdf5898729b584 100644
+--- a/tests/integration/fill.rs
++++ b/tests/integration/fill.rs
+@@ -644,3 +644,19 @@ fn fill_rect() {
+     let expected = Pixmap::load_png("tests/images/canvas/fill-rect.png").unwrap();
+     assert_eq!(pixmap, expected);
+ }
++
++#[test]
++fn huge_coordinates() {
++    let mut pb = PathBuilder::new();
++    pb.move_to(7.6495028, 16.839891);
++    pb.quad_to(-5676327000.0, -5017347000.0, 70661390000.0, 811629060.0);
++    pb.close();
++    let path = pb.finish().unwrap();
++
++    let mut paint = Paint::default();
++    paint.anti_alias = true;
++
++    // Must not panic.
++    let mut pixmap = Pixmap::new(24, 24).unwrap();
++    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
++}
+diff --git a/tests/integration/hairline.rs b/tests/integration/hairline.rs
+index c5828f426cc3baf175f13ebf7efc52744c8729e1..6c2b4f63fbd4749ace55aa5e167cf6c151ca37b3 100644
+--- a/tests/integration/hairline.rs
++++ b/tests/integration/hairline.rs
+@@ -255,3 +255,22 @@ fn clipped_circle_aa() {
+     let expected = Pixmap::load_png("tests/images/hairline/clipped-circle-aa.png").unwrap();
+     assert_eq!(pixmap, expected);
+ }
++
++#[test]
++fn curve_at_the_right_edge() {
++    let mut pb = PathBuilder::new();
++    pb.move_to(23.75, 23.25);
++    pb.quad_to(26.25, 24.75, 26.25, 25.75);
++    pb.close();
++    let path = pb.finish().unwrap();
++
++    let mut paint = Paint::default();
++    paint.anti_alias = false;
++
++    let mut stroke = Stroke::default();
++    stroke.width = 0.0;
++
++    // Must not panic.
++    let mut pixmap = Pixmap::new(24, 24).unwrap();
++    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
++}

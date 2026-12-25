@@ -1,0 +1,1 @@
+**Return the focus from a dialog to a slotted element.** Closing a dialog in a shadow tree did not notice that the focus was in one of its slots, and left it there. Drop when upstream looks through slots.

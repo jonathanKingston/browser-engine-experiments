@@ -1,0 +1,1 @@
+**Iterate over `CustomStateSet` and similar collections while they change.** Removing an entry during `forEach()` or an iterator no longer skips the next one. An iterator that is done stays done. Send upstream.

@@ -1,0 +1,1 @@
+**Add the Display P3 color space.** Add `colorSpace` to the settings of 2D contexts, `ImageData` and `getImageData()`, with `srgb`, `display-p3` and their linear forms. The page still shows a canvas in sRGB.

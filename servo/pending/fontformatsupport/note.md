@@ -1,0 +1,1 @@
+**Answer `@supports font-format()` with the formats that load.** Stylo always said no in Servo. The check for `src` in `@font-face` now uses the same list. Drop when upstream Stylo has a list for Servo.

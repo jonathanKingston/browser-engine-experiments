@@ -1,0 +1,1 @@
+**Undo and redo changes in text fields.** This works for the keyboard and for `execCommand()`. Characters typed or deleted in a row, and a whole composition, are undone at once. Setting the value forgets the changes. Send upstream.

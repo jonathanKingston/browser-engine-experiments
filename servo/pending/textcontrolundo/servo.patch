@@ -1,0 +1,312 @@
+Subject: [PATCH] servo: Undo and redo changes in text fields
+
+diff --git a/components/script/dom/execcommand/execcommands.rs b/components/script/dom/execcommand/execcommands.rs
+index 2a7055078e344594cabc2f2d797ced8ffaa39df1..2f3c1bb4d01d86dfd7c24d7f3026e15d3aad10f6 100644
+--- a/components/script/dom/execcommand/execcommands.rs
++++ b/components/script/dom/execcommand/execcommands.rs
+@@ -195,6 +195,8 @@ impl Document {
+             CommandName::InsertLineBreak => EditingAction::InsertNewline,
+             CommandName::InsertParagraph => EditingAction::InsertParagraph,
+             CommandName::InsertText => EditingAction::InsertText(value.into()),
++            CommandName::Redo => EditingAction::Redo,
++            CommandName::Undo => EditingAction::Undo,
+             _ => return None,
+         };
+         let EditingContext::TextControl(element) = self.focused_editing_context(cx.no_gc()) else {
+@@ -209,6 +211,12 @@ impl Document {
+         {
+             return None;
+         }
++        // Without an earlier change to this text, undo one in an editing host.
++        if (action == EditingAction::Undo && !text_control.text_input().can_undo()) ||
++            (action == EditingAction::Redo && !text_control.text_input().can_redo())
++        {
++            return None;
++        }
+         // A script can hide the text control, which only takes the focus away later.
+         self.window().layout_reflow(cx, QueryMsg::StyleQuery);
+         if !text_control
+diff --git a/components/script/dom/html/form_controls/text_control.rs b/components/script/dom/html/form_controls/text_control.rs
+index 19b7377f661f69c23119c5cbec477b4f77a92f2b..253a3d893a945617bbb9952693f34827bbc44812 100644
+--- a/components/script/dom/html/form_controls/text_control.rs
++++ b/components/script/dom/html/form_controls/text_control.rs
+@@ -184,14 +184,14 @@ pub(crate) trait TextControlElement {
+             EditingAction::DeleteSurroundingBefore(..) |
+             EditingAction::DeleteSurroundingAfter(..) |
+             EditingAction::Backspace(..) |
+-            EditingAction::Delete => true,
++            EditingAction::Delete |
++            EditingAction::Undo |
++            EditingAction::Redo => true,
+             EditingAction::InsertNewline | EditingAction::InsertParagraph => {
+                 self.text_input().mode() == Lines::Multiple
+             },
+             EditingAction::MoveCursor(..) |
+             EditingAction::SelectAll |
+-            EditingAction::Undo |
+-            EditingAction::Redo |
+             EditingAction::Clipboard(..) => false,
+         }
+     }
+@@ -209,6 +209,12 @@ pub(crate) trait TextControlElement {
+             },
+             EditingAction::Backspace(_) => (None, InputEventType::DeleteContentBackward),
+             EditingAction::Delete => (None, InputEventType::DeleteContentForward),
++            EditingAction::Undo if self.text_input().can_undo() => {
++                (None, InputEventType::HistoryUndo)
++            },
++            EditingAction::Redo if self.text_input().can_redo() => {
++                (None, InputEventType::HistoryRedo)
++            },
+             EditingAction::InsertNewline | EditingAction::InsertParagraph
+                 if self.text_input().mode() == Lines::Multiple =>
+             {
+diff --git a/components/script/dom/html/form_controls/text_input.rs b/components/script/dom/html/form_controls/text_input.rs
+index 40799d5e00fc8c5ed3080048bfb073652f31df21..29d2042fdb778dbab60cd4b2fbd561f3ce646547 100644
+--- a/components/script/dom/html/form_controls/text_input.rs
++++ b/components/script/dom/html/form_controls/text_input.rs
+@@ -170,12 +170,62 @@ pub struct TextInput<T: ClipboardProvider> {
+     /// composition text so that a `compositionend` event can be sent later.
+     interrupted_composition: Option<String>,
+ 
++    /// The changes that can be undone and redone. Setting the value forgets them.
++    #[no_trace]
++    undo_history: Vec<TextEdit>,
++    #[no_trace]
++    redo_history: Vec<TextEdit>,
++
+     #[no_trace]
+     pub(crate) previous_selection_range: Range<RopeIndex>,
+     #[no_trace]
+     pub(crate) selection_for_layout: Option<RangeAny<Utf32CodeUnits>>,
+ }
+ 
++fn utf8_len(text: &str) -> Utf8CodeUnits {
++    Utf8CodeUnits(text.len() as u32)
++}
++
++/// The number of changes to the text that can be undone.
++const MAXIMUM_NUMBER_OF_EDITS: usize = 1000;
++
++/// A change to the text of a [`TextInput`] that can be undone.
++#[derive(MallocSizeOf)]
++struct TextEdit {
++    start: Utf8CodeUnits,
++    removed: String,
++    inserted: String,
++    selection_before: Range<Utf8CodeUnits>,
++    direction_before: SelectionDirection,
++}
++
++impl TextEdit {
++    /// Add the next change to this one, if the user would undo both at once: characters that were
++    /// typed or deleted one after another.
++    fn merge(&mut self, next: &TextEdit) -> bool {
++        let is_one_character = |text: &str| text != "\n" && text.chars().count() == 1;
++        if next.removed.is_empty() &&
++            is_one_character(&next.inserted) &&
++            !self.inserted.is_empty() &&
++            !self.inserted.ends_with('\n') &&
++            self.start + utf8_len(&self.inserted) == next.start
++        {
++            self.inserted.push_str(&next.inserted);
++            return true;
++        }
++        if next.inserted.is_empty() &&
++            is_one_character(&next.removed) &&
++            self.inserted.is_empty() &&
++            next.start + utf8_len(&next.removed) == self.start
++        {
++            self.start = next.start;
++            self.removed.insert_str(0, &next.removed);
++            return true;
++        }
++        false
++    }
++}
++
+ /// <https://www.w3.org/TR/input-events-2/#interface-InputEvent-Attributes>
+ #[derive(Clone, Copy, PartialEq)]
+ pub enum InputEventType {
+@@ -244,6 +294,8 @@ impl<T: ClipboardProvider> TextInput<T> {
+             was_last_change_by_set_content: true,
+             composition_range: None,
+             interrupted_composition: None,
++            undo_history: Default::default(),
++            redo_history: Default::default(),
+             previous_selection_range: Default::default(),
+             selection_for_layout: None,
+         }
+@@ -456,6 +508,7 @@ impl<T: ClipboardProvider> TextInput<T> {
+ 
+         let start = self.selection_start();
+         let end = self.selection_end();
++        self.add_to_undo_history(start..end, &string_to_insert);
+         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
+ 
+         self.was_last_change_by_set_content = false;
+@@ -463,6 +516,79 @@ impl<T: ClipboardProvider> TextInput<T> {
+         self.edit_point = end_index_of_insertion;
+     }
+ 
++    fn add_to_undo_history(&mut self, range: Range<RopeIndex>, inserted: &str) {
++        let start = self.rope.index_to_utf8_offset(range.start);
++        let end = self.rope.index_to_utf8_offset(range.end);
++        let edit = TextEdit {
++            start,
++            removed: self.rope.slice(Some(range.start), Some(range.end)).into(),
++            inserted: inserted.to_owned(),
++            selection_before: start..end,
++            direction_before: self.selection_direction,
++        };
++        if edit.removed == edit.inserted {
++            return;
++        }
++        // Undoing something starts a new edit, even if the next change is similar.
++        let is_continuous = self.redo_history.is_empty();
++        self.redo_history.clear();
++        if is_continuous &&
++            self.undo_history
++                .last_mut()
++                .is_some_and(|last_edit| last_edit.merge(&edit))
++        {
++            return;
++        }
++        if self.undo_history.len() == MAXIMUM_NUMBER_OF_EDITS {
++            self.undo_history.remove(0);
++        }
++        self.undo_history.push(edit);
++    }
++
++    pub(crate) fn can_undo(&self) -> bool {
++        !self.undo_history.is_empty()
++    }
++
++    pub(crate) fn can_redo(&self) -> bool {
++        !self.redo_history.is_empty()
++    }
++
++    /// Undo the last change to the text. Returns false if there is none.
++    fn undo(&mut self) -> bool {
++        let Some(edit) = self.undo_history.pop() else {
++            return false;
++        };
++        self.replace_for_history(edit.start, &edit.inserted, &edit.removed);
++        self.set_selection_range_utf8(
++            edit.selection_before.start,
++            edit.selection_before.end,
++            edit.direction_before,
++        );
++        self.redo_history.push(edit);
++        true
++    }
++
++    /// Redo the last change to the text that was undone. Returns false if there is none.
++    fn redo(&mut self) -> bool {
++        let Some(edit) = self.redo_history.pop() else {
++            return false;
++        };
++        self.replace_for_history(edit.start, &edit.removed, &edit.inserted);
++        self.undo_history.push(edit);
++        true
++    }
++
++    fn replace_for_history(&mut self, start: Utf8CodeUnits, old_text: &str, new_text: &str) {
++        self.cancel_composition();
++        let range = self.rope.utf8_offset_to_rope_index(start)..
++            self.rope
++                .utf8_offset_to_rope_index(start + utf8_len(old_text));
++        let end_of_new_text = self.rope.replace_range(range, new_text);
++        self.was_last_change_by_set_content = false;
++        self.clear_selection();
++        self.edit_point = end_of_new_text;
++    }
++
+     pub fn modify_edit_point(&mut self, amount: isize, movement: RopeMovement) {
+         if amount == 0 {
+             return;
+@@ -720,11 +846,21 @@ impl<T: ClipboardProvider> TextInput<T> {
+                     KeyReaction::Nothing
+                 }
+             },
+-            // TODO: Support undo and redo.
+-            EditingAction::SelectAll |
+-            EditingAction::Undo |
+-            EditingAction::Redo |
+-            EditingAction::Clipboard(..) => KeyReaction::Nothing,
++            EditingAction::Undo => {
++                if self.undo() {
++                    KeyReaction::DispatchInput(None, InputEventType::HistoryUndo)
++                } else {
++                    KeyReaction::Nothing
++                }
++            },
++            EditingAction::Redo => {
++                if self.redo() {
++                    KeyReaction::DispatchInput(None, InputEventType::HistoryRedo)
++                } else {
++                    KeyReaction::Nothing
++                }
++            },
++            EditingAction::SelectAll | EditingAction::Clipboard(..) => KeyReaction::Nothing,
+         }
+     }
+ 
+@@ -736,7 +872,9 @@ impl<T: ClipboardProvider> TextInput<T> {
+         self.selection_origin = Some(range.start);
+         self.edit_point = range.end;
+         self.selection_direction = SelectionDirection::Forward;
++        let number_of_edits = self.undo_history.len();
+         self.insert(insertion);
++        self.merge_composition_edits(number_of_edits);
+ 
+         self.composition_range = Some(CompositionRange {
+             start: range.start,
+@@ -746,6 +884,25 @@ impl<T: ClipboardProvider> TextInput<T> {
+         true
+     }
+ 
++    /// Keep one edit in the history for a whole composition.
++    fn merge_composition_edits(&mut self, number_of_edits: usize) {
++        if number_of_edits == 0 || self.undo_history.len() != number_of_edits + 1 {
++            return;
++        }
++        let Some(edit) = self
++            .undo_history
++            .pop_if(|edit| !edit.removed.is_empty() && !edit.inserted.is_empty())
++        else {
++            return;
++        };
++        let last_edit = &mut self.undo_history[number_of_edits - 1];
++        if last_edit.start == edit.start && last_edit.inserted == edit.removed {
++            last_edit.inserted = edit.inserted;
++        } else {
++            self.undo_history.push(edit);
++        }
++    }
++
+     fn edit_point_for_hit_test_result(&self, hit_test_result: &HitTestResult) -> RopeIndex {
+         hit_test_result
+             .dom_position_for_selection
+@@ -889,6 +1046,8 @@ impl<T: ClipboardProvider> TextInput<T> {
+ 
+         self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
+         self.was_last_change_by_set_content = true;
++        self.undo_history.clear();
++        self.redo_history.clear();
+ 
+         self.edit_point = self.rope.normalize_index(self.edit_point());
+         self.selection_origin = self
+diff --git a/components/shared/embedder/input_events.rs b/components/shared/embedder/input_events.rs
+index 461d6fb5db9d12a41af3b4956b220e703747b353..c3cf4dacc563e97849371b60c431b6ff52d703c6 100644
+--- a/components/shared/embedder/input_events.rs
++++ b/components/shared/embedder/input_events.rs
+@@ -138,7 +138,7 @@ pub enum EditingAction {
+     InsertParagraph,
+     InsertText(String),
+     MoveCursor(EditingDirection, EditingMotion, ModifySelection),
+-    /// Undo the last change in editable content. Text controls do not support this yet.
++    /// Undo the last change in editable content.
+     Undo,
+     /// Redo the last change in editable content that was undone.
+     Redo,

@@ -1,0 +1,1 @@
+**Leave the transferred size out of the automatic minimum of a grid item that scrolls.** The minimum of a scroll container is zero, but its aspect ratio still gave it a size. Drop when upstream Taffy does this.

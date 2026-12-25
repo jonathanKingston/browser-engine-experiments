@@ -1,0 +1,1 @@
+**Break lines after a space before ASCII punctuation.** Unicode’s rules LB13 to LB17 forbid a break in `( a` or before ` !important`, across the space. Other browsers break there. Drop when upstream does this.

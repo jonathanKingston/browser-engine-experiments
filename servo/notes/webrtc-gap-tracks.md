@@ -1,9 +1,9 @@
 # WebRTC tracks and transceivers: what is missing
 
-An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Steps [1](#step-1-transceivers), [2](#step-2-local-tracks), [3](#step-3-codecs-and-parameters) and [4](#step-4-transports-dtmf-and-statistics) of the plan are pending entries. Step 5, media, is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Steps [1](#step-1-transceivers), [2](#step-2-local-tracks), [3](#step-3-codecs-and-parameters) and [4](#step-4-transports-dtmf-and-statistics) of the plan are in the series. [Step 5](#step-5-audio-and-video), media, is seven pending entries. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
 
 * Most of the gap needs no media. Of 180 pages, 100 only need the JavaScript objects and session descriptions, 29 also need a connection, and 45 need RTP to flow. The other 6 need something else.
-* `dom_webrtc_transceiver_enabled` should stay off. Without step 1 it exposes a stub that is not connected to anything, and with it no media flows yet.
+* `dom_webrtc_transceiver_enabled` should stay off with `rtc`, which never negotiates a transceiver. With libwebrtc, [the scored runs](webrtc-libwebrtc-platforms.md#default) turn it on.
 * `rtc` 0.21.4 can carry RTP, but its offers and answers do not follow the specification closely enough for these pages. We would have to write that layer ourselves.
 * **Recommendation:** use libwebrtc for tracks and media, if a prebuilt C++ library is acceptable. Otherwise keep `rtc` for the transport and write the negotiation layer in Servo. [The choice](#rtc-or-libwebrtc) comes before the first patch.
 * The smallest useful first patch is `addTransceiver`, the objects it returns and their media sections. At most 35 pages depend on nothing else.
@@ -91,7 +91,7 @@ Chromium’s negotiation is libwebrtc’s, and Chromium passes 124 of the 180 pa
 
 * It has no DTMF, contributing sources, DTLS or ICE transport objects, or certificates. Those need our own C++ bindings.
 * The build downloads a prebuilt library for each target. The one for Linux x86_64 is a 156 MB archive with an 86 MB static library. Building libwebrtc ourselves needs Chromium’s tools.
-* The Linux library is built with FFmpeg’s `Chrome` branding, H.264 and H.265. Check the patent and licence position before shipping it.
+* The Linux library is built with FFmpeg’s `Chrome` branding, H.264 and H.265. See [what each build has](webrtc-libwebrtc-platforms.md#h264).
 * The [earlier comparison](webrtc-data-channels.md#libwebrtc) measured 25 MB of growth against 5 MB, and a data channel label that is not UTF-8 aborted the process.
 * `rtclocaladdress` hides local addresses through `rtc`. It would have to be done again for libwebrtc, and checked before use.
 
@@ -166,7 +166,7 @@ What to know:
 
 * **Who does what.** Script owns the objects and decides when negotiation is needed. libwebrtc matches transceivers with media sections and reports the state of all of them with each description. Script changes the objects in the same task as the descriptions, so a page never sees one without the other.
 * **The preference needs libwebrtc.** With `rtc`, `addTransceiver()` returns an object that is never negotiated, and `negotiationneeded` fires again after each answer.
-* **Codecs.** Descriptions offer Opus, G.722, PCMU, PCMA, VP8, VP9 and AV1, although nothing is encoded. H.264 is left out until its licence is settled, and `protocol/codecs-subsequent-offer.https.html` needs it. The binary of the measured build grows from 253.4 MB to 263.1 MB. The default build has no codecs.
+* **Codecs.** Descriptions offer Opus, G.722, PCMU, PCMA, VP8, VP9 and AV1, although nothing is encoded. [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds H.264 later, which `protocol/codecs-subsequent-offer.https.html` needs. The binary of the measured build grows from 253.4 MB to 263.1 MB. The default build has no codecs.
 * **Tracks.** Remote tracks stay muted. `addTransceiver()` accepts a local track and `sender.track` returns it, but it is not sent.
 * **Stopping before an offer.** A transceiver that is stopped before it was in any description stays in the list, and `negotiationneeded` fires after every answer. The specification says so. A page that always answers the event with an offer would not stop.
 
@@ -201,7 +201,7 @@ The default build, with `rtc` and the preference off, passes 102 pages and 1,584
 
 What to know:
 
-* **Nothing is sent yet.** libwebrtc gets a silent audio track or a video track without frames in place of each local track, because its negotiation treats a sender without a track as unused. Step 5 has to pass on the content. `replaceTrack()` accepts any track of the right kind, whatever was negotiated.
+* **Nothing is sent yet.** libwebrtc gets a silent audio track or a video track without frames in place of each local track, because its negotiation treats a sender without a track as unused. [Step 5](#step-5-audio-and-video) passes on the content. `replaceTrack()` accepts any track of the right kind, whatever was negotiated.
 * **Offers use added tracks.** Only a transceiver from `addTrack()` can answer for a section of a remote offer. libwebrtc knows which ones are, so `addTrack()` is a command of its own in the backend.
 * **`addTrack()` during `setRemoteDescription(offer)`** adds a second transceiver, where the specification uses one. libwebrtc has matched the offer before it hears of the track. One assertion of `RTCPeerConnection-addTrack.https.html` checks this.
 
@@ -235,8 +235,8 @@ The default build, with `rtc` and the preference off, passed 103 pages and 1,584
 
 What to know:
 
-* **The encoder has nothing to follow yet.** libwebrtc has the parameters, and uses them once step 5 sends tracks.
-* **There is no H.264.** The libwebrtc build has VP8, VP9 and AV1 for video. Pages that want H.264 fail, and some say that `clockRate` is missing.
+* **The encoder has nothing to follow** until [step 5](#step-5-audio-and-video) sends tracks. libwebrtc has the parameters.
+* **There was no H.264** when this was measured, only VP8, VP9 and AV1 for video. Pages that want it failed, and some said that `clockRate` is missing. [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds it.
 * **Simulcast has libwebrtc's limits.** There are at most three encodings, and a `rid` has at most 16 letters and digits. A remote offer never adds simulcast to an existing transceiver. An offer with fewer encodings removes the others at once, instead of with the answer, and a rollback does not bring them back. The parameters show what libwebrtc really has.
 * **`rtcp.cname` is empty** until a description is set for a sender with a track, because libwebrtc does not choose it earlier.
 * **A `maxFramerate` of 0** is a `RangeError` in `addTransceiver()`, as in the specification. One assertion of `RTCRtpParameters-maxFramerate.html` wants it to work. `setParameters()` accepts it.
@@ -248,9 +248,9 @@ Seven step 3 pages still fail:
 | `RTCPeerConnection-addTransceiver.https.html?rest`, `RTCPeerConnection-transceivers.https.html` | `RTCRtpTransceiver.stopped`, which is no longer in the specification. |
 | `RTCRtpParameters-codecs.html?rest` | Three things. It wants another error for parameters without `codecs`, and codecs for a receiver whose transceiver only sends, both against the specification. libwebrtc also sorts and completes the parameters of a remote codec. |
 | `RTCRtpParameters-maxFramerate.html` | The 0 above. |
-| `RTCRtpTransceiver-setCodecPreferences.html?interop-2026` | H.264. |
+| `RTCRtpTransceiver-setCodecPreferences.html?interop-2026` | H.264. It passes with `rtch264`. |
 | `protocol/simulcast-answer.html` | The `~rid` above. |
-| `protocol/video-codecs.https.html` | H.264. |
+| `protocol/video-codecs.https.html` | H.264. It passes with `rtch264`. |
 
 `components/webrtc` has seven new tests. Six are for libwebrtc only: capabilities, preferences, negotiated parameters, changed encodings, and simulcast in an offer and in an answer. Outside WPT, a page tried 1,000 encodings, 10,000 preferred codecs, limits from 5e-324 to 1e308, every kind of invalid `rid`, changed read-only parameters, and closing, stopping or negotiating during `setParameters()`.
 
@@ -294,12 +294,12 @@ Four assertions depend on timing, so the totals move by one or two: “Validate 
 
 What to know:
 
-* **No tone is sent yet.** `insertDTMF()` gives the tones to libwebrtc and fires the events at the right times, but libwebrtc sends them with the audio, which comes in step 5.
-* **The new `getStats()` reports are empty.** The specification selects the RTP streams of the sender or receiver and what they refer to. Without media there are none.
-* **The jitter buffer target does nothing yet.** libwebrtc has it, and uses it once media arrives.
+* **No tone is sent yet.** `insertDTMF()` gives the tones to libwebrtc and fires the events at the right times, but libwebrtc sends them with the audio, which comes in [step 5](#step-5-audio-and-video).
+* **The new `getStats()` reports are empty** until step 5. The specification selects the RTP streams of the sender or receiver and what they refer to. Without media there are none.
+* **The jitter buffer target does nothing** until media arrives, with step 5.
 * **The answerer can take over the ICE role.** When it starts an ICE restart, libwebrtc makes it the controlling side. The page expects the roles to stay. A libwebrtc option for that left both sides `controlled` when tried, so it is not used.
 * **A restart follows all credentials.** `restartIce()` is finished once every transport has new credentials. With several transports, one may restart before the others.
-* **There is no `getContributingSources()` or `getSynchronizationSources()`.** Both only describe received media, so they are left for step 5.
+* **There is no `getContributingSources()` or `getSynchronizationSources()`.** Both only describe received media, so step 5 adds them.
 
 These step 4 pages still fail:
 
@@ -314,10 +314,81 @@ These step 4 pages still fail:
 | `RTCPeerConnection-restartIce.https.html` | The page gives two bundled sections different credentials. libwebrtc uses those of the first. |
 | `RTCRtpReceiver-getContributingSources.https.html` | The method above. |
 | `RTCRtpParameters-codec.html?interop-2026`, `outbound-rtp-encoding-index.https.html` | Statistics of RTP streams, which need media. |
-| `protocol/additional-codecs.html` | H.264. |
+| `protocol/additional-codecs.html` | H.264, which `rtch264` adds, and statistics of RTP streams, which need media. |
 | `protocol/unknown-media-types-negotiation.html` | Sections with an unknown media type, which libwebrtc does not check or reuse as the page wants. |
 
 `components/webrtc` has four new tests, for libwebrtc only: bundled sections that move to one transport, a rollback that forgets new transports, the bundle policies, and statistics with several transports. All 57 tests pass with `rtc`. With libwebrtc 78 of 84 pass after the rebase, and the six that fail are [the known ones](webrtc-libwebrtc.md). Outside WPT, pages tried transports through bundling, rollback, stopping and closing, a restart of only one of two transports, strange tones and durations, jitter targets from 5e-324 to 1e308, and all of it on closed connections.
+
+## Step 5: audio and video
+
+Seven entries. Each follows the one before it, and the first follows `capsgroupcheck`. They were measured after stage 2008, `hyphensproperty`. The two stages in between change other files, so the patches are the same.
+
+| Entry | What it adds |
+| --- | --- |
+| `capturedframes` | Pictures for the tracks of a canvas and of the fake camera |
+| `capturedsound` | Sound between tracks and Web Audio, with the dummy backend |
+| `gstreamerframes` | The same tracks in GStreamer’s player and Web Audio |
+| `rtcsentmedia` | Sending what a track captures |
+| `rtcreceivedmedia` | Remote tracks that play, `mute` and `unmute` |
+| `rtcmediastats` | RTP streams, codecs and media sources in `getStats()` |
+| `rtcrtpsources` | `getContributingSources()` and `getSynchronizationSources()` |
+
+The same 430 pages after stage 2008, on libwebrtc with the preference on. The table skips entries that no page can see without the next one. [The saved comparison](../results/controls/rtcrtpsources-libwebrtc.json.gz) is of the first and last rows:
+
+| Build with libwebrtc | Pages | Assertions | Timeouts |
+| --- | ---: | ---: | ---: |
+| Before | 228 | 2,784 / 3,971 | 45 |
+| `gstreamerframes` | 230 | 2,792 / 3,971 | 43 |
+| `rtcreceivedmedia` | 247 | 2,835 / 3,971 | 21 |
+| `rtcmediastats` | 263 | 3,092 / 3,971 | 14 |
+| `rtcrtpsources` | 268 | 3,117 / 3,971 | 14 |
+
+* **Gained:** 40 pages, and none is lost or crashes. Of the 45 pages of step 5, 29 pass now, where 25 to 35 were expected. The other gains are mostly in simulcast, statistics and capture.
+* **Timeouts:** 31 fewer. `protocol/handover-failure.html` is the only page that times out now and did not before. It failed before.
+* **Now and then:** `protocol/candidate-exchange.https.html?interop-2026` failed at `rtcmediastats` and in the trial with H.264, and also in one of six repeats without the entries. `RTCDataChannel-GC.html` failed once in an earlier run of the last entry, and in none of 14 repeats before and after.
+* **Added lines:** 3,940, of which about 900 are tests, where 1,500 to 2,500 were expected. The estimate left out frames for the fake devices, Web Audio and GStreamer.
+
+Other runs, before and after:
+
+| Pages | Build | Before | After |
+| --- | --- | ---: | ---: |
+| The same 430 | `rtc`, preference off | 119 | 121 |
+| 394 of capture, recording, canvas and media | libwebrtc | 239 | 240 |
+| The same 394 | `rtc`, preference off | 217 | 217 |
+| 286 others of Web Audio | libwebrtc | 164 | 164 |
+
+No page is lost there either. The `rtc` runs are from just before two fixes for extreme sample rates. The libwebrtc binary grows by 0.4 MB.
+
+What to know:
+
+* **How frames travel.** A stream is now a source of frames that anything can subscribe to: a media element, Web Audio or a sender. A canvas, a fake device, Web Audio and a remote track all make them. A stream with nobody to look at it makes no pictures.
+* **Stopped and disabled tracks** send black pictures or silence, not the last picture.
+* **With GStreamer, cameras, microphones and Web Audio are not sent.** Its own streams have no frames for libwebrtc, so the other side gets silence and no picture. A canvas and remote tracks have them. Real capture is [not safe to use yet](media-capture.md#still-unsafe-with-real-devices) either.
+* **GStreamer was only tested in its crate.** Two new tests there play frames through its player pipeline. All results here come from the dummy backend, and no browser was built with GStreamer.
+* **Opus is decoded as stereo.** The page can’t tell from the description whether stereo will come, and Chrome’s own test wants two channels.
+* **Simulcast** works with VP8. From a picture of 640×480, libwebrtc makes two streams at most, and from 1280×720 it makes three. With VP9 and AV1 it sends one, because Servo has no `scalabilityMode`.
+* **H.264 is not here.** [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds it, and gains seven more pages.
+* **Sample rates.** Servo accepts any `sampleRate` for an `AudioContext`. libwebrtc aborts when 10 ms of sound do not fit into its buffer, so sound above 192 kHz is not sent. Outside 3 to 768 kHz, Web Audio gets silence from a track, because its resampler panics at 0 Hz.
+
+These step 5 pages still fail:
+
+| Page | Missing |
+| --- | --- |
+| `RTCPeerConnection-capture-video.https.html` | `captureStream()` of a media element. |
+| `RTCPeerConnection-videoDetectorTest.html` | `requestVideoFrameCallback()`. |
+| `protocol/rtp-demuxing.html` | H.264. It passes with `rtch264`. |
+| `protocol/h264-fmtp-modifies-level.https.html`, both parts of `protocol/h264-profile-levels.https.html` | `requestVideoFrameCallback()`, once `rtch264` has added H.264. |
+| `RTCPeerConnection-remote-track-mute.https.html` | A track that mutes when the other side stops or closes without a new description. libwebrtc does not tell us. |
+| `RTCRtpSender-getStats.https.html` | Statistics of a stopped sender until the next description. libwebrtc drops them at once. |
+| `RTCRtpSender-maxFramerate.https.html` | `VideoTrackGenerator`. |
+| `RTCRtpTransceiver.https.html?rest` | Two things. A rolled back offer with another set of header extensions is an error in libwebrtc, and a track unmutes although its sender has no track, because libwebrtc sends its last picture again. |
+| `RTCRtpParameters-codec.html?rest` | A different codec for each stream of a simulcast, which libwebrtc refuses. |
+| `legacy/simplecall_callbacks.optional.https.html` | `createOffer()` with callbacks. |
+| `protocol/bundle.https.html?rest` | An offer without a bundle group when the policy is `max-bundle`. libwebrtc refuses it. |
+| `protocol/h265-loopback.https.html` | H.265. |
+| `protocol/handover-failure.html`, `protocol/handover-media.html` | Moving a connection with media to another peer by an ICE restart. |
+
+`components/webrtc` has 12 new tests, for libwebrtc only. Seven connect two peers: sound, pictures, every codec, a simulcast, stopped tracks, a single picture, and frames of strange sizes. With libwebrtc 85 of 91 pass here, and the six that fail are [the known ones](webrtc-libwebrtc.md). With `rtc` all 57 pass. The media crates have 12 more. Outside WPT, pages tried pictures from 0×0 to 5000×5000, a canvas that changes its size, sound at 44.1 kHz, clones that outlive their track, a remote track sent on through a second connection, 20 tracks, 30 connections, and closing while playing.
 
 ## What the later areas need
 

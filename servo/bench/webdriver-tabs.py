@@ -20,12 +20,16 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from replay_servo import process_flags  # noqa: E402
+
 LIMIT = 15  # Seconds before a command counts as hung.
-MODES = {"single": [], "ipc": ["--force-ipc"], "multi": ["--multiprocess"]}
+MODES = ("single", "ipc", "multi")
 PANIC = re.compile(r".*\(thread .*, at .*:\d+\)$")
 # Subdomains of localhost are secure contexts, and each one is a site of its own.
 SITES = ("one.localhost", "two.localhost")
@@ -150,6 +154,7 @@ class Browser:
     def __init__(self, binary, mode, server_port, prefs=()):
         self.port = free_port()
         self.multiprocess = mode == "multi"
+        self.had_content_processes = False
         self.origins = [f"http://{site}:{server_port}" for site in SITES]
         self.profile = Path(tempfile.mkdtemp())
         hosts = self.profile / "hosts"
@@ -157,8 +162,9 @@ class Browser:
         env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
         env["HOST_FILE"] = str(hosts)
         engine = Path(binary).resolve().parents[2]
+        flags = ["--force-ipc"] if mode == "ipc" else process_flags(binary, self.multiprocess)
         command = [binary, f"--webdriver={self.port}", "--headless", "--temporary-storage",
-                   "--enable-experimental-web-platform-features", *MODES[mode],
+                   "--enable-experimental-web-platform-features", *flags,
                    "--prefs-file", str(engine / "resources/wpt-prefs.json"),
                    *(f"--pref={pref}" for pref in (*PREFS, *prefs)), "about:blank"]
         self.log = open(self.profile / "log", "w+")
@@ -224,8 +230,10 @@ class Browser:
     def content_processes(self):
         shown = subprocess.check_output(["ps", "-axww", "-o", "pid=,ppid=,command="], text=True)
         rows = [line.split(None, 2) for line in shown.splitlines()]
-        return {int(pid) for pid, parent, command in rows
-                if int(parent) == self.process.pid and "--content-process" in command}
+        found = {int(pid) for pid, parent, command in rows
+                 if int(parent) == self.process.pid and "--content-process" in command}
+        self.had_content_processes |= bool(found)
+        return found
 
     def end_tab(self, handle, processes):
         """End a tab as a crash would. In a single process, the nearest thing is to close it."""
@@ -576,6 +584,115 @@ def frame_whose_process_ends(browser):
     return result
 
 
+def end_new_processes(browser, before):
+    """End the processes that appeared since, as a crash would. A single process has none."""
+    for pid in browser.content_processes() - before:
+        os.kill(pid, signal.SIGKILL)
+    time.sleep(0.5)
+
+
+@case({"load": True, "kept frame loads": True, "message": "t", "second site": True})
+def frames_after_their_process_ends(browser):
+    tab = browser.tab()
+    before = browser.content_processes()
+    result = {"load": browser.js(tab, FRAME_ON, browser.origins[1])}
+    end_new_processes(browser, before)
+    # The same element navigates to the site again, beside a second frame of that site.
+    result["kept frame loads"] = browser.js(tab, """
+        const ready = new Promise(resolve => addEventListener("message", ({data}) => data === "frame" && resolve(true)));
+        frame.src = args[0] + "/frame?again";
+        return Promise.race([ready, wait(() => false)])""", browser.origins[1])
+    result["message"] = browser.js(tab, ASK, "text", "t")
+    result["second site"] = browser.js(tab, FRAME_ON, browser.origins[1])
+    return result
+
+
+@case({"loads again": "/page", "back": "/page?first", "other tab": "value"})
+def tab_after_its_process_ends(browser):
+    other = browser.tab(1)
+    before = browser.content_processes()
+    tab = browser.tab(0, "/page?first")
+    browser.go(browser.origins[0] + "/page?second")
+    end_new_processes(browser, before)
+    result = {"other tab": browser.js(other, "localStorage.item1 = 'value'; return localStorage.item1")}
+    browser.switch(tab)
+    browser.go(browser.origins[0] + "/page")
+    result["loads again"] = browser.js(tab, "return location.pathname + location.search")
+    # Leads past the entry that the ended page left.
+    browser.js(tab, "setTimeout(() => history.go(-2), 0)")
+    time.sleep(1)
+    result["back"] = browser.js(tab, "return location.pathname + location.search")
+    return result
+
+
+@case({"claimed": "claimed", "before": "worker", "after": "answered", "registered again": "worker"})
+def service_worker_whose_process_ends(browser):
+    tab = browser.tab()
+    before = browser.content_processes()
+    register = """
+        navigator.serviceWorker.onmessage = ({data}) => seen.push(data);
+        const {active, installing, waiting} = await navigator.serviceWorker.register("/service.js");
+        const worker = active || installing || waiting;
+        await wait(() => worker.state === "activated");
+        worker.postMessage("claim");
+        return wait(() => seen.shift())"""
+    fetch = "return Promise.race([fetch('/from-worker').then(r => r.text()), wait(() => false)])"
+    result = {"claimed": browser.js(tab, register), "before": browser.js(tab, fetch)}
+    end_new_processes(browser, before)
+    answer = browser.js(tab, fetch)
+    result["after"] = "answered" if answer in ("", "worker") else answer
+    tab = browser.tab()
+    browser.js(tab, register)
+    result["registered again"] = browser.js(tab, fetch)
+    return result
+
+
+def running(processes):
+    """Leave out processes that ended but that nobody has waited for."""
+    shown = subprocess.check_output(["ps", "-ax", "-o", "pid=,stat="], text=True)
+    return {int(pid) for pid, state in map(str.split, shown.splitlines())
+            if int(pid) in processes and not state.startswith("Z")}
+
+
+@case({"still running": 0})
+def browser_that_is_killed(browser):
+    tab = browser.tab()
+    browser.js(tab, FRAME_ON, browser.origins[1])
+    browser.js(tab, "new SharedWorker('/shared.js'); await navigator.serviceWorker.register('/service.js');")
+    processes = browser.content_processes()
+    # The browser gets no chance to end them.
+    browser.process.kill()
+    for _ in range(50):
+        if not running(processes):
+            break
+        time.sleep(0.1)
+    return {"still running": len(running(processes))}
+
+
+@case({"waits": "waiting", "after it ends": "written"})
+def transaction_of_ended_process(browser):
+    before = browser.content_processes()
+    first = browser.tab()
+    own = browser.content_processes() - before
+    second = browser.tab()
+    browser.js(first, OPEN + "await opened", 1)
+    browser.js(second, OPEN + "await opened", 1)
+    # Each request makes the next one, so this transaction never finishes.
+    browser.js(first, """
+        const store = db.transaction("s1", "readwrite").objectStore("s1");
+        const again = () => { store.put("v", 1).onsuccess = again };
+        again()""")
+    browser.js(second, """
+        const transaction = db.transaction("s1", "readwrite");
+        transaction.objectStore("s1").put("w", 1);
+        transaction.oncomplete = () => seen.push("written")""")
+    result = {"waits": browser.js(second, """
+        return Promise.race([wait(() => seen[0]), new Promise(resolve => setTimeout(resolve, 300, "waiting"))])""")}
+    browser.end_tab(first, own)
+    result["after it ends"] = browser.js(second, "return wait(() => seen[0])")
+    return result
+
+
 @case({"same site": 0, "other site": 1, "other site again": 0, "sandboxed": 1})
 def processes_of_frames(browser):
     tab = browser.tab()
@@ -722,12 +839,6 @@ def closing_a_busy_tab(browser):
 # Failures with a known cause or scope: what each case returns in place of the expected values, and
 # why. Don't add one before repeating it and finding where it comes from.
 KNOWN = {
-    ("database-of-ended-process", "multi"): (
-        {"upgraded": "timed out", "value": None},
-        "The connection of a killed process keeps blocking an upgrade. The unpatched pin does the same."),
-    ("frame-whose-process-ends", "multi"): (
-        {"load again": "timed out", "message again": "timed out"},
-        "A site whose process was killed can't load in a frame again. The unpatched pin does the same."),
     **{("popup-on-another-site", mode): (
         {"closed": [False, "timed out"]},
         "close() leaves a popup on another site open. The unpatched pin does the same.")
@@ -737,8 +848,6 @@ KNOWN = {
         "A blob URL outlives the tab that made it. The unpatched pin does the same.")
        for mode in MODES},
 }
-# This one depends on timing, so it can't be required to appear.
-KNOWN_PANIC = re.compile(r"UnregisterReporter: 'system-content-\d+' name is unknown \(thread MemoryProfiler, ")
 
 
 def judge(name, mode, outcome):
@@ -746,14 +855,13 @@ def judge(name, mode, outcome):
     expected = CASES[name][1]
     result, panics = outcome["result"], outcome["panics"]
     changes, reason = KNOWN.get((name, mode), ({}, None))
-    unknown = [panic for panic in panics if not KNOWN_PANIC.match(panic)]
     if reason and result == expected:
         return False, "a known failure passes now, so remove it from KNOWN"
-    if unknown or result != {**expected, **changes}:
+    if panics or result != {**expected, **changes}:
         return False, f"expected {json.dumps(expected, ensure_ascii=False)}"
     if reason:
         return True, f"known: {reason}"
-    return True, "known: the memory profiler panics about a process it has no record of" if panics else None
+    return True, None
 
 
 def run_case(binary, mode, port, name, prefs):
@@ -761,7 +869,8 @@ def run_case(binary, mode, port, name, prefs):
     try:
         browser = Browser(binary, mode, port, prefs)
         result = CASES[name][0](browser)
-        if mode == "multi" and not browser.content_processes():
+        browser.content_processes()
+        if mode == "multi" and not browser.had_content_processes:
             result = "No content process ran"
     except Exception as error:
         result = f"{type(error).__name__}: {error}"

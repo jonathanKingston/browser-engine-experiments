@@ -1,0 +1,1 @@
+**Complete three interfaces from the pointer and UI event drafts.** `initMouseEvent()` only needs the event type, `WheelEvent` has `momentum`, which is always false, and `navigator.maxTouchPoints` is 5 on Android and OpenHarmony and 0 elsewhere. Drop when upstream Servo has these.

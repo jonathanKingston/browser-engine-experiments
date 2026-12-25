@@ -1,0 +1,1 @@
+**Run editing commands in text fields.** `execCommand()` can insert and delete text there. Turn off `compat_text_control_commands_enabled` for editable content alone, as specified. The pending `textcontrolcommands` does the same: land only one. That one also has `insertHTML`, but it edits hidden text fields and has no preference.
