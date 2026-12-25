@@ -22,6 +22,8 @@ REFERENCE = RESULTS / "reference.tsv.gz"
 FULL = RESULTS / "full"
 # What can change between full runs: the backends of the build, and pages in processes of their own.
 SETUP = ("webrtc", "media", "multiprocess")
+# Servo gives each site a process of its own by default from this stage on.
+MULTIPROCESS_STAGE = "multiprocessdefault"
 PRODUCTS = ("chrome", "safari", "firefox", "ladybird")
 
 
@@ -276,6 +278,20 @@ def follows(stages, entry, platform, previous, before):
     return step > 0 or step == 0 and platform != before and run_name(entry) != run_name(previous)
 
 
+def one_process(stages, entry, platform):
+    """Whether a full run kept every site in one process although the stage separates them by default."""
+    return (MULTIPROCESS_STAGE in stages and stages.index(entry["stage"]) >= stages.index(MULTIPROCESS_STAGE)
+            and not platform.get("multiprocess"))
+
+
+def check_processes(stages, entry, platform, previous, before):
+    """Score the default process mode. One process only counts as the first half of the pair that shows the change."""
+    if one_process(stages, entry, platform) and before.get("multiprocess"):
+        raise ValueError(f"Run {run_name(entry)} with --multiprocess, like the full run before it")
+    if one_process(stages, previous, before) and entry["stage"] != previous["stage"]:
+        raise ValueError(f"Repeat {run_name(previous)} with --multiprocess before a full run of a later stage")
+
+
 def local_runs(directory=FULL):
     """Rebuild full runs in patch order. Only changed rows are stored after base."""
     sources = full_sources()
@@ -301,6 +317,8 @@ def local_runs(directory=FULL):
             raise ValueError(f"Unexpected revision, sources or parent for {name}")
         if parent and not follows(stages, entry, data["platform"], parent, platform):
             raise ValueError(f"Out-of-order full run {run_name(entry)}")
+        if parent:
+            check_processes(stages, entry, data["platform"], parent, platform)
         if parent and machine(data["platform"]) != machine(platform):
             raise ValueError("Different platforms in full runs")
         platform = data["platform"]
@@ -316,11 +334,13 @@ def local_runs(directory=FULL):
         parent = entry
 
 
-def full_scores(nightly):
+def full_scores(nightly, directory=FULL):
     runs = [("Servo nightly", nightly)]
-    for entry, _, rows in local_runs():
+    for entry, platform, rows in local_runs(directory):
         name = run_name(entry)
         runs.append((f"Local [{name}](full/{name}.json.xz)", {t: row[0] for t, row in rows.items()}))
+    if one_process(list(full_sources()), entry, platform):
+        raise ValueError(f"Repeat {name} with --multiprocess, because the last full run is the one that counts")
     return runs
 
 

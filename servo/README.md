@@ -2843,6 +2843,13 @@ From `hyphensproperty` on, build full runs with `--media-stack gstreamer` and th
 
 A full run can repeat the stage of the run before it when the setup changes: the WebRTC backend, the media backend or `--multiprocess`. The repeat is saved as the stage and what is new, such as `hyphensproperty-gstreamer`. The two runs share their patches, so their difference is what the setup alone changes. The dashboard marks the place on its chart. Older runs are not converted, because that needs a new build and run of each stage. Do this whenever the setup changes, before scoring new patches on it.
 
+`multiprocessdefault` gives each site a process of its own, and full runs score that mode from then on. The first full run at that stage or a later one is a pair of the same build:
+
+1. Run and save the six shards as before, in one process.
+2. Run them again with `--multiprocess` and save them, which adds `STAGE-multiprocess`. This is the run that counts.
+
+Every later full run uses `--multiprocess` alone. `servo_full.py` refuses a one-process run after that, and a later stage while the second half of the pair is missing. `servo_score.py` refuses to score until it is there. `--multiprocess` keeps the browser's output beside each report, so check the free disk space first.
+
 The import verifies the WPT pin, product, stage, platform, duplicates and exact URL inventory. The compressed baseline retains every normalized URL status and ordered assertion name and status. Later files store complete replacement rows only where the outcomes changed. Each file identifies the Servo and Stylo source commits for base or all active source trees for patched builds and pins its predecessor by hash. The index uses SHA-256 of the uncompressed JSON. This keeps the table reproducible without publishing timestamps, console output or per-test diagnostics.
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.

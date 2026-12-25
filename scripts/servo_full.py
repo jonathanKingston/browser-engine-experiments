@@ -9,8 +9,8 @@ import subprocess
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
 from servo_score import (
-    FULL, PINS, ROOT, SETUP, check_inventory, follows, full_sources, local_runs, machine, reference,
-    run_name, targets,
+    FULL, PINS, ROOT, SETUP, check_inventory, check_processes, follows, full_sources, local_runs, machine,
+    reference, run_name, targets,
 )
 
 
@@ -39,6 +39,7 @@ def record(stage, paths, directory=FULL):
             entry["build"] = "-".join(new)
         if not follows(list(sources), entry, host, history[-1], platform):
             raise ValueError(f"Out-of-order full run {stage}")
+        check_processes(list(sources), entry, host, history[-1], platform)
         if machine(platform) != machine(host):
             raise ValueError("Different platforms in full runs")
         same_urls(previous, current)
