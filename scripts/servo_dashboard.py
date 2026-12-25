@@ -13,8 +13,10 @@ import csv
 from datetime import datetime, timezone
 import json
 import lzma
+import math
 from pathlib import Path
 import re
+import statistics
 import subprocess
 
 from blitz_overlap import STAGE
@@ -72,8 +74,12 @@ REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
 READINESS = DATA / "readiness.json"
 ACID_PICTURES = {"acid/acid2/reftest.html", "acid/acid3/test.html"}
-# The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
-SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
+# Unpatched Servo fails in this suite and skips most of its work, so its time can't be compared.
+UNEQUAL = {"Editor-CodeMirror"}
+# Two copies of one build can differ this much in a suite.
+SPEED_NOISE = 0.02
+# Student's t for a 95% interval, from one degree of freedom up.
+STUDENT = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201)
 ISOLATION = DATA / "results" / "isolation"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
@@ -495,20 +501,74 @@ def multiprocess_measure(saved):
     return {"value": f"{len(wide['differs']):,} of {wide['results']:,} differ", "note": note}
 
 
-def speed(index):
-    """Compare the patched build's Speedometer times with unpatched Servo's, slowest suite first."""
-    about = json.loads(SPEED.read_text())
-    with SPEED.with_suffix(".csv").open() as stream:
-        rows = [{"name": row["suite"], "slower": row["beyond_noise"] == "slower",
-                 **{key: float(row[f"{build}_median_ms"])
-                    for key, build in (("unpatched", "unpatched"), ("patched", "series"), ("chrome", "chromium"))},
-                 **{key: float(row[f"series_vs_unpatched{end}"])
-                    for key, end in (("ratio", ""), ("low", "_lo"), ("high", "_hi"))}}
-                for row in csv.DictReader(stream)]
-    # The last row is the geometric mean of the suites.
-    total = rows.pop()
-    return {**about, "note": REPOSITORY + about["note"], "number": index[about["stage"]], "total": total,
-            "suites": sorted(rows, key=lambda row: (-row["ratio"], row["name"]))}
+def paired(after, before):
+    """The ratio of two lists of times by round, with a 95% interval from Student's t on its logarithm."""
+    logs = [math.log(a / b) for a, b in zip(after, before) if a and b]
+    middle = statistics.fmean(logs)
+    half = STUDENT[len(logs) - 2] * statistics.stdev(logs) / math.sqrt(len(logs)) if len(logs) > 1 else math.inf
+    return {"ratio": math.exp(middle), "low": math.exp(middle - half), "high": math.exp(middle + half)}
+
+
+def speed_changes(run, before):
+    """The suites whose times moved by at least 5% since the run before, with no overlap between the rounds."""
+    slower, faster = [], []
+    old = before["results"]["series"]["ms"]
+    for name, times in run["results"]["series"]["ms"].items():
+        after = [time for time in times if time]
+        if not (earlier := [time for time in old.get(name, ()) if time]):
+            continue
+        ratio = statistics.median(after) / statistics.median(earlier)
+        if ratio >= 1.05 and min(after) > max(earlier):
+            slower.append({"name": name, "ratio": ratio})
+        elif ratio <= 1 / 1.05 and max(after) < min(earlier):
+            faster.append({"name": name, "ratio": ratio})
+    return {"slower": sorted(slower, key=lambda row: -row["ratio"]), "faster": sorted(faster, key=lambda row: row["ratio"])}
+
+
+def speed(history, index):
+    """Every Speedometer run by stage, and the newest one's times for each suite beside unpatched Servo's."""
+    runs = []
+    for run, before in zip(history["runs"], [None, *history["runs"]]):
+        results = run["results"]
+        rounds = range(len(results["series"]["scores"]))
+        shared = [name for name in results["series"]["ms"] if name not in UNEQUAL and name in results["base"]["ms"]]
+
+        def typical(browser):
+            """The geometric mean of the suites that both builds run in full, for each round."""
+            times = results[browser]["ms"]
+            return [math.exp(statistics.fmean(math.log(times[name][number]) for name in shared))
+                    if results[browser]["scores"][number] else None for number in rounds]
+
+        row = {"stage": run["stage"], "number": index[run["stage"]], "date": run["date"], "machine": run["machine"],
+               "browser": run["browsers"]["safari"], "servo": full_revision(run["stage"]),
+               "against": paired(typical("series"), typical("base")),
+               **{browser: {"score": statistics.median(found), "low": min(found), "high": max(found), "rounds": len(found)}
+                  for browser, result in results.items() if (found := [score for score in result["scores"] if score])}}
+        # Times from another machine don't show what the patches changed.
+        if before and before["machine"] == run["machine"]:
+            row.update(speed_changes(run, before))
+        runs.append(row)
+    newest = history["runs"][-1]["results"]
+    suites = []
+    for name in shared:
+        times = {browser: newest[browser]["ms"][name] for browser in ("series", "base", "safari")}
+        ratio = paired(times["series"], times["base"])
+        suites.append({"name": name, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
+                       **{key: statistics.median(time for time in times[browser] if time)
+                          for key, browser in (("patched", "series"), ("unpatched", "base"), ("safari", "safari"))}})
+    return {"runs": runs, "note": REPOSITORY + "servo/notes/speedometer-history.md",
+            "left_out": sorted(UNEQUAL & newest["series"]["ms"].keys()),
+            "suites": sorted(suites, key=lambda row: (-row["ratio"], row["name"]))}
+
+
+def speed_measure(timed):
+    """The newest Speedometer score, beside Safari's on the same machine."""
+    newest = timed["runs"][-1]
+    when = datetime.fromisoformat(newest["date"])
+    return {"score": newest["series"]["score"], "scores": {"safari": newest["safari"]["score"]},
+            "note": f"Higher is better. The median of {newest['series']['rounds']} runs at stage {newest['number']:,}. "
+                    f"Unpatched Servo scores {newest['base']['score']:.1f}. "
+                    f"{newest['machine']['cpu']}, {newest['machine']['os']}, {when.day} {when:%B %Y}."}
 
 
 def counted(name, counts):
@@ -760,7 +820,7 @@ def build(tentative=False):
 
     features = {name: {**row, "tests": sorted(keep(set(row["tests"])))}
                 for name, row in servo_baseline.load()["features"].items()}
-    timed = speed(index)
+    timed = speed(json.loads(servo_benchmarks.SPEED.read_text()), index)
     # The WebGL suite is outside the WPT inventory. It has its own section and one readiness check.
     webgl = webgl_suite(servo_extra_results.load(servo_extra_results.EXTRA / "webgl.tsv.gz"),
                         json.loads((servo_extra_results.EXTRA / "webgl.json").read_text()), index)
@@ -785,7 +845,7 @@ def build(tentative=False):
         "webgl": webgl_measure(webgl),
         **site_measures(sampled := servo_sites.load()),
         "multiprocess": multiprocess_measure(servo_modes.load()),
-        "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
+        "speedometer": speed_measure(timed),
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
