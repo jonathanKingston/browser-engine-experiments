@@ -6,7 +6,7 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 
 **Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64.** The whole browser builds on both, and no page is lost on either. It is [the default](#default) there from `rtclibnotices` on.
 
-It cannot be the default on every platform Servo supports, and `--webrtc rtc` still selects `rtc`. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. H.264 and H.265 stay out until someone decides on [their patent position](#licenses), which this page cannot do.
+It cannot be the default on every platform Servo supports, and `--webrtc rtc` still selects `rtc`. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. [H.264](#h264) is on from `rtch264`. H.265 stays out.
 
 | Cost | `rtc` | libwebrtc |
 | --- | --- | --- |
@@ -82,20 +82,69 @@ This is a reading of the files, not legal advice.
 * It lists FFmpeg under the texts of the GPL, versions 2 and 3, because LiveKit joins every license file of a project. The FFmpeg inside the libraries for Linux x86_64, macOS arm64 and Windows x86_64 says “LGPL version 2.1 or later” of itself.
 * It omits WebRTC’s `PATENTS` file, and the characters in it are escaped for HTML.
 
-Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv, libc++ and libc++abi, going by its symbols. All of these have permissive licenses.
+Without media, the Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv, libc++ and libc++abi, going by its symbols. All of these have permissive licenses.
 
-**Codecs.** `rtctransceivers` links Opus, G.711, G.722, libvpx, libaom and dav1d. The browsers for Linux x86_64 and macOS arm64 have no symbols of OpenH264 or of FFmpeg’s decoders. The archives contain both:
+**Codecs.** `rtctransceivers` links Opus, G.711, G.722, libvpx, libaom and dav1d. `rtch264` adds [H.264](#h264). The archives contain:
 
 | | Linux | macOS | Windows | Android |
 | --- | --- | --- | --- | --- |
 | H.264 encoder, OpenH264 | Yes | Yes | Yes | No |
-| H.264 decoder, FFmpeg | Yes | No, uses VideoToolbox | Yes | No |
+| H.264 decoder, FFmpeg | Yes | No, only VideoToolbox | Yes | No |
 | AAC decoder, FFmpeg | Yes | No | Yes | No |
 | H.265 enabled | Yes | Yes | Yes | Yes |
 
 * **FFmpeg.** Linked statically, the LGPL asks for its notice, its source, and a way to relink with a changed copy. An open source Servo can meet that. A closed product that embeds Servo would have more to do.
 * **H.264 and H.265 patents.** The licenses above give no rights to the patent pools. WebRTC’s `PATENTS` covers Google’s own patents only. Cisco is known to pay for the OpenH264 binaries that it distributes itself, which these are not. Its terms could not be read from here, so check them.
-* **What we do.** The factories leave out H.264 and H.265, so the linker leaves out FFmpeg and OpenH264. CI does not check the symbols yet. Ask upstream or a lawyer before adding H.264. Two WPT pages need H.264 or H.265 profiles.
+* **What we do.** H.264 is in from `rtch264` on. Whoever distributes a build decides whether that is right for them, and `LIBWEBRTC_H264=0` builds without it. H.265 is not used, but on macOS its code is linked with that for H.264. CI does not check the symbols.
+
+## H.264
+
+[RFC 7742](https://www.rfc-editor.org/rfc/rfc7742#section-5) says that a browser with WebRTC must have both VP8 and H.264 Constrained Baseline. `rtch264` adds it for libwebrtc, in three ways:
+
+| | How | H.264 in descriptions and capabilities | H.264 code in the browser |
+| --- | --- | --- | --- |
+| On | The default | Yes | Yes |
+| Off | `--pref dom_webrtc_h264_enabled=false` | No | Yes |
+| Left out | Build with `LIBWEBRTC_H264=0` | No | No |
+
+A connection keeps what it was created with when the preference changes. `rtc` has no media, so nothing changes there.
+
+What each build has, by its symbols:
+
+| | Linux x86_64 | macOS arm64 |
+| --- | --- | --- |
+| Encoder | OpenH264, linked | VideoToolbox, part of macOS |
+| Decoder | FFmpeg, linked | VideoToolbox, part of macOS |
+| Profiles | Baseline, Constrained Baseline and Main, and High 4:4:4 to receive | Constrained Baseline and High |
+| Packetization modes | 0 and 1 | 1 |
+| Also linked | FFmpeg’s decoders for AAC, MP3, FLAC, Vorbis, Opus and PCM, which its list of codecs names | All of libwebrtc’s Objective-C SDK, with H.265 and capturers for cameras and screens |
+| Release binary | 290.0 MB to 293.2 MB | 243.2 MB without debug information, of which about 2 MB for H.264 |
+
+* **Nothing uses what is also linked.** WebRTC only asks for H.264, and no code in Servo creates a capturer of the SDK. The other FFmpeg decoders cannot be left out without another archive, and the SDK is a single object file.
+* **macOS has no other decoder.** The archive has an adapter for FFmpeg there that offers H.264, but not the decoder behind it, so frames could never be shown.
+* **`servo:license`** shows the whole `LICENSE.md` of the archive with each choice. It has the notices of OpenH264 and FFmpeg, also for a build that has neither.
+
+The same 774 pages as for [the default](#default), before and after `rtch264`. It follows [the entries for audio and video](webrtc-gap-tracks.md#step-5-audio-and-video), so pictures are really sent:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64, before | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
+| Linux x86_64, H.264 on | 490 / 774 | 5,283 / 6,733 | 15 | 0 |
+| Linux x86_64, H.264 off | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
+| macOS arm64, H.264 on | 488 / 774 | 5,279 / 6,733 | 15 | 0 |
+| macOS arm64, H.264 off | 480 / 774 | 5,268 / 6,733 | 16 | 0 |
+
+* **Gained:** `RTCRtpParameters-codec.html?interop-2026`, `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`, `protocol/additional-codecs.html`, `protocol/codecs-subsequent-offer.https.html`, `protocol/rtp-demuxing.html`, `protocol/video-codecs.https.html` and `simulcast/h264.https.html`. Chrome and Safari pass all seven. One more assertion passes in `protocol/h264-unidirectional-codec-offer.https.html`.
+* **Lost:** nothing.
+* **Off:** every page and every assertion is as before.
+* **Again:** a second run on Linux with H.264 on has the same result for every assertion.
+* **On macOS:** the same seven pages are gained, on a GitHub runner with macOS 15. Two pages that pass on Linux fail there with H.264 on and off: one that measures the size of pictures, at 5 pictures a second, and one that raises the jitter buffer of audio. `protocol/handover-torture.html` only timed out with H.264 off. A check in `RTCRtpSender-maxFramerate.https.html` only failed with it on, with VP8 at 16 pictures a second where it wants 20. VideoToolbox sends and receives the same profiles, so `h264-unidirectional-codec-offer` has nothing to test there.
+* **Still failing:** `protocol/h264-fmtp-modifies-level.https.html` and both parts of `protocol/h264-profile-levels.https.html` need `requestVideoFrameCallback()`.
+
+What to know:
+
+* **VP8 stays first.** Pages only get H.264 if they or the other side prefer it.
+* **OpenH264 has limits.** It sends no picture with a side under 16 pixels, or with more than 9,437,184 pixels, where VP8 does. It writes an error to the terminal for each one. Odd sizes lose a row or a column. The next picture that fits is sent again.
 
 ## Default
 
@@ -174,4 +223,5 @@ It would catch a patch that breaks the shim, the driver or their tests. It would
 * A full run with libwebrtc on macOS.
 * Linking and running on Linux arm64 and macOS x86_64.
 * Whether the archives can be reproduced from LiveKit’s scripts.
+* H.264 on Linux arm64, whose archive has the same encoder and decoder, and on macOS x86_64.
 * Cisco’s terms for OpenH264, and FFmpeg’s own checklist for the LGPL. Both sites were out of reach.

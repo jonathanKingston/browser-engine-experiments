@@ -156,6 +156,16 @@ class ReleaseActionsTests(unittest.TestCase):
                          ["tools/wptrunner/wptrunner/executors/executorwebdriver.py", pins["tests"]])
 
 
+class UnhandledRejectionTests(unittest.TestCase):
+    def test_patch_changes_only_the_wrapper_and_its_tests(self):
+        pins = harness.manifest("unhandledrejections")
+        self.assertEqual(pins["wpt"], PINS["wpt"])
+        text = (harness.DATA / pins["patch"]).read_text()
+        self.assertEqual(sorted(re.findall(r"^diff --git a/(\S+) b/\S+$", text, re.MULTILINE)),
+                         ["infrastructure/metadata/" + pins["tests"] + ".ini", pins["tests"],
+                          "resources/test262/README.md", "resources/test262/test262-reporter.js"])
+
+
 class HarnessEvidenceTests(unittest.TestCase):
     def test_preserved_patch_driver_and_paired_evidence(self):
         pins = harness.manifest()
