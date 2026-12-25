@@ -30,3 +30,24 @@ If the time against unpatched Servo rises, look at the suites that the dashboard
 * **Safari.** The system's WebKit runs in [a small web view](../bench/safari/webview.swift), not in the Safari app, so the score can differ from Safari's own. It draws to a window behind the others, and Servo to none.
 * **The time against unpatched Servo** is the geometric mean over the suites, for each pair of rounds. It leaves out `Editor-CodeMirror`, because [unpatched Servo fails in it](speedometer-baseline.md#editor-codemirror-cant-be-compared) and skips most of the work. The scores include that suite, which flatters unpatched Servo by about 2%.
 * **Suites that moved.** The dashboard lists a suite when its median time changed by at least 5% since the run before and none of the rounds overlap.
+
+## The first runs
+
+Eight stages, five rounds each, on a Mac17,14 (M5 Max, macOS 27.0.1) on 2026-12-25. No round failed. All series builds use the current Servo pin and are compared with the same unpatched build, so the older points are not what those stages scored on the day they landed.
+
+| Stages | Last stage | Score against unpatched | Time against unpatched |
+| ---: | --- | ---: | ---: |
+| 1301 | `svgctm` | 0.92 | 1.11 |
+| 1450 | `sourcepath` | 0.89 | 1.12 |
+| 1561 | `quirksbodyscroll` | 0.92 | 1.08 |
+| 1605 | `timerclear` | 0.93 | 1.07 |
+| 1756 | `topanchormode` | 0.90 | 1.09 |
+| 1875 | `svgserializelate` | 0.95 | 1.04 |
+| 2008 | `hyphensproperty` | 0.94 | 1.04 |
+| 2030 | `firstletterfloat` | 0.95 | 1.03 |
+
+* **Now:** the series scores 25.9, unpatched Servo 27.2 and Safari's engine 59.6.
+* **Slowest suites at `firstletterfloat`,** against unpatched Servo: `React-Stockcharts-SVG` takes 1.32 times as long, and `Charts-observable-plot` and jQuery 1.19. Lit takes 0.82.
+* **Noise:** the same build timed twice differs by 0.4% in score and 0.2% in time. The worst single suite, `Perf-Dashboard`, differs by 6%.
+* **A doubtful point:** a macOS malware scan ran during `quirksbodyscroll`. Repeat that one first.
+* **Earlier stages:** 100, 250 and 394 don't compile on the current pin, and stages 419 to 1300 can't finish `React-Stockcharts-SVG`.
