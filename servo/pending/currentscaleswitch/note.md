@@ -1,0 +1,1 @@
+**Add a switch for scaling only a root `svg` with `currentScale`.** Stage 1304 leaves an `svg` inside an HTML document unscaled, as Gecko and WebKit do, where SVG scales every outermost `svg` element. Turn off `compat_svg_current_scale_root_only_enabled` to scale those too, as Chromium does.

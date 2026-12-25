@@ -1,0 +1,1 @@
+**Add a switch for the empty text node of a cue without text.** Stage 1411 returns one from `getCueAsHTML()`, as other browsers do, where WebVTT gives a fragment without children. Turn off `compat_empty_cue_text_node_enabled` for the empty fragment.
