@@ -154,7 +154,7 @@ The mode gives sites separate processes, including frames and sandboxed frames, 
 
 * A content process names the origin or URL itself when it asks for cookies or `localStorage`. I found no check against the sites that the process holds.
 * [Opaque-response blocking](opaque-response-blocking.md) keeps some responses of other sites from the process that asked, but only by what the response looks like. It has no list of what a process may read.
-* `http` and `https` pages of a domain share a process. [Why](site-isolation.md#http-and-https).
+* After a redirect to another site, the first process still passes on the response. [Why](site-isolation.md#http-and-https).
 * Processes that run shared or service workers do not install the logger that forwards messages to the constellation.
 
 ## macOS
