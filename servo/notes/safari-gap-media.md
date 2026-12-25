@@ -1,10 +1,10 @@
 # Audio, video, captions and WebRTC against Safari
 
-Twenty pending entries, `cues` to `sharedcodecbuffers`, for the 600 media and WebRTC pages that Safari 27.2 or 27.3 passed and patched Servo failed. They cover the 574 pages of the first list, less four `.tentative` ones, and 30 pages that only Safari 27.3 passes.
+Twenty-one pending entries, `cues` to `pictureinpicture`, for the 600 media and WebRTC pages that Safari 27.2 or 27.3 passed and patched Servo failed. They cover the 574 pages of the first list, less four `.tentative` ones, and 30 pages that only Safari 27.3 passes.
 
 ## Results
 
-**556 of the 600 pages pass, but only with GStreamer and libwebrtc.** Builds with the dummy media backend, which plays nothing, gain only what [passes without a media backend](#the-dummy-media-backend).
+**568 of the 600 pages pass, but only with GStreamer and libwebrtc.** Builds with the dummy media backend, which plays nothing, gain only what [passes without a media backend](#the-dummy-media-backend).
 
 | Directory | Pages | Pass |
 |---|---:|---:|
@@ -15,7 +15,7 @@ Twenty pending entries, `cues` to `sharedcodecbuffers`, for the 600 media and We
 | `media-source` | 74 | 74 |
 | `mediacapture-*` | 43 | 43 |
 | `mediasession` | 1 | 1 |
-| `picture-in-picture` | 12 | 0 |
+| `picture-in-picture` | 12 | 12 |
 | `screen-capture` | 1 | 1 |
 | `speech-api` | 7 | 6 |
 | `video-rvfc` | 6 | 6 |
@@ -64,6 +64,16 @@ An audio pipeline could hang if a page suspended a context and resumed it at onc
 
 `videocallbacks` adds `requestVideoFrameCallback()` and `getVideoPlaybackQuality()`. Servo now converts Y′CbCr frames itself, because the converter of GStreamer turned white into light gray.
 
+### Picture-in-picture
+
+`pictureinpicture` asks the embedder for a window with `WebViewDelegate::request_picture_in_picture`, and sends it each frame that the page shows. Dropping the request turns the page down. servoshell opens a window above the others, which can be resized and closed, and keeps black bars around the video. There is one window for all pages. In headless mode there is none, and the page only learns the size that it would have. Android and OpenHarmony have no window yet, so servoshell turns every request down there.
+
+The preference `dom_picture_in_picture_enabled` is off by default, because an embedder has to show the window. Hardware decoders can leave frames on the graphics card, where the other window can't reach them. `requestPictureInPicture()` rejects then.
+
+The specification names two exceptions for a page that isn't allowed to use the feature. The [steps](https://w3c.github.io/picture-in-picture/#request-picture-in-picture) have `NotAllowedError`, and the [section on the policy](https://w3c.github.io/picture-in-picture/#permissions-policy) has `SecurityError`. The tests expect the second.
+
+All 18 pages of the directory pass, 12 of them from the list above. The window was also tried by hand on Linux with X11: opened with a click, resized, and closed.
+
 ### Media Source
 
 `mediasource` parses MP4, WebM and MPEG audio streams in Rust, and keeps the coded frames. GStreamer only decodes them. `createMediaElementSource()` moves the sound of such an element without loading it again. Gaps shorter than two frames are closed, but never more than 83 ms, which is the limit in WebKit.
@@ -101,7 +111,6 @@ libwebrtc says that ICE is “completed” before it knows that the other peer h
 | Pages | Reason |
 |---:|---|
 | 12 | They need a cross-origin isolated page. 11 of them pass in a build that also has the pending `crossoriginisolated` and `sharedmemoryclone`, with `--multiprocess`. The other one, `audioworklet-postmessage-sharedarraybuffer`, also needs isolation to reach worklets. |
-| 12 | Picture-in-picture needs a second window from the embedder. Without one, `requestPictureInPicture()` can't keep its promise. |
 | 4 | `videoDecoder-h264-sei`: decoding starts at a recovery point, not at an IDR frame. FFmpeg then creates pictures for the frames that are missing. `avdec_h264` of GStreamer 1.24.2 only accepts one picture for each input frame, so it reports an error. `ffmpeg` itself decodes the frame. |
 | 3 | H.265: two pages need an encoder that is not in the plugins, and one needs it in libwebrtc. |
 | 3 | The `handover` pages of `webrtc/protocol` move a connection to a peer with another certificate. libwebrtc [keeps sending to the first peer](webrtc-libwebrtc.md#handover), in Chromium on the same machine too. |
@@ -116,7 +125,8 @@ libwebrtc says that ICE is “completed” before it knows that the other peer h
 Four `.tentative` pages were left out of the 600:
 
 * `RTCEncodedAudioFrame-constructor` and `RTCEncodedVideoFrame-constructor` add a header extension to the offer before `setLocalDescription()`. The specification says to [reject a description that was changed](https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription), and Servo does.
-* `SpeechSynthesis-pause-resume` and `portrait` were not looked at yet.
+* `SpeechSynthesis-pause-resume` expects `paused` to change some time after `pause()` returns. In the specification [`pause()`](https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-pause) puts the instance into the paused state itself.
+* `portrait` expects cues sized by the shorter side of the video. WebVTT has [5% of its height](https://www.w3.org/TR/webvtt1/#applying-css-properties).
 
 ## Known problems
 
