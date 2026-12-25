@@ -1,0 +1,1 @@
+**End shadows at the breaks of a split inline box.** With `box-decoration-break: slice` the shadow of each part went around the sides where a line break splits the box. It is now clipped at those sides. Drop when upstream paints split boxes as slices.

@@ -1,0 +1,1 @@
+**Match custom states that were removed.** The snapshot for style invalidation had no custom states, so a selector such as `:not(:state(x))` or one that depends on a removed state could keep the old style. A change to a `CustomStateSet` now records the old states. Drop when upstream snapshots custom states.
