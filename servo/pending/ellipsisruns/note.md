@@ -1,0 +1,1 @@
+**Shape an ellipsis with several fonts or directions in one run for each.** `text-overflow` with a string only used the first font. The string is now a bidi isolate, as `block-ellipsis` in CSS Overflow 4 says. Drop when upstream Servo shapes the whole string.

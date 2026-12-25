@@ -1,0 +1,1 @@
+**Resolve percentages in a grid item against its grid area.** The contents of an item used the grid container as the containing block when the item was measured. Drop when upstream Servo passes the grid area.
