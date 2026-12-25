@@ -1,0 +1,1 @@
+**Use the border box for the height of a table cell in quirks mode.** This is the [table cell height box sizing quirk](https://quirks.spec.whatwg.org/#the-table-cell-height-box-sizing-quirk). Drop when upstream Servo has it.
