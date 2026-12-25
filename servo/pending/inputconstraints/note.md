@@ -1,1 +1,0 @@
-**Skip the validation of an input without constraints.** Each change to an `input` checked every kind of invalid value, and copied the value for that. A text field, a checkbox or a hidden input can only be invalid with `required`, `pattern`, `minlength` or `maxlength`, so look for those first. [Timings](notes/speedometer-gap.md). Send upstream.
