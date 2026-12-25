@@ -4281,8 +4281,9 @@ Two full runs of `avifsignature` on the Mac, both with GStreamer, libwebrtc and 
 | `webvtt` that both pass | 110 | 47 | 110 | 110 |
 
 * **Against stage 2008:** the run with a process per site gains 5,076 pages and loses 133.
-* **Several processes:** 60 pages gained and 74 lost against one process. All of the losses and crashes are listed by `servo_full.py --changes`.
-* **Crashes:** 46 pages crash with several processes and one without, counting tentative tests.
+* **Several processes:** 60 pages gained and 74 lost against one process.
+* **Crashes:** 46 pages crash with several processes and one without, counting tentative tests. For 31, a page cleared its site data, which blocks the browser and hangs the pages after it. For 14, a response header could not be decoded in another process.
+* **Repeats:** three more runs in each mode, of 178 lost pages, counting tentative tests. Of the 75 pages lost with several processes, 27 fail every time there and pass every time in one process. The two causes above fit 23 of them. The other 48 vary, or no longer differ between the modes. Another 103 pages passed at stage 2008 and fail in both modes, and 102 of them never passed in the repeats.
 
 ## Pending patches together
 
