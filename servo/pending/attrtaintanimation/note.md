@@ -1,0 +1,1 @@
+**Keep the taint of `attr()` in animated and transitioned custom properties.** A value between two endpoints is tainted if either of them is, so it can't be used for a URL. Drop when upstream Stylo tracks the taint of both endpoints.

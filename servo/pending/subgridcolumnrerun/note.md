@@ -1,0 +1,1 @@
+**Keep the contributions of subgrids when the columns of a grid are sized again.** The second pass saw the sizes that the subgrid got for its rows, not its own contributions. Drop when upstream Taffy has subgrid.
