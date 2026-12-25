@@ -11,7 +11,8 @@ from setup import ROOT, WPT, check_wpt, checkout, git
 
 DATA = ROOT / "servo/harness"
 MANIFESTS = {"servoprocess": "pins.json", "h2flow": "h2flow.json",
-             "releaseactions": "releaseactions.json"}
+             "releaseactions": "releaseactions.json",
+             "unhandledrejections": "unhandledrejections.json"}
 TESTS = {"servoprocess": "run_lifecycle.py", "h2flow": "run_h2flow.py",
          "releaseactions": "run_releaseactions.py"}
 
@@ -74,6 +75,8 @@ def main():
     args = parser.parse_args()
     if args.through not in (None, "base", args.harness):
         parser.error(f"{args.through} is not a stage of {args.harness}")
+    if args.test and args.harness not in TESTS:
+        parser.error(f"The test of {args.harness} is a page. Run it with servo_wpt.py")
     out = args.out.resolve()
     prepare(out, args.source.resolve() if args.source else None, args.through, args.harness)
     if args.test:

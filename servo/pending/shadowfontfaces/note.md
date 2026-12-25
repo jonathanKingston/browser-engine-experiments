@@ -1,0 +1,1 @@
+**Load `@font-face` rules in shadow trees.** Stylesheets in shadow trees could not add fonts. Their rules now apply to the whole document after the rules of the document itself, as in other browsers. The specification limits a font name to its tree, which is not supported. Drop when upstream collects font faces from shadow trees.

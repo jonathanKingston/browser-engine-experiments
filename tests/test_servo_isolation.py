@@ -41,7 +41,9 @@ class IsolationTest(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path.name):
                 for mode in json.loads(path.read_text())["modes"].values():
-                    self.assertEqual(mode["separation"], isolation.judge_separation(mode.get("added", {})))
+                    # Reports from before a check was added don't have it.
+                    judged = isolation.judge_separation(mode.get("added", {}))
+                    self.assertEqual(mode["separation"], {name: judged[name] for name in mode["separation"]})
                     self.assertEqual(mode["protection"], isolation.judge_protection(
                         mode["error"] is None, mode["processes"]))
 

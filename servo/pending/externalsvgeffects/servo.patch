@@ -1,0 +1,1261 @@
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -349,6 +349,9 @@ pub(crate) struct ImageResolver {
+     /// A list of elements of an inline SVG whose computed style changed the drawing.
+     pub restyled_svg_elements: Mutex<Vec<(UntrustedNodeAddress, SVGStyleChange)>>,
+ 
++    /// The elements in other files that filters, clips and masks refer to.
++    pub svg_references: Mutex<Vec<ServoUrl>>,
++
+     /// A shared reference to script's map of DOM nodes with animated images. This is used
+     /// to manage image animations in script and inform the script about newly animating
+     /// nodes.
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -6,6 +6,7 @@ use std::sync::Arc;
+ 
+ use app_units::Au;
+ use kurbo::{Affine, BezPath, Point, Shape};
++use layout_api::{SVGPathClip, SVGPathClips};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::id::ScrollTreeNodeId;
+ use style::dom::OpaqueNode;
+@@ -239,10 +240,28 @@ impl StackingContextTreeClipStore {
+         box_fragment: &BoxFragmentWithStyle<'_>,
+         containing_blocks: ContainingRects,
+     ) -> Option<ClipId> {
+-        let style = box_fragment.style();
+-        if !MaskImage::has_mask(style) {
++        if !MaskImage::has_mask(box_fragment.style()) {
+             return None;
+         }
++        self.add_mask_image(
++            None,
++            parent_scroll_node_id,
++            parent_clip_id,
++            box_fragment,
++            containing_blocks,
++        )
++    }
++
++    /// Mask the border box and its contents with `clip`, or with the `mask-image` layers.
++    fn add_mask_image(
++        &mut self,
++        clip: Option<SVGPathClip>,
++        parent_scroll_node_id: ScrollTreeNodeId,
++        parent_clip_id: ClipId,
++        box_fragment: &BoxFragmentWithStyle<'_>,
++        containing_blocks: ContainingRects,
++    ) -> Option<ClipId> {
++        let style = box_fragment.style();
+         let node = box_fragment.base.tag?.node;
+         // An inline box around a block-level box has no area of its own, so mask the block.
+         let block = block_in_inline(
+@@ -272,10 +291,13 @@ impl StackingContextTreeClipStore {
+             border_widths: masked.border().to_webrender(),
+             padding_rect: *fragment_builder.padding_rect(),
+             content_rect: *fragment_builder.content_rect(),
+-            unclipped: MaskImage::has_unclipped_layer(style).then(|| MaskedContent {
+-                fragment: box_fragment.box_fragment.clone(),
+-                containing_blocks,
++            unclipped: (clip.is_some() || MaskImage::has_unclipped_layer(style)).then(|| {
++                MaskedContent {
++                    fragment: box_fragment.box_fragment.clone(),
++                    containing_blocks,
++                }
+             }),
++            clip,
+         }));
+         Some(id)
+     }
+@@ -318,15 +340,71 @@ impl StackingContextTreeClipStore {
+         id
+     }
+ 
++    /// Clip to a `<clipPath>` element without the clip of its own.
++    fn add_for_svg_clip(
++        &mut self,
++        clip: &SVGPathClip,
++        border_rect: LayoutRect,
++        parent_scroll_node_id: ScrollTreeNodeId,
++        parent_clip_id: ClipId,
++        box_fragment: &BoxFragmentWithStyle<'_>,
++        containing_blocks: ContainingRects,
++    ) -> Option<ClipId> {
++        if clip.markup.is_some() {
++            return self.add_mask_image(
++                Some(clip.clone()),
++                parent_scroll_node_id,
++                parent_clip_id,
++                box_fragment,
++                containing_blocks,
++            );
++        }
++        let scale = if clip.object_bounding_box {
++            Affine::scale_non_uniform(border_rect.width().into(), border_rect.height().into())
++        } else {
++            Affine::scale(box_fragment.style.effective_zoom.value().into())
++        };
++        let mut origin = border_rect.min;
++        if !clip.object_bounding_box &&
++            let Some(SpecificLayoutInfo::ForeignObject(position)) =
++                box_fragment.specific_layout_info().as_deref()
++        {
++            origin -= LayoutVector2D::new(position.x.to_f32_px(), position.y.to_f32_px());
++        }
++        let transform = Affine::translate((origin.x.into(), origin.y.into())) * scale;
++        let paths = clip
++            .shapes
++            .iter()
++            .map(|shape| {
++                let path = transform * BezPath::from_svg(&shape.data).ok()?;
++                let rule = if shape.even_odd {
++                    FillRule::Evenodd
++                } else {
++                    FillRule::Nonzero
++                };
++                path.is_finite().then(|| MaskPath::visible(path, rule))
++            })
++            .collect::<Option<Vec<_>>>()?;
++        Some(self.add_mask(
++            box_fragment.base.tag?.node,
++            border_rect.min,
++            paths,
++            false,
++            parent_scroll_node_id,
++            parent_clip_id,
++        ))
++    }
++
+     pub(super) fn add_for_clip_path(
+         &mut self,
+         clip_path: &ClipPath,
+-        svg_path_clips: &layout_api::SVGPathClips,
++        svg_path_clips: &SVGPathClips,
+         parent_scroll_node_id: ScrollTreeNodeId,
+         parent_clip_chain_id: ClipId,
+         box_fragment: &BoxFragmentWithStyle<'_>,
+-        containing_block_origin: PhysicalPoint<Au>,
++        containing_blocks: ContainingRects,
+     ) -> Option<ClipId> {
++        let containing_block_origin = containing_blocks.in_flow.rect.origin;
+         // CSS layout boxes use their content and border edges for the
+         // corresponding SVG geometry boxes.
+         // <https://drafts.fxtf.org/css-masking-1/#the-clip-path>
+@@ -360,40 +438,31 @@ impl StackingContextTreeClipStore {
+             } else {
+                 svg_path_clips.get(url.url()?.as_str())?
+             };
+-            let scale = if clip.object_bounding_box {
+-                Affine::scale_non_uniform(layout_rect.width().into(), layout_rect.height().into())
+-            } else {
+-                Affine::scale(box_fragment.style.effective_zoom.value().into())
+-            };
+-            let mut origin = layout_rect.min;
+-            if !clip.object_bounding_box &&
+-                let Some(SpecificLayoutInfo::ForeignObject(position)) =
+-                    box_fragment.specific_layout_info().as_deref()
+-            {
+-                origin -= LayoutVector2D::new(position.x.to_f32_px(), position.y.to_f32_px());
++            // > If a valid 'clip-path' reference is placed on one of the 'clipPath' elements,
++            // > the resulting clipping region is the intersection of both.
++            let mut clips = vec![clip];
++            while let Some(key) = &clips[clips.len() - 1].clip {
++                let Some(clip) = svg_path_clips.get(key) else {
++                    break;
++                };
++                // A cycle makes the reference invalid.
++                if clips.iter().any(|other| std::ptr::eq(*other, clip)) {
++                    return None;
++                }
++                clips.push(clip);
+             }
+-            let transform = Affine::translate((origin.x.into(), origin.y.into())) * scale;
+-            let paths = clip
+-                .shapes
+-                .iter()
+-                .map(|shape| {
+-                    let path = transform * BezPath::from_svg(&shape.data).ok()?;
+-                    let rule = if shape.even_odd {
+-                        FillRule::Evenodd
+-                    } else {
+-                        FillRule::Nonzero
+-                    };
+-                    path.is_finite().then(|| MaskPath::visible(path, rule))
+-                })
+-                .collect::<Option<Vec<_>>>()?;
+-            return Some(self.add_mask(
+-                box_fragment.base.tag?.node,
+-                layout_rect.min,
+-                paths,
+-                false,
+-                parent_scroll_node_id,
+-                parent_clip_chain_id,
+-            ));
++            let mut parent_clip_id = parent_clip_chain_id;
++            for clip in clips.into_iter().rev() {
++                parent_clip_id = self.add_for_svg_clip(
++                    clip,
++                    layout_rect,
++                    parent_scroll_node_id,
++                    parent_clip_id,
++                    box_fragment,
++                    containing_blocks,
++                )?;
++            }
++            return Some(parent_clip_id);
+         }
+         if let ClipPath::Shape(shape, _) = clip_path {
+             match **shape {
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -9,6 +9,7 @@ use app_units::Au;
+ use base64::Engine;
+ use base64::engine::general_purpose::STANDARD;
+ use euclid::{Rect, Size2D, UnknownUnit};
++use layout_api::SVGPathClip;
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::image_cache::Image as CachedImage;
+ use pixels::EncodedImageType;
+@@ -56,6 +57,8 @@ pub(crate) struct MaskImage {
+     /// The content that a `no-clip` layer has to cover, if there is one. Display
+     /// list construction measures it, since repainting can change its extent.
+     pub unclipped: Option<MaskedContent>,
++    /// A `<clipPath>` element with markup, which replaces the layers.
++    pub clip: Option<SVGPathClip>,
+ }
+ 
+ /// The masked box and the containing blocks it was laid out in.
+@@ -118,9 +121,47 @@ impl MaskImage {
+             .any(|index| *get_cyclic(&svg.mask_clip.0, index) == MaskClip::NoClip)
+     }
+ 
++    /// An SVG document that paints what a `<clipPath>` element shows.
++    fn clip_svg(
++        &self,
++        clip: &SVGPathClip,
++        bounds: LayoutRect,
++        offset: LayoutVector2D,
++        size: LayoutSize,
++    ) -> String {
++        // The lengths in the element do not have the zoom.
++        let zoom = self.style.effective_zoom.value();
++        let origin = self.border_rect.min + offset;
++        let id = layout_api::SVG_CLIP_ID;
++        // The bounding box of the masked element is its border box. Content outside of it
++        // can only be shown by a clip in user space.
++        let shown = if clip.object_bounding_box {
++            self.border_rect
++        } else {
++            bounds
++        };
++        let markup = clip.markup.as_deref().unwrap_or_default();
++        let shown = shown.translate(-self.border_rect.min.to_vector());
++        format!(
++            "<svg xmlns='http://www.w3.org/2000/svg' width='{0}' height='{1}' \
++             viewBox='0 0 {0} {1}' preserveAspectRatio='none'><defs>{markup}</defs>\
++             <g transform='translate({2} {3}) scale({zoom})'>\
++             <rect x='{4}' y='{5}' width='{6}' height='{7}' fill='white' \
++             clip-path='url(#{id})'/></g></svg>",
++            size.width,
++            size.height,
++            origin.x,
++            origin.y,
++            shown.min.x / zoom,
++            shown.min.y / zoom,
++            shown.width() / zoom,
++            shown.height() / zoom,
++        )
++    }
++
+     /// The area that the mask has to cover. Everything outside it is hidden.
+     pub(super) fn bounds(&self) -> LayoutRect {
+-        if !Self::has_layers(&self.style) {
++        if self.clip.is_none() && !Self::has_layers(&self.style) {
+             return self.border_image_area();
+         }
+         self.unclipped.as_ref().map_or(self.border_rect, |content| {
+@@ -359,7 +400,11 @@ impl DisplayListBuilder<'_> {
+         if rect.is_empty() {
+             return Err(false);
+         }
+-        let svg = self.mask_image_svg(mask, bounds, offset - rect.min.to_vector(), rect.size())?;
++        let offset = offset - rect.min.to_vector();
++        let svg = match &mask.clip {
++            Some(clip) => mask.clip_svg(clip, bounds, offset, rect.size()),
++            None => self.mask_image_svg(mask, bounds, offset, rect.size())?,
++        };
+         let url = format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg));
+         self.svg_mask_image(mask.node, &url, rect)
+     }
+@@ -585,9 +630,12 @@ impl DisplayListBuilder<'_> {
+         url: &ComputedUrl,
+         offset: LayoutVector2D,
+     ) -> Option<String> {
+-        let element = self
+-            .svg_masks
+-            .get(&format!("#{}", url.url()?.fragment()?))?;
++        let element = if url.is_fragment() {
++            self.svg_masks
++                .get(&format!("#{}", url.url()?.fragment()?))?
++        } else {
++            self.svg_masks.get(url.url()?.as_str())?
++        };
+         let alpha = match get_cyclic(&mask.style.get_svg().mask_mode.0, index) {
+             MaskMode::Alpha => true,
+             MaskMode::Luminance => false,
+@@ -629,7 +677,9 @@ impl DisplayListBuilder<'_> {
+         let style = &*mask.style;
+         // <https://drafts.csswg.org/css-values-4/#local-urls>
+         if let Image::Url(url) = image &&
+-            url.is_fragment()
++            (url.is_fragment() ||
++                url.url()
++                    .is_some_and(|url| self.svg_masks.contains_key(url.as_str())))
+         {
+             // > A reference to an empty image or an object that is not a mask element
+             // > must be treated as an image layer of transparent black.
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -52,8 +52,9 @@ use style::properties::style_structs::{Border, Font as FontStyleStruct};
+ use style::values::computed::basic_shape::{
+     ClipPath as ComputedClipPath, ObjectViewBox, ShapeOutside,
+ };
++use style::values::computed::image::Image;
+ use style::values::computed::{
+-    BorderImageSideWidth, BorderImageWidth, BorderStyle, BoxShadow, LengthPercentage,
++    BorderImageSideWidth, BorderImageWidth, BorderStyle, BoxShadow, Filter, LengthPercentage,
+     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle, Overflow as ComputedOverflow,
+     Resize, Zoom,
+ };
+@@ -1014,6 +1015,8 @@ impl DisplayListBuilder<'_> {
+                 let style = fragment.style();
+                 let effects = style.get_effects();
+ 
++                self.collect_svg_references(&style);
++
+                 // Only create an isolation surface when this subtree actually contains a
+                 // backdrop filter that would sample from it.
+                 let establishes_backdrop_root =
+@@ -1131,6 +1134,33 @@ impl DisplayListBuilder<'_> {
+         true
+     }
+ 
++    /// Ask for the files that have the filters, clips and masks of a box.
++    fn collect_svg_references(&self, style: &ComputedValues) {
++        let effects = style.get_effects();
++        let svg = style.get_svg();
++        let filters = effects.filter.0.iter().chain(&*effects.backdrop_filter.0);
++        let filters = filters.filter_map(|filter| match filter {
++            Filter::Url(url) => Some(url),
++            _ => None,
++        });
++        let clip = match &svg.clip_path {
++            ComputedClipPath::Url(url) => Some(url),
++            _ => None,
++        };
++        let masks = svg.mask_image.0.iter().filter_map(|image| match image {
++            Image::Url(url) => Some(url),
++            _ => None,
++        });
++        let references = filters
++            .chain(clip)
++            .chain(masks)
++            .filter(|url| !url.is_fragment())
++            .filter_map(|url| url.url())
++            .filter(|url| url.fragment().is_some_and(|fragment| !fragment.is_empty()))
++            .map(|url| ServoUrl::from(url.clone()));
++        self.image_resolver.svg_references.lock().extend(references);
++    }
++
+     fn common_properties(
+         &self,
+         state: &TraversalState,
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -1277,7 +1277,7 @@ impl BoxFragment {
+                 spatial_id.unwrap_or(containing_block.scroll_node_id),
+                 clip_id.unwrap_or(containing_block.clip_id),
+                 with_style,
+-                containing_block.rect.origin,
++                ContainingRects::new(containing_block, containing_block_info),
+             )
+             .or(clip_id);
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1912,6 +1912,7 @@ impl LayoutThread {
+                 image_cache: self.image_cache.clone(),
+                 resolved_images_cache: self.resolved_images_cache.clone(),
+                 pending_images: Mutex::default(),
++                svg_references: Mutex::default(),
+                 pending_rasterization_images: Mutex::default(),
+                 pending_svg_elements_for_serialization: Mutex::default(),
+                 restyled_svg_elements: Mutex::default(),
+@@ -1957,6 +1958,7 @@ impl LayoutThread {
+                 std::mem::take(&mut *image_resolver.pending_svg_elements_for_serialization.lock());
+             let restyled_svg_elements =
+                 std::mem::take(&mut *image_resolver.restyled_svg_elements.lock());
++            let svg_references = std::mem::take(&mut *image_resolver.svg_references.lock());
+ 
+             let lcp_candidate = self
+                 .paint_timing_handler
+@@ -1971,6 +1973,7 @@ impl LayoutThread {
+                 pending_rasterization_images,
+                 pending_svg_elements_for_serialization,
+                 restyled_svg_elements,
++                svg_references,
+                 svg_path_references: self
+                     .stacking_context_tree
+                     .borrow_mut()
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -68,7 +68,7 @@ use script_bindings::callback::{RootedCallback, ThisReflector};
+ use script_bindings::cell::{DomRefCell, Ref, RefMut};
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::interfaces::DocumentHelpers;
+-use script_bindings::reflector::reflect_dom_object_with_proto;
++use script_bindings::reflector::{DomObject, reflect_dom_object_with_proto};
+ use script_bindings::tasks::NonSendTaskBox;
+ use script_bindings::trace::CustomTraceable;
+ use script_traits::{DocumentActivity, ProgressiveWebMetricType};
+@@ -143,6 +143,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
+     SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, StringOrElementCreationOptions,
+     TrustedHTMLOrString, ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+ };
++use crate::dom::bindings::conversions::DerivedFrom;
+ use crate::dom::bindings::domname::{
+     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
+ };
+@@ -256,6 +257,7 @@ use crate::dom::servoparser::ServoParser;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::storageevent::StorageEvent;
+ use crate::dom::svg::resourcedocument::SVGResourceDocument;
++use crate::dom::svg::svgclippathelement::SVGClipPathElement;
+ use crate::dom::svg::svgfilterelement::SVGFilterElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgmaskelement::SVGMaskElement;
+@@ -740,7 +742,7 @@ pub(crate) struct Document {
+     connected_embeds: DomRefCell<FxHashMap<Dom<Element>, Option<bool>>>,
+ 
+     /// Only visit potential local clip resources when preparing a reflow.
+-    connected_clip_paths: DomRefCell<FxHashSet<Dom<Element>>>,
++    connected_clip_paths: DomRefCell<FxHashSet<Dom<SVGClipPathElement>>>,
+     /// The connected SVG `<filter>` elements.
+     connected_filters: DomRefCell<FxHashSet<Dom<SVGFilterElement>>>,
+     /// The connected SVG `<mask>` elements.
+@@ -4808,73 +4810,80 @@ impl Document {
+         }
+     }
+ 
+-    pub(crate) fn register_clip_path(&self, clip: &Element) {
++    pub(crate) fn register_clip_path(&self, clip: &SVGClipPathElement) {
+         self.connected_clip_paths
+             .borrow_mut()
+             .insert(Dom::from_ref(clip));
+     }
+ 
+-    pub(crate) fn unregister_clip_path(&self, clip: &Element) {
++    pub(crate) fn unregister_clip_path(&self, clip: &SVGClipPathElement) {
+         self.connected_clip_paths
+             .borrow_mut()
+             .remove(&Dom::from_ref(clip));
+     }
+ 
+     /// <https://drafts.fxtf.org/css-masking-1/#ClipPathElement>
+-    pub(crate) fn svg_path_clips(&self, no_gc: &NoGC) -> layout_api::SVGPathClips {
+-        let mut clips = layout_api::SVGPathClips::default();
+-        for clip in self.connected_clip_paths.borrow().iter() {
+-            let Some(id) = clip.get_id() else { continue };
+-            // Only the first element with this id in the document tree is a target.
+-            if id.is_empty() || self.get_element_by_id(no_gc, &id).as_deref() != Some(&**clip) {
++    pub(crate) fn svg_path_clips(&self, cx: &mut JSContext) -> layout_api::SVGPathClips {
++        let mut result = layout_api::SVGPathClips::default();
++        for (clip, (key, local_key)) in
++            self.svg_elements_for_layout(cx.no_gc(), &|document| &document.connected_clip_paths)
++        {
++            let Some(mut clip) = clip.for_layout(cx) else {
+                 continue;
+-            }
+-
+-            let unsupported = |element: &Element| {
+-                element.has_attribute(&local_name!("transform")) ||
+-                    element.has_attribute(&local_name!("clip-path")) ||
+-                    element.style_attribute_transforms_or_clips()
+             };
+-            if unsupported(clip) {
+-                continue;
++            // The clip of this clip is in the same file.
++            if local_key.is_none() &&
++                let Some((url, _)) = key.split_once('#')
++            {
++                clip.clip = clip.clip.map(|clip| format!("{url}{clip}"));
+             }
+-            let units = clip
+-                .get_attribute_string_value_with_namespace(&ns!(), &local_name!("clipPathUnits"));
+-            let object_bounding_box = units.as_deref() == Some("objectBoundingBox");
+-            let clip_rule = clip.get_attribute_string_value(&local_name!("clip-rule"));
+-            // TODO: Support text and `use` elements.
+-            let shapes = clip
+-                .upcast::<Node>()
+-                .child_elements()
+-                .filter_map(|child| DomRoot::downcast::<SVGGraphicsElement>(child))
+-                .map(|child| {
+-                    let element = child.upcast::<Element>();
+-                    if unsupported(element) {
+-                        return None;
+-                    }
+-                    let rule = element.get_attribute_string_value(&local_name!("clip-rule"));
+-                    Some(layout_api::SVGClipShape {
+-                        data: child.clip_path_data(object_bounding_box)?,
+-                        even_odd: rule.as_ref().or(clip_rule.as_ref()).map(|rule| rule.trim()) ==
+-                            Some("evenodd"),
+-                    })
+-                })
+-                .collect::<Option<Vec<_>>>();
+-            let Some(shapes) = shapes else {
+-                continue;
+-            };
+-            let mut url = self.url();
+-            url.set_fragment(Some(&id));
+-            let clip = layout_api::SVGPathClip {
+-                shapes,
+-                object_bounding_box,
+-            };
+-            if let Some(fragment) = url.fragment() {
+-                clips.insert(format!("#{fragment}"), clip.clone());
++            if let Some(local_key) = local_key {
++                result.insert(local_key, clip.clone());
++            }
++            result.insert(key, clip);
++        }
++        result
++    }
++
++    /// The elements with an ID that CSS boxes can refer to, in this document and in the files
++    /// that it refers to. Each has the URL that refers to it, and a key for `url(#id)` if it is
++    /// in this document.
++    fn svg_elements_for_layout<T>(
++        &self,
++        no_gc: &NoGC,
++        connected: &dyn Fn(&Document) -> &DomRefCell<FxHashSet<Dom<T>>>,
++    ) -> Vec<(DomRoot<T>, (String, Option<String>))>
++    where
++        T: DomObject + DerivedFrom<Element> + Castable + Eq + 'static,
++    {
++        let mut result = Vec::new();
++        let mut collect = |document: &Document, url: ServoUrl, is_local: bool| {
++            for element in connected(document).borrow().iter() {
++                let target = element.upcast::<Element>();
++                let Some(id) = target.get_id().filter(|id| !id.is_empty()) else {
++                    continue;
++                };
++                // Only the first element with this id in the document tree is a target.
++                if document.get_element_by_id(no_gc, &id).as_deref() != Some(target) {
++                    continue;
++                }
++                let mut url = url.clone();
++                url.set_fragment(Some(&id));
++                let local_key = url
++                    .fragment()
++                    .filter(|_| is_local)
++                    .map(|fragment| format!("#{fragment}"));
++                result.push((
++                    DomRoot::from_ref(&**element),
++                    (url.into_string(), local_key),
++                ));
+             }
+-            clips.insert(url.as_str().to_owned(), clip);
++        };
++        collect(self, self.url(), true);
++        for (url, document) in self.loaded_svg_resource_documents() {
++            collect(&document, url, false);
+         }
+-        clips
++        result
+     }
+ 
+     pub(crate) fn register_filter(&self, filter: &SVGFilterElement) {
+@@ -4892,29 +4901,16 @@ impl Document {
+     /// The markup of the filters that CSS boxes can refer to.
+     pub(crate) fn svg_filters(&self, cx: &mut JSContext) -> layout_api::SVGFilters {
+         let mut markup = layout_api::SVGFilters::default();
+-        let filters: Vec<_> = self
+-            .connected_filters
+-            .borrow()
+-            .iter()
+-            .map(|filter| DomRoot::from_ref(&**filter))
+-            .collect();
+-        for filter in filters {
+-            let element = filter.upcast::<Element>();
+-            let Some(id) = element.get_id() else { continue };
+-            // Only the first element with this id in the document tree is a target.
+-            if id.is_empty() || self.get_element_by_id(cx.no_gc(), &id).as_deref() != Some(element)
+-            {
+-                continue;
+-            }
++        for (filter, (key, local_key)) in
++            self.svg_elements_for_layout(cx.no_gc(), &|document| &document.connected_filters)
++        {
+             let Some(source) = filter.markup(cx) else {
+                 continue;
+             };
+-            let mut url = self.url();
+-            url.set_fragment(Some(&id));
+-            if let Some(fragment) = url.fragment() {
+-                markup.insert(format!("#{fragment}"), source.clone());
++            if let Some(local_key) = local_key {
++                markup.insert(local_key, source.clone());
+             }
+-            markup.insert(url.as_str().to_owned(), source);
++            markup.insert(key, source);
+         }
+         markup
+     }
+@@ -4954,28 +4950,16 @@ impl Document {
+     /// <https://drafts.csswg.org/css-masking-1/#MaskElement>
+     pub(crate) fn svg_masks(&self, cx: &mut JSContext) -> layout_api::SVGMasks {
+         let mut result = layout_api::SVGMasks::default();
+-        let masks: Vec<_> = self
+-            .connected_masks
+-            .borrow()
+-            .iter()
+-            .map(|mask| DomRoot::from_ref(&**mask))
+-            .collect();
+-        for mask in masks {
+-            let element = mask.upcast::<Element>();
+-            let Some(id) = element.get_id() else { continue };
+-            // Only the first element with this id in the document tree is a target.
+-            if id.is_empty() || self.get_element_by_id(cx.no_gc(), &id).as_deref() != Some(element)
+-            {
+-                continue;
+-            }
++        for (mask, (key, local_key)) in
++            self.svg_elements_for_layout(cx.no_gc(), &|document| &document.connected_masks)
++        {
+             let Some(mask) = mask.for_layout(cx) else {
+                 continue;
+             };
+-            let mut url = self.url();
+-            url.set_fragment(Some(&id));
+-            if let Some(fragment) = url.fragment() {
+-                result.insert(format!("#{fragment}"), mask);
++            if let Some(local_key) = local_key {
++                result.insert(local_key, mask.clone());
+             }
++            result.insert(key, mask);
+         }
+         result
+     }
+diff --git a/components/script/dom/svg/resourcedocument.rs b/components/script/dom/svg/resourcedocument.rs
+--- a/components/script/dom/svg/resourcedocument.rs
++++ b/components/script/dom/svg/resourcedocument.rs
+@@ -2,7 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! Other files that SVG `use` elements refer to.
++//! Other files with SVG elements that `use` elements, and the filters, clips and masks of
++//! elements, refer to.
+ //!
+ //! <https://svgwg.org/svg2-draft/linking.html#processingURL>
+ 
+@@ -12,6 +13,7 @@ use encoding_rs::{Encoding, UTF_8};
+ use html5ever::{LocalName, local_name, ns};
+ use indexmap::IndexSet;
+ use js::context::{JSContext, NoGC};
++use layout_api::RestyleReason;
+ use net_traits::request::{Destination, RequestBuilder, RequestId, RequestMode};
+ use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
+ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+@@ -42,13 +44,14 @@ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTiming
+ use crate::mime::{APPLICATION, HTML, MimeExt, TEXT, XML};
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+-/// A file that one or more `use` elements refer to. The document that has the elements
+-/// keeps one for each URL.
++/// A file that one or more elements refer to. The document that has the elements keeps one
++/// for each URL.
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct SVGResourceDocument {
+     /// Keeps the IDs in this file apart from those in other files.
+     index: usize,
++    is_loading: bool,
+     /// This never changes, and stays empty while the file loads or if that fails.
+     document: Option<Dom<Document>>,
+     /// The fragments that were asked for. An empty one is the root element.
+@@ -106,6 +109,14 @@ impl FetchResponseListener for ResourceDocumentContext {
+     ) {
+         network_listener::submit_timing(cx, global, &self, &response, &timing);
+         let document = self.document.root();
++        if let Some(resource) = document
++            .svg_resource_documents()
++            .safe_borrow_mut(cx.no_gc())
++            .0
++            .get_mut(&self.url)
++        {
++            resource.is_loading = false;
++        }
+         if response.is_ok() &&
+             let Some(metadata) = self.metadata.take() &&
+             let Some(resource) = parse_resource_document(cx, &document, metadata, &self.data)
+@@ -235,6 +246,12 @@ fn same_document_fragment(document: &Document, url: &ServoUrl) -> Option<String>
+     (url == split_fragment(document.url()).0).then_some(fragment)
+ }
+ 
++/// <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
++/// > this specification does not allow cross-origin and data URL resource requests in ‘use’
++fn can_use(url: &ServoUrl) -> bool {
++    url.scheme() != "data"
++}
++
+ /// The absolute URLs of the `use` elements in the subtree of a target.
+ fn nested_references(no_gc: &NoGC, resource: &Document, fragment: &str) -> Vec<ServoUrl> {
+     let Some(target) = target_element(no_gc, resource, fragment) else {
+@@ -247,6 +264,7 @@ fn nested_references(no_gc: &NoGC, resource: &Document, fragment: &str) -> Vec<S
+         .filter(|element| element.is_svg_element() && element.local_name() == &local_name!("use"))
+         .filter_map(|element| href_value(&element))
+         .filter_map(|href| resource.base_url().join(&href).ok())
++        .filter(|url| can_use(url))
+         .collect()
+ }
+ 
+@@ -255,23 +273,22 @@ impl Document {
+     pub(super) fn load_use_element_reference(&self, cx: &mut JSContext, use_element: &Element) {
+         if let Some(href) = href_value(use_element) &&
+             !href.starts_with('#') &&
+-            let Ok(url) = self.base_url().join(&href)
++            let Ok(url) = self.base_url().join(&href) &&
++            can_use(&url)
+         {
+             self.load_svg_resource_document(cx, url);
+         }
+     }
+ 
+-    /// Load the file that a `use` element refers to, and those that its target refers to.
+-    fn load_svg_resource_document(&self, cx: &mut JSContext, url: ServoUrl) {
++    /// Load the file with an element that this document refers to, and those that this element
++    /// refers to.
++    pub(crate) fn load_svg_resource_document(&self, cx: &mut JSContext, url: ServoUrl) {
+         if !self.has_browsing_context() {
+             return;
+         }
+         let mut urls = vec![url];
+         while let Some(url) = urls.pop() {
+-            // <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
+-            // > this specification does not allow cross-origin and data URL resource
+-            // > requests in ‘use’
+-            if url.scheme() == "data" || same_document_fragment(self, &url).is_some() {
++            if same_document_fragment(self, &url).is_some() {
+                 continue;
+             }
+             let (url, fragment) = split_fragment(url);
+@@ -288,6 +305,7 @@ impl Document {
+                         url.clone(),
+                         SVGResourceDocument {
+                             index,
++                            is_loading: true,
+                             document: None,
+                             fragments: IndexSet::from([fragment.clone()]),
+                             waiting: Default::default(),
+@@ -353,6 +371,29 @@ impl Document {
+         for root in waiting.iter().filter_map(WeakRef::root) {
+             root.invalidate_serialized_subtree(cx.no_gc());
+         }
++        // The next layout gets the filters, clips and masks in the file.
++        self.add_restyle_reason(RestyleReason::DOMChanged);
++    }
++
++    pub(crate) fn is_loading_svg_resource_document(&self) -> bool {
++        self.svg_resource_documents()
++            .borrow()
++            .0
++            .values()
++            .any(|resource| resource.is_loading)
++    }
++
++    /// The files that have loaded, by URL without a fragment.
++    pub(crate) fn loaded_svg_resource_documents(&self) -> Vec<(ServoUrl, DomRoot<Document>)> {
++        self.svg_resource_documents()
++            .borrow()
++            .0
++            .iter()
++            .filter_map(|(url, resource)| {
++                let document = resource.document.as_deref()?;
++                Some((url.clone(), DomRoot::from_ref(document)))
++            })
++            .collect()
+     }
+ 
+     /// The document at this URL and its index. Without one, draw `root` again when it loads.
+@@ -376,6 +417,30 @@ impl Document {
+     }
+ }
+ 
++/// Replace the URLs in a CSS value for which there is a new one. Returns nothing if the value
++/// stays the same.
++fn replace_urls(value: &str, mut replace: impl FnMut(&str) -> Option<String>) -> Option<String> {
++    let mut result = String::new();
++    let mut is_changed = false;
++    let mut rest = value;
++    while let Some(start) = rest.find("url(") {
++        let (before, url) = rest.split_at(start + "url(".len());
++        let end = url.find(')')?;
++        result.push_str(before);
++        let reference = url[..end].trim().trim_matches(['"', '\'']).trim();
++        match replace(reference) {
++            Some(new) => {
++                result.push_str(&new);
++                is_changed = true;
++            },
++            None => result.push_str(&url[..end]),
++        }
++        rest = &url[end..];
++    }
++    result.push_str(rest);
++    is_changed.then_some(result)
++}
++
+ /// Copies the targets of `use` elements in other files, and what those refer to, to the
+ /// image of an SVG fragment.
+ struct ResourceCopier {
+@@ -405,27 +470,10 @@ impl ResourceCopier {
+ 
+     /// Rename each `url(#id)` in a CSS value.
+     fn rename_urls(&mut self, value: &str) -> Option<String> {
+-        let mut result = String::new();
+-        let mut rest = value;
+-        while let Some(start) = rest.find("url(") {
+-            let (before, url) = rest.split_at(start + "url(".len());
+-            let end = url.find(')')?;
+-            result.push_str(before);
+-            let id = url[..end].trim().trim_matches(['"', '\'']).trim();
+-            match id.strip_prefix('#') {
+-                Some(id) => {
+-                    result.push('#');
+-                    result.push_str(&self.rename_reference(id));
+-                },
+-                None => result.push_str(&url[..end]),
+-            }
+-            rest = &url[end..];
+-        }
+-        if result.is_empty() {
+-            return None;
+-        }
+-        result.push_str(rest);
+-        Some(result)
++        replace_urls(value, |reference| {
++            let id = reference.strip_prefix('#')?;
++            Some(format!("#{}", self.rename_reference(id)))
++        })
+     }
+ 
+     fn rename_references(&mut self, cx: &mut JSContext, element: &Element) {
+@@ -488,6 +536,77 @@ impl SVGSVGElement {
+             set_reference(cx, use_element, format!("#{fragment}"));
+             return None;
+         }
++        if !can_use(&url) {
++            return None;
++        }
++        let (id, copies) =
++            self.copy_external_element(cx, url, &use_element.owner_document(), referenced)?;
++        set_reference(cx, use_element, format!("#{id}"));
++        Some(copies)
++    }
++
++    /// The copies to draw for the paint servers, clips, masks and filters of an element in the
++    /// image that are in another file, or in another fragment of this document. This points
++    /// the element to them.
++    pub(super) fn process_referenced_effects(
++        &self,
++        cx: &mut JSContext,
++        element: &Element,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Vec<DomRoot<Node>> {
++        let values: Vec<(LocalName, String)> = element
++            .attrs()
++            .borrow()
++            .iter()
++            .filter(|attr| attr.namespace() == &ns!() && can_refer_to_elements(attr.local_name()))
++            .filter(|attr| attr.value().contains("url("))
++            .map(|attr| (attr.local_name().clone(), attr.value().to_string()))
++            .collect();
++        let mut copies = Vec::new();
++        for (name, value) in values {
++            let changed = replace_urls(&value, |reference| {
++                if let Some(id) = reference.strip_prefix('#') {
++                    let id = Atom::from(id);
++                    if self.fragment_element_by_id(cx.no_gc(), &id).is_none() {
++                        copies.extend(self.copy_referenced_element(
++                            cx,
++                            id,
++                            &element.owner_document(),
++                            referenced,
++                        ));
++                    }
++                    return None;
++                }
++                let document = self.owner_document();
++                let url = document.base_url().join(reference).ok()?;
++                if let Some(fragment) = same_document_fragment(&document, &url) {
++                    return Some(format!("#{fragment}"));
++                }
++                if url.fragment().is_none_or(str::is_empty) {
++                    return None;
++                }
++                let (id, new_copies) =
++                    self.copy_external_element(cx, url, &element.owner_document(), referenced)?;
++                copies.extend(new_copies);
++                Some(format!("#{id}"))
++            });
++            if let Some(changed) = changed {
++                element.set_attribute(cx, &name, changed.into());
++            }
++        }
++        copies
++    }
++
++    /// Copy the element in another file that a URL refers to, and those that it refers to.
++    /// Returns nothing if the file has not loaded, or else the ID of the element in the image.
++    fn copy_external_element(
++        &self,
++        cx: &mut JSContext,
++        url: ServoUrl,
++        image_document: &Document,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Option<(String, Vec<DomRoot<Node>>)> {
++        let document = self.owner_document();
+         document.load_svg_resource_document(cx, url.clone());
+         let (url, fragment) = split_fragment(url);
+         let (index, resource) = document.svg_resource_document(cx.no_gc(), &url, self)?;
+@@ -500,7 +619,6 @@ impl SVGSVGElement {
+         };
+         // The root element can be a target without an ID.
+         let id = copier.renamed(target.get_id().as_deref().unwrap_or_default());
+-        set_reference(cx, use_element, format!("#{id}"));
+ 
+         let mut copies = Vec::new();
+         let mut targets = vec![target];
+@@ -516,7 +634,7 @@ impl SVGSVGElement {
+             let copy = Node::clone(
+                 cx,
+                 node,
+-                Some(&use_element.owner_document()),
++                Some(image_document),
+                 CloneChildrenFlag::CloneChildren,
+                 None,
+             );
+@@ -540,6 +658,6 @@ impl SVGSVGElement {
+                     .filter(|element| element.is_svg_element()),
+             );
+         }
+-        Some(copies)
++        Some((id, copies))
+     }
+ }
+diff --git a/components/script/dom/svg/svgclippathelement.rs b/components/script/dom/svg/svgclippathelement.rs
+--- a/components/script/dom/svg/svgclippathelement.rs
++++ b/components/script/dom/svg/svgclippathelement.rs
+@@ -3,25 +3,32 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix, local_name};
+ use js::context::JSContext;
+ use js::rust::HandleObject;
++use kurbo::{Affine, BezPath};
++use style::attr::AttrValue;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGClipPathElementBinding::SVGClipPathElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+-use crate::dom::element::AttributeMutation;
+ use crate::dom::element::attributes::storage::AttrRef;
++use crate::dom::element::{AttributeMutation, Element};
++use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+-use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
++use crate::dom::node::{BindContext, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
++use crate::dom::svg::drawnstyle::apply_drawn_style;
+ use crate::dom::svg::svganimatedenumeration::{
+     SVGAnimatedEnumeration, animated_enumeration_getter,
+ };
+ use crate::dom::svg::svganimatedtransformlist::SVGAnimatedTransformList;
+ use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::xmlserialization::serialize_node;
+ 
+ #[dom_struct]
+ pub(crate) struct SVGClipPathElement {
+@@ -59,6 +66,122 @@ impl SVGClipPathElement {
+             proto,
+         )
+     }
++
++    /// This element as a clip for CSS boxes. None if it can't be drawn.
++    pub(crate) fn for_layout(&self, cx: &mut JSContext) -> Option<layout_api::SVGPathClip> {
++        let element = self.upcast::<Element>();
++        let units = element.get_attribute_string_value(&local_name!("clipPathUnits"));
++        let object_bounding_box = units.as_deref() == Some("objectBoundingBox");
++        if let Some((shapes, clip)) = self.shapes(object_bounding_box) {
++            return Some(layout_api::SVGPathClip {
++                shapes,
++                object_bounding_box,
++                clip,
++                markup: None,
++            });
++        }
++        Some(layout_api::SVGPathClip {
++            shapes: Vec::new(),
++            object_bounding_box,
++            clip: None,
++            markup: Some(self.markup(cx)?),
++        })
++    }
++
++    /// The shapes in this element, and the key of the clip that applies to it. None if
++    /// layout can't clip to its contents without drawing them.
++    fn shapes(
++        &self,
++        object_bounding_box: bool,
++    ) -> Option<(Vec<layout_api::SVGClipShape>, Option<String>)> {
++        let element = self.upcast::<Element>();
++        let attribute = |element: &Element, name| element.get_attribute_string_value(&name);
++        // Transforms in a `style` attribute need the reference box.
++        let transform = |element: &Element| {
++            if element.style_attribute_transforms_or_clips() {
++                return None;
++            }
++            let Some(transform) = attribute(element, local_name!("transform")) else {
++                return Some(Affine::IDENTITY);
++            };
++            // An invalid value has no effect.
++            Some(
++                resvg::usvg::parse_transform(&transform).map_or(Affine::IDENTITY, |m| {
++                    Affine::new([m.sx, m.ky, m.kx, m.sy, m.tx, m.ty].map(f64::from))
++                }),
++            )
++        };
++        let clip = match attribute(element, local_name!("clip-path")) {
++            Some(value) if value.trim() != "none" => {
++                let id = value.trim().strip_prefix("url(")?.strip_suffix(')')?;
++                let id = id.trim().trim_matches(['"', '\'']);
++                Some(id.starts_with('#').then(|| id.to_owned())?)
++            },
++            _ => None,
++        };
++        let clip_rule = attribute(element, local_name!("clip-rule"));
++        let transform_of_clip = transform(element)?;
++        let shapes = self
++            .upcast::<Node>()
++            .child_elements()
++            .filter_map(DomRoot::downcast::<SVGGraphicsElement>)
++            .map(|child| {
++                let element = child.upcast::<Element>();
++                if element.has_attribute(&local_name!("clip-path")) {
++                    return None;
++                }
++                let transform = transform_of_clip * transform(element)?;
++                let mut data = child.clip_path_data(object_bounding_box)?;
++                if transform != Affine::IDENTITY {
++                    data = (transform * BezPath::from_svg(&data).ok()?).to_svg();
++                }
++                let rule = attribute(element, local_name!("clip-rule"));
++                Some(layout_api::SVGClipShape {
++                    data,
++                    even_odd: rule.as_ref().or(clip_rule.as_ref()).map(|rule| rule.trim()) ==
++                        Some("evenodd"),
++                })
++            })
++            .collect::<Option<Vec<_>>>()?;
++        Some((shapes, clip))
++    }
++
++    /// This element as XML, with the ID that layout expects.
++    fn markup(&self, cx: &mut JSContext) -> Option<Arc<str>> {
++        let node = self.upcast::<Node>();
++        // An inert document keeps the copy from loading resources.
++        let inert_document = self
++            .owner_document()
++            .appropriate_template_contents_owner_document(cx);
++        let copy = Node::clone(
++            cx,
++            node,
++            Some(&inert_document),
++            CloneChildrenFlag::CloneChildren,
++            None,
++        );
++        // The styles can come from outside of the element.
++        for (original, copy) in node
++            .traverse_preorder(ShadowIncluding::No)
++            .zip(copy.traverse_preorder(ShadowIncluding::No))
++        {
++            if original.is::<SVGElement>() &&
++                let (Some(original), Some(copy)) =
++                    (original.downcast::<Element>(), copy.downcast::<Element>()) &&
++                let Some(style) = original.style_without_reflow()
++            {
++                let is_root = &*original == self.upcast::<Element>();
++                apply_drawn_style(cx, original, copy, &style, is_root, |_| false);
++            }
++        }
++        copy.downcast::<Element>()?.set_attribute(
++            cx,
++            &local_name!("id"),
++            AttrValue::from_atomic(layout_api::SVG_CLIP_ID.to_owned()),
++        );
++        // TODO: Include the elements that `use` and `clip-path` refer to.
++        Some(String::from(serialize_node(cx, &copy, false).ok()?).into())
++    }
+ }
+ 
+ impl SVGClipPathElementMethods<crate::DomTypeHolder> for SVGClipPathElement {
+@@ -83,13 +206,13 @@ impl VirtualMethods for SVGClipPathElement {
+     fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+         self.super_type().unwrap().bind_to_tree(cx, context);
+         if context.tree_connected {
+-            self.owner_document().register_clip_path(self.upcast());
++            self.owner_document().register_clip_path(self);
+         }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
+-        self.owner_document().unregister_clip_path(self.upcast());
++        self.owner_document().unregister_clip_path(self);
+     }
+ 
+     fn attribute_mutated(
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -683,6 +683,7 @@ impl SVGSVGElement {
+                 if !element.is_svg_element() {
+                     continue;
+                 }
++                clones.extend(self.process_referenced_effects(cx, element, &mut referenced));
+                 match *element.local_name() {
+                     local_name!("use") => {
+                         match self.process_external_use_element(cx, element, &mut referenced) {
+@@ -776,15 +777,23 @@ impl SVGSVGElement {
+         if !use_element.has_attribute(&local_name!("href")) {
+             use_element.set_attribute(cx, &local_name!("href"), String::from(href.clone()).into());
+         }
+-        let id_string = href.str().strip_prefix("#").map(|id| {
+-            let id = percent_decode_str(id).decode_utf8_lossy();
+-            DOMString::from(id.into_owned())
+-        })?;
++        let id =
++            Atom::from(&*percent_decode_str(href.str().strip_prefix("#")?).decode_utf8_lossy());
++        self.copy_referenced_element(cx, id, &use_element.owner_document(), referenced)
++    }
+ 
++    /// Copy an element for the image, unless this fragment has it already.
++    pub(super) fn copy_referenced_element(
++        &self,
++        cx: &mut JSContext,
++        id: Atom,
++        image_document: &Document,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Option<DomRoot<Node>> {
+         let document = self.upcast::<Node>().owner_doc();
+         // The element can be in another fragment, where a change does not reach this one.
+-        document.register_svg_reference(cx.no_gc(), Atom::from(&*id_string.str()), self);
+-        let referenced_element = document.GetElementById(cx, id_string)?;
++        document.register_svg_reference(cx.no_gc(), id.clone(), self);
++        let referenced_element = document.get_element_by_id(cx.no_gc(), &id)?;
+         let referenced_node = referenced_element.upcast::<Node>();
+ 
+         // An SVG element can be outside of any fragment.
+@@ -808,7 +817,7 @@ impl SVGSVGElement {
+         let cloned_node = Node::clone(
+             cx,
+             referenced_node,
+-            Some(&use_element.owner_document()),
++            Some(image_document),
+             CloneChildrenFlag::CloneChildren,
+             None,
+         );
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3342,6 +3342,7 @@ impl Window {
+             document.collect_cross_origin_frames(&mut cross_origin_frames);
+         }
+         let svg_masks = document.svg_masks(cx);
++        let svg_path_clips = document.svg_path_clips(cx);
+ 
+         // Send new document and relevant styles to layout.
+         let reflow = ReflowRequest {
+@@ -3365,7 +3366,7 @@ impl Window {
+             accessibility,
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
+             scroll_snap_preferences: self.scroll_snap_preferences(),
+-            svg_path_clips: document.svg_path_clips(cx.no_gc()),
++            svg_path_clips,
+             svg_filters,
+             cross_origin_frames,
+             svg_masks,
+@@ -3399,6 +3400,9 @@ impl Window {
+                 self.reflow_for_non_flushing_update_the_rendering_queries(cx);
+             }
+         }
++        for url in reflow_result.svg_references {
++            document.load_svg_resource_document(cx, url);
++        }
+         self.handle_pending_images_post_reflow(
+             cx,
+             reflow_result.pending_images,
+@@ -3497,7 +3501,9 @@ impl Window {
+             return;
+         }
+ 
+-        if !self.pending_images_for_rasterization.borrow().is_empty() {
++        if !self.pending_images_for_rasterization.borrow().is_empty() ||
++            document.is_loading_svg_resource_document()
++        {
+             return;
+         }
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -260,8 +260,16 @@ pub struct SVGClipShape {
+ pub struct SVGPathClip {
+     pub shapes: Vec<SVGClipShape>,
+     pub object_bounding_box: bool,
++    /// The key in [`SVGPathClips`] of another clip that also applies.
++    pub clip: Option<String>,
++    /// The `<clipPath>` element, if it has content that `shapes` can't describe.
++    #[ignore_malloc_size_of = "Shared with script"]
++    pub markup: Option<Arc<str>>,
+ }
+ 
++/// The ID of the element in the markup of an [`SVGPathClip`].
++pub const SVG_CLIP_ID: &str = "servo-svg-clip";
++
+ /// The clips by the URL of their element, and by the fragment alone for URLs like `url(#id)`,
+ /// which do not depend on the base URL.
+ pub type SVGPathClips = FxHashMap<String, SVGPathClip>;
+@@ -1153,6 +1161,8 @@ pub struct ReflowResult {
+     pub restyled_svg_elements: Vec<(UntrustedNodeAddress, SVGStyleChange)>,
+     /// The shapes that `offset-path` refers to, by [`offset_path_reference`].
+     pub svg_path_references: Vec<Atom>,
++    /// The elements in other files that filters, clips and masks of CSS boxes refer to.
++    pub svg_references: Vec<ServoUrl>,
+     /// The list of iframes in this layout and their sizes, used in order
+     /// to communicate them with the Constellation and also the `Window`
+     /// element of their content pages. Returning None if incremental reflow

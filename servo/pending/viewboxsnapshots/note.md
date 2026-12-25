@@ -1,0 +1,1 @@
+**Show what is outside of an `object-view-box`.** The image was always clipped to the view box. The content box now shows the rest of the image if it has room for it, and `overflow: visible` applies too, also in the images of a view transition. Drop when upstream does not clip to the view box.
