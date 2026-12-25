@@ -93,7 +93,7 @@ These are the remaining failures in `mediacapture-streams`, `mediacapture-extens
 | Cause | Pages |
 | --- | --- |
 | Permissions Policy, step 6 | `MediaStream-default-permissions-policy`, `MediaStream-supported-by-permissions-policy`, `MediaDevices-enumerateDevices-not-allowed-camera`, `-not-allowed-mic` and `-per-origin-ids`. The `permissions-policy-*` pages of `screen-capture` need it too. |
-| Frames from canvas tracks | The last test that `MediaStream-MediaElement-srcObject` reaches, which keeps five others from running. Those five pass in a copy of the page without it. Also two of three tests in `MediaStreamTrack-MediaElement-disabled-video-is-black`, and `picture-in-picture/mediastream`. |
+| Frames from canvas tracks, which [`capturedframes` adds](webrtc-gap-tracks.md#step-5-audio-and-video) | The last test that `MediaStream-MediaElement-srcObject` reaches, which keeps five others from running. Those five pass in a copy of the page without it. Also two of three tests in `MediaStreamTrack-MediaElement-disabled-video-is-black`, and `picture-in-picture/mediastream`. |
 | `getDisplayMedia`, step 8 | `parallel-capture-requests`, both `BrowserCaptureMediaStreamTrack` pages and most of `screen-capture` |
 | Track statistics | `MediaStreamTrack-audio-stats` and `-video-stats`. Only Chrome passes them. No backend counts frames, so the numbers would be made up. |
 | Tracks in workers | `MediaStream-in-dedicated-worker`, `MediaStreamTrack-structured-clone` and the `transfer-to-worker` pages |
@@ -110,7 +110,7 @@ These are the remaining failures in `mediacapture-streams`, `mediacapture-extens
 * Constraints are checked after permission, and the error names one that no device meets. A bare value is a wish. An empty list counts as no constraint.
 * A real device does not report what it supports. Its size, frame rate and sample rate go to the backend. Any other required constraint fails, except the device and group ids. `getSettings()` then has only the ids, and `applyConstraints()` cannot change the device.
 * `groupId` is random for each document.
-* The dummy player only plays fake devices. An element with a canvas track or a remote track still gets no frames.
+* The dummy player only plays fake devices. `capturedframes` and `rtcreceivedmedia` [add the tracks of a canvas and remote ones](webrtc-gap-tracks.md#step-5-audio-and-video).
 * A media element is told when a track of its stream is added, removed or ends. It ends in a later task, as the specification asks.
 * With GStreamer, a player that is already running does not follow tracks that are added or removed. Only the element’s own state does.
 
@@ -189,7 +189,7 @@ The preference `dom_media_devices_enabled` is what keeps pages away from real de
 * **Remembered decisions.** An answer lasts until the document goes.
 * **Delegation to frames from other sites.** It needs Permissions Policy, step 6 of the plan.
 * **Internal users of a stream.** Media elements are told when tracks change. A recorder is not yet.
-* **Frames from canvas tracks.**
+* **Frames from canvas tracks.** They come with [step 5 of the WebRTC work](webrtc-gap-tracks.md#step-5-audio-and-video).
 * **`devicechange` from the backends.** The event and its handler exist, but nothing fires it. [servo#48020](https://github.com/servo/servo/pull/48020) does so for GStreamer.
 * The web tests of servo#49989.
 
