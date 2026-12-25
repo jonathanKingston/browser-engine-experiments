@@ -1,0 +1,1 @@
+**Remove the `close` event of message ports.** The standard no longer has it, and WPT checks that it never fires. A port that closes while the other one is in transfer still releases it. Send upstream.

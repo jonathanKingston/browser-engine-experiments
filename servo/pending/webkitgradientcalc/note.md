@@ -1,0 +1,1 @@
+**Accept math functions in the stops of `-webkit-gradient()`.** `color-stop(calc(…), red)` failed to parse when the function depends on the element. It is now resolved at computed value time. Drop when upstream resolves these stops at computed value time.

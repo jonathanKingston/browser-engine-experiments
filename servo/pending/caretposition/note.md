@@ -1,0 +1,1 @@
+**Add `document.caretPositionFromPoint()`.** It returns a `CaretPosition` with the node, the offset and `getClientRect()`, also for text controls, and hides shadow trees that the caller did not pass. `caretRangeFromPoint()`, which Safari and Chrome have, uses the same hit test. Drop when upstream implements `caretPositionFromPoint()`.

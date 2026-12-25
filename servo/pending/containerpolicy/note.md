@@ -1,0 +1,1 @@
+**Apply the `allow` attribute of a frame to every policy.** The constellation passes the features that a frame allows, and for which origins, to its documents. `fullscreen`, `payment` and others then follow the attribute in frames from other origins too. Send upstream.

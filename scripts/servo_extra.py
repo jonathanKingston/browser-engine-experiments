@@ -89,11 +89,12 @@ def options(args, engine, wpt, meta):
         # Chrome's sandbox can't start as root. Only local test pages are loaded.
         extra = CHROME_ARGS[args.suite] + (["--no-sandbox"] if os.geteuid() == 0 else [])
     else:
+        from replay_servo import process_flags
         binary = str(engine / "target/release" / args.stage)
         chosen += ["--binary", binary, "--webdriver-binary", binary, "--browser-version", args.stage,
                    "--binary-arg=--pref=network_http_proxy_uri=",
                    "--binary-arg=--pref=network_https_proxy_uri="]
-        extra = SERVO_ARGS[args.suite]
+        extra = [*process_flags(binary), *SERVO_ARGS[args.suite]]
     chosen += [f"--binary-arg={value}" for value in [*extra, *args.binary_arg]]
     if args.urls:
         chosen += ["--include-file", str(args.urls.resolve())]

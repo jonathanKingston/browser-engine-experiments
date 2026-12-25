@@ -1,0 +1,1 @@
+**Resolve `color: initial` with the color scheme.** The initial value of `color` is `CanvasText`, which is white in a dark color scheme. Servo used black, so text was unreadable on a dark page that resets its color. Drop when upstream computes the initial `color` as `CanvasText`.

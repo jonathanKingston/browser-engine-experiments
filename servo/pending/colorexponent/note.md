@@ -1,0 +1,1 @@
+**Write small color components without an exponent.** A component such as `1e-7` serialized in scientific notation, which CSSOM forbids. It is now rounded to six decimals. Drop when upstream serializes color components without scientific notation.

@@ -1,0 +1,1 @@
+**Add the Web Share API behind a preference.** `navigator.canShare()` validates the data, and `navigator.share()` rejects with an `AbortError`, as no embedder shares it yet. `dom_web_share_enabled` is off by default. Drop when upstream has it.
