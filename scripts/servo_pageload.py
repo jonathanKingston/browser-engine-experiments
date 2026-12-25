@@ -436,6 +436,8 @@ def machine():
     else:
         name = f"{platform.system()} {platform.mac_ver()[0] or platform.release()}"
         cpu = platform.processor() or platform.machine()
+        if sys.platform == "darwin":
+            cpu = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
     memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     return {"os": name, "arch": platform.machine(), "cpu": cpu, "cores": os.cpu_count(),
             "memory_gb": round(memory / 2 ** 30)}

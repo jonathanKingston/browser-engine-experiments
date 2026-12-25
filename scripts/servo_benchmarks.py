@@ -1,4 +1,4 @@
-"""Run JetStream and MotionMark in Servo and other browsers, and compare the scores.
+"""Run JetStream, MotionMark and Speedometer in Servo and other browsers, and compare the scores.
 
 Each sample starts a new headless browser and runs the benchmark's own page from a
 local copy, served by the timing harness in servo/bench/compare. A small script in
@@ -15,32 +15,53 @@ says where. Scores come from the benchmark's own code. Higher is better.
 
 --alone gives every test a browser of its own, which finds all the failures when the
 whole page stops at the first. --only picks tests by name and --skip leaves them out.
+
+Speedometer's saved results are a history with one entry for each stage, which the dashboard
+charts. Give the series, unpatched Servo and Safari's engine the names it expects:
+
+  git clone https://github.com/WebKit/Speedometer.git .runs/ext/speedometer
+  servo_benchmarks.py --suite speedometer --rounds 5 --out FILE \\
+      --browser series=PATH/STAGE-optimized --browser base=PATH/base-optimized --browser safari=webkit
+
+safari=webkit builds the web view in servo/bench/safari, which needs a Mac. A run starts only
+on an idle machine, unless --busy is given.
 """
 import argparse
 from collections import defaultdict
 from datetime import date
+import itertools
 import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import re
 import statistics
 import subprocess
 import sys
+import time
 
 from servo_pageload import machine, version
-from servo_score import DATA, RESULTS
+from servo_safari import build as build_webkit
+from servo_score import DATA, PINS, RESULTS
 from setup import ROOT, git
 
 sys.path.insert(0, str(DATA / "bench" / "compare"))
 import perfrun  # noqa: E402
 
 SAVED = RESULTS / "benchmarks.json"
+SPEED = RESULTS / "speedometer.json"
+# Scores from different versions of Speedometer can't share a chart.
+SPEEDOMETER = "a9ba16a2e6536c0d0aa44d3af271154d96ba12d0"
+# A run waits for the one-minute load to fall below this share of the cores.
+IDLE = 0.15
 SUITES = {
     "jetstream": {"name": "JetStream 3", "folder": "JetStream", "page": "index.html",
                   "query": "startAutomatically=true", "timeout": 1800, "alone": 180},
     "motionmark": {"name": "MotionMark", "folder": "MotionMark", "page": "MotionMark/index.html",
                    "query": "", "timeout": 900, "alone": 120},
+    "speedometer": {"name": "Speedometer 3", "folder": "speedometer", "page": "index.html",
+                    "query": "startAutomatically", "timeout": 900, "alone": 300},
 }
 
 # Runs after the harness script, in the benchmark's own page and not in the tests' frames.
@@ -59,14 +80,16 @@ REPORT = """
     post("log", {msg: "console.error " + args.map(String).join(" ").slice(0, 500)});
     consoleError.apply(console, args);
   };
-  addEventListener("unhandledrejection", (event) => fail(event.reason));
+  const suite = params.get("__suite");
+  // Speedometer handles these itself.
+  if (suite !== "speedometer") addEventListener("unhandledrejection", (event) => fail(event.reason));
 
   const list = (tests) => {
     post("tests", {tests});
     if (params.has("__list")) window.__done({});
   };
 
-  if (params.get("__suite") === "jetstream") {
+  if (suite === "jetstream") {
     // The driver has read its tests by now, and the load event has not started it yet.
     addEventListener("DOMContentLoaded", () => {
       const driver = window.JetStream;
@@ -92,6 +115,25 @@ REPORT = """
         const scores = driver.benchmarks.map((test) => test.score);
         window.__done({score: geomeanScore(scores)});
       });
+    });
+  } else if (suite === "speedometer") {
+    // The timing harness reports the results. A request before each test could disturb the times,
+    // so only a failure says which test it was.
+    addEventListener("SpeedometerReady", async () => {
+      const client = window.benchmarkClient;
+      const willRunTest = client.willRunTest;
+      client.willRunTest = function (suite) {
+        current = suite.name;
+        return willRunTest.apply(this, arguments);
+      };
+      const handleError = client.handleError;
+      client.handleError = function (error) {
+        fail(error);
+        return handleError.apply(this, arguments);
+      };
+      if (!params.has("__list")) return;
+      const {benchmarkConfigurator} = await import("./resources/benchmark-configurator.mjs");
+      list(benchmarkConfigurator.suites.filter((suite) => suite.enabled).map((suite) => suite.name));
     });
   } else {
     const wait = setInterval(() => {
@@ -142,7 +184,7 @@ def job(suite, tests=(), fps=0):
     info = SUITES[suite]
     query = [info["query"], f"__suite={suite}"]
     if tests:
-        key, separator = ("test", ",") if suite == "jetstream" else ("__only", "|")
+        key, separator = {"jetstream": ("test", ","), "speedometer": ("suites", ",")}.get(suite, ("__only", "|"))
         query.append(key + "=" + perfrun.urllib.parse.quote(separator.join(tests)))
     if fps and suite == "motionmark":
         query.append(f"__fps={fps}")
@@ -168,10 +210,17 @@ def reduce(result):
             current = None
         elif event["kind"] == "fail":
             errors.append({"test": event["test"], "error": event["error"]})
-        elif event["kind"] == "log" and event.get("msg", "").startswith(("ERROR", "console.error")):
+        elif event["kind"] == "log" and event.get("msg", "").startswith(("ERROR", "console.error")) \
+                and "Got unused search params" not in event["msg"]:
             errors.append({"test": current, "error": event["msg"]})
         elif event["kind"] == "done":
             done = event["data"]
+            if "Geomean" in done:
+                # Speedometer gives times, and scores only their mean. Its own rule turns a time into a score.
+                ms = {name: round(value["mean"], 3) for name, value in done.items()
+                      if "/" not in name and not name.startswith("Iteration-") and name not in ("Geomean", "Score")}
+                scores = {name: 1000 / value for name, value in ms.items()}
+                done = {"score": done["Score"]["mean"]}
     # The harness stops waiting at a failure as well as at the end.
     status = "failed" if result["status"] == "ok" and not done else result["status"]
     sample = {"status": status, "seconds": round(result["wall_total"], 1),
@@ -285,10 +334,47 @@ def read(paths):
     return suites
 
 
+def add_speed(entry, stage, path=SPEED):
+    """Add a Speedometer run to the history, in place of an earlier one of the same stage.
+
+    Every browser keeps its score and its times in each round, so that rounds can be compared in pairs.
+    A round that failed is null."""
+    setup = entry["setup"]
+    if setup["source"] != SPEEDOMETER:
+        raise ValueError(f"The history is of Speedometer {SPEEDOMETER}")
+    history = json.loads(path.read_text())["runs"] if path.exists() else []
+    names = [patch["name"] for patch in PINS["patches"]]
+    rounds = sorted({(record["report"], record["round"]) for record in entry["records"]})
+    results = {}
+    for browser in setup["browsers"]:
+        found = {(record["report"], record["round"]): record for record in entry["records"]
+                 if record["browser"] == browser and record["status"] == "ok"}
+        if not found:
+            raise ValueError(f"{browser} finished no round")
+        if any(record["alone"] or record.get("skipped") for record in found.values()):
+            raise ValueError("The history only has whole runs of Speedometer")
+        tests = sorted(set().union(*(record["ms"] for record in found.values())))
+        results[browser] = {
+            "scores": [found[key]["score"] and round(found[key]["score"], 3) if key in found else None for key in rounds],
+            "ms": {test: [found[key]["ms"][test] if key in found else None for key in rounds] for test in tests}}
+    run = {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
+           "results": results}
+    runs = [old for old in history if old["stage"] != stage] + [run]
+    runs.sort(key=lambda run: names.index(run["stage"]))
+    # One line for each run keeps the file readable and its changes small.
+    rows = ",\n".join(json.dumps(run, separators=(",", ":")) for run in runs)
+    path.write_text(f'{{"source": "{SPEEDOMETER}", "runs": [\n{rows}\n]}}\n')
+
+
 def save(paths, stage, path=SAVED):
     """Replace the saved results of each suite in these reports. The stage is the last patch in the Servo build."""
     data = json.loads(path.read_text()) if path.exists() else {}
-    for suite, entry in read(paths).items():
+    suites = read(paths)
+    if speed := suites.pop("speedometer", None):
+        add_speed(speed, stage)
+    if not suites:
+        return
+    for suite, entry in suites.items():
         summary = summarize(entry["records"])
         for browser in summary.values():
             for key in ("score", "spread"):
@@ -305,13 +391,18 @@ def run(args):
     source = args.source or ROOT / ".runs" / "ext" / SUITES[args.suite]["folder"]
     perfrun.MOUNTS[f"/{args.suite}/"] = source
     perfrun.HARNESS += REPORT
-    perfrun.Handler = Handler
+    if args.suite != "speedometer":
+        perfrun.Handler = Handler
     perfrun.finished = ended
     # Reading memory several times a second would disturb the scores.
     perfrun.group_rss_mb = lambda pgid: 0
+    if args.suite == "speedometer" and git(source, "rev-parse", "HEAD") != SPEEDOMETER:
+        raise SystemExit(f"Check out {SPEEDOMETER} in {source}")
     names = []
     for spec in args.browser:
         name, _, path = spec.partition("=")
+        if spec == "safari=webkit":
+            path = build_webkit(args.out.resolve().parent)
         perfrun.BROWSERS[name] = perfrun.browser_path(name, path)
         if not os.access(perfrun.BROWSERS[name], os.X_OK):
             raise SystemExit(f"{name}: {perfrun.BROWSERS[name]} is not an executable")
@@ -330,16 +421,18 @@ def run(args):
 
         fps = {"fps": args.fps} if args.suite == "motionmark" else {}
         write({"suite": args.suite, **fps, "date": date.today().isoformat(), "source": git(source, "rev-parse", "HEAD"),
-               "machine": machine(), "browsers": {name: version(perfrun.BROWSERS[name]) for name in names}})
+               "machine": machine(), "browsers": {name: browser_version(name) for name in names}})
         for index in range(args.rounds):
             # Drift on the machine should not fall on the same browser every round.
             order = names[index % len(names):] + names[:index % len(names)]
             for name in order:
+                if not args.busy:
+                    wait_until_idle()
                 chosen = [test for test in picked if test not in skips[name]]
                 loads = [[test] for test in chosen] if args.alone else [chosen if chosen != every else []]
                 for tests in loads:
                     task = job(args.suite, tests, args.fps)
-                    extra = args.servo_arg if name not in ("chrome", "firefox") else []
+                    extra = args.servo_arg if name not in perfrun.OTHERS else []
                     result = perfrun.run_one(name, task, port, index, extra)
                     sample = {"browser": name, "round": index, "test": tests[0] if args.alone else "all",
                               "alone": args.alone, **reduce(result)}
@@ -351,6 +444,28 @@ def run(args):
                     print(f"#{index} {name:10} {sample['test']:32} {sample['status']:9} {sample['seconds']:7.1f}s "
                           f"{last:9.3f} {sample.get('stopped') or ''} {note}", flush=True)
     server.shutdown()
+
+
+def browser_version(name):
+    if name != "safari":
+        return version(perfrun.BROWSERS[name])
+    # The web view runs the system's WebKit, which comes with this Safari.
+    with open("/Applications/Safari.app/Contents/Info.plist", "rb") as file:
+        return "Safari " + plistlib.load(file)["CFBundleShortVersionString"]
+
+
+def wait_until_idle(limit=1800):
+    """Other work on the machine makes every browser slower, and not evenly."""
+    most = max(1, IDLE * os.cpu_count())
+    for waited in itertools.count(step=15):
+        load = os.getloadavg()[0]
+        if load < most:
+            return
+        if waited >= limit:
+            raise SystemExit(f"The machine is still busy after {limit // 60} minutes, with a load of {load:.1f}")
+        if not waited:
+            print(f"Waiting for other work to finish. The load is {load:.1f}.", flush=True)
+        time.sleep(15)
 
 
 def skipped(specs, browser):
@@ -374,7 +489,7 @@ def main():
     parser.add_argument("--suite", choices=SUITES)
     parser.add_argument("--source", type=Path, help="clone of the benchmark, by default under .runs/ext")
     parser.add_argument("--browser", action="append", default=[], metavar="NAME=PATH",
-                        help="chrome, firefox or any name for a Servo build")
+                        help="chrome, firefox, safari=webkit or any name for a Servo build")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--fps", type=int, default=60,
                         help="frame rate MotionMark aims for; 0 leaves it to the page (default: 60)")
@@ -382,6 +497,7 @@ def main():
     parser.add_argument("--skip", action="append", default=[], metavar="[NAME=]TEST",
                         help="test to leave out, in one browser or in all")
     parser.add_argument("--alone", action="store_true", help="start a browser for every test")
+    parser.add_argument("--busy", action="store_true", help="don't wait for other work on the machine to finish")
     parser.add_argument("--servo-arg", action="append", default=[])
     parser.add_argument("--out", type=Path)
     parser.add_argument("--summary", nargs="+", type=Path, metavar="FILE")
