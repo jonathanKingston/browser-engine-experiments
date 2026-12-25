@@ -1,0 +1,284 @@
+Subject: [PATCH] layout: Add the suppression triggers of scroll anchoring
+
+diff --git a/components/config/compat/compat_scroll_anchoring_transforms_enabled.md b/components/config/compat/compat_scroll_anchoring_transforms_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9b48ab46a07ba1371393ab0a0998a13b889cc28
+--- /dev/null
++++ b/components/config/compat/compat_scroll_anchoring_transforms_enabled.md
+@@ -0,0 +1,2 @@
++Don't follow a scroll anchor that moves because of `translate`, `rotate`, `scale` or `offset`, as
++Chromium does. The specification only lists `transform`, so an animation of the others scrolls.
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 55749c847d255150b2c79e7a8c4f5e1ad311b7f8..469f900ea941776ee705a5bbd08d3af84a7cb881 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -38,7 +38,7 @@ use webrender_api::units::{DeviceSize, LayoutSize};
+ 
+ use crate::cell::{ArcRefCell, WeakRefCell};
+ use crate::counters::CounterValues;
+-use crate::display_list::image_raster_size;
++use crate::display_list::{ScrollAnchoringSuppressions, image_raster_size};
+ use crate::dom::LayoutBox;
+ use crate::fragment_tree::FragmentFlags;
+ use crate::geom::LogicalVec2;
+@@ -223,6 +223,10 @@ pub(crate) struct LayoutContext<'a> {
+     /// Counter output resolved before parallel box construction.
+     pub counter_values: &'a mut CounterValues,
+ 
++    /// Collects the style changes that keep scroll containers from following their scroll
++    /// anchor. `None` if there are no anchors.
++    pub scroll_anchoring_suppressions: Option<Mutex<ScrollAnchoringSuppressions>>,
++
+     /// Intrinsic sizes recorded at the last rendering update.
+     pub remembered_sizes: &'a RwLock<RememberedSizes>,
+ 
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index c536f06a8df0925a3b6bfe6bfbc0c1d392692185..10c19e644224eb993fbef0e4fa41806416ee4330 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -122,7 +122,7 @@ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest, cursor};
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
+-pub(crate) use scroll_anchoring::ScrollAnchoringState;
++pub(crate) use scroll_anchoring::{ScrollAnchoringState, ScrollAnchoringSuppressions};
+ pub(crate) use scroll_snap::ScrollSnapState;
+ pub(crate) use snapshot::{CapturedNodes, SnapshotAreaCollector};
+ pub(crate) use stacking_context::*;
+diff --git a/components/layout/display_list/scroll_anchoring.rs b/components/layout/display_list/scroll_anchoring.rs
+index c3b1d27a7c28cfd55daf77cbd69e1445d4301323..1ee6f02d0c59c7ed80912498907be6449b14d727 100644
+--- a/components/layout/display_list/scroll_anchoring.rs
++++ b/components/layout/display_list/scroll_anchoring.rs
+@@ -13,10 +13,12 @@ use layout_api::{
+ };
+ use malloc_size_of_derive::MallocSizeOf;
+ use paint_api::display_list::{ScrollTree, ScrollableNodeInfo, SpatialTreeNodeInfo};
++use parking_lot::Mutex;
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::id::ScrollTreeNodeId;
++use servo_config::compat;
+ use style::computed_values::position::T as Position;
+ use style::dom::{NodeInfo, OpaqueNode};
+ use style::logical_geometry::WritingMode;
+@@ -59,6 +61,48 @@ pub(crate) struct ScrollAnchoringState {
+ }
+ 
+ impl ScrollAnchoringState {
++    pub(crate) fn has_anchors(&self) -> bool {
++        !self.anchors.is_empty()
++    }
++
++    /// Leave the containers of some style changes where they are, even if these changes move
++    /// their anchors. The nodes in `suppressions` have to be in the flat tree.
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#suppression-triggers>
++    pub(crate) fn suppress(&mut self, suppressions: ScrollAnchoringSuppressions) {
++        let ScrollAnchoringSuppressions {
++            changed_nodes,
++            repositioned_nodes,
++        } = suppressions;
++        if changed_nodes.is_empty() {
++            return;
++        }
++        let mut containers = FxHashSet::default();
++        for node in repositioned_nodes {
++            for ancestor in inclusive_ancestors(node_from_opaque(node)) {
++                if !containers.insert(ancestor.opaque()) {
++                    break;
++                }
++            }
++        }
++        self.anchors.retain(|id, anchor| {
++            let container =
++                (!id.is_root()).then(|| OpaqueNode(node_id_from_scroll_id(id.0 as usize)));
++            for ancestor in inclusive_ancestors(node_from_opaque(anchor.node)) {
++                let ancestor = ancestor.opaque();
++                if changed_nodes.contains(&ancestor) {
++                    return false;
++                }
++                if Some(ancestor) == container {
++                    break;
++                }
++            }
++            match container {
++                Some(container) => !containers.contains(&container),
++                None => containers.is_empty(),
++            }
++        });
++    }
++
+     /// Select other anchors before the next change to the layout, because something else has
+     /// scrolled a container. It can be a part of other containers and have their anchors in it.
+     /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-invalidation>
+@@ -233,6 +277,72 @@ impl ScrollAnchoringState {
+     }
+ }
+ 
++/// Style changes that keep scroll containers where they are.
++/// <https://drafts.csswg.org/css-scroll-anchoring/#suppression-triggers>
++#[derive(Default)]
++pub(crate) struct ScrollAnchoringSuppressions {
++    /// These matter to a container if they are on the path from its anchor to itself.
++    changed_nodes: FxHashSet<OpaqueNode>,
++    /// The nodes that have become absolutely positioned, or no longer are. These matter to all
++    /// containers around them.
++    repositioned_nodes: Vec<OpaqueNode>,
++}
++
++impl ScrollAnchoringSuppressions {
++    pub(crate) fn note_changed_style(
++        suppressions: &Mutex<Self>,
++        node: OpaqueNode,
++        old_style: &ComputedValues,
++        new_style: &ComputedValues,
++    ) {
++        let (old_box, new_box) = (old_style.get_box(), new_style.get_box());
++        let (old_position, new_position) = (old_style.get_position(), new_style.get_position());
++        let (old_margin, new_margin) = (old_style.get_margin(), new_style.get_margin());
++        let (old_padding, new_padding) = (old_style.get_padding(), new_style.get_padding());
++        let changed = old_position.top != new_position.top ||
++            old_position.left != new_position.left ||
++            old_position.right != new_position.right ||
++            old_position.bottom != new_position.bottom ||
++            old_margin.margin_top != new_margin.margin_top ||
++            old_margin.margin_right != new_margin.margin_right ||
++            old_margin.margin_bottom != new_margin.margin_bottom ||
++            old_margin.margin_left != new_margin.margin_left ||
++            old_padding.padding_top != new_padding.padding_top ||
++            old_padding.padding_right != new_padding.padding_right ||
++            old_padding.padding_bottom != new_padding.padding_bottom ||
++            old_padding.padding_left != new_padding.padding_left ||
++            old_position.width != new_position.width ||
++            old_position.height != new_position.height ||
++            old_position.min_width != new_position.min_width ||
++            old_position.min_height != new_position.min_height ||
++            old_position.max_width != new_position.max_width ||
++            old_position.max_height != new_position.max_height ||
++            old_box.position != new_box.position ||
++            old_box.transform != new_box.transform ||
++            (compat!(compat_scroll_anchoring_transforms_enabled) &&
++                (old_box.translate != new_box.translate ||
++                    old_box.rotate != new_box.rotate ||
++                    old_box.scale != new_box.scale ||
++                    old_box.offset_path != new_box.offset_path ||
++                    old_box.offset_distance != new_box.offset_distance ||
++                    old_box.offset_rotate != new_box.offset_rotate ||
++                    old_box.offset_anchor != new_box.offset_anchor ||
++                    old_box.offset_position != new_box.offset_position)) ||
++            // This is no trigger, but can exclude the anchor.
++            old_box.overflow_anchor != new_box.overflow_anchor;
++        if !changed {
++            return;
++        }
++        let mut suppressions = suppressions.lock();
++        suppressions.changed_nodes.insert(node);
++        if old_box.position.is_absolutely_positioned() !=
++            new_box.position.is_absolutely_positioned()
++        {
++            suppressions.repositioned_nodes.push(node);
++        }
++    }
++}
++
+ /// The scroll containers that aren't at the start of their scrollable area.
+ fn scrolled_nodes(
+     scroll_tree: &ScrollTree,
+@@ -255,6 +365,16 @@ fn node_from_opaque<'dom>(node: OpaqueNode) -> ServoLayoutNode<'dom> {
+     unsafe { ServoLayoutNode::from_opaque(node) }
+ }
+ 
++/// A node and its ancestors in the flat tree.
++#[expect(unsafe_code)]
++fn inclusive_ancestors<'dom>(
++    node: ServoLayoutNode<'dom>,
++) -> impl Iterator<Item = ServoLayoutNode<'dom>> {
++    std::iter::successors(Some(node), |node| unsafe {
++        node.dangerous_flat_tree_parent()
++    })
++}
++
+ fn computed_style(node: ServoLayoutNode<'_>) -> Option<ServoArc<ComputedValues>> {
+     let data = node.as_element()?.style_data()?.element_data.borrow();
+     data.styles.get_primary().cloned()
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index dddaaf0ce2fbfede85fcb9e2c009767846b702fd..8d5b99b84984f396924b8647cac59773234c5500 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -2177,6 +2177,11 @@ impl LayoutThread {
+             intrinsic_queries: None,
+             query_contributions: Default::default(),
+             counter_values: &mut counter_values,
++            scroll_anchoring_suppressions: self
++                .scroll_anchoring_state
++                .borrow()
++                .has_anchors()
++                .then(Default::default),
+             remembered_sizes: &self.remembered_sizes,
+             auto_visibility_boxes: &self.auto_visibility_boxes,
+             skipped_contents_to_lay_out: &self.skipped_contents_to_lay_out,
+@@ -2253,6 +2258,11 @@ impl LayoutThread {
+                         .layout_node()
+                 })
+             };
++            if let Some(suppressions) = &layout_context.scroll_anchoring_suppressions {
++                self.scroll_anchoring_state
++                    .borrow_mut()
++                    .suppress(std::mem::take(&mut *suppressions.lock()));
++            }
+             if let Some(styled_root) = styled_root {
+                 let counters_removed = self.counters_removed.take();
+                 let counters_changed = traversal.counters_dirty() ||
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 4e3ad6917f43ba06ab8584f46f37189a61456c25..ac7072cc08c8a4300c1fe10eb3ed4bb4cd2d0c54 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -11,6 +11,7 @@ use layout_api::{
+ };
+ use script::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode, ServoLayoutNode};
+ use selectors::Element;
++use servo_arc::Arc as ServoArc;
+ use style::context::{SharedStyleContext, StyleContext};
+ use style::data::{ElementDataFlags, ElementStyles};
+ use style::dom::{NodeInfo, TElement, TNode};
+@@ -24,6 +25,7 @@ use style::values::computed::ContentVisibility;
+ use crate::BoxTree;
+ use crate::context::LayoutContext;
+ use crate::counters::uses_counters;
++use crate::display_list::ScrollAnchoringSuppressions;
+ use crate::dom::{DOMLayoutData, NodeExt};
+ use crate::fragment_tree::FragmentFlags;
+ use crate::layout_root::LayoutRoot;
+@@ -133,6 +135,12 @@ impl<'dom> DomTraversal<ServoDangerousStyleElement<'dom>> for RecalcStyle<'_> {
+             .then(|| element_data.styles.get_primary().cloned())
+             .flatten();
+ 
++        let old_anchoring_style = self
++            .context
++            .scroll_anchoring_suppressions
++            .as_ref()
++            .and_then(|_| element_data.styles.get_primary().cloned());
++
+         recalc_style_at(
+             self,
+             context,
+@@ -141,6 +149,19 @@ impl<'dom> DomTraversal<ServoDangerousStyleElement<'dom>> for RecalcStyle<'_> {
+             note_child,
+         );
+ 
++        if let Some(suppressions) = &self.context.scroll_anchoring_suppressions &&
++            let Some(old_style) = old_anchoring_style &&
++            let Some(new_style) = element_data.styles.get_primary() &&
++            !ServoArc::ptr_eq(&old_style, new_style)
++        {
++            ScrollAnchoringSuppressions::note_changed_style(
++                suppressions,
++                node.opaque(),
++                &old_style,
++                new_style,
++            );
++        }
++
+         // Marker styles are computed during box construction, so the restyle
+         // does not compare them. Do that here, before looking for changes that
+         // can renumber counters.
