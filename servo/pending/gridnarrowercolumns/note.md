@@ -1,0 +1,1 @@
+**Let a grid shrink when its tracks are sized again.** The spec sizes the columns a second time when the rows change a contribution. A grid that gets its width from its columns kept the width from the first pass, so the smaller columns left a gap. It now takes its size from the new tracks, also for rows. Drop when upstream updates the size.

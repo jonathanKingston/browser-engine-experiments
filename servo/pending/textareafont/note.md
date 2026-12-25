@@ -1,0 +1,1 @@
+**Give `<textarea>` a font of 13.3333px with the initial values of the rest.** It inherited the weight, the style and the width of the font. Its size was a part of the size of the parent, unlike in other browsers. Drop when upstream Servo changes the style sheet.

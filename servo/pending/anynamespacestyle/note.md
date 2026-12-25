@@ -1,0 +1,1 @@
+**Apply three user agent rules in any namespace.** The namespace of the user agent stylesheet kept the `:root` and `::selection` rules from SVG and MathML elements. The HTML namespace is now the default one, and these rules name any namespace. Drop when upstream writes these selectors with `*|*`.

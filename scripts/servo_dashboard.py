@@ -41,11 +41,11 @@ import servo_site_reports
 import servo_sites
 import servo_tls
 from servo_peers import firefox_safari
-from servo_pending import combine, entries, measured_with
+from servo_pending import combine, measured_with, reports
 from servo_results import comparisons, load_pair, transitions
 from servo_score import (
-    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
-    reference, settled, targets,
+    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, SETUP, focused_stages, full_revision, local_runs,
+    reference, run_name, settled, targets,
 )
 from setup import ROOT
 
@@ -67,6 +67,7 @@ OLDEST = 100
 OLD = "2016"
 # The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
 INTEROP = RESULTS / "interop.json.xz"
+SAFARI_SITES = RESULTS / "safari-sites.json"
 # Features that a browser plans to remove, with their tests. notes/features-being-removed.md says how they were chosen.
 REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
@@ -176,14 +177,14 @@ def focus_areas():
             for key, (name, years) in found.items() if not any(key < other for other in found)]
 
 
-def by_focus_area(areas, inventory, priority, ahead, browsers):
+def by_focus_area(areas, inventory, priority, latest, ahead, browsers):
     """Count the Interop tests at the pin by area and year, and list the ones left with their areas."""
     areas = sorted(((name, years, tests & inventory) for name, years, tests in areas),
                    key=lambda area: (-area[1][-1], -len(area[2] - ahead), area[0]))
 
     def row(name, years, tests):
         left = tests - ahead
-        return {"name": name, "years": years, "urls": len(tests), "expected": len(tests & ahead),
+        return {"name": name, "years": years, "urls": len(tests), "passed": len(tests & latest), "expected": len(tests & ahead),
                 "left": len(left), "priority_left": len(left & priority)}
 
     years = sorted({year for _, scored, _ in areas for year in scored}, reverse=True)
@@ -219,7 +220,7 @@ def readiness(checklist, measures, modules, areas):
 
     A check names WPT directories or areas to add up, or one of the measures. A check
     with neither has no saved result, unless its entry gives a value. A measure is empty
-    until its run is saved. A check whose state is absent is for something Servo has not built. The best browser is the one that passes the most of a check's pages.
+    until its run is saved. A WPT share also has the passes that the estimate expects. A check whose state is absent is for something Servo has not built. The best browser is the one that passes the most of a check's pages.
     """
     groups = []
     for group in checklist:
@@ -233,7 +234,7 @@ def readiness(checklist, measures, modules, areas):
                     if name not in table:
                         raise ValueError(f"No WPT directory or area named {name}")
                     counts.update(table[name])
-                check.update(passed=counts["latest"], urls=counts["urls"],
+                check.update(passed=counts["latest"], urls=counts["urls"], expected=counts["expected"],
                              browsers={product: counts[product] for product in MAJOR},
                              best=max(MAJOR, key=lambda product: counts[product]))
             elif key := check.pop("measure", None):
@@ -265,6 +266,34 @@ def site_measures(saved):
     }
 
 
+def safari_sites(saved):
+    """Sum up how the sampled sites are laid out in Servo and in Safari's engine, without and with the patches.
+
+    The figures take only the sites that both builds of Servo laid out.
+    """
+    both = [site for site in saved["sites"] if all("boxes" in site.get(run, {}) for run in ("before", "after"))]
+
+    def total(run):
+        visits = [site[run] for site in both]
+        return {"boxes": sum(visit["boxes"] for visit in visits) / len(visits),
+                "close": sum(visit["boxes"] >= .95 for visit in visits),
+                "heights": sum(100 * abs(servo - safari) <= safari for servo, safari in (visit["height"] for visit in visits))}
+
+    def row(site):
+        found = {"url": site["url"], "answered": site["recorded"]}
+        for run in ("before", "after"):
+            visit = site.get(run, {})
+            if "boxes" in visit:
+                servo, safari = visit["height"]
+                found[run] = {"boxes": visit["boxes"], "height": servo / safari, "pixels": visit.get("pixels")}
+        return found
+
+    return {"date": saved["date"], "webkit": saved["webkit"], "compared": len(both),
+            "before": total("before"), "after": total("after"),
+            "again": sum(site["again"] for site in both) / len(both),
+            "sites": [row(site) for site in saved["sites"]]}
+
+
 def advisory_measure(saved):
     """Give the known vulnerabilities in Servo's Rust crates, with the patches and without."""
     found = servo_advisories.counts(saved)["vulnerability"]
@@ -283,6 +312,7 @@ def baseline_measure(features, passed):
             f"full run. Of the newly available ones Servo passes {new['pass']['servo']} of {new['countable']}. "
             f"Another {uncounted} features have no page that can be counted. The rule matters: few features pass every page.")
     return {"passed": wide["pass"]["servo"], "urls": wide["countable"], "note": note,
+            **({"expected": wide["pass"]["ahead"]} if "ahead" in passed else {}),
             "browsers": {product: wide["pass"][product] for product in MAJOR},
             "best": max(MAJOR, key=lambda product: wide["pass"][product])}
 
@@ -543,13 +573,13 @@ def run_summary(name, results, browsers, groups, previous=None):
 
 
 def focused(index, priority, inventory, keep=dict):
-    """Count URL, assertion and crash changes for each measured build, and keep its changed statuses."""
+    """Count URL, assertion and crash changes for each measured build, and keep its changed statuses, before and after."""
     rows = []
     statuses = []
     for previous, measured in comparisons(focused_stages()):
         before, after = map(keep, load_pair(previous, measured[-1], inventory))
         delta = transitions(before, after, priority)
-        statuses.append({test: right for test, _, occurrence, _, right in changes(before, after)
+        statuses.append({test: (left, right) for test, _, occurrence, left, right in changes(before, after)
                          if not occurrence})
         rows.append({
             "first": measured[0]["name"], "last": measured[-1]["name"],
@@ -572,13 +602,38 @@ def estimate(results, start, end, measured, statuses):
     """Apply the URL changes from the pairs after a full run, in series order.
 
     Pairs may use another platform or an earlier base, so a URL that one leaves
-    unchanged says nothing new. Repeated gains count once.
+    unchanged says nothing new. Repeated gains count once. A pass in the full run
+    stays if the page fails in another way after a pair and didn't pass before it either.
+    Such a pair can have used a backend that never passes the page.
     """
     results = results.copy()
     for row, changed in zip(measured, statuses):
         if start < row["from"] and row["to"] <= end:
-            results.update(changed)
+            results.update({test: right for test, (left, right) in changed.items()
+                            if results.get(test) != "PASS" or "PASS" in (left, right)})
     return results
+
+
+def interop_steps(tests, inventory, index, last_full, waiting, found=None, covered=None):
+    """List the outcome changes of the Interop tests after the last full run, in the order the estimate applies its URLs."""
+    done, _, extra = covered or (set(), set(), {name for name, *_ in waiting})
+    start = index[found[1]["stages"][0]] if covered else last_full
+    before, after = [], []
+    for previous, measured in comparisons(focused_stages()):
+        first, last = index[measured[0]["name"]], index[measured[-1]["name"]]
+        early, late = last_full < first and last <= start, start < first
+        if (early or late) and not done.issuperset(stage["name"] for stage in measured):
+            changed = servo_interop_scores.outcome_changes(*load_pair(previous, measured[-1], inventory), tests)
+            (before if early else after).append([changed])
+    together = []
+    if covered:
+        _, data, *pair = found
+        repeats = [(repeat["before"], {**repeat["before"], **repeat["changed"]}) for repeat in data["repeats"]]
+        together = [[servo_interop_scores.repeated_changes([pair, *repeats], tests)]]
+    pending = [servo_interop_scores.outcome_changes(*pair, tests) if pair
+               else servo_interop_scores.claimed_changes(gained & tests, lost & tests)
+               for name, gained, lost, pair in waiting if name in extra]
+    return [*before, *together, *after, pending]
 
 
 def combined_run(found, browsers, groups, keep=dict):
@@ -633,16 +688,21 @@ def build(tentative=False):
     passes = {}
     previous = None
     latest_rows = None
+    last_platform = None
     full = list(local_runs())
     for entry, platform, rows in full:
-        name = entry["stage"]
+        name = run_name(entry)
         statuses = {test: row[0] for test, row in keep(rows).items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
-        summary["stage"] = index[name]
-        summary["servo"] = full_revision(name)
+        summary["stage"] = index[entry["stage"]]
+        summary["servo"] = full_revision(entry["stage"])
+        # The page marks a run whose score also moved because its setup is another one.
+        summary["setup"] = {key: platform.get(key) for key in SETUP}
+        summary["changed"] = [key for key in SETUP if last_platform and platform.get(key) != last_platform.get(key)]
+        last_platform = platform
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
         if runs:
-            expected = estimate(latest_rows, runs[-1]["stage"], index[name], measured, changed)
+            expected = estimate(latest_rows, runs[-1]["stage"], summary["stage"], measured, changed)
             expected, _ = run_summary(name, expected, browsers, groups)
             summary["estimated"] = {key: expected[key] for key in ("passed", "priority")}
         runs.append(summary)
@@ -655,7 +715,8 @@ def build(tentative=False):
     # Patches can affect each other and URLs outside their pairs. This is not a score.
     landed = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
     expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
-    waiting = [(name, keep(plus), keep(minus), paired) for name, plus, minus, paired in entries(inventory)]
+    unlanded = list(reports(inventory))
+    waiting = [(name, keep(plus), keep(minus), pair is not None) for name, plus, minus, pair in unlanded]
     batches = Counter(measured_with().values())
     found = servo_combined.load(runs=full)
     together = None
@@ -679,8 +740,12 @@ def build(tentative=False):
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 
+    interop_data = interop()
+    interop_tests = servo_interop_scores.scored_tests(servo_interop_scores.areas(interop_data))
+    steps = interop_steps(interop_tests, inventory, index, last_full["stage"], unlanded, found, covered)
+
     dates = first_added()
-    old = burndown(dates, priority, [*((name, index[name], passed) for name, passed in passes.items()),
+    old = burndown(dates, priority, [*((run["name"], run["stage"], passes[run["name"]]) for run in runs),
                                      ("landed", len(PINS["patches"]), landed_passed), ("pending", None, ahead)])
 
     fixed, dropped = priority_changes(priority, latest, ahead)
@@ -751,7 +816,7 @@ def build(tentative=False):
         overlap = keep({row["url"]: row for row in csv.DictReader(stream)})
     # The overlap list also keeps one focused stage that no full run covers.
     blitz = {"urls": len(overlap), "nightly": len(overlap.keys() & nightly_passed),
-             "runs": [[name, index[name], len(overlap.keys() & passed)] for name, passed in passes.items()],
+             "runs": [[run["name"], run["stage"], len(overlap.keys() & passes[run["name"]])] for run in runs],
              "focused": [STAGE, index[STAGE],
                          sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
@@ -764,19 +829,19 @@ def build(tentative=False):
     # The WebGL suite is outside the WPT inventory. It has its own section and one readiness check.
     webgl = webgl_suite(servo_extra_results.load(servo_extra_results.EXTRA / "webgl.tsv.gz"),
                         json.loads((servo_extra_results.EXTRA / "webgl.json").read_text()), index)
-    focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
+    focus = by_focus_area(focus_areas(), tests, priority, latest, ahead, browsers)
     numbered = full[-1][2]["acid/acid3/numbered-tests.html"][1]
     measures = {
         # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
-        "priority": {"passed": last_full["priority"], "urls": len(priority), "best": "firefox",
+        "priority": {"passed": last_full["priority"], "expected": claimed["priority"], "urls": len(priority), "best": "firefox",
                      "browsers": {product: len(browsers[product] & priority) for product in MAJOR}},
         # Acid3 counts its hundred numbered tests. Its picture and Acid2's are judged apart, as whole pages.
         "acid3": {"value": "{} of {}".format(sum(status == "PASS" for _, status in numbered), len(numbered))},
-        "acid_rendering": {"passed": len(ACID_PICTURES & latest), "urls": len(ACID_PICTURES),
+        "acid_rendering": {"passed": len(ACID_PICTURES & latest), "expected": len(ACID_PICTURES & ahead), "urls": len(ACID_PICTURES),
                            "best": max(MAJOR, key=lambda product: len(ACID_PICTURES & browsers[product])),
                            "browsers": {product: len(ACID_PICTURES & browsers[product]) for product in MAJOR}},
-        # Whole pages after the estimate, as in the table of focus areas.
-        "interop": {"passed": focus["totals"][0]["expected"], "urls": focus["totals"][0]["urls"], "estimated": True},
+        # Whole pages, as in the table of focus areas.
+        "interop": {key: focus["totals"][0][key] for key in ("passed", "expected", "urls")},
         "crashes": {"count": last_full["crashes"], "unpatched": nightly["crashes"]},
         "timeouts": {"count": last_full["timeouts"], "unpatched": nightly["timeouts"]},
         "media": {key: sum(row[source] for row in media["areas"])
@@ -789,7 +854,7 @@ def build(tentative=False):
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
-        "baseline": baseline_measure(features, {"servo": latest, **browsers}),
+        "baseline": baseline_measure(features, {"servo": latest, "ahead": ahead, **browsers}),
         "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
         "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
         "flaky": flaky_measure(servo_flaky.load(), index),
@@ -835,7 +900,7 @@ def build(tentative=False):
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
         "nightly": nightly, "runs": runs, "public": public, "nightlies": nightly_runs,
-        "history": servo_latest.history(latest, priority),
+        "history": servo_latest.history(latest, ahead, priority),
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
@@ -849,14 +914,15 @@ def build(tentative=False):
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
-        "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
+        "focus": {**{key: interop_data[key] for key in ("date", "wpt")}, **focus},
         # The official scores count tentative tests, so these do too.
-        "interop_scores": servo_interop_scores.load(interop(), full),
+        "interop_scores": servo_interop_scores.load(interop_data, full, steps),
         "positions": servo_positions.summary(servo_positions.load(), features, tests,
                                              {"servo": ahead, **{product: browsers[product] for product in MAJOR}}, inventory),
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
+        "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
         "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],

@@ -21,8 +21,10 @@ import json
 import lzma
 from urllib.request import urlopen
 
+from compare import outcomes
+from parity import changes
 from servo_latest import API, fetch, newest
-from servo_score import BROWSERS, PINS, RESULTS
+from servo_score import BROWSERS, PINS, RESULTS, run_name
 
 SCORES = RESULTS / "interop-scores.json.xz"
 OFFICIAL = "https://wpt.fyi/static/interop-{}-stable.csv"
@@ -45,6 +47,10 @@ def areas(data):
             for year, found in data["years"].items()}
 
 
+def scored_tests(years):
+    return set().union(*(tests for found in years.values() for _, tests in found.values()))
+
+
 def test_score(passed, status, total):
     return 1000 * passed // total if total else 1000 * (status == "PASS")
 
@@ -59,6 +65,51 @@ def local_scores(rows):
     """Score each test in one of our full runs."""
     return {test: test_score(sum(result == "PASS" for _, result in assertions), status, len(assertions))
             for test, (status, assertions) in rows.items()}
+
+
+def outcome_changes(before, after, tests):
+    """Map each harness result and assertion that differs in a pair to its result before and after."""
+    before, after = ({test: rows[test] for test in rows.keys() & tests} for rows in (before, after))
+    return {(test, name, occurrence): (left, right) for test, name, occurrence, left, right in changes(before, after)}
+
+
+def claimed_changes(gained, lost):
+    """Give the harness results that a list of whole pages stands for. It says nothing about single assertions."""
+    return {**{(test, "", 0): ("FAIL", "PASS") for test in gained}, **{(test, "", 0): ("PASS", "FAIL") for test in lost}}
+
+
+def repeated_changes(pairs, tests):
+    """Keep the results that start or stop passing in the first pair and in every repeat of it."""
+    first, *repeats = [{key: change for key, change in outcome_changes(*pair, tests).items() if "PASS" in change}
+                       for pair in pairs]
+    return {key: change for key, change in first.items()
+            if all(key in other and (other[key][1] == "PASS") == (change[1] == "PASS") for other in repeats)}
+
+
+def advance(rows, together):
+    """Apply changes that were measured apart but land together. A result that any of them loses is lost.
+
+    A pass stays when a pair has no pass before or after, because that pair can have used another platform.
+    A page that starts to pass has every assertion pass, even those that its pair never saw fail.
+    """
+    merged = {}
+    for changed in together:
+        for key, (left, right) in changed.items():
+            rank = 2 if left == "PASS" else right == "PASS"
+            if rank >= merged.get(key, (0,))[0]:
+                merged[key] = rank, right
+    rows = dict(rows)
+    touched = {}
+    for (test, name, occurrence), (rank, right) in merged.items():
+        found = touched.setdefault(test, {(key, number): status for (_, key, number), status in outcomes(test, rows[test])})
+        if rank or found.get((name, occurrence)) != "PASS":
+            found[name, occurrence] = right
+    for test, found in touched.items():
+        status = found.pop(("", 0))
+        # A result is empty when the assertion is gone.
+        rows[test] = status, [(name, "PASS" if status == "PASS" else result)
+                              for (name, _), result in found.items() if result]
+    return rows
 
 
 def broken(summary):
@@ -129,8 +180,11 @@ def save(data, path=SCORES):
     path.write_bytes(lzma.compress(json.dumps(saved, separators=(",", ":")).encode(), preset=9))
 
 
-def load(data, full, path=SCORES):
-    """Return the saved scores beside those of our own full runs."""
+def load(data, full, steps=(), path=SCORES):
+    """Return the saved scores beside those of our own full runs, and an estimate after later changes.
+
+    Each step holds changes that apply together, on top of the step before.
+    """
     saved = json.loads(lzma.decompress(path.read_bytes()))
     if (saved["reference"], saved["areas"]) != (PINS["reference_sha256"], data["wpt"]):
         raise ValueError("The reference results or the Interop areas changed. Run scripts/servo_interop.py --scores")
@@ -139,8 +193,14 @@ def load(data, full, path=SCORES):
     for entry, _, rows in full:
         scores = local_scores(rows)
         latest = {year: area_scores(scores, found) for year, found in years.items()}
-        runs.append({"name": entry["stage"], "scores": {year: year_score(found) for year, found in latest.items()}})
-    pinned = {**saved["pinned"], "local": latest}
+        runs.append({"name": run_name(entry), "scores": {year: year_score(found) for year, found in latest.items()}})
+    tests = scored_tests(years)
+    ahead = {test: row for test, row in rows.items() if test in tests}
+    for step in steps:
+        ahead = advance(ahead, step)
+    scores = local_scores(ahead)
+    pinned = {**saved["pinned"], "local": latest,
+              "ahead": {year: area_scores(scores, found) for year, found in years.items()}}
     return {"checked": saved["checked"], "official": saved["official"], "nightlies": saved["nightlies"], "runs": runs,
             "years": {year: {"scores": {name: year_score(scores[year]) for name, scores in pinned.items()},
                              "areas": [{"name": name, "tests": len(tests),

@@ -1,0 +1,1 @@
+**Support `filter()` images.** `background-image: filter(url(a.png), blur(2px))` was invalid. Stylo now parses the function. Raster images are filtered once and cached for each filter and color. Gradients are filtered while they are painted. Vector images and `url()` filters still paint without the filter. Drop when upstream supports the `filter()` image function.

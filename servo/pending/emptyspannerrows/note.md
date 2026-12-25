@@ -1,0 +1,1 @@
+**Give columns next to a spanner that leaves no space a height of a pixel.** Content after a spanner as tall as the multicol container filled 10,000 columns, which made the page scroll far. A row without height already did this. Drop when upstream Servo has CSS fragmentation.

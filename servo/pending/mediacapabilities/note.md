@@ -1,0 +1,1 @@
+**Add `navigator.mediaCapabilities`,** behind `dom_media_capabilities_enabled`. It reports what the media backend can decode and encode, and never says that this is power efficient. See [the results](../../notes/safari-gap-media.md#smaller-features).

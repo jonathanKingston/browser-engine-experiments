@@ -5,7 +5,7 @@ import csv
 import io
 
 from parity import area, score
-from servo_score import BROWSERS, PINS, RESULTS, local_runs, passing, reference
+from servo_score import BROWSERS, PINS, RESULTS, local_runs, passing, reference, run_name
 
 PEERS = ("chrome", "firefox", "safari")
 NAMES = {"chrome": "Chrome", "firefox": "Firefox", "safari": "Safari", "servo": "Servo"}
@@ -54,7 +54,8 @@ def render(servo, browsers, runs):
         f"at least two stable browsers pass {len(agreed):,} URLs. "
         f"Servo at `{name}` misses **{len(missed):,}** of them. "
         f"All three browsers pass **{len(missed & everyone):,}** of those misses.", "",
-        "The [complete local runs](../full) use macOS arm64, experimental features and dummy media. "
+        "The [complete local runs](../full) use macOS arm64, and experimental features. "
+        "The [score table](../progress.md#local-runs) names the media and WebRTC backends. "
         "The public products use different hosts and builds. "
         "The full comparison stops at the last complete local build. "
         "[Focused tests](../focused.md) of later changes are reported separately.", "",
@@ -148,7 +149,7 @@ def main():
     group.add_argument("--check", action="store_true", help="fail if the saved files are stale")
     args = parser.parse_args()
     servo, browsers = reference()
-    runs = [(entry["stage"], {test: row[0] for test, row in rows.items()})
+    runs = [(run_name(entry), {test: row[0] for test, row in rows.items()})
             for entry, _, rows in local_runs()]
     if args.missing:
         for test in missing_urls(browsers, runs[-1][1], args.missing):

@@ -23,17 +23,19 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 | Local [timerclear](full/timerclear.json.xz) | 90,712 / 95,184 (95.30%) | 105,982 / 120,442 (87.99%) | 107,389 / 128,648 (83.48%) | 1,203 | 2 | 319 |
 | Local [topanchormode](full/topanchormode.json.xz) | 91,275 / 95,184 (95.89%) | 106,701 / 120,442 (88.59%) | 108,120 / 128,648 (84.04%) | 1,075 | 2 | 319 |
 | Local [hyphensproperty](full/hyphensproperty.json.xz) | 91,962 / 95,184 (96.61%) | 107,680 / 120,442 (89.40%) | 109,128 / 128,648 (84.83%) | 1,027 | 2 | 319 |
+| Local [hyphensproperty-libwebrtc](full/hyphensproperty-libwebrtc.json.xz) | 92,067 / 95,184 (96.73%) | 107,806 / 120,442 (89.51%) | 109,258 / 128,648 (84.93%) | 1,061 | 2 | 319 |
+| Local [hyphensproperty-gstreamer](full/hyphensproperty-gstreamer.json.xz) | 92,194 / 95,184 (96.86%) | 108,030 / 120,442 (89.69%) | 109,489 / 128,648 (85.11%) | 751 | 3 | 319 |
 
-## Local [hyphensproperty](full/hyphensproperty.json.xz)
+## Local [hyphensproperty-gstreamer](full/hyphensproperty-gstreamer.json.xz)
 
 Each column counts that engine’s passes on the same URLs. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
 | Sample | URLs | Servo | Chrome | Safari | Firefox | Ladybird |
 |---|---:|---:|---:|---:|---:|---:|
-| Chrome and Safari | 95,184 | 91,962 (96.61%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
-| All three stable browsers | 92,701 | 90,245 (97.35%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
-| Any stable browser | 120,442 | 107,680 (89.40%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
-| All URLs | 128,648 | 109,128 (84.83%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
+| Chrome and Safari | 95,184 | 92,194 (96.86%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
+| All three stable browsers | 92,701 | 90,470 (97.59%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
+| Any stable browser | 120,442 | 108,030 (89.69%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
+| All URLs | 128,648 | 109,489 (85.11%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
 
 ## Focused rebase comparison
 
@@ -76,7 +78,7 @@ Upstream's `resvg` 0.51 and its new `align` mapping cost the patched build the c
 
 ## Local runs
 
-Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
+Local runs use macOS arm64 with Servo’s experimental WPT options. They use dummy media and the `rtc` build for WebRTC, unless the run repeats a stage or comes after one that does. A repeat is named after what it changed: `libwebrtc` can send audio and video, and `gstreamer` plays media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
 
 ## Public runs
 

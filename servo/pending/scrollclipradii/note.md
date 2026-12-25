@@ -1,0 +1,1 @@
+**Clip scroll containers at the inner border radius.** The overflow clip of a box with a border used the outer radius on the padding box, so contents were cut too much at the corners. Drop when upstream uses the inner radius.

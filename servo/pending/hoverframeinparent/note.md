@@ -1,0 +1,1 @@
+**Hover the `<iframe>` when the cursor is in its document.** The page around it got `mouseleave` for its elements, and `:hover` no longer matched them. A parent in another process does not get this yet. Send upstream.

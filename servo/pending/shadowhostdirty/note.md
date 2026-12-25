@@ -1,0 +1,1 @@
+**Restyle the slotted siblings of a changed child.** A change to a child of a shadow host could restyle siblings in other slots, which the traversal did not reach, because it started at the slot of the first one. It now starts at the host. Drop when upstream finds a common ancestor in the flat tree.

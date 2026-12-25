@@ -4,15 +4,17 @@ The entries whose names start with `js` and `wasm` patch [SpiderMonkey 153.8.0](
 
 ## Building
 
-Compiling SpiderMonkey takes about seven minutes on four cores. `scripts/replay_servo.py` downloads a finished library instead, if `servo/mozjs-library.json` exists and has one for exactly these patches and this system. It checks the SHA-256 hash, and the tree of the patched source has to match. There is only a library for Linux on x86_64. Everywhere else, and after any change to a patch, the build compiles SpiderMonkey. That needs Clang and Python.
+Compiling SpiderMonkey takes about seven minutes on four cores. `scripts/replay_servo.py` downloads a finished library instead, if `servo/mozjs-library.json` exists and has one for exactly these patches and this system. It checks the SHA-256 hash, and the tree of the patched source has to match. There is only a library for Linux on x86_64. Everywhere else, and after any change to a patch, the build compiles SpiderMonkey. That needs Clang 19 or newer and Python.
 
-The library holds object code, and the headers and bindings that `mozjs_sys` makes. None is published yet, so every build compiles SpiderMonkey for now. To publish one:
+The library holds object code, and the headers and bindings that `mozjs_sys` makes. The workflow [`mozjs-library.yml`](../../.github/workflows/mozjs-library.yml) builds it whenever a patch to SpiderMonkey changes on `main`, and publishes it as a release named after the tree of the patched source. A release is never replaced. Then
 
-1. Build `mozjs_sys` from the patched source with `MOZJS_CREATE_ARCHIVE=1`. It writes `libmozjs-x86_64-unknown-linux-gnu.tar.gz` to the target directory.
-2. Attach that file to a release of this repository.
-3. Put its URL and hash, and the output of `git write-tree` in `.runs/servo/mozjs`, in `servo/mozjs-library.json`, as `url`, `sha256` and `tree`. `system` is `x86_64-Linux`.
+```sh
+python3 scripts/mozjs_library.py --record
+```
 
-A library is only as trustworthy as the machine that made it. Set `"tree"` to another value to compile the source instead.
+downloads it and writes its URL and hash to `servo/mozjs-library.json`. That file is a normal change with a pull request, so a library is only used after its hash is on `main`. Until then, builds compile SpiderMonkey. `python3 scripts/mozjs_library.py --build DIR` makes the same library locally.
+
+A library is only as trustworthy as the machine that made it. The release links to the run that did. Set `"tree"` to another value to compile the source instead.
 
 A sanitizer build always compiles SpiderMonkey, because the sanitizer has to see its code.
 
@@ -29,5 +31,6 @@ All of test262 was run in a small program that links the engine, without modules
 | Pages | Cause |
 |---:|---|
 | 34 | `tco-*`: proper tail calls. The language requires them, but only Safari has them. |
-| About 40 | The test harness. It fails a page on `unhandledrejection`, unless the `load` event has ended the test first. HTML queues the rejection first. See [the notes on test262](atomics.md#pages-still-failing). |
+| 37 | The test harness. It fails a page on `unhandledrejection`, unless the `load` event has ended the test first. HTML queues the rejection first. See [the notes on test262](atomics.md#pages-still-failing). With [a fixed wrapper](../harness/README.md#unhandled-rejections-in-test262) they pass. |
 | 1 | `Intl.DateTimeFormat` with `era`, which needs newer data for the calendars in ICU. |
+| 2 | `wasm/jsapi/functions/entry*.html`: a start function that runs in a task of its own has no entry settings object. The realm would have to come from the outermost frame, which SpiderMonkey doesn't report to Servo. |
