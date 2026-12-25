@@ -12,8 +12,8 @@ from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, build, burndown,
     by_age, by_removal, devtools_measure, estimate,
     first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness, safari_sites,
-    multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
-    site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
+    multiprocess_measure, paired, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
+    site_report_measure, speed_changes, tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_dashboard import TEMPLATE
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference, settled
@@ -60,6 +60,21 @@ class DashboardTests(unittest.TestCase):
         # A pair on a backend that never passes the page can't take a pass away.
         self.assertEqual(estimate(results, 1, 2, measured, [{}, {"a": ("FAIL", "TIMEOUT"), "b": ("FAIL", "TIMEOUT")}]),
                          {**results, "a": "TIMEOUT"})
+
+    def test_paired_times_use_the_rounds_both_have(self):
+        found = paired([2, None, 2.2, 1.8], [1, 5, 1, 1])
+        self.assertAlmostEqual(found["ratio"], (2 * 2.2 * 1.8) ** (1 / 3))
+        self.assertTrue(found["low"] < 1.8 and found["high"] > 2.2)
+
+    def test_speed_changes_need_rounds_that_do_not_overlap(self):
+        def run(**ms):
+            return {"results": {"series": {"ms": ms}}}
+
+        before = run(A=[100, 101], B=[100, 130], C=[100, 101], D=[100, 101])
+        after = run(A=[110, None], B=[125, 126], C=[103, 104], D=[80, 81], E=[5, 5])
+        found = speed_changes(after, before)
+        self.assertEqual([row["name"] for row in found["slower"]], ["A"])
+        self.assertEqual([row["name"] for row in found["faster"]], ["D"])
 
     def test_equal_gains_and_losses_keep_their_own_urls(self):
         priority = {"fixed", "lost", "stable"}
@@ -480,13 +495,13 @@ class DashboardTests(unittest.TestCase):
         speed = data["speed"]
         ratios = [row["ratio"] for row in speed["suites"]]
         self.assertEqual(ratios, sorted(ratios, reverse=True))
-        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["total"]["ratio"], places=3)
-        self.assertEqual(speed["total"]["name"], "Geometric mean of 31")
-        self.assertEqual(PINS["patches"][speed["number"] - 1]["name"], speed["stage"])
-        self.assertFalse(set(speed["unfinished"]) & {row["name"] for row in speed["suites"]})
-        for row in [*speed["suites"], speed["total"]]:
+        # The time of all suites is the geometric mean of their own ratios.
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["runs"][-1]["against"]["ratio"], places=3)
+        for run in speed["runs"]:
+            self.assertEqual(PINS["patches"][run["number"] - 1]["name"], run["stage"])
+        for row in [*speed["suites"], *(run["against"] for run in speed["runs"])]:
             self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
-            self.assertLessEqual(row["slower"], row["low"] > 1)
+        self.assertFalse(set(speed["left_out"]) & {row["name"] for row in speed["suites"]})
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
