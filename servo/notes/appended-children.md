@@ -20,6 +20,7 @@ An append gets a damage of its own, a subset of the bits of `DescendantHasBoxDam
 | The style of the block | Adds damage of its own, so all is built. |
 | What the block above passed down | The block above is built again, so this one is not built in place. |
 | Anonymous boxes at the end, which can take in the new children | Boxes are kept up to the last block-level element in normal flow. The rest is built again. |
+| What is inside an anonymous box that is kept, such as a `<span>` between two blocks | An anonymous box has no element. It is reached through the `pseudo_boxes` of the block, which a full build empties. Those of kept boxes stay there, and their cached layout is dropped, since damage from inside does not reach them otherwise. |
 | `::first-line`, `::first-letter`, `::before`, `::after`, `::marker` | A block with one of them is built in full. |
 | Whether the block contains floats | If it did before, all is built. If it does now, its ancestors are built again. |
 | A rendered legend, slots, ruby, math | A `<fieldset>`, a shadow host, a slot and such containers are built in full. |
