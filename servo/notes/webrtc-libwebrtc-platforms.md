@@ -118,7 +118,7 @@ What each build has, by its symbols:
 | Profiles | Baseline, Constrained Baseline and Main, and High 4:4:4 to receive | Constrained Baseline and High |
 | Packetization modes | 0 and 1 | 1 |
 | Also linked | FFmpeg’s decoders for AAC, MP3, FLAC, Vorbis, Opus and PCM, which its list of codecs names | All of libwebrtc’s Objective-C SDK, with H.265 and capturers for cameras and screens |
-| Release binary | 290.0 MB to 293.2 MB | 240.7 MB to 242.8 MB, without debug information |
+| Release binary | 290.0 MB to 293.2 MB | 243.2 MB without debug information, of which about 2 MB for H.264 |
 
 * **Nothing uses what is also linked.** WebRTC only asks for H.264, and no code in Servo creates a capturer of the SDK. The other FFmpeg decoders cannot be left out without another archive, and the SDK is a single object file.
 * **macOS has no other decoder.** The archive has an adapter for FFmpeg there that offers H.264, but not the decoder behind it, so frames could never be shown.
@@ -131,10 +131,14 @@ The same 774 pages as for [the default](#default), before and after `rtch264`. I
 | Linux x86_64, before | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
 | Linux x86_64, H.264 on | 490 / 774 | 5,283 / 6,733 | 15 | 0 |
 | Linux x86_64, H.264 off | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
+| macOS arm64, H.264 on | 488 / 774 | 5,279 / 6,733 | 15 | 0 |
+| macOS arm64, H.264 off | 480 / 774 | 5,268 / 6,733 | 16 | 0 |
 
-* **Gained:** `RTCRtpParameters-codec.html?interop-2026`, `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`, `protocol/additional-codecs.html`, `protocol/codecs-subsequent-offer.https.html`, `protocol/rtp-demuxing.html`, `protocol/video-codecs.https.html` and `simulcast/h264.https.html`. Chrome and Safari pass all seven.
+* **Gained:** `RTCRtpParameters-codec.html?interop-2026`, `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`, `protocol/additional-codecs.html`, `protocol/codecs-subsequent-offer.https.html`, `protocol/rtp-demuxing.html`, `protocol/video-codecs.https.html` and `simulcast/h264.https.html`. Chrome and Safari pass all seven. One more assertion passes in `protocol/h264-unidirectional-codec-offer.https.html`.
 * **Lost:** nothing.
 * **Off:** every page and every assertion is as before.
+* **Again:** a second run on Linux with H.264 on has the same result for every assertion.
+* **On macOS:** the same seven pages are gained, on a GitHub runner with macOS 15. Two pages that pass on Linux fail there with H.264 on and off: one that measures the size of pictures, at 5 pictures a second, and one that raises the jitter buffer of audio. `protocol/handover-torture.html` only timed out with H.264 off. A check in `RTCRtpSender-maxFramerate.https.html` only failed with it on, with VP8 at 16 pictures a second where it wants 20. VideoToolbox sends and receives the same profiles, so `h264-unidirectional-codec-offer` has nothing to test there.
 * **Still failing:** `protocol/h264-fmtp-modifies-level.https.html` and both parts of `protocol/h264-profile-levels.https.html` need `requestVideoFrameCallback()`.
 
 What to know:
