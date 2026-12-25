@@ -91,6 +91,8 @@ CRATES = {
                        "collator_glue", "icu_collator", "icu_collator_data", "icu_collections", "icu_normalizer",
                        "icu_normalizer_data", "locale_glue", "normalizer_glue", "properties_glue",
                        "unicode_bidi_ffi", "utf16_iter", "utf8_iter"))),
+    "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
+                  "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
 
 

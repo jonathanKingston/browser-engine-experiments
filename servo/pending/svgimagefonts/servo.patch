@@ -1,0 +1,371 @@
+Subject: [PATCH] servo: Use fonts from inside SVG images
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index ee031544e172764550176180537360c81a0e223e..b82e7b8dd0c7276ba4c13dbd2cb1741f987ed302 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -114,6 +114,7 @@ fn parse_svg_document_in_memory(
+             // Do not try to load `href` in <image> as local file path.
+             None
+         });
++    let font_resolver = font_resolver.with_fonts_of(bytes);
+     let resolvers = usvg::Resolvers {
+         image_href: usvg::ImageHrefResolver {
+             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 51d7ddf74677b6c6574fd68230add5f014d95c6e..1069ee6cb57bb91e74a9afaee716ff6812803f97 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -46,6 +46,10 @@ impl FontResolver for DummyFontResolver {
+     fn generation(&self) -> usize {
+         0
+     }
++
++    fn with_fonts_of(self: Arc<Self>, _: &[u8]) -> Arc<dyn FontResolver> {
++        self
++    }
+ }
+ 
+ impl resvg::usvg::FontResolver for DummyFontResolver {
+diff --git a/components/script/event_loop/mod.rs b/components/script/event_loop/mod.rs
+index 803c1fb42e46542dd74d23017edc40c432ab9bc0..6ee55a5d3322ea5d883864da5a90ecec1d003689 100644
+--- a/components/script/event_loop/mod.rs
++++ b/components/script/event_loop/mod.rs
+@@ -10,6 +10,7 @@ mod script_mutation_observers;
+ #[expect(unsafe_code)]
+ pub(crate) mod script_thread;
+ pub(crate) mod script_window_proxies;
++mod svg_embedded_font;
+ pub(crate) mod svg_font;
+ pub(crate) mod timers;
+ pub(crate) mod webdriver_handlers;
+diff --git a/components/script/event_loop/svg_embedded_font.rs b/components/script/event_loop/svg_embedded_font.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6968fba509bfc14d8596f3c441202578e1b21b96
+--- /dev/null
++++ b/components/script/event_loop/svg_embedded_font.rs
+@@ -0,0 +1,195 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Fonts that an SVG image brings along. An image cannot load anything, so only the
++//! `@font-face` rules with a `data:` URL have an effect.
++//! <https://svgwg.org/svg2-draft/conform.html#secure-static-mode>
++
++use std::sync::Arc;
++
++use data_url::DataUrl;
++use fonts::FontContext;
++use fonts_traits::FontData;
++use net_traits::image_cache::FontResolver;
++use resvg::usvg::{self, Font, FontFamily, FontKey, roxmltree};
++use servo_arc::Arc as ServoArc;
++use servo_url::ServoUrl;
++use style::context::QuirksMode;
++use style::font_face::{ComputedFontStyleRange, FontFaceRule, Source};
++use style::media_queries::MediaList;
++use style::shared_lock::SharedRwLock;
++use style::stylesheets::{
++    AllowImportRules, CssRule, Origin, Stylesheet, StylesheetInDocument, UrlExtraData,
++};
++
++use crate::event_loop::svg_font::{SvgFontResolver, font_to_fontdescriptor};
++
++/// Tells the keys of embedded fonts and of the fonts of the page apart.
++const EMBEDDED_KEY: u64 = 1 << 63;
++
++#[derive(MallocSizeOf)]
++struct EmbeddedFont {
++    family: String,
++    weights: (f32, f32),
++    #[ignore_malloc_size_of = "Plain numbers"]
++    styles: Option<ComputedFontStyleRange>,
++    data: FontData,
++}
++
++impl EmbeddedFont {
++    fn new(rule: &FontFaceRule) -> Option<Self> {
++        let descriptors = &rule.descriptors;
++        let family = descriptors.font_family.as_ref()?.name.to_string();
++        let data = descriptors
++            .src
++            .as_ref()?
++            .0
++            .iter()
++            .filter(FontContext::is_supported_web_font_source)
++            .find_map(|source| {
++                let Source::Url(source) = source else {
++                    return None;
++                };
++                let url = source.url.url().filter(|url| url.scheme() == "data")?;
++                let (bytes, _) = DataUrl::process(url.as_str()).ok()?.decode_to_vec().ok()?;
++                FontData::sanitized(&bytes).ok()
++            })?;
++        let weights = descriptors
++            .font_weight
++            .as_ref()
++            .and_then(|range| range.compute())
++            .map_or((400., 400.), |range| (range.0.value(), range.1.value()));
++        let styles = descriptors
++            .font_style
++            .as_ref()
++            .and_then(|range| range.compute());
++        Some(Self {
++            family,
++            weights,
++            styles,
++            data,
++        })
++    }
++
++    /// How far this font is from the requested one.
++    fn distance(&self, font: &Font) -> (bool, f32) {
++        let style = font_to_fontdescriptor(font).style;
++        let has_style = match &self.styles {
++            Some(range) => (range.0..=range.1).contains(&style),
++            None => font.style() == usvg::FontStyle::Normal,
++        };
++        let weight = f32::from(font.weight());
++        let distance = (self.weights.0 - weight).max(weight - self.weights.1);
++        (!has_style, distance.max(0.))
++    }
++}
++
++/// Looks for a family in the fonts of an image before those of the page.
++#[derive(MallocSizeOf)]
++pub(super) struct EmbeddedFontResolver {
++    fonts: Vec<EmbeddedFont>,
++    #[conditional_malloc_size_of]
++    page: Arc<SvgFontResolver>,
++}
++
++impl EmbeddedFontResolver {
++    /// Returns `None` if the image has no fonts of its own.
++    pub(super) fn new(image: &[u8], page: &Arc<SvgFontResolver>) -> Option<Self> {
++        let image = std::str::from_utf8(image).ok()?;
++        if !image.contains("@font-face") || !image.contains("data:") {
++            return None;
++        }
++        let options = roxmltree::ParsingOptions {
++            allow_dtd: true,
++            ..Default::default()
++        };
++        let document = roxmltree::Document::parse_with_options(image, options).ok()?;
++        let mut fonts = vec![];
++        for element in document.descendants() {
++            if element.tag_name().name() != "style" {
++                continue;
++            }
++            let css: String = element
++                .children()
++                .filter(roxmltree::Node::is_text)
++                .filter_map(|text| text.text())
++                .collect();
++            collect_fonts(&css, &mut fonts);
++        }
++        (!fonts.is_empty()).then(|| Self {
++            fonts,
++            page: page.clone(),
++        })
++    }
++}
++
++fn collect_fonts(css: &str, fonts: &mut Vec<EmbeddedFont>) {
++    let lock = SharedRwLock::new();
++    let base = ServoUrl::parse("about:blank").expect("This is a valid URL");
++    let sheet = Stylesheet::from_str(
++        css,
++        UrlExtraData::from(base.into_url()),
++        Origin::Author,
++        ServoArc::new(lock.wrap(MediaList::empty())),
++        lock.clone(),
++        None,
++        None,
++        QuirksMode::NoQuirks,
++        AllowImportRules::No,
++    );
++    let guard = lock.read();
++    for rule in sheet.contents(&guard).rules(&guard) {
++        if let CssRule::FontFace(rule) = rule {
++            fonts.extend(EmbeddedFont::new(rule.read_with(&guard)));
++        }
++    }
++}
++
++impl usvg::FontResolver for EmbeddedFontResolver {
++    fn select_font(&self, font: &Font) -> Option<FontKey> {
++        let selected = font.families().iter().find_map(|family| {
++            let embedded = match family {
++                FontFamily::Named(name) => self
++                    .fonts
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, font)| font.family.eq_ignore_ascii_case(name))
++                    // The last of several equal rules wins.
++                    .rev()
++                    .min_by(|(_, a), (_, b)| {
++                        let (a, b) = (a.distance(font), b.distance(font));
++                        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
++                    }),
++                _ => None,
++            };
++            match embedded {
++                Some((index, _)) => Some(FontKey(EMBEDDED_KEY | index as u64)),
++                None => self.page.select_family(font, family),
++            }
++        });
++        selected.or_else(|| self.page.select_default_font(font))
++    }
++
++    fn select_fallback(&self, character: char, font: &Font, used: &[FontKey]) -> Option<FontKey> {
++        self.page.select_fallback(character, font, used)
++    }
++
++    fn load(&self, key: FontKey) -> Option<usvg::FontData> {
++        if key.0 & EMBEDDED_KEY == 0 {
++            return self.page.load(key);
++        }
++        let font = self.fonts.get((key.0 & !EMBEDDED_KEY) as usize)?;
++        Some(usvg::FontData::new(font.data.clone(), 0))
++    }
++}
++
++impl FontResolver for EmbeddedFontResolver {
++    fn generation(&self) -> usize {
++        self.page.generation()
++    }
++
++    fn with_fonts_of(self: Arc<Self>, _: &[u8]) -> Arc<dyn FontResolver> {
++        self
++    }
++}
+diff --git a/components/script/event_loop/svg_font.rs b/components/script/event_loop/svg_font.rs
+index ae0eaaf4d03189b34217d75e9f301e91bedc7e8a..a667d097d4b87c7d0fdda98c96d0076f348c8eee 100644
+--- a/components/script/event_loop/svg_font.rs
++++ b/components/script/event_loop/svg_font.rs
+@@ -24,6 +24,8 @@ use style::values::computed::{
+ };
+ use webrender_api::FontVariation;
+ 
++use crate::event_loop::svg_embedded_font::EmbeddedFontResolver;
++
+ /// The fonts that were resolved while the web fonts of the [`FontContext`] were at `generation`.
+ #[derive(Default, MallocSizeOf)]
+ struct ResolvedFonts {
+@@ -81,9 +83,35 @@ impl SvgFontResolver {
+         });
+         FontKey(index as u64)
+     }
++
++    /// The font to use if there is none of the families, like for other text.
++    pub(super) fn select_default_font(&self, font: &Font) -> Option<FontKey> {
++        self.select_family(font, &FontFamily::Serif)
++    }
++
++    /// The font of one of the families of `font`.
++    pub(super) fn select_family(&self, font: &Font, family: &FontFamily) -> Option<FontKey> {
++        let font_descriptor = font_to_fontdescriptor(font);
++        let family_descriptor =
++            FontFamilyDescriptor::new(fontfamily_to_singlefontfamily(family), FontSearchScope::Any);
++        let Some(font_template) = self
++            .context
++            .matching_templates(&font_descriptor, &family_descriptor)
++            .into_iter()
++            .next()
++        else {
++            log::debug!(
++                "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
++            );
++            return None;
++        };
++        let font_ref = self.context.font(font_template, &font_descriptor)?;
++        let data_and_index = font_ref.font_data_and_index().ok()?;
++        Some(self.font_key(data_and_index))
++    }
+ }
+ 
+-fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
++pub(super) fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
+     let style = match font.style() {
+         FontStyle::Normal => ServoFontStyle::normal(),
+         FontStyle::Italic => ServoFontStyle::ITALIC,
+@@ -161,43 +189,16 @@ impl resvg::usvg::FontResolver for SvgFontResolver {
+         }
+ 
+         let generation = self.context.web_font_generation();
+-        let font_descriptor = font_to_fontdescriptor(font);
+-
+-        for family in font.families() {
+-            let family_descriptor = FontFamilyDescriptor::new(
+-                fontfamily_to_singlefontfamily(family),
+-                FontSearchScope::Any,
+-            );
+-
+-            let Some(font_template) = self
+-                .context
+-                .matching_templates(&font_descriptor, &family_descriptor)
+-                .into_iter()
+-                .next()
+-            else {
+-                log::debug!(
+-                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
+-                );
+-                continue;
+-            };
+-
+-            let Some(font_ref) = self.context.font(font_template, &font_descriptor) else {
+-                continue;
+-            };
+-
+-            let Ok(data_and_index) = font_ref.font_data_and_index() else {
+-                continue;
+-            };
+-
+-            let font_key = self.font_key(data_and_index);
+-            let mut resolved_fonts = self.resolved_fonts();
+-            if resolved_fonts.generation == generation {
+-                resolved_fonts.fonts.insert(font.clone(), font_key);
+-            }
+-            return Some(font_key);
++        let font_key = font
++            .families()
++            .iter()
++            .find_map(|family| self.select_family(font, family))
++            .or_else(|| self.select_default_font(font))?;
++        let mut resolved_fonts = self.resolved_fonts();
++        if resolved_fonts.generation == generation {
++            resolved_fonts.fonts.insert(font.clone(), font_key);
+         }
+-
+-        None
++        Some(font_key)
+     }
+ 
+     fn select_fallback(
+@@ -281,4 +282,11 @@ impl FontResolver for SvgFontResolver {
+     fn generation(&self) -> usize {
+         self.context.web_font_generation()
+     }
++
++    fn with_fonts_of(self: Arc<Self>, image: &[u8]) -> Arc<dyn FontResolver> {
++        match EmbeddedFontResolver::new(image, &self) {
++            Some(resolver) => Arc::new(resolver),
++            None => self,
++        }
++    }
+ }
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index e10acac184848cba0d6bcef3dff66d6199c97e89..623093fee8b2f6a79c931d4535555cc887ea0cb3 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -28,6 +28,9 @@ use crate::{FetchResponseMsg, ReferrerPolicy};
+ pub trait FontResolver: resvg::usvg::FontResolver + Sync + Send + MallocSizeOfTrait {
+     /// A value that changes whenever fonts may resolve differently than before.
+     fn generation(&self) -> usize;
++
++    /// Also use the fonts that are inside an SVG image.
++    fn with_fonts_of(self: Arc<Self>, image: &[u8]) -> Arc<dyn FontResolver>;
+ }
+ 
+ pub type VectorImageId = PendingImageId;

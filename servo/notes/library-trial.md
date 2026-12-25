@@ -270,7 +270,9 @@ Of the new assertions, 3,996 are in one page, `pointer-events-fill-stroke-hittes
 * `text-font-face-load-image.html` needs `@font-face` inside an SVG image.
 * `getBoundingClientRect-svg.html` needs rectangles for a `Range` in SVG text.
 
-In 720 random changes to SVG text from script, no measurement or hit differed from new elements with the same content. Fourteen changes of style were drawn the same as a fresh page. `servo_fuzz.py --relayout` found the same two failures before and after, on 240 pages. We didn’t run the library apps or Speedometer again.
+In 720 random changes to SVG text from script, no measurement or hit differed from new elements with the same content. Fourteen changes of style were drawn the same as a fresh page. `servo_fuzz.py --relayout` found the same two failures before and after, on 240 pages. We didn’t run the library apps again. Speedometer’s `React-Stockcharts-SVG` and `Charts-observable-plot` stay within the spread of ten runs.
+
+Two more entries follow. With `svgpagefont`, text whose page CSS names only fonts that are missing or still loading disappeared. That was our regression, and `svgfontfallback` fixes it. `svginheritstyle` leaves font properties that an element inherits out of the copy that is drawn. Drawing is still slower than before the text entries. With 1,000 labels and the `font` shorthand, a draw takes 75 ms of CPU without them, 95 ms with them, and 89 ms with `svginheritstyle`.
 
 In a quick build, measuring 1,000 labels takes about 0.2 seconds the first time. A hit test over them takes about 6 ms, from about 1 ms.
 
