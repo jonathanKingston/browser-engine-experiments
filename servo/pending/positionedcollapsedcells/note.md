@@ -1,0 +1,1 @@
+**Keep collapsed borders visible around positioned cells.** The background of a positioned cell or row is painted after the borders of its table, and hid them. It now ends at the padding edge there. See [csswg-drafts issue 11570](https://github.com/w3c/csswg-drafts/issues/11570). Drop when upstream Servo does this.
