@@ -5,7 +5,7 @@ DEF=$(sed -n 's/^defines = //p' "$A/webrtc.ninja" | head -1 | sed 's/\\\\"/"/g; 
 [ "$5" = off ] && DEF=${DEF/-DWEBRTC_USE_H264/}
 F=(-std=c++20 -O1 -w -fPIC "-I$A/include/third_party/abseil-cpp" "-I$A/include" "-I$SH")
 if [ "$(uname)" = Darwin ]; then
-  F+=("-I$A/include/sdk/objc"); SRC=("$here/roundtrip.cc"); [ "$5" = off ] || SRC+=("$SH/videotoolbox.mm")
+  F+=("-I$A/include/sdk/objc" "-I$A/include/sdk/objc/base"); SRC=("$here/roundtrip.cc"); [ "$5" = off ] || SRC+=("$SH/videotoolbox.mm")
   L=(-lc++ "$A/lib/libwebrtc.a"); for f in AVFoundation AudioToolbox CoreAudio CoreFoundation CoreGraphics Foundation Security AppKit CoreImage CoreMedia CoreVideo Metal MetalKit QuartzCore VideoToolbox; do L+=(-framework $f); done
 else
   F+=(-nostdinc++ "-isystem$A/include/third_party/libc++/src/include" "-isystem$A/include/third_party/libc++abi/src/include" "-I$A/include/buildtools/third_party/libc++"); SRC=("$here/roundtrip.cc" "$here/x11.cc")
