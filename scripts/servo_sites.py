@@ -38,6 +38,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from replay_servo import process_flags
 from servo_fuzz import signature
 from servo_score import DATA, PINS, RESULTS
 
@@ -153,7 +154,7 @@ def launch(name, binary, port, temp, proxy=None):
                    "prefs": {"network.proxy.allow_hijacking_localhost": True} if proxy else {}}
         return [DRIVERS[name], "--port", str(port)], {"moz:firefoxOptions": options, **through}
     # The fuzzer's flags. It also starts a browser for each page, and a panic ends the process.
-    return [str(binary), f"--webdriver={port}", "--headless", "--hard-fail", "--temporary-storage",
+    return [str(binary), *process_flags(binary), f"--webdriver={port}", "--headless", "--hard-fail", "--temporary-storage",
             "--enable-experimental-web-platform-features", "--config-dir", f"{temp}/config",
             "--window-size", f"{width}x{height}",
             *([f"--certificate-path={proxy[1]}", f"--pref=network_http_proxy_uri=http://{address}",

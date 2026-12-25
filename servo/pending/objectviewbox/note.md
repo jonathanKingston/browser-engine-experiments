@@ -1,0 +1,1 @@
+**Complete `object-view-box`.** The property only changed what is painted. The size of the view box is now also the natural size of the image, so it decides the automatic size and the aspect ratio. Animations between two rectangles interpolate. Drop when upstream uses the view box as the natural size.

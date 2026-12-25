@@ -869,7 +869,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 784. **Select the legacy listener list on fallback.** Look up legacy listeners separately when dispatching a trusted event without a matching modern listener.
 785. **Check wheel listener options before dispatch.** Consult the existing listener bucket without invoking script.
 786. **Route trusted wheel events to legacy handlers.** Use the trusted event fallback for mousewheel listeners.
-787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch.
+787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch. [One popover page expects the opposite](notes/inactive-event-targets.md).
 788. **Associate click activation with its pointer.** Carry the initiating device information through activation and context menu handling.
 789. **Preserve the pointer source for mouse compatibility events.** Keep the pointer identifier and type on clicks produced by the mouse compatibility path.
 790. **Dispatch auxiliary clicks for the secondary button.** Include the secondary button among the non-primary click sources.
@@ -2470,7 +2470,7 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
 
 Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
-Add `--multiprocess` to run pages in content processes. The report records it, and `scripts/servo_modes.py` compares runs of the two modes. See the [multiprocess notes](notes/multiprocess.md) for known differences and a short page list.
+Runs use one process, also with builds that give each site its own by default, so that they compare with earlier ones. Add `--multiprocess` to run pages in content processes. The report records it, and `scripts/servo_modes.py` compares runs of the two modes. See the [multiprocess notes](notes/multiprocess.md) for known differences and a short page list.
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 

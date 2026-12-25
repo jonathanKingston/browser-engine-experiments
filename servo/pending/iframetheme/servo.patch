@@ -1,0 +1,248 @@
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -754,6 +754,8 @@ impl ReplacedContents {
+                             size,
+                             hidpi_scale_factor: Scale::new(hidpi_scale_factor),
+                             device_size: layout_context.device_size.cast_unit(),
++                            // Script knows this, and updates it without a new layout.
++                            embedding_theme: None,
+                         },
+                     },
+                 );
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -1137,6 +1137,7 @@ impl WebViewRenderer {
+                     hidpi_scale_factor: device_pixel_ratio,
+                     size: layout_viewport,
+                     device_size: self.screen_size,
++                    embedding_theme: None,
+                 },
+                 WindowSizeType::Resize,
+             ),
+diff --git a/components/script/dom/document/iframe_collection.rs b/components/script/dom/document/iframe_collection.rs
+--- a/components/script/dom/document/iframe_collection.rs
++++ b/components/script/dom/document/iframe_collection.rs
+@@ -6,17 +6,19 @@ use std::cell::Ref;
+ use std::default::Default;
+ use std::iter;
+ 
+-use embedder_traits::ViewportDetails;
++use embedder_traits::{Theme, ViewportDetails};
+ use js::context::{JSContext, NoGC};
+ use layout_api::IFrameSizes;
+ use paint_api::PinchZoomInfos;
+ use script_bindings::cell::DomRefCell;
+ use servo_base::id::BrowsingContextId;
+ use servo_constellation_traits::{IFrameSizeMsg, ScriptToConstellationMessage, WindowSizeType};
++use style::values::specified::color::ColorSchemeFlags;
+ 
+ use crate::dom::NodeTraits;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::element::Element;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlembedelement::HTMLEmbedElement;
+ use crate::dom::html::htmlframeelement::HTMLFrameElement;
+@@ -200,7 +202,12 @@ impl IFrameCollection {
+                 // Batch resize message to any local `Pipeline`s now, rather than waiting for them
+                 // to filter asynchronously through the `Constellation`. This allows the new value
+                 // to be reflected immediately in layout.
+-                let viewport_details = iframe_size.viewport_details;
++                let viewport_details = ViewportDetails {
++                    embedding_theme: self
++                        .viewport_details(browsing_context_id)
++                        .and_then(|details| details.embedding_theme),
++                    ..iframe_size.viewport_details
++                };
+                 with_script_thread(|script_thread| {
+                     script_thread.handle_resize_message(
+                         iframe_size.pipeline_id,
+@@ -244,6 +251,66 @@ impl IFrameCollection {
+         }
+     }
+ 
++    /// Give the `<iframe>`s that have a size the color scheme of their element, which can change
++    /// without a new layout.
++    /// <https://drafts.csswg.org/css-color-adjust/#preferred>
++    pub(crate) fn update_themes(&self, cx: &mut JSContext, window: &Window) {
++        if self.iframes.borrow().is_empty() {
++            return;
++        }
++        let window_theme = window.theme();
++        let changed: Vec<_> = self
++            .iframes
++            .safe_borrow_mut(cx.no_gc())
++            .iter_mut()
++            .filter_map(|iframe| {
++                let size = iframe.size.as_mut()?;
++                let style = iframe.element.upcast::<Element>().style_without_reflow()?;
++                let color_scheme = style.get_inherited_ui().color_scheme_bits();
++                let is_dark = color_scheme.contains(ColorSchemeFlags::DARK);
++                // The preference decides if the element supports both or doesn't say.
++                let theme = if is_dark == color_scheme.contains(ColorSchemeFlags::LIGHT) {
++                    window_theme
++                } else if is_dark {
++                    Theme::Dark
++                } else {
++                    Theme::Light
++                };
++                if size.embedding_theme.replace(theme) == Some(theme) {
++                    return None;
++                }
++                Some((
++                    iframe.element.browsing_context_id()?,
++                    iframe.element.pipeline_id(),
++                    *size,
++                ))
++            })
++            .collect();
++        if changed.is_empty() {
++            return;
++        }
++        let messages = changed
++            .into_iter()
++            .map(|(browsing_context_id, pipeline_id, size)| {
++                if let Some(pipeline_id) = pipeline_id {
++                    with_script_thread(|script_thread| {
++                        script_thread.handle_resize_message(
++                            pipeline_id,
++                            size,
++                            WindowSizeType::Resize,
++                        )
++                    });
++                }
++                IFrameSizeMsg {
++                    browsing_context_id,
++                    size,
++                    type_: WindowSizeType::Resize,
++                }
++            })
++            .collect();
++        window.send_to_constellation(ScriptToConstellationMessage::IFrameSizes(messages));
++    }
++
+     pub(crate) fn iter(&self) -> impl Iterator<Item = DomRoot<HTMLElement>> + use<'_> {
+         let mut items = Some(Ref::map(self.iframes.borrow(), |vec| &vec[..]));
+         iter::from_fn(move || {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3401,6 +3401,7 @@ impl Window {
+             document
+                 .iframes()
+                 .handle_new_iframe_sizes_after_layout(cx, self, iframe_sizes);
++            document.iframes().update_themes(cx, self);
+         }
+ 
+         if reflow_result
+@@ -4407,7 +4408,12 @@ impl Window {
+     /// triggering a reflow if any change occurred.
+     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
+         let viewport_size_changed = self.viewport_details.get().size != viewport_details.size;
++        let theme_changed =
++            self.viewport_details.get().embedding_theme != viewport_details.embedding_theme;
+         self.viewport_details.set(viewport_details);
++        if theme_changed {
++            self.refresh_theme();
++        }
+         if !self.layout_mut().set_viewport_details(viewport_details) {
+             return;
+         }
+@@ -4473,20 +4479,27 @@ impl Window {
+         self.webview_state.theme.get()
+     }
+ 
+-    pub(crate) fn refresh_theme(&self) {
++    /// The preferred color scheme of the document.
++    pub(crate) fn theme(&self) -> Theme {
+         // The theme is chosen in this order of precedence:
+         //  1. The devtools theme override
+         //  2. The Document theme
+-        //  3. The theme set on the WebView
++        //  3. The theme from the `<iframe>` that the document is in
++        //  4. The theme set on the WebView
+         let document = self.Document();
+-        let new_theme = document
++        document
+             .theme_override()
+             .or(document.theme())
+-            .unwrap_or(self.webview_theme());
+-        if !self.layout_mut().set_theme(new_theme) {
++            .or(self.viewport_details.get().embedding_theme)
++            .unwrap_or(self.webview_theme())
++    }
++
++    pub(crate) fn refresh_theme(&self) {
++        if !self.layout_mut().set_theme(self.theme()) {
+             return;
+         }
+-        document.add_restyle_reason(RestyleReason::ThemeChanged);
++        self.Document()
++            .add_restyle_reason(RestyleReason::ThemeChanged);
+         // The change in `prefers-color-scheme` may flip `MediaQueryList`
+         // results so we flag the next "update the rendering" turn to re-evaluate them.
+         self.pending_media_query_evaluation.set(true);
+@@ -4602,7 +4615,10 @@ impl Window {
+ 
+         // The viewport was already updated in `add_resize_event`, so these steps
+         // only fire the event, and only if the viewport differs from the last one.
+-        let current_viewport = self.viewport_details();
++        let current_viewport = ViewportDetails {
++            embedding_theme: None,
++            ..self.viewport_details()
++        };
+         if current_viewport == self.viewport_details_at_last_resize_steps.get() {
+             return false;
+         }
+@@ -5256,7 +5272,10 @@ impl Window {
+             #[cfg(feature = "bluetooth")]
+             bluetooth_extra_permission_data: BluetoothExtraPermissionData::new(),
+             unhandled_resize_event: Default::default(),
+-            viewport_details_at_last_resize_steps: Cell::new(viewport_details),
++            viewport_details_at_last_resize_steps: Cell::new(ViewportDetails {
++                embedding_theme: None,
++                ..viewport_details
++            }),
+             viewport_details: Cell::new(viewport_details),
+             layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
+             current_state: Cell::new(WindowState::Alive),
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -5809,7 +5809,9 @@ impl ScriptThread {
+             paint_api: self.paint_api.clone(),
+             viewport_details,
+             user_stylesheets,
+-            theme: webview_state.theme.get(),
++            theme: viewport_details
++                .embedding_theme
++                .unwrap_or(webview_state.theme.get()),
+             embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
+             document_random_hasher_key,
+         };
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -295,6 +295,7 @@ impl WebView {
+             size: scaled_viewport_size / Scale::new(1.0),
+             hidpi_scale_factor: Scale::new(inner.hidpi_scale_factor.0),
+             device_size,
++            embedding_theme: None,
+         }
+     }
+ 
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -367,6 +367,9 @@ pub struct ViewportDetails {
+ 
+     /// The device dimensions that this viewport is displayed within.
+     pub device_size: Size2D<f32, DevicePixel>,
++
++    /// The preferred color scheme that a document in an `<iframe>` gets from the element.
++    pub embedding_theme: Option<Theme>,
+ }
+ 
+ impl ViewportDetails {

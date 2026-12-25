@@ -1,0 +1,1 @@
+**Play these tracks with GStreamer.** Its player and Web Audio accept streams that provide frames, such as those of a canvas or, later, of another peer. Before, only streams made by GStreamer itself could be played. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

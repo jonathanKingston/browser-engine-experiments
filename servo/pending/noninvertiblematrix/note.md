@@ -1,0 +1,1 @@
+**Flip between transforms that have no inverse.** An animation between two lists that need a matrix, one of which is flat such as `scale(0)`, produced a broken interpolation. The spec asks for a discrete animation there. Drop when upstream falls back to a discrete animation.

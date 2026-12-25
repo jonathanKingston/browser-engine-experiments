@@ -1,6 +1,7 @@
 """Apply a prefix of the pinned Servo experiment to dedicated clean checkouts."""
 import argparse
 from contextlib import contextmanager
+import functools
 import hashlib
 import json
 import mmap
@@ -77,6 +78,8 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
+                  "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
 
 
@@ -264,6 +267,17 @@ def built_webrtc(binary):
     """Read the backend from a build. Only libwebrtc has the names of its field trials."""
     with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
+
+
+@functools.cache
+def process_flags(binary, multiprocess=False):
+    """Choose the process mode by name, because its default changes within the series.
+
+    Builds from before the change have no --single-process, and panic on an option they don't know."""
+    if multiprocess:
+        return ["--multiprocess"]
+    usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    return ["--single-process"] if b"--single-process" in usage else []
 
 
 def webrtc_features(webrtc):
