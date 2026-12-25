@@ -22,7 +22,7 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | The containing block, trimmed sides, and whether margins collapse with the parent | Compared, as before. |
 | Positions near the limit of layout units, where sums are clamped | Laid out again if the position goes beyond a quarter of the limit at any time. It can be back in range at the end. |
 
-[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 34 kinds of page, and compares each layout with one from scratch.
+[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 56 kinds of page, and compares each layout with one from scratch.
 
 ## Checks
 
@@ -33,7 +33,7 @@ Before is the series through `firstletterfloat` with `blockrebuild`, and after a
 - An earlier version worked out where the next block starts from the size of the box. The check page found that wrong for `height: 0` with contents that overflow. The change that the layout made is now stored.
 - The next version failed on one of 3,600 fuzz pages in the checking build. A padding of 33,554,431px inside `max-height: 1px` took the position to the limit and back. Such layouts are now not kept, and the check page covers them.
 - In the final version, the checking build compared 191,641 layouts on the check page with three seeds, 4,661 on 3,600 pages of `servo_fuzz.py --relayout` and 288 on 14,356 WPT pages. None differ. Few WPT pages change after they load, so those say little about this entry.
-- All 17,952 comparisons of the check page are equal, before and after.
+- All 17,952 comparisons of the check page, which had 34 kinds of page then, are equal before and after.
 - On 3,600 fuzz pages from other seeds, the same two fail before and after. `canvas-4210` hangs and `dom-4357` has a stale layout.
 - `layout-2226` had a stale layout once in the checking build. With eight copies at once it fails in 5 of 1,195 runs before and 17 of 1,199 after. It has no floats and does not get to the new code. The cause is an image that finishes decoding between the two layouts that are compared. A page with only that image fails in 78 of 600 runs before and 80 of 600 after. When both pages wait for the image, neither fails in 400 runs on either build.
 
@@ -89,6 +89,25 @@ An earlier version stored its values in each cached layout. That made changes on
 
 Building all boxes of 2,000 sections again takes the same time before and after, with each kind of float and without. Speedometer 3 over six rounds has a geometric mean of 0.998 for before/after across 32 suites, which range from 0.941 to 1.05.
 
+## Blocks beside floats
+
+This is the plan for the next entry. It is being measured and is not here yet.
+
+A block without floats of its own can also keep its layout beside floats, if what it read of them is the same. The layout notes the range of positions that it read, and keeps the edges of the floats in that range, relative to the block. It is used again if the new position has the same edges in the same places.
+
+| What is read | How a change to it is noticed |
+|---|---|
+| Where a search for space starts | It is the start of the range, as before. |
+| Whether a line or box fits at a position | Each height that is compared with the free height is in the range, also if it fits. |
+| The free height itself | It is only used to compare. So it doesn't matter where a float ends that reaches the end of the range. |
+| Content that fits beside no float and goes below all of them | Laid out again. |
+| The edges of the floats | They are relative to the formatting context, so the inline offsets of the containing block are compared too. |
+| Floats before the block: added, removed, moved or resized | The edges in the range are compared at each use. |
+| `shape-outside`, and floats without inline size | The edges don't tell all about these. The layout is only kept below all floats, as before. |
+| Floats inside the block, `clear`, `margin-trim`, `line-clamp` | Laid out again, as before. |
+| Positions near the limit of layout units | Laid out again. The end of the range counts too. |
+| Many floats | Laid out again if there are more than eight bands of floats in the range. |
+
 ## What is left
 
-Blocks beside a float, blocks with floats inside and those that `clear` are still laid out each time. For the first, the positions and sizes of the floats would have to be compared too.
+Blocks with floats inside and those that `clear` are still laid out each time.
