@@ -1,0 +1,1 @@
+**Let the permissions policy block the clipboard.** `clipboard-read` and `clipboard-write` in the `Permissions-Policy` header or the `allow` attribute now decide if a page can use `navigator.clipboard`, and frames from other origins need `allow`. Send upstream.
