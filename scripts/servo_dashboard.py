@@ -67,6 +67,7 @@ OLDEST = 100
 OLD = "2016"
 # The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
 INTEROP = RESULTS / "interop.json.xz"
+SAFARI_SITES = RESULTS / "safari-sites.json"
 # Features that a browser plans to remove, with their tests. notes/features-being-removed.md says how they were chosen.
 REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
@@ -263,6 +264,34 @@ def site_measures(saved):
         "site_failures": {"count": stuck["servo"],
                           **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
     }
+
+
+def safari_sites(saved):
+    """Sum up how the sampled sites are laid out in Servo and in Safari's engine, without and with the patches.
+
+    The figures take only the sites that both builds of Servo laid out.
+    """
+    both = [site for site in saved["sites"] if all("boxes" in site.get(run, {}) for run in ("before", "after"))]
+
+    def total(run):
+        visits = [site[run] for site in both]
+        return {"boxes": sum(visit["boxes"] for visit in visits) / len(visits),
+                "close": sum(visit["boxes"] >= .95 for visit in visits),
+                "heights": sum(100 * abs(servo - safari) <= safari for servo, safari in (visit["height"] for visit in visits))}
+
+    def row(site):
+        found = {"url": site["url"], "answered": site["recorded"]}
+        for run in ("before", "after"):
+            visit = site.get(run, {})
+            if "boxes" in visit:
+                servo, safari = visit["height"]
+                found[run] = {"boxes": visit["boxes"], "height": servo / safari, "pixels": visit.get("pixels")}
+        return found
+
+    return {"date": saved["date"], "webkit": saved["webkit"], "compared": len(both),
+            "before": total("before"), "after": total("after"),
+            "again": sum(site["again"] for site in both) / len(both),
+            "sites": [row(site) for site in saved["sites"]]}
 
 
 def advisory_measure(saved):
@@ -865,6 +894,7 @@ def build(tentative=False):
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
+        "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
         "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],

@@ -1,0 +1,1 @@
+**Apply effects on the root of an SVG image once.** The box of an outer `svg` element paints its filter, clip and opacity, and the renderer applied them again to the image of the contents. Drop when upstream stops passing them to the renderer.

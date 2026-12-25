@@ -77,7 +77,7 @@ Of 87,201 results, 17 on four pages differ between the modes in every run. Anoth
 | `cookiestore/cookieStore_delete_arguments.https.any.html`, the same in a service worker, and `cookieStore_set_limit.https.any.serviceworker.html` | `PASS` to `TIMEOUT` | Upstream. A cookie crosses processes as text, and `hyper_serde` rejects one without a name when it parses it. The network thread logs a deserialization error, drops the message and never replies. The first page fails the same way on the pin. The pin does not have service workers on in WPT, so the other two were not compared. `namelesscookies` fixes these. |
 | `dom/nodes/moveBefore/moveBefore-range-iframe-crash.html` | `TIMEOUT` to `PASS` | Not traced. It depends on the pages before it: alone it passes in both modes, on both builds. |
 
-Eight reference tests timed out once each in the multiprocess runs, and none in the single-process runs. The pin does this too. Its 343 reference tests from the sample had two extra timeouts in one multiprocess run and one in another, on different pages. `lateepochs` fixes it: a message that the painter needed for the screenshot could arrive after it was asked for one, and it did not look again.
+Eight reference tests timed out once each in the multiprocess runs, and none in the single-process runs. The pin does this too. Its 343 reference tests from the sample had two extra timeouts in one multiprocess run and one in another, on different pages. `lateepochs` fixes it: a message that the painter needed for the screenshot could arrive after it was asked for one, and it did not look again. It then looked at each such message, also before the frame that shows the new content, so a screenshot could show the old picture. `epochframes` waits for that frame. That gap was found by reading the code and never seen: of 23,000 screenshots right after a color change, with and without `epochframes` and in both modes, none hung or was stale. 1,347 reference tests gave the same results in both modes, apart from `chromium-paint-holding-timeout.html`, which fails or times out on both builds.
 
 The remaining pages that vary are service worker, redirect, popup and performance timing tests. Most vary in both modes.
 
@@ -154,7 +154,7 @@ The mode gives sites separate processes, including frames and sandboxed frames, 
 
 * A content process names the origin or URL itself when it asks for cookies or `localStorage`. I found no check against the sites that the process holds.
 * [Opaque-response blocking](opaque-response-blocking.md) keeps some responses of other sites from the process that asked, but only by what the response looks like. It has no list of what a process may read.
-* `http` and `https` pages of a domain share a process. [Why](site-isolation.md#http-and-https).
+* After a redirect to another site, the first process still passes on the response. [Why](site-isolation.md#http-and-https).
 * Processes that run shared or service workers do not install the logger that forwards messages to the constellation.
 
 ## macOS
