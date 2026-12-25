@@ -1,0 +1,1 @@
+**Leave out `display: none` elements in SVG images.** The markup for the renderer did not have the computed `display`, so an element that a stylesheet hides was still painted when its parent was drawn. Drop when upstream passes `display` to the SVG renderer.

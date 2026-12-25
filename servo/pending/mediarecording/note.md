@@ -1,0 +1,1 @@
+**Record tracks with `MediaRecorder`.** It writes WebM and MP4 files with the encoders of GStreamer, and records silence and black frames for a muted track. The dummy media backend supports no type. See [the results](../../notes/safari-gap-media.md#recording).

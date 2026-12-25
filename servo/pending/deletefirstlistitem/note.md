@@ -1,0 +1,1 @@
+**Let Backspace take the first item out of its list.** `delete` was disabled at the start of an editing host, where an item can still leave its list. An empty item gets a line break when `compat_line_for_caret_enabled` is on. Send upstream.

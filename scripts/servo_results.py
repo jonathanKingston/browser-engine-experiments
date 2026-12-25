@@ -32,8 +32,8 @@ def read(paths, stage):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
-        # So can running pages in content processes, in a sanitizer build or with another WebRTC backend.
-        for key in ("harness", "multiprocess", "sanitizer", "webrtc"):
+        # So can running pages in content processes, in a sanitizer build or with another WebRTC or media backend.
+        for key in ("harness", "multiprocess", "sanitizer", "webrtc", "media"):
             if key in info:
                 host[key] = info[key]
         if platform and host != platform:

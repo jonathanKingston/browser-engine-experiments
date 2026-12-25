@@ -67,8 +67,8 @@ def pending_pair(directory, entry, inventory):
     return load_pair(first["after"], entry, inventory, directory / FOCUSED)
 
 
-def entries(inventory):
-    """Yield each entry's changes. A comparison replaces its list; one with neither has nothing to add."""
+def reports(inventory):
+    """Yield each entry's URL changes with its comparison, which replaces its list. One with neither has nothing to add."""
     for directory in sorted((DATA / PENDING).glob("*/")):
         entry = None
         if (directory / FOCUSED).exists() or (directory / STAGE).exists():
@@ -77,9 +77,15 @@ def entries(inventory):
             before, after = pending_pair(directory, entry, inventory)
             old = {test for test, row in before.items() if row[0] == "PASS"}
             new = {test for test, row in after.items() if row[0] == "PASS"}
-            yield directory.name, new - old, old - new, True
+            yield directory.name, new - old, old - new, (before, after)
         elif (directory / URLS).exists():
-            yield directory.name, *read_urls(directory / URLS, inventory), False
+            yield directory.name, *read_urls(directory / URLS, inventory), None
+
+
+def entries(inventory):
+    """Yield each entry's URL changes, and whether a comparison measured them."""
+    for name, gained, lost, pair in reports(inventory):
+        yield name, gained, lost, pair is not None
 
 
 def measured_with():

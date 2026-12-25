@@ -2,6 +2,7 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,9 +10,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from servo_full import record
+from servo_full import compare, record, since
 from servo_results import encode
-from servo_score import PINS, local_runs
+from servo_score import PINS, full_scores, local_runs, run_name
 
 
 class FullRunTests(unittest.TestCase):
@@ -76,6 +77,43 @@ class FullRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "platforms"):
             record("gridaxes", shards, self.folder)
 
+    def test_a_stage_can_run_again_with_another_setup(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors"), self.folder)
+        with self.assertRaisesRegex(ValueError, "order"):
+            record("selectors", self.reports("selectors", count=1), self.folder)
+        record("selectors", self.reports("selectors", webrtc="libwebrtc"), self.folder)
+        both = dict(webrtc="libwebrtc", media="gstreamer")
+        record("selectors", self.reports("selectors", count=1, **both), self.folder)
+        with self.assertRaisesRegex(ValueError, "order"):
+            record("selectors", self.reports("selectors", **both), self.folder)
+        both["multiprocess"] = True
+        record("selectors", self.reports("selectors", **both), self.folder)
+        record("gridaxes", self.reports("gridaxes", **both), self.folder)
+        runs = list(local_runs(self.folder))
+        self.assertEqual([run_name(entry) for entry, _, _ in runs],
+                         ["base", "selectors", "selectors-libwebrtc", "selectors-gstreamer", "selectors-multiprocess",
+                          "gridaxes"])
+        self.assertEqual([len(rows["1"][1]) for _, _, rows in runs], [2, 2, 2, 1, 2, 2])
+
+    def test_the_default_process_mode_is_the_one_that_scores(self):
+        default = patch("servo_score.MULTIPROCESS_STAGE", "selectors")
+        default.start()
+        self.addCleanup(default.stop)
+        record("base", self.reports("base"), self.folder)
+        full_scores({}, self.folder)
+        record("selectors", self.reports("selectors"), self.folder)
+        with self.assertRaisesRegex(ValueError, "Repeat selectors with --multiprocess"):
+            full_scores({}, self.folder)
+        with self.assertRaisesRegex(ValueError, "Repeat selectors with --multiprocess"):
+            record("gridaxes", self.reports("gridaxes", multiprocess=True), self.folder)
+        record("selectors", self.reports("selectors", multiprocess=True), self.folder)
+        self.assertIn("selectors-multiprocess", full_scores({}, self.folder)[-1][0])
+        with self.assertRaisesRegex(ValueError, "Run gridaxes with --multiprocess"):
+            record("gridaxes", self.reports("gridaxes"), self.folder)
+        record("gridaxes", self.reports("gridaxes", multiprocess=True), self.folder)
+        self.assertEqual(len(full_scores({}, self.folder)), 5)
+
     def test_an_archive_must_name_the_pinned_sources(self):
         record("base", self.reports("base"), self.folder)
         record("selectors", self.reports("selectors", count=1), self.folder)
@@ -108,6 +146,67 @@ class FullRunTests(unittest.TestCase):
             record("selectors", self.reports("selectors", os="linux"), self.folder)
         with self.assertRaisesRegex(ValueError, "order"):
             record("base", parts, self.folder)
+
+    def write(self, name, stage, pages, **extra):
+        """Write a report from each page's status and its assertions' statuses."""
+        info = dict(product="servo", browser_version=stage, revision=PINS["wpt"], processor="x86_64",
+                    os="linux", os_version="24.04", debug=False, **extra)
+        rows = [{"test": f"/{page}", "status": status, "subtests": [{"name": "check", "status": sub} for sub in subs]}
+                for page, (status, *subs) in pages.items()]
+        path = self.folder / f"{name}.json"
+        path.write_text(json.dumps({"run_info": info, "results": rows}))
+        return path
+
+    def test_compare_marks_the_losses_that_repeat(self):
+        passing = {page: ("OK", "PASS") for page in range(6)}
+        after = {**passing, 1: ("OK", "FAIL"), 2: ("CRASH",), 3: ("OK", "FAIL"), 4: ("OK", "PASS", "PASS")}
+        for shard in range(1, 7):
+            page = shard - 1
+            self.write(f"selectors-{shard}", "selectors", {page: passing[page]})
+            self.write(f"gridaxes-{shard}", "gridaxes", {page: after[page]})
+        for page in (1, 2, 3):
+            self.write(f"selectors-{page + 1}-again", "selectors", {page: passing[page]})
+            # The third loss does not happen again.
+            again = passing if page == 3 else after
+            self.write(f"gridaxes-{page + 1}-again", "gridaxes", {page: again[page]})
+        before, _, found = compare(["selectors", "gridaxes"], self.folder)
+        self.assertEqual(len(before), 6)
+        self.assertEqual({(test, occurrence): row for test, _, occurrence, *row in found}, {
+            ("1", 0): ["PASS", "OK", True], ("1", 1): ["PASS", "FAIL", True],
+            ("2", 0): ["PASS", "CRASH", True], ("2", 1): ["PASS", "", True],
+            ("3", 0): ["PASS", "OK", False], ("3", 1): ["PASS", "FAIL", False],
+        })
+        (self.folder / "gridaxes-4-again.json").unlink()
+        (self.folder / "selectors-4-again.json").unlink()
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            compare(["selectors", "gridaxes"], self.folder)
+        (self.folder / "gridaxes-6.json").unlink()
+        (self.folder / "selectors-6.json").unlink()
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            compare(["selectors", "gridaxes"], self.folder)
+
+    def test_lost_prints_the_pages_to_repeat(self):
+        before = self.write("before", "selectors", {"a": ("OK", "PASS"), "b": ("OK", "FAIL"), "c": ("OK", "FAIL")})
+        after = self.write("after", "gridaxes", {"a": ("OK", "PASS"), "b": ("TIMEOUT", "FAIL"), "c": ("OK", "PASS")})
+        script = Path(__file__).parents[1] / "scripts/servo_full.py"
+
+        def lost(*reports):
+            command = [sys.executable, script, "--lost", "selectors", "gridaxes", *reports]
+            return subprocess.check_output(command, text=True)
+
+        self.assertEqual(lost(before, after), "/b\n")
+        same = self.write("same", "gridaxes", {"a": ("OK", "PASS"), "b": ("OK", "FAIL"), "c": ("OK", "FAIL")})
+        self.assertEqual(lost(before, same), "")
+
+    def test_since_skips_stages_that_the_series_dropped(self):
+        def pins(*names):
+            return {"patches": [{"name": name} for name in names]}
+
+        new = pins("one", "two", "three")
+        self.assertEqual(since(pins("one", "two"), new), ("two", "three"))
+        self.assertEqual(since(pins("one", "dropped"), new), ("one", "three"))
+        self.assertEqual(since(pins("dropped"), new), ("base", "three"))
+        self.assertEqual(since(new, new), ("three", "three"))
 
 
 class ServoRebaseTests(unittest.TestCase):

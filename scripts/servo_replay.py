@@ -4,7 +4,7 @@
 
 Nothing reaches the network. A request the recording doesn't hold gets the answer recorded
 for the same path with another query, since many pages add the time or a random number.
-Anything else gets a 404. scripts/servo_sites.py starts this for each site it replays.
+Anything else gets a 404, or with --set fill=true comes from the network and joins the recording. scripts/servo_sites.py starts this for each site it replays.
 
 A page can get two answers from one address, such as a redirect that sets a cookie and
 then the page. The proxy keeps no cookies, so it gives the last answer that succeeded.
@@ -17,18 +17,27 @@ can wait for the file before it sends a browser here.
 """
 from collections import Counter
 import json
+from pathlib import Path
 
 from mitmproxy import ctx, http
 from mitmproxy.io import har
 
+from servo_record import tidy
+
+
+def spelled(address):
+    """Servo escapes these characters in an address, and other browsers don't."""
+    return address.replace("|", "%7C").replace("{", "%7B").replace("}", "%7D")
+
 
 class Replay:
     def __init__(self):
-        self.exact, self.near, self.counts = {}, {}, Counter()
+        self.exact, self.near, self.counts, self.fetched = {}, {}, Counter(), []
 
     def load(self, loader):
         loader.add_option("recording", str, "", "HAR file to answer from")
         loader.add_option("tally", str, "", "where to write the number of requests answered")
+        loader.add_option("fill", bool, False, "fetch what the recording lacks, and add it")
 
     def running(self):
         with open(ctx.options.recording, encoding="utf-8") as recording:
@@ -51,30 +60,47 @@ class Replay:
             # The recorded length counts the bytes sent. The recording holds the decoded body, or none for a redirect.
             if "content-length" in response.headers:
                 response.headers["content-length"] = str(len(response.raw_content))
-            for answers, address in ((self.exact, request.pretty_url), (self.near, request.pretty_url.split("?")[0])):
+            for answers, address in ((self.exact, spelled(request.pretty_url)),
+                                     (self.near, spelled(request.pretty_url.split("?")[0]))):
                 if (request.method, address) not in answers or 200 <= response.status_code < 300:
                     answers[request.method, address] = response
             # The first request is for the page, so its frame is the one whose pages follow each other.
+            page = spelled(request.pretty_url)
             if entry.get("_resourceType") == "document" and entry.get("_frameref") == entries[0].get("_frameref"):
-                if gone and gone[1] != request.pretty_url:
+                if gone and gone[1] != page:
                     self.exact[gone] = http.Response.make(302, b"", {"location": request.pretty_url})
                 lost = 200 <= response.status_code < 300 and "text" not in entry["response"]["content"]
-                gone = (request.method, request.pretty_url) if lost else None
+                gone = (request.method, page) if lost else None
         self.done()
 
     def request(self, flow):
         request = flow.request
-        found = self.exact.get((request.method, request.pretty_url))
+        address = spelled(request.pretty_url)
+        found = self.exact.get((request.method, address))
         kind = "exact"
         if not found:
-            found, kind = self.near.get((request.method, request.pretty_url.split("?")[0])), "near"
+            found, kind = self.near.get((request.method, address.split("?")[0])), "near"
         self.counts[kind if found else "missing"] += 1
-        flow.response = found.copy() if found else http.Response.make(404)
+        if found or not ctx.options.fill:
+            flow.response = found.copy() if found else http.Response.make(404)
+
+    def response(self, flow):
+        # mitmproxy calls this for its own answers too.
+        if ctx.options.fill and flow.server_conn.timestamp_start:
+            tidy(flow)
+            self.fetched.append(flow)
 
     def done(self):
         if ctx.options.tally:
             with open(ctx.options.tally, "w") as out:
                 json.dump({key: self.counts[key] for key in ("exact", "near", "missing")}, out)
+        if self.fetched:
+            path = Path(ctx.options.recording)
+            whole = json.loads(path.read_text(encoding="utf-8"))
+            whole["log"]["entries"] += ctx.master.addons.get("savehar").make_har(self.fetched)["log"]["entries"]
+            self.fetched = []
+            path.with_suffix(".new").write_text(json.dumps(whole), encoding="utf-8")
+            path.with_suffix(".new").replace(path)
 
 
 addons = [Replay()]

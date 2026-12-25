@@ -1,0 +1,1 @@
+**Slice mask images over the fragments of an inline box.** With `box-decoration-break: slice`, a mask is positioned on the fragments placed side by side, as backgrounds are. Each fragment had a complete mask. Drop when upstream slices masks.

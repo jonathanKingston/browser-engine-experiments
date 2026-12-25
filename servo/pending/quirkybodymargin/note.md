@@ -1,0 +1,1 @@
+**Leave the collapsed margin of `<body>` out of its height in quirks mode.** The start margin of the body can be larger after it collapses with the one of its first child, which made the page overflow. Drop when upstream Servo does this.

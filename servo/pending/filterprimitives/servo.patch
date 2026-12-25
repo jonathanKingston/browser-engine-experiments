@@ -1,0 +1,169 @@
+diff --git a/components/layout/display_list/filter.rs b/components/layout/display_list/filter.rs
+--- a/components/layout/display_list/filter.rs
++++ b/components/layout/display_list/filter.rs
+@@ -13,8 +13,8 @@ use layout_api::SVGFilters;
+ use resvg::usvg;
+ use resvg::usvg::filter::Filter;
+ use resvg::usvg::filtra_types::{
+-    BlendMode, ColorInterpolation, ColorMatrix, CompositeOperator, Input, MorphologyOperator,
+-    Primitive, Rect, TransferFunction,
++    BlendMode, ColorChannel, ColorInterpolation, ColorMatrix, CompositeOperator, Input,
++    MorphologyOperator, Primitive, Rect, TransferFunction,
+ };
+ use style::color::{AbsoluteColor, ColorSpace};
+ use style::properties::ComputedValues;
+@@ -203,8 +203,21 @@ impl FilterGraph {
+             return Some(graph);
+         };
+         let mut source = None;
+-        for filter in group.filters() {
+-            source = graph.add_filter(filter, source);
++        // <https://drafts.csswg.org/filter-effects-1/#tainted-filter-primitives>
++        // A drop shadow in the current color could show if a link is visited.
++        let first_tainted = filters
++            .iter()
++            .filter(|filter| match filter {
++                ComputedFilter::Url(url) => referenced_filter(url, svg_filters).is_some(),
++                _ => true,
++            })
++            .position(|filter| match filter {
++                ComputedFilter::DropShadow(shadow) => shadow.color.as_absolute().is_none(),
++                _ => false,
++            })
++            .map_or(usize::MAX, |index| index + 1);
++        for (index, filter) in group.filters().iter().enumerate() {
++            source = graph.add_filter(filter, source, index >= first_tainted);
+             if source.is_none() {
+                 break;
+             }
+@@ -255,8 +268,13 @@ impl FilterGraph {
+     }
+ 
+     /// Add the primitives of one filter. Its source graphic is the drawing of the box
+-    /// or the output of the preceding filter.
+-    fn add_filter(&mut self, filter: &Filter, source: Option<i16>) -> Option<i16> {
++    /// or the output of the preceding filter, which can be tainted.
++    fn add_filter(
++        &mut self,
++        filter: &Filter,
++        source: Option<i16>,
++        source_is_tainted: bool,
++    ) -> Option<i16> {
+         let region = self.rect(filter.region);
+         let graphic = match source {
+             // The filter region clips the source graphic.
+@@ -269,6 +287,7 @@ impl FilterGraph {
+         };
+         let mut alpha = None;
+         let mut results = Vec::with_capacity(filter.nodes().len());
++        let mut tainted_results: Vec<bool> = Vec::with_capacity(filter.nodes().len());
+         for (primitive, subregion) in filter.nodes().iter().zip(filter.subregions()) {
+             let subregion = self.rect(subregion).intersection(&region).unwrap_or(
+                 LayoutRect::from_origin_and_size(region.min, LayoutSize::zero()),
+@@ -287,7 +306,23 @@ impl FilterGraph {
+                 })
+                 .collect();
+             let linear = primitive.color_interpolation == ColorInterpolation::LinearRgb;
+-            let result = self.add_primitive(&primitive.primitive, &inputs, linear, subregion)?;
++            let is_tainted = |input: &Input| match input {
++                Input::SourceGraphic | Input::SourceAlpha => source_is_tainted,
++                Input::Result(index) => tainted_results[*index],
++            };
++            // <https://drafts.csswg.org/filter-effects-1/#feDisplacementMapElement>
++            // > If the in2 references a tainted filter primitive, then the feDisplacementMap
++            // > filter primitive must act as a pass through filter.
++            let passes_through = matches!(primitive.primitive, Primitive::DisplacementMap(_)) &&
++                primitive.inputs.get(1).is_some_and(is_tainted);
++            tainted_results.push(primitive.inputs.iter().any(is_tainted));
++            let result = if passes_through {
++                self.push(FilterOp::SVGFEIdentity {
++                    node: node(linear, &inputs[..1], subregion),
++                })
++            } else {
++                self.add_primitive(&primitive.primitive, &inputs, linear, subregion, region)?
++            };
+             results.push(result);
+             if self.filters.operations.len() >= SVGFE_GRAPH_MAX {
+                 return None;
+@@ -296,13 +331,15 @@ impl FilterGraph {
+         results.last().copied()
+     }
+ 
+-    /// The output of a primitive, or `None` if WebRender cannot draw it.
++    /// The output of a primitive, or `None` if WebRender cannot draw it. `region` is the
++    /// filter region.
+     fn add_primitive(
+         &mut self,
+         primitive: &Primitive<usvg::Group>,
+         inputs: &[i16],
+         linear: bool,
+         subregion: LayoutRect,
++        region: LayoutRect,
+     ) -> Option<i16> {
+         let zoom = self.zoom;
+         let node = node(linear, inputs, subregion);
+@@ -410,8 +447,36 @@ impl FilterGraph {
+                 }
+                 return Some(bottom);
+             },
++            Primitive::DisplacementMap(map) => FilterOp::SVGFEDisplacementMap {
++                node,
++                scale: map.scale * zoom,
++                x_channel_selector: channel_selector(map.x_channel),
++                y_channel_selector: channel_selector(map.y_channel),
++            },
++            Primitive::Tile(_) => FilterOp::SVGFETile { node },
+             Primitive::Morphology(morphology) => {
+                 let (radius_x, radius_y) = (morphology.radius_x * zoom, morphology.radius_y * zoom);
++                // The two axes are independent, and separate operations read far fewer pixels.
++                if radius_x > 0.0 && radius_y > 0.0 {
++                    let mut vertical = *morphology;
++                    vertical.radius_x = 0.0;
++                    let vertical = self.add_primitive(
++                        &Primitive::Morphology(vertical),
++                        inputs,
++                        linear,
++                        region,
++                        region,
++                    )?;
++                    let mut horizontal = *morphology;
++                    horizontal.radius_y = 0.0;
++                    return self.add_primitive(
++                        &Primitive::Morphology(horizontal),
++                        &[vertical],
++                        linear,
++                        subregion,
++                        region,
++                    );
++                }
+                 match morphology.operator {
+                     MorphologyOperator::Dilate => FilterOp::SVGFEMorphologyDilate {
+                         node,
+@@ -433,10 +498,8 @@ impl FilterGraph {
+             // TODO: WebRender has the operations, but its shader does not draw them.
+             Primitive::ConvolveMatrix(_) |
+             Primitive::DiffuseLighting(_) |
+-            Primitive::DisplacementMap(_) |
+             Primitive::Image(_) |
+             Primitive::SpecularLighting(_) |
+-            Primitive::Tile(_) |
+             Primitive::Turbulence(_) => return None,
+         };
+         Some(self.push(operation))
+@@ -459,6 +522,16 @@ fn node(linear: bool, inputs: &[i16], subregion: LayoutRect) -> FilterOpGraphNod
+     }
+ }
+ 
++/// The number that WebRender has for a channel.
++fn channel_selector(channel: ColorChannel) -> u32 {
++    match channel {
++        ColorChannel::R => 0,
++        ColorChannel::G => 1,
++        ColorChannel::B => 2,
++        ColorChannel::A => 3,
++    }
++}
++
+ fn color(color: usvg::filtra_types::Color, opacity: f32) -> ColorF {
+     let color = color.with_opacity(opacity);
+     ColorF::new(color.r, color.g, color.b, color.a)
