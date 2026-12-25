@@ -22,6 +22,6 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | `line-clamp`, which counts lines across blocks | Laid out again. |
 | Absolutely positioned contents | Laid out again, as before. |
 | The containing block, trimmed sides, and whether margins collapse with the parent | Compared, as before. |
-| Positions near the limit of layout units, where sums are clamped | Laid out again beyond a quarter of the limit. |
+| Positions near the limit of layout units, where sums are clamped | Laid out again if the position goes beyond a quarter of the limit at any time. It can be back in range at the end. |
 
-[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 32 kinds of page, and compares each layout with one from scratch.
+[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 34 kinds of page, and compares each layout with one from scratch.
