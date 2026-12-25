@@ -1,0 +1,1 @@
+**Accept ASCII domains without checking their Punycode.** The URL standard now only lowercases a domain that is ASCII and rejects forbidden code points. `https://xn--a/` failed because `xn--a` isn't valid Punycode. This patches the `idna` crate, which adds a source. Drop when the `idna` or `url` crate follows the standard.

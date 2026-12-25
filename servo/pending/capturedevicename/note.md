@@ -1,0 +1,1 @@
+**Name the camera and microphone in the prompt.** The devices are chosen before the user is asked, and exactly those open afterwards. The dialog also says that the page can use the others of the same kind. See [the notes](notes/media-capture.md).
