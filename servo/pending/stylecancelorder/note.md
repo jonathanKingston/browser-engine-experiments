@@ -1,0 +1,1 @@
+**Dispatch `animationcancel` and `transitioncancel` in the order of their animations.** `cancelbeforecsscancel` moved every cancel event before the other events of the same time. Only the `cancel` events of [Web Animations](https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events) come first. Drop with `cancelbeforecsscancel`.

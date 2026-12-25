@@ -1,0 +1,936 @@
+Subject: [PATCH] servo: Keep the stacking contexts of boxes that did not change
+
+diff --git a/components/layout/display_list/kept_boxes.rs b/components/layout/display_list/kept_boxes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49c861a7f1c184302a5a36db48731cf31770cd61
+--- /dev/null
++++ b/components/layout/display_list/kept_boxes.rs
+@@ -0,0 +1,367 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Boxes that add the same to a new [`StackingContextTree`] as they did to the previous one.
++//!
++//! The fragments of a box and of everything in it stay the same when a layout doesn't change
++//! them. What they add to the tree then only depends on a few values from outside of the box. If
++//! those are the same as well, the new tree gets the stacking contexts, spatial nodes and clips
++//! of the previous one. The fragments refer to these nodes and clips by index, so this only
++//! works if they can have the same indices.
++
++use std::ops::Range;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++
++use app_units::Au;
++use embedder_traits::TouchAction;
++use paint_api::display_list::ScrollTreeNode;
++use rustc_hash::FxHashMap;
++use servo_base::id::{PipelineId, ScrollTreeNodeId};
++use webrender_api::BorderRadius;
++use webrender_api::units::LayoutRect;
++
++use super::ClipId;
++use super::clip::StackingContextTreeClipStore;
++use super::stacking_context::{
++    ContainingBlock, ContainingBlockInfo, StackingContext, StackingContextParentInfo,
++    StackingContextTree,
++};
++use crate::ArcRefCell;
++use crate::fragment_tree::{BoxFragment, Fragment, HoistedSharedFragment};
++use crate::geom::{PhysicalRect, PhysicalVec};
++use crate::motion::ContainingBoxes;
++use crate::style_ext::ComputedValuesExt;
++
++/// Walking fewer boxes than this again is quicker than keeping track of them.
++const MIN_BOXES: usize = 16;
++
++/// How many unused spatial nodes or clips can go in front of any kept ones, so that those have
++/// the same indices as before.
++const MAX_PADDING: usize = 64;
++
++/// The part of a [`ContainingBlock`] that can matter for a box without any sticky boxes.
++#[derive(Clone, PartialEq)]
++struct ContainingBlockKey {
++    scroll_node_id: ScrollTreeNodeId,
++    clip_id: ClipId,
++    rect: PhysicalRect<Au>,
++    accumulated_reference_frame_offset: PhysicalVec<Au>,
++    boxes: ContainingBoxes,
++}
++
++impl ContainingBlockKey {
++    fn new(containing_block: &ContainingBlock) -> Self {
++        Self {
++            scroll_node_id: containing_block.scroll_node_id,
++            clip_id: containing_block.clip_id,
++            rect: containing_block.rect,
++            accumulated_reference_frame_offset: containing_block.accumulated_reference_frame_offset,
++            boxes: containing_block.boxes,
++        }
++    }
++}
++
++/// The values from outside of a box that decide what it adds to the tree.
++#[derive(PartialEq)]
++struct Surroundings {
++    in_flow: ContainingBlockKey,
++    absolute: Option<ContainingBlockKey>,
++    fixed: ContainingBlockKey,
++    offset: PhysicalVec<Au>,
++    touch_action: TouchAction,
++}
++
++impl Surroundings {
++    /// Returns `None` for surroundings that are too rare to compare all of their values.
++    fn new(
++        info: &ContainingBlockInfo,
++        offset: PhysicalVec<Au>,
++        parent_info: &StackingContextParentInfo,
++    ) -> Option<Self> {
++        if info.for_spanners.is_some() {
++            return None;
++        }
++        Some(Self {
++            in_flow: ContainingBlockKey::new(info.for_non_absolute_descendants),
++            absolute: info.for_absolute_descendants.map(ContainingBlockKey::new),
++            fixed: ContainingBlockKey::new(info.for_absolute_and_fixed_descendants),
++            offset,
++            touch_action: parent_info.touch_action_if_nothing_else_applies()?,
++        })
++    }
++}
++
++/// An absolutely positioned box, as its placeholder had it. The boxes around the placeholder keep
++/// their fragments when this box gets a new one.
++#[derive(Clone)]
++struct HoistedBox {
++    placeholder: ArcRefCell<HoistedSharedFragment>,
++    fragment: Option<Arc<BoxFragment>>,
++    containing_block_offset: PhysicalVec<Au>,
++    cumulative_containing_block: PhysicalRect<Au>,
++}
++
++impl HoistedBox {
++    fn new(placeholder: &ArcRefCell<HoistedSharedFragment>) -> Self {
++        let shared_fragment = placeholder.borrow();
++        let fragment = match &shared_fragment.fragment {
++            Some(Fragment::Box(fragment)) => Some(fragment.clone()),
++            _ => None,
++        };
++        Self {
++            cumulative_containing_block: fragment
++                .as_ref()
++                .map(|fragment| fragment.cumulative_parent_content_rect.get())
++                .unwrap_or_default(),
++            fragment,
++            containing_block_offset: shared_fragment.containing_block_offset,
++            placeholder: placeholder.clone(),
++        }
++    }
++
++    fn is_unchanged(&self) -> bool {
++        let shared_fragment = self.placeholder.borrow();
++        if shared_fragment.containing_block_offset != self.containing_block_offset {
++            return false;
++        }
++        match (&self.fragment, &shared_fragment.fragment) {
++            (None, None) => true,
++            (Some(old), Some(Fragment::Box(new))) => {
++                Arc::ptr_eq(old, new) &&
++                    !new.base.moved.load(Ordering::Relaxed) &&
++                    new.cumulative_parent_content_rect.get() == self.cumulative_containing_block
++            },
++            _ => false,
++        }
++    }
++}
++
++/// How much has been added to a tree so far.
++#[derive(Clone, Copy)]
++struct Counts {
++    nodes: usize,
++    clips: usize,
++    hoisted_boxes: usize,
++    special_boxes: usize,
++    walked_boxes: usize,
++    contexts: usize,
++    frames: usize,
++    /// These only have to be the same before and after a box to keep it.
++    unkeepable: [usize; 5],
++}
++
++/// A box that is being added to a tree.
++pub(super) struct StartedBox {
++    before: Counts,
++    contains_backdrop_filter: bool,
++    surroundings: Surroundings,
++    cumulative_containing_block: Option<PhysicalRect<Au>>,
++}
++
++/// What a box and its contents have added to a tree.
++struct KeptBox {
++    /// This keeps the address of the fragment from being used again.
++    _fragment: Arc<BoxFragment>,
++    surroundings: Surroundings,
++    cumulative_containing_block: PhysicalRect<Au>,
++    nodes: Range<usize>,
++    clips: Range<usize>,
++    hoisted_boxes: Range<usize>,
++    special_boxes: usize,
++    walked_boxes: usize,
++    contexts: Vec<Rc<StackingContext>>,
++    frames: Vec<PipelineId>,
++    contains_backdrop_filter: bool,
++}
++
++/// The boxes to keep for the next tree.
++#[derive(Default)]
++pub(super) struct KeptBoxes {
++    boxes: FxHashMap<*const BoxFragment, KeptBox>,
++    hoisted_boxes: Vec<HoistedBox>,
++}
++
++/// The parts of the previous tree that the new one can use.
++pub(super) struct PreviousTree {
++    kept_boxes: KeptBoxes,
++    nodes: Vec<ScrollTreeNode>,
++    clip_store: StackingContextTreeClipStore,
++}
++
++impl StackingContextTree {
++    /// Take what the next tree needs to keep boxes, unless something that all boxes can depend
++    /// on is different.
++    pub(super) fn take_kept_boxes(&mut self, next: &Self) -> Option<PreviousTree> {
++        if self.plain_box_epoch != next.plain_box_epoch ||
++            self.anchor_viewport_offset != next.anchor_viewport_offset ||
++            !Arc::ptr_eq(&self.svg_path_clips, &next.svg_path_clips) ||
++            !Rc::ptr_eq(&self.svg_paths, &next.svg_paths) ||
++            !next.captured_nodes.is_empty() ||
++            self.kept_boxes.boxes.is_empty()
++        {
++            return None;
++        }
++        Some(PreviousTree {
++            kept_boxes: std::mem::take(&mut self.kept_boxes),
++            nodes: std::mem::take(&mut self.paint_info.scroll_tree.nodes),
++            clip_store: std::mem::take(&mut self.clip_store),
++        })
++    }
++
++    pub(super) fn note_hoisted_box(&mut self, placeholder: &ArcRefCell<HoistedSharedFragment>) {
++        self.kept_boxes
++            .hoisted_boxes
++            .push(HoistedBox::new(placeholder));
++    }
++
++    fn counts(&self, stacking_context: &StackingContext) -> Counts {
++        Counts {
++            nodes: self.paint_info.scroll_tree.nodes.len(),
++            clips: self.clip_store.0.len(),
++            hoisted_boxes: self.kept_boxes.hoisted_boxes.len(),
++            special_boxes: self.special_boxes,
++            walked_boxes: self.walked_boxes,
++            contexts: stacking_context.children.len(),
++            frames: stacking_context.frames.len(),
++            unkeepable: [
++                self.unkeepable_boxes,
++                self.svg_path_references.len(),
++                self.sticky_frames.count(),
++                self.scroll_snap_data.container_count(),
++                self.scroll_snap_data.collected_area_count(),
++            ],
++        }
++    }
++
++    /// Prepare to add a box to this tree. This must come before anything changes the box.
++    pub(super) fn start_box(
++        &self,
++        fragment: &BoxFragment,
++        info: &ContainingBlockInfo,
++        offset: PhysicalVec<Au>,
++        stacking_context: &mut StackingContext,
++        parent_info: &StackingContextParentInfo,
++    ) -> Option<StartedBox> {
++        // The top layer changes the stacking contexts of its boxes later on. The pieces of an
++        // inline box can end up in the stacking context of the first one. The box around an atomic
++        // inline decides if `text-overflow` hides it.
++        if self.is_in_top_layer ||
++            !self.captured_nodes.is_empty() ||
++            fragment.is_hidden_by_text_overflow() ||
++            fragment.style().is_inline_box(fragment.base.flags)
++        {
++            return None;
++        }
++        let surroundings = Surroundings::new(info, offset, parent_info)?;
++        Some(StartedBox {
++            before: self.counts(stacking_context),
++            contains_backdrop_filter: std::mem::take(
++                &mut stacking_context.contains_backdrop_filter,
++            ),
++            surroundings,
++            cumulative_containing_block: (!fragment.base.moved.load(Ordering::Relaxed))
++                .then(|| fragment.cumulative_parent_content_rect.get()),
++        })
++    }
++
++    /// Add what the box has added to the previous tree, if that is the same. Returns whether it
++    /// is.
++    pub(super) fn add_kept_box(
++        &mut self,
++        fragment: &BoxFragment,
++        started: &StartedBox,
++        stacking_context: &mut StackingContext,
++    ) -> bool {
++        let Some(previous) = &self.previous else {
++            return false;
++        };
++        let Some(kept) = previous.kept_boxes.boxes.get(&std::ptr::from_ref(fragment)) else {
++            return false;
++        };
++        let fits = |count: usize, range: &Range<usize>| {
++            count <= range.start && range.start - count <= range.len().max(MAX_PADDING)
++        };
++        let hoisted_boxes = &previous.kept_boxes.hoisted_boxes[kept.hoisted_boxes.clone()];
++        if started.cumulative_containing_block != Some(kept.cumulative_containing_block) ||
++            started.surroundings != kept.surroundings ||
++            !fits(started.before.nodes, &kept.nodes) ||
++            !fits(started.before.clips, &kept.clips) ||
++            !hoisted_boxes.iter().all(HoistedBox::is_unchanged)
++        {
++            return false;
++        }
++
++        let scroll_tree = &mut self.paint_info.scroll_tree;
++        scroll_tree.pad(self.paint_info.root_reference_frame_id, kept.nodes.start);
++        scroll_tree.add_copies(&previous.nodes[kept.nodes.clone()]);
++        while self.clip_store.0.len() < kept.clips.start {
++            self.clip_store.add(
++                BorderRadius::zero(),
++                LayoutRect::zero(),
++                self.paint_info.root_reference_frame_id,
++                ClipId::INVALID,
++            );
++        }
++        self.clip_store
++            .0
++            .extend_from_slice(&previous.clip_store.0[kept.clips.clone()]);
++        self.kept_boxes
++            .hoisted_boxes
++            .extend_from_slice(hoisted_boxes);
++        self.special_boxes += kept.special_boxes;
++        self.walked_boxes += kept.walked_boxes;
++        stacking_context.children.extend_from_slice(&kept.contexts);
++        stacking_context.frames.extend_from_slice(&kept.frames);
++        stacking_context.contains_backdrop_filter = kept.contains_backdrop_filter;
++        true
++    }
++
++    /// Keep what the box has added to this tree for the next one.
++    pub(super) fn finish_box(
++        &mut self,
++        fragment: &Arc<BoxFragment>,
++        started: StartedBox,
++        was_kept: bool,
++        stacking_context: &mut StackingContext,
++    ) {
++        let before = started.before;
++        let after = self.counts(stacking_context);
++        let contains_backdrop_filter = stacking_context.contains_backdrop_filter;
++        stacking_context.contains_backdrop_filter |= started.contains_backdrop_filter;
++        let is_plain = (after.nodes, after.clips, after.special_boxes) ==
++            (before.nodes, before.clips, before.special_boxes);
++        if is_plain ||
++            after.unkeepable != before.unkeepable ||
++            after.walked_boxes - before.walked_boxes < MIN_BOXES
++        {
++            return;
++        }
++        // Any padding is not part of the box.
++        let (nodes, clips) = self
++            .previous
++            .as_ref()
++            .filter(|_| was_kept)
++            .and_then(|previous| previous.kept_boxes.boxes.get(&Arc::as_ptr(fragment)))
++            .map(|kept| (kept.nodes.start, kept.clips.start))
++            .unwrap_or((before.nodes, before.clips));
++        self.kept_boxes.boxes.insert(
++            Arc::as_ptr(fragment),
++            KeptBox {
++                _fragment: fragment.clone(),
++                surroundings: started.surroundings,
++                cumulative_containing_block: fragment.cumulative_parent_content_rect.get(),
++                nodes: nodes..after.nodes,
++                clips: clips..after.clips,
++                hoisted_boxes: before.hoisted_boxes..after.hoisted_boxes,
++                special_boxes: after.special_boxes - before.special_boxes,
++                walked_boxes: after.walked_boxes - before.walked_boxes,
++                contexts: stacking_context.children[before.contexts..].to_vec(),
++                frames: stacking_context.frames[before.frames..].to_vec(),
++                contains_backdrop_filter,
++            },
++        );
++    }
++}
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index cad1a15301b83ed145328048d125f7c27705010c..9bb166ca94747eb7568a7b77d8711d1482aeabbf 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -117,6 +117,7 @@ mod filter;
+ pub(crate) mod gradient;
+ mod hit_test;
+ mod hit_test_bounds;
++mod kept_boxes;
+ pub(crate) use hit_test_bounds::HitTestChildSpans;
+ mod mask;
+ mod paint_timing_handler;
+diff --git a/components/layout/display_list/scroll_snap.rs b/components/layout/display_list/scroll_snap.rs
+index 6c1b66573f50cbe835d171a1ac7d618b7144b9e7..49ec1eeb800e197385ad288eec69f10da9415086 100644
+--- a/components/layout/display_list/scroll_snap.rs
++++ b/components/layout/display_list/scroll_snap.rs
+@@ -318,6 +318,10 @@ pub(crate) struct ScrollSnapData {
+ }
+ 
+ impl ScrollSnapData {
++    pub(super) fn container_count(&self) -> usize {
++        self.containers.len()
++    }
++
+     pub(super) fn collected_area_count(&self) -> usize {
+         self.collected_areas.len()
+     }
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index e887c07e278422aa1af65b27feb05405f8cebaa4..1d822ef0659f916d55a09b1dc0593524b31d843d 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -55,6 +55,7 @@ use wr::units::{LayoutPixel, LayoutSize};
+ use super::ClipId;
+ use super::clip::StackingContextTreeClipStore;
+ use super::hit_test_bounds::LIMIT;
++use super::kept_boxes::{KeptBoxes, PreviousTree};
+ use super::mask::{ContainingRect, ContainingRects, MaskImage};
+ use super::scroll_snap::ScrollSnapData;
+ use super::skip_ink::resolve_skip_ink;
+@@ -106,10 +107,10 @@ pub(crate) struct ContainingBlock {
+     scroll_frame_padding: PhysicalSides<Au>,
+ 
+     /// The [`ClipId`] to use for the children of this containing block.
+-    clip_id: ClipId,
++    pub(super) clip_id: ClipId,
+ 
+     /// The physical rect of this containing block.
+-    rect: PhysicalRect<Au>,
++    pub(super) rect: PhysicalRect<Au>,
+ 
+     /// Normally containing block offsets and display list items are positioned relative
+     /// to their parent reference frame, but cumulative containing block boundaries on
+@@ -122,7 +123,7 @@ pub(crate) struct ContainingBlock {
+     pub(super) sticky: StickyContainingBlock,
+ 
+     /// The boxes that an `offset-path` in this containing block can refer to.
+-    boxes: ContainingBoxes,
++    pub(super) boxes: ContainingBoxes,
+ }
+ 
+ impl ContainingBlock {
+@@ -201,6 +202,17 @@ pub(crate) struct StackingContextParentInfo {
+ }
+ 
+ impl StackingContextParentInfo {
++    /// The `touch-action` restriction, or `None` if any other field has an effect.
++    pub(super) fn touch_action_if_nothing_else_applies(&self) -> Option<TouchAction> {
++        (self.column_writing_mode.is_none() &&
++            self.text_decorations.is_empty() &&
++            !self.participates_in_a_3d_rendering_context &&
++            !self.is_flattened_in_3d_rendering_context &&
++            self.perspective_node.is_none() &&
++            self.container_timing_roots.is_none())
++        .then_some(self.touch_action)
++    }
++
+     fn without_text_decorations(&self) -> Self {
+         Self {
+             text_decorations: Default::default(),
+@@ -343,10 +355,10 @@ pub(crate) struct StackingContextTree {
+     pub clip_store: StackingContextTreeClipStore,
+ 
+     #[conditional_malloc_size_of]
+-    svg_path_clips: Arc<layout_api::SVGPathClips>,
++    pub(super) svg_path_clips: Arc<layout_api::SVGPathClips>,
+ 
+     #[conditional_malloc_size_of]
+-    svg_paths: Rc<layout_api::SVGPaths>,
++    pub(super) svg_paths: Rc<layout_api::SVGPaths>,
+ 
+     /// The IDs of the shapes that `offset-path` refers to, for script.
+     pub svg_path_references: Vec<Atom>,
+@@ -371,13 +383,13 @@ pub(crate) struct StackingContextTree {
+     pub column_fragments: FxHashMap<Tag, ColumnFragments>,
+ 
+     /// The frames of all sticky boxes.
+-    sticky_frames: StickyFrames,
++    pub(super) sticky_frames: StickyFrames,
+ 
+     /// The snap positions of all scroll containers.
+     pub scroll_snap_data: ScrollSnapData,
+ 
+     /// The viewport offset included in the layout of fixed boxes that follow an anchor.
+-    anchor_viewport_offset: PhysicalVec<Au>,
++    pub(super) anchor_viewport_offset: PhysicalVec<Au>,
+ 
+     /// Identifies this tree to the hit test bounds that are kept on its fragments.
+     pub hit_test_epoch: u64,
+@@ -385,11 +397,28 @@ pub(crate) struct StackingContextTree {
+     /// A box is plain if neither the box nor its contents add anything to this tree. This
+     /// identifies the styles for which that was found out. While they apply, such a box
+     /// only needs a new position. See [`BoxFragment::place_if_plain`].
+-    plain_box_epoch: u64,
++    pub(super) plain_box_epoch: u64,
+ 
+     /// The number of boxes so far that are not plain for a reason that doesn't show in the
+     /// other fields.
+-    special_boxes: usize,
++    pub(super) special_boxes: usize,
++
++    /// The number of boxes so far that are not plain, with those that were kept.
++    pub(super) walked_boxes: usize,
++
++    /// The number of boxes so far that must be walked again for the next tree, for a reason that
++    /// doesn't show in the other fields.
++    pub(super) unkeepable_boxes: usize,
++
++    /// Whether the boxes of the top layer are being added.
++    pub(super) is_in_top_layer: bool,
++
++    #[ignore_malloc_size_of = "Mostly shares what the rest of the tree refers to"]
++    pub(super) kept_boxes: KeptBoxes,
++
++    /// The parts of the previous tree that can be used again, while this one is being built.
++    #[ignore_malloc_size_of = "Empty once the tree is finished"]
++    pub(super) previous: Option<PreviousTree>,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -413,6 +442,7 @@ impl StackingContextTree {
+         captured_nodes: Rc<CapturedNodes>,
+         first_reflow: bool,
+         plain_box_epoch: u64,
++        previous_tree: Option<&mut Self>,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+         let scrollable_overflow = fragment_tree.scrollable_overflow();
+@@ -503,7 +533,14 @@ impl StackingContextTree {
+             hit_test_epoch: super::hit_test_bounds::next_hit_test_epoch(),
+             plain_box_epoch,
+             special_boxes: 0,
++            walked_boxes: 0,
++            unkeepable_boxes: 0,
++            is_in_top_layer: false,
++            kept_boxes: Default::default(),
++            previous: None,
+         };
++        stacking_context_tree.previous =
++            previous_tree.and_then(|tree| tree.take_kept_boxes(&stacking_context_tree));
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+         if let Some(root_box_fragment) = fragment_tree.root_box_fragment() {
+@@ -524,12 +561,14 @@ impl StackingContextTree {
+             );
+         }
+ 
++        stacking_context_tree.is_in_top_layer = true;
+         top_layer_contents.build_stacking_context(
+             fragment_tree,
+             &containing_block_info,
+             &mut stacking_context_tree,
+             &mut root_stacking_context,
+         );
++        stacking_context_tree.previous = None;
+ 
+         stacking_context_tree
+             .sticky_frames
+@@ -907,7 +946,7 @@ pub(crate) enum StackingContextType {
+     StackingContainer,
+ }
+ 
+-#[derive(MallocSizeOf)]
++#[derive(Clone, MallocSizeOf)]
+ pub(crate) enum StackingContextFragments {
+     Root,
+     /// Everything that is painted into the image of the root element.
+@@ -915,7 +954,7 @@ pub(crate) enum StackingContextFragments {
+     Fragment(#[conditional_malloc_size_of] Arc<BoxFragment>),
+ }
+ 
+-#[derive(MallocSizeOf)]
++#[derive(Clone, MallocSizeOf)]
+ pub(crate) struct StackingContextReferenceFrameInfo {
+     pub(crate) parent_spatial_node_id: ScrollTreeNodeId,
+     pub(crate) captured_clip_id: ClipId,
+@@ -927,7 +966,7 @@ pub(crate) struct StackingContextReferenceFrameInfo {
+ /// We use the term “real stacking context” in situations that call for a stacking context
+ /// but not a stacking container. Only positioned stacking containers every get a
+ /// `StackingContext`. The rest are handled inline during the `PaintTraversal`.
+-#[derive(MallocSizeOf)]
++#[derive(Clone, MallocSizeOf)]
+ pub struct StackingContext {
+     /// The [`BoxFragment`] that established this stacking context. This is used to paint this
+     /// [`StackingContext`] and traverse its descendants for painting.
+@@ -939,8 +978,9 @@ pub struct StackingContext {
+     /// a stacking context or a stacking container.
+     pub(crate) context_type: StackingContextType,
+ 
+-    /// Child [`StackingContext`]s of this [`StackingContext`].
+-    pub(crate) children: Vec<StackingContext>,
++    /// Child [`StackingContext`]s of this [`StackingContext`]. The next tree can use them again.
++    #[conditional_malloc_size_of]
++    pub(crate) children: Vec<Rc<StackingContext>>,
+ 
+     /// The offset of the containing block, used to properly paint child fragments of this
+     /// stacking context or stacking container.
+@@ -1033,18 +1073,18 @@ impl StackingContext {
+                         .contains(FragmentFlags::IS_VIEW_TRANSITION)
+                 })
+             });
+-        for child in &mut page {
++        for child in page.iter_mut().map(Rc::make_mut) {
+             child.continues_snapshot |= child
+                 .fragment()
+                 .is_some_and(|fragment| fragment.is_root_element());
+         }
+-        self.children = vec![Self {
++        self.children = vec![Rc::new(Self {
+             fragment: StackingContextFragments::CapturedPage(key),
+             children: page,
+             contains_backdrop_filter: self.contains_backdrop_filter,
+             frames: self.frames.clone(),
+             ..Self::root(self.scroll_tree_node_id)
+-        }];
++        })];
+         self.children.extend(view_transition);
+     }
+ 
+@@ -1118,10 +1158,10 @@ impl StackingContext {
+     /// All the fragments of a positioned inline box are a single stacking container, so they
+     /// are below the positioned descendants of that box, even if those come before a line break.
+     /// <https://drafts.csswg.org/css-position-4/#paint-a-stacking-container>
+-    fn push_child(&mut self, child: Self, positioned_inline_boxes: &FxHashMap<Tag, usize>) {
+-        let Some(child) = self.push_to_opacity_group(child) else {
++    fn push_child(&mut self, child: Rc<Self>, positioned_inline_boxes: &FxHashMap<Tag, usize>) {
++        if self.push_to_opacity_group(&child) {
+             return;
+-        };
++        }
+         let tag_of_inline_container = |context: &Self| {
+             context
+                 .fragment()
+@@ -1164,9 +1204,9 @@ impl StackingContext {
+     }
+ 
+     /// Add a box of a split inline to the group of an earlier box, because they have their
+-    /// opacity as one group, even where they overlap. Returns the child if it has no such group.
++    /// opacity as one group, even where they overlap. Returns whether there is such a group.
+     /// <https://drafts.csswg.org/css-color-4/#transparency>
+-    fn push_to_opacity_group(&mut self, mut child: Self) -> Option<Self> {
++    fn push_to_opacity_group(&mut self, child: &Rc<Self>) -> bool {
+         let first_box = child
+             .fragment()
+             .filter(|fragment| {
+@@ -1184,13 +1224,16 @@ impl StackingContext {
+             });
+         match first_box {
+             Some(first_box) => {
+-                child.continues_opacity_group = true;
+-                child.z_index = 0;
+-                first_box.children.push(child);
++                let first_box = Rc::make_mut(first_box);
++                first_box.children.push(Rc::new(Self {
++                    continues_opacity_group: true,
++                    z_index: 0,
++                    ..(**child).clone()
++                }));
+                 first_box.sort();
+-                None
++                true
+             },
+-            None => Some(child),
++            None => false,
+         }
+     }
+ 
+@@ -1279,6 +1322,7 @@ impl Fragment {
+                     let Some(tag) = fragment.base.tag
+                 {
+                     stacking_context_tree.special_boxes += 1;
++                    stacking_context_tree.unkeepable_boxes += 1;
+                     stacking_context_tree
+                         .column_fragments
+                         .entry(tag)
+@@ -1312,18 +1356,23 @@ impl Fragment {
+             },
+             Fragment::AbsoluteOrFixedPositionedPlaceholder(fragment) => {
+                 stacking_context_tree.special_boxes += 1;
+-                let shared_fragment = fragment.borrow();
++                let placeholder = fragment;
++                let shared_fragment = placeholder.borrow();
+                 let box_fragment = match shared_fragment.fragment.as_ref() {
+                     Some(Fragment::Box(box_fragment)) => box_fragment,
+                     // A top-layer box in a skipped subtree isn't hoisted or
+                     // laid out, so its placeholder has no associated fragment.
+-                    None => return,
++                    None => {
++                        stacking_context_tree.note_hoisted_box(placeholder);
++                        return;
++                    },
+                     Some(_) => unreachable!("Found hoisted box with non-BoxFragment."),
+                 };
+ 
+                 // Top layer elements are handled separately at the stacking tree root, so their
+                 // placeholder is ignored.
+                 if box_fragment.style().in_top_layer() {
++                    stacking_context_tree.unkeepable_boxes += 1;
+                     return;
+                 }
+ 
+@@ -1333,6 +1382,7 @@ impl Fragment {
+                     .contains(FragmentFlags::IS_COLUMN_FRAGMENT) &&
+                     let Some(tag) = box_fragment.base.tag
+                 {
++                    stacking_context_tree.unkeepable_boxes += 1;
+                     stacking_context_tree
+                         .column_fragments
+                         .entry(tag)
+@@ -1353,6 +1403,7 @@ impl Fragment {
+                     stacking_context,
+                     &parent_info.without_text_decorations(),
+                 );
++                stacking_context_tree.note_hoisted_box(placeholder);
+             },
+             Fragment::Positioning(fragment) => {
+                 // Table columns are the only ones that belong to an element.
+@@ -1363,6 +1414,7 @@ impl Fragment {
+                     let Some(tag) = fragment.base.tag
+                 {
+                     stacking_context_tree.special_boxes += 1;
++                    stacking_context_tree.unkeepable_boxes += 1;
+                     stacking_context_tree
+                         .column_fragments
+                         .entry(tag)
+@@ -1484,6 +1536,7 @@ impl BoxFragment {
+         if !is_exact {
+             // The boxes around this one are not plain now.
+             stacking_context_tree.special_boxes += 1;
++            stacking_context_tree.unkeepable_boxes += 1;
+         }
+         true
+     }
+@@ -1536,6 +1589,43 @@ impl BoxFragment {
+         parent_stacking_context: &mut StackingContext,
+         parent_info: &StackingContextParentInfo,
+     ) {
++        let Some(started) = stacking_context_tree.start_box(
++            self,
++            containing_block_info,
++            containing_block_offset,
++            parent_stacking_context,
++            parent_info,
++        ) else {
++            return self.walk_for_stacking_context_tree(
++                stacking_context_tree,
++                containing_block_info,
++                containing_block_offset,
++                parent_stacking_context,
++                parent_info,
++            );
++        };
++        let is_kept = stacking_context_tree.add_kept_box(self, &started, parent_stacking_context);
++        if !is_kept {
++            self.walk_for_stacking_context_tree(
++                stacking_context_tree,
++                containing_block_info,
++                containing_block_offset,
++                parent_stacking_context,
++                parent_info,
++            );
++        }
++        stacking_context_tree.finish_box(self, started, is_kept, parent_stacking_context);
++    }
++
++    fn walk_for_stacking_context_tree(
++        self: &Arc<Self>,
++        stacking_context_tree: &mut StackingContextTree,
++        containing_block_info: &ContainingBlockInfo,
++        containing_block_offset: PhysicalVec<Au>,
++        parent_stacking_context: &mut StackingContext,
++        parent_info: &StackingContextParentInfo,
++    ) {
++        stacking_context_tree.walked_boxes += 1;
+         let containing_block = containing_block_info.containing_block_for_box(self);
+         let containing_block = &ContainingBlock {
+             rect: containing_block.rect.translate(containing_block_offset),
+@@ -1560,6 +1650,7 @@ impl BoxFragment {
+         let is_exact = has_exact_positions(&containing_block.rect, &cumulative_containing_block);
+         if !is_exact {
+             stacking_context_tree.special_boxes += 1;
++            stacking_context_tree.unkeepable_boxes += 1;
+         }
+ 
+         if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
+@@ -1654,6 +1745,7 @@ impl BoxFragment {
+         tree: &mut StackingContextTree,
+         cb: &ContainingBlock,
+     ) -> ContainingBlock {
++        tree.unkeepable_boxes += 1;
+         let scroll = tree.paint_info.root_scroll_node_id;
+         let lock_x = (!self.base.flags.contains(FragmentFlags::ANCHOR_SCROLL_X)).then_some(0.);
+         let lock_y = (!self.base.flags.contains(FragmentFlags::ANCHOR_SCROLL_Y)).then_some(0.);
+@@ -2058,11 +2150,12 @@ impl BoxFragment {
+             });
+         match first_box {
+             Some(first_box) => {
+-                first_box.children.push(child_stacking_context);
++                let first_box = Rc::make_mut(first_box);
++                first_box.children.push(Rc::new(child_stacking_context));
+                 first_box.sort();
+             },
+             None => parent_stacking_context.push_child(
+-                child_stacking_context,
++                Rc::new(child_stacking_context),
+                 &stacking_context_tree.positioned_inline_boxes,
+             ),
+         }
+@@ -2260,6 +2353,8 @@ impl BoxFragmentWithStyle<'_> {
+             .origin -
+             border_rect.origin.to_vector();
+         let scrolling_relative_to = if established_scroll_frame {
++            // The next scroll container can be outside of a box that is kept.
++            stacking_context_tree.unkeepable_boxes += 1;
+             Some(
+                 stacking_context_tree
+                     .paint_info
+@@ -2844,6 +2939,7 @@ impl PositioningFragment {
+         self.set_cumulative_content_rect(&cumulative_containing_block);
+         if !has_exact_positions(&containing_block.rect, &cumulative_containing_block) {
+             stacking_context_tree.special_boxes += 1;
++            stacking_context_tree.unkeepable_boxes += 1;
+         }
+         self.spatial_tree_node
+             .set(Some(containing_block.scroll_node_id));
+@@ -2942,7 +3038,7 @@ impl<'a> TopLayerContents<'a> {
+         // stable and the top layer elements are the added in order to the end of the list are
+         // added last, they keep the correct order.
+         for child in &mut root_stacking_context.children[first_top_layer_child..] {
+-            child.z_index = i32::MAX;
++            Rc::make_mut(child).z_index = i32::MAX;
+         }
+     }
+ }
+diff --git a/components/layout/display_list/sticky.rs b/components/layout/display_list/sticky.rs
+index 47e3fa975bda4ceab3496e2e1e305c860b941b1a..2923f2781d323af93b373173c0c51ab0f664d595 100644
+--- a/components/layout/display_list/sticky.rs
++++ b/components/layout/display_list/sticky.rs
+@@ -68,6 +68,10 @@ struct OuterStickyFrame {
+ }
+ 
+ impl StickyFrames {
++    pub(super) fn count(&self) -> usize {
++        self.frames.len()
++    }
++
+     /// Add the frame of a sticky box, or extend it for another fragment of the same inline box.
+     pub(super) fn define(
+         &mut self,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 21efefbc369f7e0e6a6e26a57ce28c69ed8db62a..4e7535f1454e322e30d79f5a2443321edb24b592 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -3275,6 +3275,7 @@ impl LayoutThread {
+             self.view_transition_captures.clone(),
+             !self.have_ever_generated_display_list.get(),
+             self.plain_box_epoch.load(Ordering::Relaxed),
++            stacking_context_tree.as_mut(),
+             &self.debug,
+         );
+ 
+diff --git a/components/layout/motion.rs b/components/layout/motion.rs
+index 4fee44252e78d4c29c08a8b1143c2f9e2e9b7a09..f3b78e418be6f0aa312fcac257d64db28bf5060f 100644
+--- a/components/layout/motion.rs
++++ b/components/layout/motion.rs
+@@ -27,7 +27,7 @@ use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize};
+ 
+ /// The boxes of the element that establishes the containing block. Their
+ /// coordinates are relative to its content box, like those of its children.
+-#[derive(Clone, Copy, Default, MallocSizeOf)]
++#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+ pub(crate) struct ContainingBoxes {
+     pub size: PhysicalSize<Au>,
+     pub padding: PhysicalSides<Au>,
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index 200819709b695b72fb544b3554616c68cc8fe7b3..41ac2a6c823d8a58d6161bf4b0b3d08610679df8 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -19,7 +19,9 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
+ use servo_base::print_tree::PrintTree;
+ use servo_geometry::FastLayoutTransform;
+ use style::values::specified::Overflow;
+-use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
++use webrender_api::units::{
++    LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
++};
+ use webrender_api::{
+     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
+     SpatialId, StickyOffsetBounds, TransformStyle,
+@@ -562,6 +564,52 @@ impl ScrollTree {
+         new_node_id
+     }
+ 
++    /// Add nodes without an effect until there are `count` nodes.
++    pub fn pad(&mut self, parent: ScrollTreeNodeId, count: usize) {
++        while self.nodes.len() < count {
++            self.add_scroll_tree_node(
++                Some(parent),
++                SpatialTreeNodeInfo::ReferenceFrame(ReferenceFrameNodeInfo {
++                    origin: LayoutPoint::zero(),
++                    frame_origin_for_query: LayoutPoint::zero(),
++                    transform_style: TransformStyle::Flat,
++                    transform: LayoutTransform::identity().into(),
++                    kind: ReferenceFrameKind::Transform {
++                        is_2d_scale_translation: true,
++                        should_snap: true,
++                        paired_with_perspective: false,
++                    },
++                }),
++            );
++        }
++    }
++
++    /// Add copies of nodes of another tree, which must have had the same indices there. The
++    /// copies are not scrolled.
++    pub fn add_copies(&mut self, nodes: &[ScrollTreeNode]) {
++        let start = self.nodes.len();
++        for (index, node) in (start..).zip(nodes) {
++            let mut info = node.info.clone();
++            if let SpatialTreeNodeInfo::Scroll(info) = &mut info {
++                info.offset = LayoutVector2D::zero();
++                info.offset_changed = Cell::new(false);
++            }
++            // The parents inside of the slice have all their children already.
++            if let Some(parent) = node.parent.filter(|parent| parent.index < start) {
++                self.get_node_mut(parent)
++                    .children
++                    .push(ScrollTreeNodeId { index });
++            }
++            self.nodes.push(ScrollTreeNode {
++                parent: node.parent,
++                children: node.children.clone(),
++                webrender_id: None,
++                info,
++                transformation_cache: Cell::default(),
++            });
++        }
++    }
++
+     /// Once WebRender display list construction is complete for this [`ScrollTree`], update
+     /// the mapping of nodes to WebRender [`SpatialId`]s.
+     pub fn update_mapping(&mut self, mapping: Vec<SpatialId>) {

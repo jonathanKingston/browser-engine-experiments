@@ -1,0 +1,411 @@
+Subject: [PATCH] servo: Deliver broadcast messages in the same event loop at once
+
+diff --git a/components/constellation/broadcastchannel.rs b/components/constellation/broadcastchannel.rs
+index ee5229607c12f2de26cb9203abd25b4439a5f368..3ff0b6b9a0caea736fad76b2b9eaf3116ba36c38 100644
+--- a/components/constellation/broadcastchannel.rs
++++ b/components/constellation/broadcastchannel.rs
+@@ -91,15 +91,23 @@ impl BroadcastChannels {
+ 
+     /// Broadcast a message via routers in various event-loops.
+     ///
+-    /// This includes the router of the sender, so that channels get messages in the order in which
+-    /// their globals first used the channel name.
++    /// The globals of the routers in `reached` got the message already, in the event loop of the
++    /// sender.
+     #[servo_tracing::instrument(skip_all)]
+-    pub fn schedule_broadcast(&self, mut message: BroadcastChannelMsg) {
++    pub fn schedule_broadcast(
++        &self,
++        reached: &[BroadcastChannelRouterId],
++        mut message: BroadcastChannelMsg,
++    ) {
+         if let Some(channels) = self.channels.get(&message.origin) {
+             let routers = match channels.get(&message.channel_name) {
+                 Some(routers) => routers,
+                 None => return warn!("Broadcast to channel name without active routers."),
+             };
++            let routers: Vec<_> = routers
++                .iter()
++                .filter(|router| !reached.contains(router))
++                .collect();
+             message.data.set_copies(routers.len());
+             for router in routers {
+                 if let Some(broadcast_ipc_sender) = self.routers.get(router) {
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 6399789890745c4feeed8e478dca9beb79490a25..2a209b4e286f84a9beb5264d19931c129d9c3a40 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2183,7 +2183,7 @@ where
+                 self.broadcast_channels
+                     .remove_broadcast_channel_router(router_id);
+             },
+-            ScriptToConstellationMessage::ScheduleBroadcast(message) => {
++            ScriptToConstellationMessage::ScheduleBroadcast(reached, message) => {
+                 if self
+                     .check_broadcast_channel_origin(&source_pipeline_id, &message.origin)
+                     .is_err()
+@@ -2192,7 +2192,8 @@ where
+                         "Attempt to schedule broadcast from an origin not matching the origin of the msg."
+                     );
+                 }
+-                self.broadcast_channels.schedule_broadcast(message);
++                self.broadcast_channels
++                    .schedule_broadcast(&reached, message);
+             },
+             ScriptToConstellationMessage::SaveNavigationEntries(document_id, entries) => {
+                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
+diff --git a/components/script/dom/globalscope/broadcastchannel.rs b/components/script/dom/globalscope/broadcastchannel.rs
+index 452cabb05da9416e2a8dd88882d113f65cb2ee01..c79fbcacbb633a43bcf5848d0d99f3eecb058bdc 100644
+--- a/components/script/dom/globalscope/broadcastchannel.rs
++++ b/components/script/dom/globalscope/broadcastchannel.rs
+@@ -3,13 +3,13 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::rust::{HandleObject, HandleValue};
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+-use uuid::Uuid;
+ 
+ use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastChannelMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+@@ -24,13 +24,15 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::window::Window;
+ use crate::dom::workerglobalscope::WorkerGlobalScope;
+ 
++static NEXT_CREATION_INDEX: AtomicU64 = AtomicU64::new(0);
++
+ #[dom_struct]
+ pub(crate) struct BroadcastChannel {
+     eventtarget: EventTarget,
+     name: TracedDOMString,
+     closed: Cell<bool>,
+-    #[no_trace]
+-    id: Uuid,
++    /// The place of this channel in the creation order of all channels in this process.
++    creation_index: u64,
+ }
+ 
+ impl BroadcastChannel {
+@@ -55,14 +57,13 @@ impl BroadcastChannel {
+             eventtarget: EventTarget::new_inherited(),
+             name: name.traced(),
+             closed: Default::default(),
+-            id: Uuid::new_v4(),
++            creation_index: NEXT_CREATION_INDEX.fetch_add(1, Ordering::Relaxed),
+         }
+     }
+ 
+-    /// The unique Id of this channel.
+-    /// Used for filtering out the sender from the local broadcast.
+-    pub(crate) fn id(&self) -> &Uuid {
+-        &self.id
++    /// The place of this channel in the creation order of all channels in this process.
++    pub(crate) fn creation_index(&self) -> u64 {
++        self.creation_index
+     }
+ 
+     /// Is this channel closed?
+@@ -106,8 +107,7 @@ impl BroadcastChannelMethods<crate::DomTypeHolder> for BroadcastChannel {
+         // Step 6, StructuredSerialize(message).
+         let data = structuredclone::write(cx, message, None)?;
+ 
+-        self.global()
+-            .schedule_broadcast(&self.id, self.Name(), data);
++        global.schedule_broadcast(self, data);
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index d4b423bbe68d2c072c5b28d72b0f9a4ece125807..aad3b877c2ed4fc97318a92e9aed8a69c4d2a9ed 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -124,6 +124,7 @@ use crate::dom::bindings::error::{
+ use crate::dom::bindings::frozenarray::CachedFrozenArray;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::settings_stack::{entry_global, incumbent_global};
+ use crate::dom::bindings::str::DOMString;
+@@ -1267,41 +1268,71 @@ impl GlobalScope {
+     /// Step 7 and following steps.
+     pub(crate) fn schedule_broadcast(
+         &self,
+-        channel_id: &Uuid,
+-        channel_name: DOMString,
++        source: &BroadcastChannel,
+         data: StructuredSerializedData,
+     ) {
+-        let BroadcastChannelState::Managed(router_id, channels) =
+-            &*self.broadcast_channel_state.borrow()
+-        else {
+-            panic!("Attemps to broadcast a message via global not managing any channels.");
++        let channel_name = source.Name();
++        let origin = self.origin().immutable().clone();
++
++        // First, broadcast to the globals of this event loop. The hop to the constellation would put
++        // the message after tasks that are queued later, such as closing a window.
++        let globals = if self.is::<Window>() {
++            ScriptThread::fully_active_windows()
++                .into_iter()
++                .map(DomRoot::upcast::<GlobalScope>)
++                .filter(|global| *global.origin().immutable() == origin)
++                .collect()
++        } else {
++            vec![DomRoot::from_ref(self)]
+         };
+-        // Step 8. Remove source from destinations.
+-        let sender_destinations = channels
+-            .get(&channel_name.clone().traced())
+-            .into_iter()
+-            .flatten()
+-            .map(|channel| *channel.id())
+-            .filter(|id| id != channel_id)
+-            .collect();
+-        // The channels of this global can be newer than those of others, so their messages also
+-        // take the hop to the constellation.
++        let mut reached = Vec::new();
++        let mut destinations = Vec::new();
++        for global in globals {
++            let BroadcastChannelState::Managed(router_id, channels) =
++                &*global.broadcast_channel_state.borrow()
++            else {
++                continue;
++            };
++            reached.push(*router_id);
++            // Step 8. Remove source from destinations.
++            destinations.extend(
++                channels
++                    .get(&channel_name.clone().traced())
++                    .into_iter()
++                    .flatten()
++                    .filter(|channel| &***channel != source)
++                    .map(|channel| channel.as_rooted()),
++            );
++        }
++
++        // Step 9. Sort destinations such that all BroadcastChannel objects whose relevant agents are
++        // the same are sorted in creation order, oldest first.
++        destinations.sort_by_key(|channel| channel.creation_index());
++        for destination in destinations {
++            destination.global().queue_broadcast_message(
++                &destination,
++                data.clone_for_broadcast(),
++                origin.clone(),
++            );
++        }
++
++        // Second, broadcast to the globals of other event loops.
+         let _ = self.script_to_constellation_chan().send(
+-            ScriptToConstellationMessage::ScheduleBroadcast(BroadcastChannelMsg {
+-                origin: self.origin().immutable().clone(),
+-                channel_name: String::from(channel_name),
+-                data,
+-                sender: *router_id,
+-                sender_destinations,
+-            }),
++            ScriptToConstellationMessage::ScheduleBroadcast(
++                reached,
++                BroadcastChannelMsg {
++                    origin,
++                    channel_name: String::from(channel_name),
++                    data,
++                },
++            ),
+         );
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-broadcastchannel-postmessage>
+-    /// Step 7 and following steps.
++    /// Step 7 and following steps, for a message from another event loop.
+     pub(crate) fn broadcast_message_event(&self, event: BroadcastChannelMsg) {
+-        let BroadcastChannelState::Managed(router_id, channels) =
+-            &*self.broadcast_channel_state.borrow()
++        let BroadcastChannelState::Managed(_, channels) = &*self.broadcast_channel_state.borrow()
+         else {
+             return;
+         };
+@@ -1310,8 +1341,6 @@ impl GlobalScope {
+             data,
+             origin,
+             channel_name,
+-            sender,
+-            sender_destinations,
+         } = event;
+ 
+         // Step 7, a few preliminary steps.
+@@ -1334,61 +1363,58 @@ impl GlobalScope {
+         let Some(channels) = channels.get(&channel_name.into()) else {
+             return;
+         };
+-        channels
+-            .iter()
+-            .filter(|channel| {
+-                // Step 8.
+-                // Filter out the sender.
+-                *router_id != sender || sender_destinations.contains(channel.id())
+-            })
+-            .map(|channel| DomRoot::from_ref(&**channel))
+-            // Step 9, sort by creation order,
+-            // done by using a queue to store channels in creation order.
+-            .for_each(|channel| {
+-                let data = data.clone_for_broadcast();
+-                let origin = origin.clone();
+-
+-                // Step 10: Queue a task on the DOM manipulation task-source,
+-                // to fire the message event
+-                let channel = Trusted::new(&*channel);
+-                let global = Trusted::new(self);
+-                self.task_manager().dom_manipulation_task_source().queue(
+-                    task!(process_pending_port_messages: move |cx| {
+-                        let destination = channel.root();
+-                        let global = global.root();
+-
+-                        // 10.1 Check for closed flag.
+-                        if destination.closed() {
+-                            return;
+-                        }
++        // Step 9, sort by creation order,
++        // done by using a queue to store channels in creation order.
++        for channel in channels {
++            self.queue_broadcast_message(channel, data.clone_for_broadcast(), origin.clone());
++        }
++    }
+ 
+-                        rooted!(&in(cx) let mut message = UndefinedValue());
+-
+-                        // Step 10.3 StructuredDeserialize(serialized, targetRealm).
+-                        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+-                            // Step 10.4, Fire an event named message at destination.
+-                            MessageEvent::dispatch_jsval(
+-                                cx,
+-                                destination.upcast(),
+-                                &global,
+-                                message.handle(),
+-                                Some(origin),
+-                                None,
+-                                ports,
+-                            );
+-                        } else {
+-                            // Step 10.3, fire an event named messageerror at destination.
+-                            MessageEvent::dispatch_error(
+-                                cx,
+-                                destination.upcast(),
+-                                &global,
+-                                Some(origin),
+-                                None,
+-                            );
+-                        }
+-                    })
+-                );
+-            });
++    fn queue_broadcast_message(
++        &self,
++        channel: &BroadcastChannel,
++        data: StructuredSerializedData,
++        origin: ImmutableOrigin,
++    ) {
++        // Step 10: Queue a task on the DOM manipulation task-source, to fire the message event
++        let channel = Trusted::new(channel);
++        let global = Trusted::new(self);
++        self.task_manager().dom_manipulation_task_source().queue(
++            task!(process_pending_port_messages: move |cx| {
++                let destination = channel.root();
++                let global = global.root();
++
++                // 10.1 Check for closed flag.
++                if destination.closed() {
++                    return;
++                }
++
++                rooted!(&in(cx) let mut message = UndefinedValue());
++
++                // Step 10.3 StructuredDeserialize(serialized, targetRealm).
++                if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
++                    // Step 10.4, Fire an event named message at destination.
++                    MessageEvent::dispatch_jsval(
++                        cx,
++                        destination.upcast(),
++                        &global,
++                        message.handle(),
++                        Some(origin),
++                        None,
++                        ports,
++                    );
++                } else {
++                    // Step 10.3, fire an event named messageerror at destination.
++                    MessageEvent::dispatch_error(
++                        cx,
++                        destination.upcast(),
++                        &global,
++                        Some(origin),
++                        None,
++                    );
++                }
++            }),
++        );
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#encoding-parsing-a-url>
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index b2324c574b88732e585c4f5cf4c0d7100d5a5854..f1c573ee58128d02401d7b320f7bcd1284e914c4 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1314,9 +1314,9 @@ pub enum ScriptToConstellationMessage {
+     NewBroadcastChannelNameInRouter(BroadcastChannelRouterId, String, ImmutableOrigin),
+     /// A global stopped managing broadcast channels for a given channel-name.
+     RemoveBroadcastChannelNameInRouter(BroadcastChannelRouterId, String, ImmutableOrigin),
+-    /// Broadcast a message to all same-origin broadcast channels,
+-    /// excluding the source of the broadcast.
+-    ScheduleBroadcast(BroadcastChannelMsg),
++    /// Broadcast a message to all same-origin broadcast channels, excluding those of the routers
++    /// whose globals got it already in the event loop of the sender.
++    ScheduleBroadcast(Vec<BroadcastChannelRouterId>, BroadcastChannelMsg),
+     /// Register this pipeline's interest in a category of notifications.
+     /// The constellation will only send notifications in this category to
+     /// pipelines that have registered interest.
+diff --git a/components/shared/constellation/structured_data/serializable.rs b/components/shared/constellation/structured_data/serializable.rs
+index ccb5c0150441a2bf84e187c029f200a7d6cafbb1..aa9cf2bf9683937273405d771b3f8897af010ea5 100644
+--- a/components/shared/constellation/structured_data/serializable.rs
++++ b/components/shared/constellation/structured_data/serializable.rs
+@@ -19,10 +19,10 @@ use pixels::{PixelColorSpace, SharedSnapshot, VideoFrameData};
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::id::{
+-    AudioDataId, BlobId, BroadcastChannelRouterId, CryptoKeyId, DomExceptionId, DomMatrixId,
+-    DomPointId, DomQuadId, DomRectId, EncodedChunkId, FileId, FileListId, FileSystemHandleId,
+-    ImageBitmapId, ImageDataId, QuotaExceededErrorId, RtcCertificateId, RtcEncodedFrameId,
+-    ScriptEventLoopId, VideoFrameId, WebTransportErrorId,
++    AudioDataId, BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId,
++    DomRectId, EncodedChunkId, FileId, FileListId, FileSystemHandleId, ImageBitmapId, ImageDataId,
++    QuotaExceededErrorId, RtcCertificateId, RtcEncodedFrameId, ScriptEventLoopId, VideoFrameId,
++    WebTransportErrorId,
+ };
+ use servo_url::ImmutableOrigin;
+ use storage_traits::client_storage::connection::{FileSystemEntryKind, FileSystemPath};
+@@ -175,11 +175,6 @@ pub struct BroadcastChannelMsg {
+     pub channel_name: String,
+     /// A data-holder for serialized data.
+     pub data: StructuredSerializedData,
+-    /// The router of the global that sent the message.
+-    pub sender: BroadcastChannelRouterId,
+-    /// The other channels of that global that get the message. The ones that it creates while
+-    /// the message is on its way do not.
+-    pub sender_destinations: Vec<Uuid>,
+ }
+ 
+ impl Clone for BroadcastChannelMsg {
+@@ -188,8 +183,6 @@ impl Clone for BroadcastChannelMsg {
+             data: self.data.clone_for_broadcast(),
+             origin: self.origin.clone(),
+             channel_name: self.channel_name.clone(),
+-            sender: self.sender,
+-            sender_destinations: self.sender_destinations.clone(),
+         }
+     }
+ }

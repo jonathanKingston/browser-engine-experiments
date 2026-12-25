@@ -72,3 +72,23 @@ Speedometer 3 does not change: the geometric mean over 32 suites is 1.008 times 
 - Marks could become void for one part of the page only, which would help an animated `transform`.
 - A box with one positioned box deep inside is walked as before, down to that box.
 - The walk still looks at every child of a box that is not plain, so its time still grows with the page, more slowly.
+
+## Boxes that are not plain
+
+`keptcontexts` does the same for boxes that do add to the tree. Many pages have few plain boxes: in the Complex-DOM suites of Speedometer 3 a positioned box, a clip or a `z-index` is almost everywhere, and the walk took 12 to 17% of their time.
+
+A block-level box with at least 16 boxes in it now keeps what it added: its stacking contexts, spatial nodes and clips, and the list of placeholders for boxes that belong to an ancestor. The next tree adds the same again if nothing changed. Stacking contexts are shared, so that costs one reference count for each at the top.
+
+The fragments inside hold indices of spatial nodes and clips, so both must get the same indices as before. If fewer were added in front of the box this time, unused ones fill the space, up to 64 or the number that the box has. If more were, the box is walked.
+
+| Input | How a change to it is noticed |
+|---|---|
+| The box, its style and its contents | The same fragment, which has not moved. The table above has the details. |
+| The containing blocks, spatial node, clip and scroll frame around it, for each kind of positioning, and `touch-action` | They are compared with the ones from the previous tree. |
+| A positioned box inside, whose containing block is further out | Its placeholder must have the same fragment and the same position. |
+| A style that changes without a new layout | The number that voids the marks of plain boxes also voids these. |
+| The viewport's offset for anchors, shapes from SVG, view transitions | Everything is walked. |
+| Sticky boxes, snap containers and areas, columns, references to SVG shapes, scrollers with a perspective | Boxes that contain these are walked, because they also change lists outside of the tree. |
+| The top layer | Its boxes are walked. |
+
+[`kept-contexts-check.patch`](../bench/kept-contexts-check.patch) makes a build walk each kept box as well with `KEPT_CHECK=1` in the environment, and print the first difference in the nodes, clips, stacking contexts or fragments. It also keeps boxes of any size. It is not part of the entry. No difference is left in 14,132 kept boxes on 540 pages of `servo_fuzz.py --relayout`, 4,370 kept boxes in Speedometer 3 and all of `stacking-reuse.html`. One page looked different at first, because the walk does not add the unused clips, which only shifts the numbers. The check now allows for that.
