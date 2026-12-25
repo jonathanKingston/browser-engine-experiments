@@ -5,7 +5,7 @@ local copy, served by the timing harness in servo/bench/compare. A small script 
 the page reports each test as it starts and ends, so a run that hangs or crashes still
 says where. Scores come from the benchmark's own code. Higher is better.
 
-  git clone --depth 1 https://github.com/WebKit/JetStream.git .runs/ext/JetStream
+  git clone https://github.com/WebKit/JetStream.git .runs/ext/JetStream
   servo_benchmarks.py --suite jetstream --out FILE \\
       --browser series=PATH/STAGE-optimized --browser nightly=PATH/servoshell \\
       --browser chrome=PATH/chrome --rounds 5
@@ -16,12 +16,14 @@ says where. Scores come from the benchmark's own code. Higher is better.
 --alone gives every test a browser of its own, which finds all the failures when the
 whole page stops at the first. --only picks tests by name and --skip leaves them out.
 
-Speedometer's saved results are a history with one entry for each stage, which the dashboard
-charts. Give the series, unpatched Servo and Safari's engine the names it expects:
+Speedometer and JetStream can have a history with one entry for each stage, which the dashboard
+charts. --history saves to it. Give the browsers the names it expects:
 
   git clone https://github.com/WebKit/Speedometer.git .runs/ext/speedometer
   servo_benchmarks.py --suite speedometer --rounds 5 --out FILE \\
-      --browser series=PATH/STAGE-optimized --browser base=PATH/base-optimized --browser safari=webkit
+      --browser series=PATH/STAGE-optimized --browser base=PATH/base-optimized --browser safari=webkit \\
+      --browser chrome=PATH/chrome --browser firefox=PATH/firefox
+  servo_benchmarks.py --history FILE... --stage STAGE
 
 safari=webkit builds the web view in servo/bench/safari, which needs a Mac. A run starts only
 on an idle machine, unless --busy is given.
@@ -50,9 +52,12 @@ sys.path.insert(0, str(DATA / "bench" / "compare"))
 import perfrun  # noqa: E402
 
 SAVED = RESULTS / "benchmarks.json"
-SPEED = RESULTS / "speedometer.json"
-# Scores from different versions of Speedometer can't share a chart.
-SPEEDOMETER = "a9ba16a2e6536c0d0aa44d3af271154d96ba12d0"
+# The benchmarks with a history. Scores from different versions of one can't share a chart.
+HISTORIES = {"speedometer": RESULTS / "speedometer.json", "jetstream": RESULTS / "jetstream.json"}
+SOURCES = {"speedometer": "a9ba16a2e6536c0d0aa44d3af271154d96ba12d0",
+           "jetstream": "3ed0cccc7602113e29229b7aba5a8c238522c03a"}
+# JetStream divides this by a time in milliseconds to get a score.
+JETSTREAM_SCALE = 5000
 # A run waits for the one-minute load to fall below this share of the cores.
 IDLE = 0.15
 SUITES = {
@@ -334,14 +339,17 @@ def read(paths):
     return suites
 
 
-def add_speed(entry, stage, path=SPEED):
-    """Add a Speedometer run to the history, in place of an earlier one of the same stage.
+def add_run(entry, stage, path=None):
+    """Add a run to its benchmark's history, in place of an earlier one of the same stage.
 
     Every browser keeps its score and its times in each round, so that rounds can be compared in pairs.
-    A round that failed is null."""
+    A round that failed is null. JetStream only gives scores, so its times are worked out from them.
+    Unpatched Servo can't finish JetStream, so a browser may leave tests out there, and the run says which."""
     setup = entry["setup"]
-    if setup["source"] != SPEEDOMETER:
-        raise ValueError(f"The history is of Speedometer {SPEEDOMETER}")
+    suite = setup["suite"]
+    path = path or HISTORIES[suite]
+    if setup["source"] != SOURCES[suite]:
+        raise ValueError(f"The history is of {SUITES[suite]['name']} at {SOURCES[suite]}")
     history = json.loads(path.read_text())["runs"] if path.exists() else []
     names = [patch["name"] for patch in PINS["patches"]]
     rounds = sorted({(record["report"], record["round"]) for record in entry["records"]})
@@ -351,30 +359,31 @@ def add_speed(entry, stage, path=SPEED):
                  if record["browser"] == browser and record["status"] == "ok"}
         if not found:
             raise ValueError(f"{browser} finished no round")
-        if any(record["alone"] or record.get("skipped") for record in found.values()):
-            raise ValueError("The history only has whole runs of Speedometer")
-        tests = sorted(set().union(*(record["ms"] for record in found.values())))
+        left_out = {tuple(record.get("skipped", ())) for record in found.values()}
+        if any(record["alone"] for record in found.values()) or len(left_out) > 1 or (left_out != {()} and suite != "jetstream"):
+            raise ValueError("The history only has whole runs")
+        times = {key: record["ms"] if suite == "speedometer" else
+                 {test: round(JETSTREAM_SCALE / score, 3) for test, score in record["scores"].items()}
+                 for key, record in found.items()}
+        tests = sorted(set().union(*times.values()))
         results[browser] = {
             "scores": [found[key]["score"] and round(found[key]["score"], 3) if key in found else None for key in rounds],
-            "ms": {test: [found[key]["ms"][test] if key in found else None for key in rounds] for test in tests}}
+            "ms": {test: [times[key][test] if key in found else None for key in rounds] for test in tests}}
+        if skipped := left_out.pop():
+            results[browser]["skipped"] = list(skipped)
     run = {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
            "results": results}
     runs = [old for old in history if old["stage"] != stage] + [run]
     runs.sort(key=lambda run: names.index(run["stage"]))
     # One line for each run keeps the file readable and its changes small.
     rows = ",\n".join(json.dumps(run, separators=(",", ":")) for run in runs)
-    path.write_text(f'{{"source": "{SPEEDOMETER}", "runs": [\n{rows}\n]}}\n')
+    path.write_text(f'{{"source": "{SOURCES[suite]}", "runs": [\n{rows}\n]}}\n')
 
 
 def save(paths, stage, path=SAVED):
     """Replace the saved results of each suite in these reports. The stage is the last patch in the Servo build."""
     data = json.loads(path.read_text()) if path.exists() else {}
-    suites = read(paths)
-    if speed := suites.pop("speedometer", None):
-        add_speed(speed, stage)
-    if not suites:
-        return
-    for suite, entry in suites.items():
+    for suite, entry in read(paths).items():
         summary = summarize(entry["records"])
         for browser in summary.values():
             for key in ("score", "spread"):
@@ -396,8 +405,8 @@ def run(args):
     perfrun.finished = ended
     # Reading memory several times a second would disturb the scores.
     perfrun.group_rss_mb = lambda pgid: 0
-    if args.suite == "speedometer" and git(source, "rev-parse", "HEAD") != SPEEDOMETER:
-        raise SystemExit(f"Check out {SPEEDOMETER} in {source}")
+    if args.suite in SOURCES and git(source, "rev-parse", "HEAD") != SOURCES[args.suite]:
+        raise SystemExit(f"Check out {SOURCES[args.suite]} in {source}")
     names = []
     for spec in args.browser:
         name, _, path = spec.partition("=")
@@ -502,16 +511,20 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--summary", nargs="+", type=Path, metavar="FILE")
     parser.add_argument("--save", nargs="+", type=Path, metavar="FILE")
-    parser.add_argument("--stage", help="last patch in the timed build of the series, needed with --save")
+    parser.add_argument("--history", nargs="+", type=Path, metavar="FILE", help="save to the benchmark's history")
+    parser.add_argument("--stage", help="last patch in the timed build of the series, needed with --save and --history")
     parser.add_argument("--table", action="store_true", help="print the saved results")
     args = parser.parse_args()
     if args.summary:
         for suite, entry in read(args.summary).items():
             print(table(suite, summarize(entry["records"])))
-    elif args.save:
+    elif args.save or args.history:
         if not args.stage:
-            parser.error("--save needs --stage")
-        save(args.save, args.stage)
+            parser.error("--save and --history need --stage")
+        if args.save:
+            save(args.save, args.stage)
+        for entry in read(args.history or ()).values():
+            add_run(entry, args.stage)
     elif args.table:
         for suite, entry in json.loads(SAVED.read_text()).items():
             print(table(suite, entry["results"]))

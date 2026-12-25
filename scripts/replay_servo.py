@@ -107,6 +107,8 @@ CRATES = {
                        "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"),
     "tiny-skia-path": Crate("https://github.com/linebender/tiny-skia.git", "tiny-skia-path", "0.12.0",
                             "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9", "path"),
+    "gif": Crate("https://github.com/image-rs/image-gif.git", "gif", "0.14.2",
+                 "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"),
 }
 
 

@@ -21,6 +21,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,8 @@ from setup import ROOT
 FOLDER = ROOT / "servo/bench/safari"
 OBSERVE = ROOT / "servo/bench/site-compare/observe.js"
 MEASURE = FOLDER / "measure.js"
+# The web view has overlay scrollbars. Servo's take up 15px, which would move most boxes.
+SCROLLBARS = "layout_css_scrollbars_enabled"
 servo_browser.WINDOW = SIZE
 
 
@@ -66,6 +69,12 @@ def webkit(program, url, shot, port, limit, settle, act=None):
     return record
 
 
+@cache
+def has_scrollbars(binary):
+    """Older builds stop at a preference they don't know."""
+    return SCROLLBARS.encode() in Path(binary).read_bytes()
+
+
 def servo(binary, url, shot, port, certificate, limit, settle, act=None):
     with tempfile.TemporaryDirectory() as temp:
         scripts = Path(temp, "scripts")
@@ -75,6 +84,8 @@ def servo(binary, url, shot, port, certificate, limit, settle, act=None):
         args = [f"--userscripts={scripts}", "--hard-fail", "--config-dir", f"{temp}/config",
                 f"--certificate-path={certificate}", f"--pref=network_http_proxy_uri=http://127.0.0.1:{port}",
                 f"--pref=network_https_proxy_uri=http://127.0.0.1:{port}"]
+        if has_scrollbars(binary):
+            args.append(f"--pref={SCROLLBARS}=false")
         record = {"status": "load"}
         try:
             with Browser(binary, None, args, log, {"RUST_BACKTRACE": "1"}) as browser:
