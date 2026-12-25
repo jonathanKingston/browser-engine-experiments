@@ -77,6 +77,8 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
+                  "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
 
 
