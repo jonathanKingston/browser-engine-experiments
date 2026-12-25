@@ -1,0 +1,1 @@
+**Match the legacy event initializers to UI Events.** Add `initCompositionEvent()`, make the later arguments of `initKeyboardEvent()` and `initUIEvent()` optional and remove `initWheelEvent()`. Send upstream.
