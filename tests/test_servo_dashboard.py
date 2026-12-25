@@ -426,6 +426,12 @@ class DashboardTests(unittest.TestCase):
         for number, row in enumerate(focus["areas"]):
             self.assertEqual(row["left"], sum(number in areas for _, areas, _ in focus["pages"]))
             self.assertEqual(row["urls"], row["expected"] + row["left"])
+        positions = data["positions"]
+        for browser, row in positions["browsers"].items():
+            groups = [row[key] for key in ("shipped", "supports", "unstated", "undecided", "opposes")]
+            self.assertEqual(row["passed"] + sum(groups), positions["urls"])
+            self.assertEqual(row["passed"], totals["browsers"][browser]["passed"])
+            self.assertEqual(row["ceiling"], positions["urls"] - row["opposes"])
         removals = data["removals"]
         self.assertEqual(removals["total"]["urls"] - removals["total"]["expected"], len(removals["pages"]))
         for number, row in enumerate(removals["features"]):
