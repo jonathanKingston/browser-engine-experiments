@@ -1,0 +1,1 @@
+**Interpolate `translateX()` with `translateY()` as `translate()`.** The pair went through a matrix, so `getComputedStyle()` could not return the list the spec asks for, and percentages were lost. Functions that share the primitive `translate()` or `scale()` are now converted to it. Drop when upstream converts them to the shared primitive.

@@ -1,0 +1,1 @@
+**Order slots correctly in sequential focus navigation.** A shadow host or slot with a negative `tabindex` leaves out its contents. Other browsers never focus a `<slot>` itself. Turn off `compat_unfocusable_slots_enabled` for that.

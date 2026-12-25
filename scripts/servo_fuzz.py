@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 
+from replay_servo import process_flags
 import servo_sanitizer
 
 DONE = "FUZZ-DONE"
@@ -559,7 +560,8 @@ def run(binary, html, timeout):
     with tempfile.TemporaryDirectory() as temp:
         log = Path(temp) / "log"
         server = serve(html)
-        command = [str(binary), "--headless", "--hard-fail", "--temporary-storage",
+        # With content processes, only a panic in a page's script thread would end the browser.
+        command = [str(binary), *process_flags(binary), "--headless", "--hard-fail", "--temporary-storage",
                    "--enable-experimental-web-platform-features", "--config-dir", f"{temp}/config",
                    "--window-size", "800x600", "--pref=network_http_proxy_uri=",
                    f"http://127.0.0.1:{server.server_port}/"]

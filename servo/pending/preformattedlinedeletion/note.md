@@ -1,0 +1,1 @@
+**Delete whole lines of preformatted text in front of a block.** The first line of the block no longer moves out of it. Turn off `compat_preformatted_line_deletion_enabled` for the specified behaviour, which does not consider line breaks in text.

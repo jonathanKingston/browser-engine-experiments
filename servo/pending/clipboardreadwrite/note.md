@@ -1,0 +1,1 @@
+**Add `navigator.clipboard.read()` and `write()`.** They handle text, HTML and PNG, and sanitize HTML unless the page asks for it as it is. Without clipboard permissions, both need a recent action of the user. Send upstream.

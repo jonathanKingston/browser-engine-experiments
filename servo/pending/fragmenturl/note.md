@@ -1,0 +1,1 @@
+**Serialize fragment URLs as they were written.** The computed value of `clip-path: url(#a)` had the full address of the document. The spec keeps `url("#a")`. Drop when upstream serializes local URLs without the base.

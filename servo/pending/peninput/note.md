@@ -1,0 +1,1 @@
+**Tell pens from mice.** WebDriver pen actions fire pointer events with the `pen` type and their own pointer ID, and boundary events follow the pointer that moved last. Real pens still arrive as a mouse. Send upstream.
