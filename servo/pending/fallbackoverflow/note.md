@@ -1,0 +1,1 @@
+**Don't count a taller fallback font as scrollable overflow.** The content area of an inline box has the metrics of its first font, but a text field could be scrolled because of characters from another font. Drop when upstream Servo does this.

@@ -1,0 +1,164 @@
+Subject: [PATCH] layout: clip positioned boxes of a table with the `overflow` of the table
+
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index a808fd0ae4500d876034f8d63bfd2738246c0118..e670868260f487db3973c4ef577b546022a53efc 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -1615,7 +1615,24 @@ impl BoxFragmentWithStyle<'_> {
+                 info
+             }
+         };
+-        let info_for_children = new_containing_block_info(&containing_block_for_descendants);
++        let containing_block_for_positioned = self.clipping_table_grid().and_then(|grid| {
++            let overflow_frame_data = grid.with_style().build_overflow_frame_if_necessary(
++                stacking_context_tree,
++                new_scroll_node_id,
++                new_clip_id,
++                &content_rect,
++            )?;
++            Some(ContainingBlock {
++                clip_id: overflow_frame_data.clip_id,
++                ..containing_block_for_descendants.clone()
++            })
++        });
++        let mut info_for_children = new_containing_block_info(
++            containing_block_for_positioned
++                .as_ref()
++                .unwrap_or(&containing_block_for_descendants),
++        );
++        info_for_children.for_non_absolute_descendants = &containing_block_for_descendants;
+         let mut info_for_legend = containing_block_for_legend
+             .as_ref()
+             .map(new_containing_block_info);
+diff --git a/components/layout/flow/fragmentation.rs b/components/layout/flow/fragmentation.rs
+index 4b98b309fd79264e546900ed7ba7b9bf093f1b89..cfc4f0baa62359ebde45aa975a2faf107367b43f 100644
+--- a/components/layout/flow/fragmentation.rs
++++ b/components/layout/flow/fragmentation.rs
+@@ -323,6 +323,15 @@ impl Node {
+         self.end - self.decoration.end
+     }
+ 
++    /// Whether positioned children end with this box. The grid of a table clips those of the
++    /// wrapper.
++    fn clips_positioned(&self) -> bool {
++        self.clips ||
++            self.children
++                .iter()
++                .any(|child| child.clips && child.table_part == Some(TablePart::Grid))
++    }
++
+     fn in_flow(&self) -> bool {
+         self.flow == Flow::Normal
+     }
+@@ -1306,7 +1315,7 @@ fn place_split(
+         }
+     };
+     let repeated = node.repeated(inner, start.column);
+-    let floats_before = node.clips.then(|| floats.clone());
++    let floats_before = node.clips_positioned().then(|| floats.clone());
+     let (mut children, mut content_end, mut overflow) =
+         place_children(node, content_start, inner, repeated, trailing, floats);
+     if let Some(floats_before) = floats_before &&
+@@ -1366,7 +1375,7 @@ fn place_split(
+     }
+     let mut last = children.iter().map(|child| child.last).max().unwrap_or(0);
+     let mut first = children.iter().map(|child| child.first).min();
+-    if node.clips {
++    if node.clips_positioned() {
+         first = None;
+         last = end.column;
+     }
+@@ -3568,7 +3577,7 @@ impl Slicer<'_> {
+                 let fragment = &fragments[child.index];
+                 let rect = self.logical_rect(fragment, size);
+                 // Clipped content does not continue past the end of the box.
+-                let clip = node.clips.then(|| columns.range());
++                let clip = node.clips_positioned().then(|| columns.range());
+                 let output = &mut positioned;
+                 self.positioned_box(fragment, child, position, rect, region, clip, output);
+             }
+@@ -4610,8 +4619,9 @@ impl<'a> Columns<'a> {
+     fn new(node: &Node, placed: &Placed, region: Region<'a>) -> Self {
+         let mut first = placed.start.column;
+         let mut last = placed.end.column;
++        let clips = node.clips_positioned();
+         for (child, placed) in node.children.iter().zip(&placed.children) {
+-            if !node.clips && !matches!(child.flow, Flow::Placeholder) {
++            if !clips && !matches!(child.flow, Flow::Placeholder) {
+                 first = first.min(placed.first);
+                 last = last.max(placed.last);
+             }
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 81d7743e190fba6a2736b9a025f3419f8beb8d35..db9c4b67d37a322209e6eed046919756768bd3aa 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -10,6 +10,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+ use euclid::Rect;
+ use fonts::ShapedTextSlice;
+ use itertools::Itertools;
++use layout_api::AxesOverflow;
+ use malloc_size_of_derive::MallocSizeOf;
+ use once_cell::race::OnceBox;
+ use servo_arc::Arc as ServoArc;
+@@ -23,6 +24,7 @@ use style::computed_values::overflow_x::T as ComputedOverflow;
+ use style::computed_values::position::T as Position;
+ use style::logical_geometry::{LogicalAxis, WritingMode};
+ use style::properties::ComputedValues;
++use style::selector_parser::PseudoElement;
+ use style::values::computed::{OutlineStyle, TransformBox};
+ use style::values::generics::box_::OverflowClipMarginBox;
+ use style::values::specified::Contain;
+@@ -952,6 +954,25 @@ impl BoxFragment {
+         )
+     }
+ 
++    /// The grid of a table wrapper box if its `overflow` clips. The wrapper is the containing block
++    /// of positioned boxes in the table, and other engines have a single box for both.
++    /// <https://drafts.csswg.org/css-tables/#global-style-overrides>
++    pub(crate) fn clipping_table_grid(&self) -> Option<&Arc<BoxFragment>> {
++        if !self.is_table_wrapper() {
++            return None;
++        }
++        self.children.iter().find_map(|child| match child {
++            Fragment::Box(grid)
++                if grid.style().pseudo() == Some(PseudoElement::ServoTableGrid) &&
++                    grid.style().effective_overflow(grid.base.flags) !=
++                        AxesOverflow::default() =>
++            {
++                Some(grid)
++            },
++            _ => None,
++        })
++    }
++
+     /// The content of a multicol container before it was split into columns.
+     pub(crate) fn column_flow(&self) -> Option<Vec<Arc<ColumnFlow>>> {
+         match self.specific_layout_info().as_deref() {
+@@ -1316,13 +1337,26 @@ impl BoxFragment {
+         // its scrollable overflow is not, it should also be excluded.
+         let boxes = self.containing_boxes();
+         let is_scroll_container = self.style().establishes_scroll_container(flags);
++        let clip_for_positioned = self.clipping_table_grid().map(|grid| {
++            grid.with_style()
++                .overflow_clip_rect()
++                .translate(content_origin)
++        });
+         let mut scrollable_overflow =
+             self.children
+                 .iter()
+                 .fold(physical_padding_rect, |acc, child| {
+-                    let scrollable_overflow_from_child = child
++                    let mut scrollable_overflow_from_child = child
+                         .scrollable_overflow_for_parent(&boxes)
+                         .translate(content_origin);
++                    if let Some(clip) = clip_for_positioned &&
++                        let Fragment::Box(child) = child &&
++                        child.style().get_box().position.is_absolutely_positioned()
++                    {
++                        scrollable_overflow_from_child = scrollable_overflow_from_child
++                            .intersection(&clip)
++                            .unwrap_or_default();
++                    }
+ 
+                     // Note that this doesn't just exclude the wholly unreachable
+                     // scrollable overflow area from the rectangle, but also clips it.

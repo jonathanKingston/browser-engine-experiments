@@ -1,0 +1,1 @@
+**Use only the first font for the height of a line with a set line height.** A fallback font made the line taller, although only a line height of `normal` depends on the other fonts. Drop when upstream Servo does this.

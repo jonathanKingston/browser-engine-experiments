@@ -1,0 +1,1 @@
+**Run transitions between positions that depend on an anchor.** The start and end of a transition from `anchor()`, `anchor-size()`, `position-area` or a position option are only known after layout, so layout now starts these transitions, as the CSS Working Group resolved in issue 9598. Drop when upstream Servo runs them.
