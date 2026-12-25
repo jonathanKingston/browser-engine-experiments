@@ -1,0 +1,1 @@
+**Follow CSS for infinities and NaN in `pow()` and `log()`.** `pow(1, infinity)`, `pow(-1, infinity)` and `pow(NaN, 0)` gave 1, and `log(5, 1)` gave infinity. They are NaN in CSS. Drop when Stylo handles these.

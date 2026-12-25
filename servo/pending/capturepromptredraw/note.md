@@ -1,0 +1,1 @@
+**Repaint servoshell when a permission prompt opens.** The prompt of an idle page stayed invisible until something else repainted the window, but Enter already allowed it. See [the notes](notes/media-capture.md).
