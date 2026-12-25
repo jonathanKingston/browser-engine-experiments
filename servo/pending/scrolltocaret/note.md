@@ -1,0 +1,1 @@
+**Scroll text controls to their caret.** Typing or moving past the visible part of an `<input>` or `<textarea>` left the caret out of sight. The next rendering update now scrolls as little as needed, and a single line goes back to its start when it loses the focus. No specification describes this, but all browsers do it. Drop when upstream does this.

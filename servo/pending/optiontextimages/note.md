@@ -1,0 +1,1 @@
+**Use the `alt` text of images in an option.** The label of an option includes the [text of its images](https://html.spec.whatwg.org/multipage/#get-html-aware-text-content). The `text` property does not. Script elements are left out of both. Drop when upstream follows these steps.

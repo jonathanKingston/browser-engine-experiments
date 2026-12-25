@@ -1,0 +1,1 @@
+**Support `text-decoration-inset`.** Underlines, overlines and line-throughs can be shorter or longer than their text at each end. `auto` leaves a gap between the underlines of two adjacent elements, and `box-decoration-break: clone` insets every line. Drop when upstream does this.

@@ -1,0 +1,162 @@
+Subject: [PATCH] layout: evaluate container queries for elements without a box
+
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index f52349c091b52d465d320535d9756330d43a86d7..e9cba16abd27f5ceed4bab0ff61f44e28d70b9ca 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -15,9 +15,9 @@ use bitflags::bitflags;
+ use embedder_traits::UntrustedNodeAddress;
+ use euclid::{Point2D, Rect, Size2D, Transform3D};
+ use layout_api::{
+-    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, Layout, LayoutElement,
+-    LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, RenderedText,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry,
++    AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, DangerousStyleNode,
++    Layout, LayoutElement, LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse,
++    RenderedText, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry,
+     ViewTransitionElement, required_line_break_count,
+ };
+ use paint_api::display_list::ScrollTree;
+@@ -33,8 +33,10 @@ use style::computed_values::display::T as Display;
+ use style::computed_values::position::T as Position;
+ use style::computed_values::visibility::T as Visibility;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapseValue;
+-use style::context::{QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
+-use style::dom::{NodeInfo, OpaqueNode};
++use style::context::{
++    CascadeInputs, QuirksMode, SharedStyleContext, StyleContext, ThreadLocalStyleContext,
++};
++use style::dom::{NodeInfo, OpaqueNode, TElement};
+ use style::logical_geometry::WritingMode;
+ use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
+ use style::properties::style_structs::Font;
+@@ -623,11 +625,12 @@ pub fn process_resolved_style_request(
+         Some(pseudo_element_type) => {
+             match layout_element.with_pseudo(*pseudo_element_type) {
+                 Some(layout_element) => layout_element,
++                // The style sheets apply even when the pseudo-element doesn't exist.
++                // https://drafts.csswg.org/cssom-1/#dom-window-getcomputedstyle
+                 None => {
+-                    // The pseudo doesn't exist, return nothing.  Chrome seems to query
+-                    // the element itself in this case, Firefox uses the resolved value.
+-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
+-                    return String::new();
++                    return process_resolved_style_request_for_unstyled_node(
++                        context, node, pseudo, property,
++                    );
+                 },
+             }
+         },
+@@ -1003,6 +1006,7 @@ pub fn resolve_style_for_unstyled_node(
+     };
+ 
+     let element = node.as_element()?;
++    publish_query_container_sizes(node);
+     resolve_style(
+         &mut context,
+         unsafe { element.dangerous_style_element() },
+@@ -1013,6 +1017,94 @@ pub fn resolve_style_for_unstyled_node(
+     .primary
+ }
+ 
++/// Layout only publishes the sizes of the containers that styled elements query. Do it for all the
++/// ones that an element without a style can query.
++#[expect(unsafe_code)]
++fn publish_query_container_sizes(node: ServoLayoutNode<'_>) {
++    let Some(element) = node.as_element() else {
++        return;
++    };
++    let mut ancestor = Some(unsafe { element.dangerous_style_element() });
++    while let Some(element) = ancestor {
++        if element.borrow_data().is_some_and(|data| {
++            data.styles
++                .get_primary()
++                .is_some_and(|style| style.get_box().container_type.is_size_container_type())
++        }) {
++            let layout_data = element.as_node().layout_node().inner_layout_data();
++            let size = layout_data
++                .as_ref()
++                .and_then(|data| {
++                    let layout_box = data.self_box.borrow();
++                    layout_box.as_ref().map(|b| b.query_container_size())
++                })
++                .unwrap_or_default();
++            element.update_query_container_size(size);
++        }
++        ancestor = element.traversal_parent();
++    }
++}
++
++/// Resolve the style that a pseudo-element would have if it was generated.
++#[expect(unsafe_code)]
++fn resolve_style_for_missing_pseudo(
++    context: &SharedStyleContext,
++    node: ServoLayoutNode<'_>,
++    pseudo: &PseudoElement,
++) -> Option<ServoArc<ComputedValues>> {
++    if !matches!(
++        pseudo,
++        PseudoElement::Before |
++            PseudoElement::After |
++            PseudoElement::FirstLetter |
++            PseudoElement::FirstLine |
++            PseudoElement::Marker
++    ) {
++        return None;
++    }
++    let element = node.as_element()?;
++    let style_element = unsafe { element.dangerous_style_element() };
++    let mut tlc = ThreadLocalStyleContext::new();
++    let mut style_context = StyleContext {
++        shared: context,
++        thread_local: &mut tlc,
++    };
++    publish_query_container_sizes(node);
++    let styles = resolve_style(
++        &mut style_context,
++        style_element,
++        RuleInclusion::All,
++        Some(pseudo),
++        None,
++    );
++    if pseudo.is_lazy() {
++        return context.stylist.lazily_compute_pseudo_element_style(
++            &context.guards,
++            style_element,
++            pseudo,
++            RuleInclusion::All,
++            styles.primary(),
++            /* is_probe = */ false,
++            /* matching_fn = */ None,
++        );
++    }
++    if let Some(style) = styles.pseudos.get(pseudo) {
++        return Some(style.clone());
++    }
++    // No rule applies to the pseudo-element.
++    let inputs = CascadeInputs {
++        rules: Some(context.stylist.rule_tree().root().clone()),
++        ..Default::default()
++    };
++    Some(context.stylist.compute_pseudo_element_style_with_inputs(
++        inputs,
++        pseudo,
++        &context.guards,
++        Some(styles.primary()),
++        Some(style_element),
++    ))
++}
++
+ #[expect(unsafe_code)]
+ fn resolve_style_for_missing_view_transition_pseudo(
+     context: &SharedStyleContext,
+@@ -1047,8 +1139,7 @@ pub fn process_resolved_style_request_for_unstyled_node(
+         Some(pseudo) if pseudo.is_view_transition() => {
+             resolve_style_for_missing_view_transition_pseudo(context, node, pseudo)
+         },
+-        // In a display: none subtree. No pseudo-element exists.
+-        Some(_) => None,
++        Some(pseudo) => resolve_style_for_missing_pseudo(context, node, pseudo),
+         None => resolve_style_for_unstyled_node(context, node),
+     };
+     let Some(style) = style else {

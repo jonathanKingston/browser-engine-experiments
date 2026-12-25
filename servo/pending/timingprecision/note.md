@@ -1,0 +1,1 @@
+**Allow for the precision of timing functions when an animated value is rounded.** The control points have 32 bits, so an integer that should be exactly halfway came out just below, and a `zoom` animated to zero kept a tiny positive value. Drop when timing functions have more precision upstream.

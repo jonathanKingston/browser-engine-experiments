@@ -1,0 +1,1 @@
+**Add fontKerning, fontStretch, fontVariantCaps and textRendering.** Add the four attributes for canvas and offscreen contexts. `optimizeSpeed` turns off kerning and ligatures, as it does in layout. Setting `font` replaces the width and the capitals, as in Chromium, because [the specification doesn't say](https://github.com/whatwg/html/issues/8103).

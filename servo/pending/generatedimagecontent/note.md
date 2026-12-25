@@ -1,0 +1,1 @@
+**Draw gradients in `content` and `list-style-image`.** Only images that load from a URL worked. A gradient in a marker is a square with the font size. In `::before` and `::after` it fills a fixed size of the pseudo-element, as in Chrome and Safari, which no specification describes. Drop when upstream does this.
