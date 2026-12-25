@@ -1,14 +1,18 @@
 """Apply a prefix of the pinned Servo experiment to dedicated clean checkouts."""
 import argparse
 from contextlib import contextmanager
+import functools
 import hashlib
 import json
 import mmap
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
 import subprocess
 from typing import NamedTuple
+from urllib.request import urlopen
 
 from servo_score import DATA, PINS, REBASES, pins_for_revision, previous_pins, source_pins
 from setup import ROOT, checkout, git
@@ -26,6 +30,8 @@ class Crate(NamedTuple):
     version: str
     checksum: str
     directory: str = "."
+    # Crates that its manifest names by their path in the same repository.
+    parts: tuple = ()
 
     def source(self):
         return ('source = "registry+https://github.com/rust-lang/crates.io-index"\n'
@@ -77,6 +83,15 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "kurbo": Crate("https://github.com/linebender/kurbo.git", "kurbo", "0.13.1",
+                   "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2", "kurbo"),
+    "mozjs": Crate("https://github.com/servo/mozjs.git", "mozjs_sys", "153.8.0-0",
+                   "c908d60b1ec57e192d370d84f91778e0c7b13b01d59b89e3defa3097d11e37f7",
+                   "mozjs-sys",
+                   tuple(f"mozjs_{name}" for name in (
+                       "collator_glue", "icu_collator", "icu_collator_data", "icu_collections", "icu_normalizer",
+                       "icu_normalizer_data", "locale_glue", "normalizer_glue", "properties_glue",
+                       "unicode_bidi_ffi", "utf16_iter", "utf8_iter"))),
     "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
                   "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
@@ -198,6 +213,10 @@ def local_lock(lock, crates=(), pins=PINS):
         if lock.count(package) != 1:
             raise ValueError(f"Unexpected locked {crate.package} crate")
         lock = lock.replace(package, crate.header())
+        for part in crate.parts:
+            lock, count = re.subn(rf'(\nname = "{part}"\nversion = .*\n)source = .*\nchecksum = .*\n'.encode(), rb"\1", lock)
+            if count != 1:
+                raise ValueError(f"Unexpected locked {part} crate")
     return lock.replace(source, b"")
 
 
@@ -256,6 +275,28 @@ def default_webrtc(stage, pins=PINS, sanitizer=None):
     return "libwebrtc"
 
 
+def engine_variables(out, crates):
+    """Use the published SpiderMonkey library if it is for these patches and this system. Otherwise compile it."""
+    if "mozjs" not in crates:
+        return {}
+    record = DATA / "mozjs-library.json"
+    library = json.loads(record.read_text()) if record.exists() else {}
+    if (library.get("tree") != git(out / "mozjs", "write-tree")
+            or library["system"] != f"{platform.machine()}-{platform.system()}"):
+        return {"MOZJS_FROM_SOURCE": "1"}
+    archive = out / "mozjs-library" / f"{library['sha256']}.tar.gz"
+    if not archive.exists():
+        archive.parent.mkdir(exist_ok=True)
+        with urlopen(library["url"]) as response:
+            raw = response.read()
+        if hashlib.sha256(raw).hexdigest() != library["sha256"]:
+            raise ValueError(f"Unexpected hash for {library['url']}")
+        partial = archive.with_suffix(".partial")
+        partial.write_bytes(raw)
+        partial.rename(archive)
+    return {"MOZJS_ARCHIVE": str(archive)}
+
+
 def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None):
     """Name a build after its stage, and after its WebRTC backend if that is not the default."""
     backend = "" if webrtc in (None, default_webrtc(stage, pins, sanitizer)) else f"-{webrtc}"
@@ -266,6 +307,17 @@ def built_webrtc(binary):
     """Read the backend from a build. Only libwebrtc has the names of its field trials."""
     with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
+
+
+@functools.cache
+def process_flags(binary, multiprocess=False):
+    """Choose the process mode by name, because its default changes within the series.
+
+    Builds from before the change have no --single-process, and panic on an option they don't know."""
+    if multiprocess:
+        return ["--multiprocess"]
+    usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    return ["--single-process"] if b"--single-process" in usage else []
 
 
 def webrtc_features(webrtc):
@@ -281,7 +333,7 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
     subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
                     "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
     env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
-               PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
+               PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}", **engine_variables(out, sources))
     with local_sources(out, [key for key in CRATES if key in sources], pins) as config:
         subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
                         *webrtc_features(webrtc), "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
@@ -301,7 +353,8 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
         quick.update(CARGO_PROFILE_RELEASE_DEBUG="line-tables-only", CARGO_PROFILE_RELEASE_INCREMENTAL="false")
         triple = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True).strip()
         quick.update(sanitizer_compilers(out, triple))
-    env = dict(os.environ, **quick)
+    # A sanitizer also has to see the code of SpiderMonkey, so mach compiles it.
+    env = dict(os.environ, **quick, **({} if sanitizer else engine_variables(out, crates)))
     with local_sources(out, crates, pins) as config:
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, *webrtc_features(webrtc), "-j", str(jobs),

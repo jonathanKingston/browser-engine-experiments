@@ -1,0 +1,1 @@
+**Show U+000C as a visible character.** Only tabs, spaces, line feeds and carriage returns are document white space. A form feed from script or a character reference collapsed with them. Drop when upstream does this.

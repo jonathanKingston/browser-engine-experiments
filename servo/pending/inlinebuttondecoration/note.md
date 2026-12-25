@@ -1,0 +1,1 @@
+**Continue an underline into an inline button.** A button with `display: inline` is laid out like an inline block but is not one, so it takes the text decoration of its parent. Drop when upstream does this.

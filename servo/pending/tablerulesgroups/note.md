@@ -1,0 +1,1 @@
+**Draw `rules=groups` around column groups.** `<table rules=groups>` drew no lines around a `<colgroup>`, and one without `<col>` got lines around each of its columns. Drop when upstream styles column groups.

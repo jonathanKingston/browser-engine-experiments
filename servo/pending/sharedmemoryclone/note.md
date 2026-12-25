@@ -1,0 +1,1 @@
+**Send shared memory and modules between agents.** `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` can be posted to agents of the same cluster, through windows, workers, message ports and broadcast channels. Others get `messageerror`.

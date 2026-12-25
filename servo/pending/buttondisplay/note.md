@@ -1,0 +1,1 @@
+**Lay out a button with any `display` as a block container.** [Only flex and grid](https://html.spec.whatwg.org/multipage/#button-layout) apply to the contents. An `inline-table` button became a table. Drop when upstream does this.

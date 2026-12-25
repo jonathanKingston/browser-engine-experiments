@@ -1,1 +1,1 @@
-**Return the body as the `activeElement` of a document without a window.** It was null.
+**Return null from `activeElement` in a document without a browsing context.** A document from `createHTMLDocument()` returned its body. Drop when upstream does this.

@@ -1,0 +1,1 @@
+**Look for a with binding again when using it.** Strict code inside `with` throws a `ReferenceError` if the object lost the property between finding the variable and reading or setting it, and proxies see the `has` trap that the specification asks for.

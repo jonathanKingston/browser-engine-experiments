@@ -1,1 +1,1 @@
-**Interpolate canvas gradients without premultiplied alpha.** The colors between a transparent and an opaque stop were wrong.
+**Interpolate gradients without premultiplying alpha.** Gradients between colors of different alpha now blend each component on its own, as the specification asks. Before, a fade to a transparent color kept the other color for too long.

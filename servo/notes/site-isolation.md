@@ -1,18 +1,21 @@
 # Sandbox and site isolation
 
-Servo gives most sites their own process in multiprocess mode, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. The series gives the same results as an upstream nightly, and doesn't change the sandbox code.
+With the pending batch `multiprocessdefault`, Servo gives most sites their own process by default, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. The series before that batch gives the same results as an upstream nightly. None of it changes the sandbox code.
 
-[servo_isolation.py](../../scripts/servo_isolation.py) checks both from outside the browser. On Linux x86_64, 23 December 2026:
+[servo_isolation.py](../../scripts/servo_isolation.py) checks both from outside the browser. On Linux x86_64, 23 and 25 December 2026:
 
 | Build | Mode | Sites kept apart | Process protections |
 | --- | --- | --- | --- |
+| Pending `multiprocessdefault` | default, or `--multiprocess` | 5 of 6 | 0 of 5 |
+| Pending `multiprocessdefault` | `--multiprocess --sandbox` | no page loads | no page loads |
+| Series at `hyphensproperty` | default | 0 of 6 | not measured |
 | Series at `svgcsstransform` | `--multiprocess` | 5 of 6 | 0 of 5 |
 | Series at `svgcsstransform` | `--multiprocess --sandbox` | no page loads | no page loads |
 | Nightly of 22 December (`3ed1c03e9`) | `--multiprocess` | 5 of 6 | 0 of 5 |
 | Nightly of 22 December | `--multiprocess --sandbox` | no page loads | no page loads |
 | Chromium 159.0.8154.112 | default | 6 of 6 | 5 of 5 |
 
-Servo runs everything in one process unless `--multiprocess` is given, so a default Servo has none of these.
+Builds before `multiprocessdefault`, and upstream Servo, run everything in one process unless `--multiprocess` is given, so by default they have none of these.
 
 These checks show whether a protection is in place. They don't show that it withstands an attack.
 
@@ -29,7 +32,15 @@ Each check loads local pages on new sites and counts the content processes that 
 | `https` frame in an `http` page of the same host | no | no | yes |
 | Another site in the same tab | yes | yes | yes |
 
-A frame of the same site shares its parent's process in all three. Servo names a process by its registered domain without the scheme, so an attacker on the network who controls the `http` page shares a process with the `https` one.
+A frame of the same site shares its parent's process in all three.
+
+### HTTP and HTTPS
+
+Servo names a process by its registered domain without the scheme, so an attacker on the network who controls the `http` page shares a process with the `https` one.
+
+Adding the scheme is a small patch, but it can't land alone. The constellation picks the process from the URL that a navigation asks for, before any redirect. An `http` page that redirects to `https` then stays in the process for `http`, where it can't reach `https` windows and frames of its own origin. In WPT, `pageswap-push-with-cross-origin-redirect.sub.html` and `pageswap-replace-with-cross-origin-redirect.sub.html` time out for this reason, with one process too. It first needs a way to move a navigation to another process once the response is known.
+
+The same gap exists today for redirects to another domain.
 
 ## Process protections
 
@@ -51,7 +62,7 @@ So a Servo content process has all the rights of the user who started the browse
 
 * The kernel log names system call 302, `prlimit64`, each time, on both Servo builds.
 * The filter allows about 30 calls, chosen in 2015. A content process without the sandbox made 24 others from its start to loading a small page, a few of them before the sandbox would begin. They include `openat`, `clone3`, `sendmsg`, `epoll_wait` and `statx`. Current C libraries use the first two to open files and start threads, so allowing `prlimit64` alone won't be enough.
-* The constellation never learns that the process ended. The browser stays open and the page never loads.
+* Before `endedprocesses`, the constellation never learned that a process had ended. The browser stays open and the page never loads.
 * Servo doesn't collect sandboxed processes, so each stays as a zombie. The code has a TODO for it. Each also leaves an empty `/tmp/gaol.*` directory.
 * On ARM Linux the code starts the process without a sandbox, and the process then panics. This wasn't run.
 
@@ -84,5 +95,5 @@ Every step uses new site names. Chromium keeps a process for a while after its p
 ## Not checked
 
 * Reaching files, sockets, other processes or another site's data from inside a content process. That needs test code inside Servo, as Chrome and Firefox have. It would be the stronger measurement, and should come once the sandbox starts.
-* Whether responses that a page may not read reach its process. Servo has no opaque-response blocking.
+* Whether responses that a page may not read reach its process. [Opaque-response blocking](opaque-response-blocking.md) came after these checks.
 * Workers' processes, macOS, Windows, and Firefox itself.

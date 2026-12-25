@@ -1,0 +1,1 @@
+**Test points in unscaled paths and in strokes.** Add `isPointInStroke()`, and let `isPointInPath()` map the point into the path instead of the path onto the canvas. Points on an edge count as inside, also with a transform.

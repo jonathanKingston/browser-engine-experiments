@@ -1,0 +1,1 @@
+**Close a popover or dialog before `pointerup` handlers run.** [Light dismiss](https://html.spec.whatwg.org/multipage/#light-dismiss-activities) ran after them, so a handler still saw the popover open. Drop when upstream runs these steps in this order.

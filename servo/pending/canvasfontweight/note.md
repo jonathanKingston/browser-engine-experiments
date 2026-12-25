@@ -1,1 +1,1 @@
-**Serialize the weight of a canvas `font` as a number or `bold`.**
+**Keep every font weight in the font attribute.** `font` only gave back the weight if it was at least `bold`, so `300` was lost.

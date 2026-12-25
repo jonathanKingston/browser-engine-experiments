@@ -1,0 +1,245 @@
+Subject: [PATCH] servo: Keep the wide-gamut colors of SVG images
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c17f45a35cf7b7229ce17ce7bf533bd479406b52..490a485be54c37a4e38d5a9ef2d947d3370823ba 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -12323,6 +12323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074"
+ dependencies = [
+  "base64 0.23.1",
++ "color",
+  "data-url",
+  "filtra_types",
+  "flate2",
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 3fe570cf8e12b2c6b77d9eb9ed3807d4a1d5d841..0e6f62851a2f392a4db08b7027694d7a24bce54c 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -135,6 +135,54 @@ fn parse_svg_document_in_memory(
+     .map_err(|_| "Not a valid SVG document")
+ }
+ 
++/// Parse an SVG document again with its colors in Display P3, if it might have some that sRGB
++/// can't hold. `svg_tree` is the document in sRGB.
++fn parse_svg_document_in_display_p3(
++    bytes: &[u8],
++    svg_tree: &usvg::Tree,
++    usvg_options: &usvg::Options,
++    font_resolver: Arc<dyn FontResolver>,
++    fragment: Option<&str>,
++) -> Option<usvg::Tree> {
++    // This finds `color()`, `lab()`, `lch()`, `oklab()` and `oklch()`, and it doesn't matter if it
++    // finds something else. A compressed document stays in sRGB.
++    let has_wide_gamut_function = bytes.windows(4).any(|window| {
++        [b"lor(", b"lab(", b"lch("]
++            .iter()
++            .any(|function| window.eq_ignore_ascii_case(*function))
++    });
++    // Filters and raster images only work in sRGB.
++    if !has_wide_gamut_function ||
++        !svg_tree.filters().is_empty() ||
++        has_raster_image(svg_tree.root())
++    {
++        return None;
++    }
++
++    let options = usvg::Options {
++        color_space: usvg::ColorSpace::DisplayP3,
++        resources_dir: usvg_options.resources_dir.clone(),
++        style_sheet: usvg_options.style_sheet.clone(),
++        font_family: usvg_options.font_family.clone(),
++        languages: usvg_options.languages.clone(),
++        ..*usvg_options
++    };
++    parse_svg_document_in_memory(bytes, Arc::new(options), font_resolver, fragment, None).ok()
++}
++
++fn has_raster_image(group: &usvg::Group) -> bool {
++    group.children().iter().any(|node| {
++        let is_raster_image = matches!(node, usvg::Node::Image(image)
++            if !matches!(image.kind(), usvg::ImageKind::SVG { .. }));
++        let mut has_raster_image_inside = false;
++        // This includes the content of patterns, masks, clip paths and nested SVG images.
++        node.subroots(|root| has_raster_image_inside |= has_raster_image(root));
++        is_raster_image ||
++            has_raster_image_inside ||
++            matches!(node, usvg::Node::Group(group) if has_raster_image(group))
++    })
++}
++
+ fn decode_bytes_sync(
+     image_decoder: &dyn ImageCodec,
+     key: LoadKey,
+@@ -157,17 +205,25 @@ fn decode_bytes_sync(
+     let image = if is_svg_document {
+         parse_svg_document_in_memory(
+             bytes,
+-            usvg_options,
+-            font_resolver,
++            usvg_options.clone(),
++            font_resolver.clone(),
+             fragment_url.as_ref().and_then(ServoUrl::fragment),
+             None,
+         )
+         .ok()
+         .map(|svg_tree| {
++            let display_p3_svg_tree = parse_svg_document_in_display_p3(
++                bytes,
++                &svg_tree,
++                &usvg_options,
++                font_resolver,
++                fragment_url.as_ref().and_then(ServoUrl::fragment),
++            );
+             // Without a `viewBox`, a missing size or a size of zero leaves no ratio.
+             let is_resizable = svg_tree.intrinsic_dimensions().aspect_ratio.is_none();
+             RasterOrVectorImage::Vector(VectorImageData {
+                 svg_tree: Arc::new(svg_tree),
++                display_p3_svg_tree: display_p3_svg_tree.map(Arc::new),
+                 resizable_source: is_resizable.then(|| (bytes.clone(), fragment_url)),
+                 cors_status: cors,
+                 source: keep_source.then(|| bytes.clone()),
+@@ -402,6 +458,10 @@ impl CompletedLoad {
+ struct VectorImageData {
+     #[conditional_malloc_size_of]
+     svg_tree: Arc<usvg::Tree>,
++    /// The same document with its colors in Display P3, if it might have some that sRGB can't
++    /// hold. A canvas can show those.
++    #[conditional_malloc_size_of]
++    display_p3_svg_tree: Option<Arc<usvg::Tree>>,
+     cors_status: CorsStatus,
+     /// The document and the URL with its fragment, for an image that fills any viewport
+     /// without scaling because it has no ratio.
+@@ -1594,7 +1654,17 @@ impl ImageCache for ImageCacheImpl {
+             Some(view) => Some(view_transform(&vector_image.svg_tree, view, size)?),
+             None => None,
+         };
+-        let drawn_image = draw_svg(&vector_image, size, transform);
++        let mut drawn_image = draw_svg(&vector_image, size, transform);
++        if let Some(drawn_image) = &mut drawn_image &&
++            let Some(svg_tree) = vector_image.display_p3_svg_tree.clone()
++        {
++            let vector_image = VectorImageData {
++                svg_tree,
++                ..vector_image
++            };
++            drawn_image.display_p3_bytes =
++                draw_svg(&vector_image, size, transform).map(|image| image.bytes);
++        }
+         // A panic for one view says nothing about others.
+         if drawn_image.is_none() && view.is_none() {
+             // Don't try again, as in `rasterize_vector_image`.
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 51d7ddf74677b6c6574fd68230add5f014d95c6e..c4887c30d0ed6d10c3257e5b32fc54c9ca949402 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -12,7 +12,7 @@ use net::image_cache::ImageCacheFactoryImpl;
+ use net_traits::image_cache::{
+     FontResolver, ImageCache, ImageCacheFactory, ImageCacheRequest, ImageCacheResponseMessage,
+     ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+-    PendingImageResponse, RasterizationResult, VectorImageView,
++    PendingImageResponse, RasterizationResult, VectorImage, VectorImageView,
+ };
+ use net_traits::request::RequestId;
+ use net_traits::{
+@@ -601,9 +601,11 @@ fn test_cached_image_reuse() {
+     }
+ }
+ 
+-#[test]
+-fn test_svg_rasterization() {
+-    let (cache, key_receiver) = create_test_image_cache();
++fn load_vector_image(
++    cache: &Arc<dyn ImageCache>,
++    key_receiver: &Receiver<PipelineId>,
++    svg_bytes: Vec<u8>,
++) -> VectorImage {
+     let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
+     let origin = mock_origin();
+ 
+@@ -620,7 +622,6 @@ fn test_svg_rasterization() {
+         ),
+     );
+ 
+-    let svg_bytes = svg_image_bytes();
+     cache.notify_pending_response(
+         id,
+         FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_bytes.into()),
+@@ -631,8 +632,8 @@ fn test_svg_rasterization() {
+         FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+     );
+ 
+-    let vec_img = loop {
+-        handle_pending_key_requests(&cache, &key_receiver);
++    loop {
++        handle_pending_key_requests(cache, key_receiver);
+         std::thread::sleep(std::time::Duration::from_millis(10));
+         let result = cache.get_cached_image_status(url.clone(), &origin, None);
+         let ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { image, .. }) =
+@@ -644,8 +645,14 @@ fn test_svg_rasterization() {
+         let net_traits::image_cache::Image::Vector(vec_img) = image else {
+             panic!("Expected vector image");
+         };
+-        break vec_img;
+-    };
++        return vec_img;
++    }
++}
++
++#[test]
++fn test_svg_rasterization() {
++    let (cache, key_receiver) = create_test_image_cache();
++    let vec_img = load_vector_image(&cache, &key_receiver, svg_image_bytes());
+ 
+     let size = webrender_api::units::DeviceIntSize::new(100, 100).into();
+     cache.rasterize_vector_image(vec_img.id, size, None);
+@@ -690,6 +697,35 @@ fn test_svg_rasterization() {
+     assert!(draw(7, 3).is_some());
+ }
+ 
++#[test]
++fn test_vector_image_wide_gamut() {
++    let draw = |svg: &str| {
++        let (cache, key_receiver) = create_test_image_cache();
++        let image = load_vector_image(&cache, &key_receiver, svg.into());
++        cache
++            .draw_vector_image(
++                image.id,
++                None,
++                webrender_api::units::DeviceIntSize::new(1, 1),
++            )
++            .expect("Expected a drawn image")
++    };
++
++    let image = draw(
++        "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>\
++         <rect width='1' height='1' fill='color(display-p3 1 0 0)'/></svg>",
++    );
++    assert_eq!(*image.bytes, [255, 0, 0, 255]);
++    assert_eq!(*image.display_p3_bytes.unwrap(), [255, 0, 0, 255]);
++
++    let image = draw(
++        "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'>\
++         <rect width='1' height='1' fill='red'/></svg>",
++    );
++    assert_eq!(*image.bytes, [255, 0, 0, 255]);
++    assert!(image.display_p3_bytes.is_none());
++}
++
+ #[test]
+ fn test_rasterization_listener() {
+     use std::sync::atomic::{AtomicBool, Ordering};
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index 6930dbe88eeeb1016dd37e329a8c15f5be430cb7..119b605873b088fa5d0677c41318c4a6cef14ed9 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -232,7 +232,8 @@ impl HTMLImageElement {
+         )?;
+         // Each document numbers its own images. After this element moves to another document,
+         // the number can belong to an image from another origin.
+-        (drawn_image.cors_status == vector_image.cors_status).then(|| drawn_image.as_snapshot())
++        (drawn_image.cors_status == vector_image.cors_status)
++            .then(|| drawn_image.as_wide_gamut_snapshot())
+     }
+ 
+     /// Draws an SVG image of this element at the size of the viewport.

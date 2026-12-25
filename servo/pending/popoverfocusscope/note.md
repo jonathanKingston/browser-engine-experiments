@@ -1,0 +1,1 @@
+**Tab through a popover from the button that opened it.** A popover with an invoker is a [focus navigation scope](https://html.spec.whatwg.org/multipage/#focus-navigation-scope-owner) right after it in the order, wherever it is in the document. Drop when upstream handles invokers in sequential focus navigation.

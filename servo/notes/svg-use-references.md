@@ -1,6 +1,6 @@
 # What an SVG `use` element draws
 
-Three pending entries, `svgusexlink`, `svgusetarget` and `svgusecycle`, fix `use` elements that drew nothing or the wrong thing in inline SVG. WPT `svg/linking/reftests/href-use-element.html` passed before them, because the page and its reference were both blank.
+Three stages, `svgusexlink`, `svgusetarget` and `svgusecycle`, fix `use` elements that drew nothing or the wrong thing in inline SVG. WPT `svg/linking/reftests/href-use-element.html` passed before them, because the page and its reference were both blank.
 
 Servo draws an inline `<svg>` from a serialized copy. For a `use` element that refers to an element outside that `<svg>`, it adds a copy of the element to the image.
 

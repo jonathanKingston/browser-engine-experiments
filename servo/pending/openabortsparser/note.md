@@ -1,0 +1,1 @@
+**Abort the parser in `document.open()`.** The old parser reported the end of the page, which set `readyState` and fired events. The document also keeps its encoding. Drop when upstream aborts the active parser this way.
