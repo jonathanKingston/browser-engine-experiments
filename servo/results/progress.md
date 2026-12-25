@@ -76,7 +76,7 @@ Upstream's `resvg` 0.51 and its new `align` mapping cost the patched build the c
 
 ## Local runs
 
-Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
+Local runs use macOS arm64 with Servo’s experimental WPT options. They use dummy media and the `rtc` build for WebRTC, unless the run repeats a stage or comes after one that does. A repeat is named after what it changed: `libwebrtc` can send audio and video, and `gstreamer` plays media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
 
 ## Public runs
 

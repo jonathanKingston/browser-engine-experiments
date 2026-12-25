@@ -2,7 +2,7 @@
 
 On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `hyphensproperty` misses **5,230** of them. All three browsers pass **2,456** of those misses.
 
-The [complete local runs](../full) use macOS arm64, experimental features and dummy media. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
+The [complete local runs](../full) use macOS arm64, and experimental features. The [score table](../progress.md#local-runs) names the media and WebRTC backends. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
 | Product or build | All shared URLs | At least two peers pass | All three pass |
 |---|---:|---:|---:|

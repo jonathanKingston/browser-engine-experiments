@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
 from servo_full import compare, record, since
 from servo_results import encode
-from servo_score import PINS, local_runs
+from servo_score import PINS, local_runs, run_name
 
 
 class FullRunTests(unittest.TestCase):
@@ -76,6 +76,25 @@ class FullRunTests(unittest.TestCase):
         shards[0].write_text(json.dumps(report))
         with self.assertRaisesRegex(ValueError, "platforms"):
             record("gridaxes", shards, self.folder)
+
+    def test_a_stage_can_run_again_with_another_setup(self):
+        record("base", self.reports("base"), self.folder)
+        record("selectors", self.reports("selectors"), self.folder)
+        with self.assertRaisesRegex(ValueError, "order"):
+            record("selectors", self.reports("selectors", count=1), self.folder)
+        record("selectors", self.reports("selectors", webrtc="libwebrtc"), self.folder)
+        both = dict(webrtc="libwebrtc", media="gstreamer")
+        record("selectors", self.reports("selectors", count=1, **both), self.folder)
+        with self.assertRaisesRegex(ValueError, "order"):
+            record("selectors", self.reports("selectors", **both), self.folder)
+        both["multiprocess"] = True
+        record("selectors", self.reports("selectors", **both), self.folder)
+        record("gridaxes", self.reports("gridaxes", **both), self.folder)
+        runs = list(local_runs(self.folder))
+        self.assertEqual([run_name(entry) for entry, _, _ in runs],
+                         ["base", "selectors", "selectors-libwebrtc", "selectors-gstreamer", "selectors-multiprocess",
+                          "gridaxes"])
+        self.assertEqual([len(rows["1"][1]) for _, _, rows in runs], [2, 2, 2, 1, 2, 2])
 
     def test_an_archive_must_name_the_pinned_sources(self):
         record("base", self.reports("base"), self.folder)
