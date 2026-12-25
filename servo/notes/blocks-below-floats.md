@@ -46,7 +46,7 @@ Before is the series through `firstletterfloat` with `blockrebuild`, and after a
 | `iframe-document-preserve.window.html` | 6 of 12 | 5 of 12 |
 | `moveBefore-legend-input-crash.html` | 0 of 24 | 0 of 24 |
 
-The last one timed out once in the full run after. The browser refused a mouse action of the test there, which none of the passing runs show, and the cause is not known. The page has no floats and does not get to the new code.
+The last one timed out once in the full run after. It fails whenever the same browser ran a test with a keyboard before, such as `scroll-marker-focus-scroll-crash.html`, on both builds. The test helper gives its devices the names 0, 1 and so on, and the browser refuses a mouse with the name of an earlier keyboard. So it depends on the order of the tests.
 
 An earlier full run had six pages that differ. Two of the four are the same. The others fail some of the time on both builds, except for `scroll-marker-focus-scroll-crash.html`, which timed out once before and never after.
 
@@ -89,9 +89,7 @@ An earlier version stored its values in each cached layout. That made changes on
 
 Building all boxes of 2,000 sections again takes the same time before and after, with each kind of float and without. Speedometer 3 over six rounds has a geometric mean of 0.998 for before/after across 32 suites, which range from 0.941 to 1.05.
 
-## Blocks beside floats
-
-This is the plan for the next entry. It is being measured and is not here yet.
+## Blocks beside floats: `blocksbesidefloats`
 
 A block without floats of its own can also keep its layout beside floats, if what it read of them is the same. The layout notes the range of positions that it read, and keeps the edges of the floats in that range, relative to the block. It is used again if the new position has the same edges in the same places.
 
@@ -107,6 +105,54 @@ A block without floats of its own can also keep its layout beside floats, if wha
 | Floats inside the block, `clear`, `margin-trim`, `line-clamp` | Laid out again, as before. |
 | Positions near the limit of layout units | Laid out again. The end of the range counts too. |
 | Many floats | Laid out again if there are more than eight bands of floats in the range. |
+
+### Checks
+
+Before is the series through `firstletterfloat` with `blockrebuild` and `blocksbelowfloats`, and after adds this entry.
+
+- The check page has 22 more kinds of page and seven more changes for this. All 15,232 comparisons with `?rounds=8&seed=41` are equal before and after.
+- A build with `float-reuse-check.patch` compared 643,861 layouts on this page and its earlier version, 5,014 on 3,600 pages of `servo_fuzz.py --relayout` and 318 on 14,356 WPT pages. None differ.
+- On the same 3,600 fuzz pages, three fail before and four after. `mathml-5110` is the one more. In repeated runs it fails 23 of 40 times before and 27 of 40 after, it has no floats, and it also fails without any of the entries for this issue. `layout-5226` and `dom-5363` also fail without those.
+- WPT on the directories above differs on five of 14,356 pages:
+
+| Page | Fails before | Fails after |
+|---|---:|---:|
+| `inline-block-baseline-with-block-in-inline-001.html` | 4 of 12 | 5 of 12 |
+| `caption-orthogonal-margin-in-table-block-axis.html` | 7 of 12 | 6 of 12 |
+| `iframe-document-preserve.window.html` | 3 of 12 | 5 of 12 |
+| `flexbox-align-self-baseline-horiz-001b.xhtml` | 0 of 12 | 0 of 12 |
+| `moveBefore-range-iframe-crash.html` | 0 of 12 | 0 of 12 |
+
+The last two each failed once here, and in the runs for `blocksbelowfloats` they failed some of the time both with and without that entry.
+
+### Timings
+
+Medians in ms over eight rounds, for 8,000 sections. The interval is for before/after. The [results](../bench/compare/blocksbesidefloats) have every round.
+
+| Float | Change | Before | After | Ratio (95% interval) |
+|---|---|---:|---:|---|
+| Beside all sections | Append a section | 154 | 17.1 | 8.97 (8.71–9.19) |
+| Beside all sections | Change the last text | 149 | 10.8 | 13.9 (13.1–15.3) |
+| Beside all sections | Change a padding | 148 | 10.2 | 14.7 (13.5–15.1) |
+| One in each section | Append a section | 227 | 121 | 1.89 (1.86–1.93) |
+| One in each section | Change the last text | 224 | 114 | 1.96 (1.95–2) |
+| One in each section | Change a padding | 222 | 114 | 1.95 (1.92–1.98) |
+
+Peak memory falls from 515 to 412 MB with the float beside all sections, and from 532 to 468 MB with one in each.
+
+A first set of 24 rounds has appends 4 to 5% slower after, without floats (0.959, 0.935–0.976) and with a small float at the top (0.948, 0.934–0.968). With that float, a change of text or padding was 3% slower. Another 24 rounds also ran a copy of the build before, to see how much the same program differs from itself:
+
+| Float | Change | Copy of before | After |
+|---|---|---|---|
+| None | Append a section | 1.01 (0.98–1.06) | 0.976 (0.942–1.01) |
+| None | Change the last text | 1.02 (1–1.02) | 0.985 (0.968–1.01) |
+| 20px, at the top | Append a section | 1.02 (0.982–1.05) | 1.01 (0.959–1.06) |
+| 20px, at the top | Change the last text | 0.982 (0.959–1.01) | 0.977 (0.955–0.989) |
+| 20px, at the top | Change a padding | 0.978 (0.956–1.01) | 0.977 (0.967–0.991) |
+
+So a cost of 2% or so can't be told from noise here, and a small one is possible. Peak memory is up to 1.4% higher on the other pages.
+
+Building all boxes of 2,000 sections again shows no clear difference. Speedometer 3 over six rounds has a geometric mean of 1.001 for before/after across 32 suites, which range from 0.954 to 1.061.
 
 ## What is left
 
