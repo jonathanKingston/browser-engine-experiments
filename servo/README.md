@@ -869,7 +869,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 784. **Select the legacy listener list on fallback.** Look up legacy listeners separately when dispatching a trusted event without a matching modern listener.
 785. **Check wheel listener options before dispatch.** Consult the existing listener bucket without invoking script.
 786. **Route trusted wheel events to legacy handlers.** Use the trusted event fallback for mousewheel listeners.
-787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch.
+787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch. [One popover page expects the opposite](notes/inactive-event-targets.md).
 788. **Associate click activation with its pointer.** Carry the initiating device information through activation and context menu handling.
 789. **Preserve the pointer source for mouse compatibility events.** Keep the pointer identifier and type on clicks produced by the mouse compatibility path.
 790. **Dispatch auxiliary clicks for the secondary button.** Include the secondary button among the non-primary click sources.
