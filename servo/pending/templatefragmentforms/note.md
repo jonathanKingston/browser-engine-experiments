@@ -1,0 +1,1 @@
+**Parse a `<form>` in a `<template>` fragment like in a template.** With a `<template>` as the [context element](https://html.spec.whatwg.org/multipage/#parsing-html-fragments), such as for `template.innerHTML`, html5ever used the form element pointer and dropped nested forms. It also dropped a `<form>` in a table in a template. Drop when html5ever fixes this.

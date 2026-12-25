@@ -1,0 +1,1 @@
+**Put the element first in the scope of an inline handler.** The scope of a handler had the document in front of the form and the element, so `document` properties hid theirs. Drop when upstream orders the scope this way.

@@ -1,0 +1,1 @@
+**Keep the selection of a text control when its default value changes.** The caret moved to the start when the content of a `<textarea>` or the attribute of an `<input>` changed. Drop when upstream keeps the offsets.

@@ -1,0 +1,1 @@
+**Run editing commands in text controls.** `document.execCommand("insertText")`, `"delete"` and `"forwardDelete"` did nothing while an `<input>` or `<textarea>` had the focus. The specification leaves them out, but all browsers support them. Drop when upstream supports them.
