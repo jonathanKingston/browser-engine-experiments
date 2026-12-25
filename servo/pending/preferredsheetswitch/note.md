@@ -1,0 +1,1 @@
+**Add a switch for naming the preferred style sheet set before the load.** Stage 1964 lets the first `link` that starts to load name the set, as other browsers do, where CSSOM names it when the style sheet is created. Turn off `compat_preferred_sheet_document_order_enabled` and the sheet that arrives first names it.

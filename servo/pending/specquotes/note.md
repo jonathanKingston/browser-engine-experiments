@@ -1,0 +1,1 @@
+**Quote the specifications as they are written.** Nine comments gave their own summary of a rule as a quotation of CSS Ruby, CSS Fonts, the Highlight API, Scroll-driven Animations, CSSOM, CSS Writing Modes or Selectors. Each now holds the sentence of the specification, or says the same without quotation marks. No code changes.

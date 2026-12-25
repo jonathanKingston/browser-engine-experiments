@@ -1,0 +1,1 @@
+**Add a switch for checking the type of a local description first.** Stage 1030 rejects a type that the signaling state does not allow before it compares the description with the last one created, as the tests expect, and WebRTC orders the two the other way. Turn off `compat_rtc_description_type_first_enabled` for the specified order.
