@@ -47,6 +47,8 @@ Times in ms over 7 paired rounds. The list has 3,000 items.
 
 `counterinvolved` alone measures 1.04 (1.01–1.05) on the insert at the start and 1.06 (1.04–1.11) on `start`. An earlier run of the same builds gave 1.01 (0.967–1.02) and 0.986 (0.972–1.01), so the set costs between nothing and a few per cent where the pass still runs. Peak memory with both entries is between 3% lower and 4% higher than `head`.
 
+Both of those are within what the build alone does. `head` was built from a clean tree and the two entries on top of an earlier build. The same `head` sources built that second way used 2 to 3% more memory and measured up to 7% slower than the clean build, in the rounds saved with `blockrebuild`.
+
 With both entries, most of what remains of the insert at the start is layout, about 21 ms, and the stacking context tree, about 19 ms. Neither entry changes those.
 
 ## Checks
