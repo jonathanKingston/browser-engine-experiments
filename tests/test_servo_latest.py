@@ -64,7 +64,7 @@ class LatestTests(unittest.TestCase):
                 servo_latest.nightlies({"both", "lost"}, path)
 
     def test_saved_history_counts_each_run_on_the_urls_that_every_run_has(self):
-        inventory = dict.fromkeys(("always", "learned", "new", "gone"), "FAIL")
+        inventory = dict.fromkeys(("always", "learned", "new", "gone", "always.tentative"), "FAIL")
 
         def fetch(url):
             if url.startswith(servo_latest.API):
@@ -74,7 +74,7 @@ class LatestTests(unittest.TestCase):
                          "results_url": f"{query['product']} {query['to']}"}]
             product, time = url.split()
             newest = time.startswith("2026-12-23")
-            passes = {"always": True, "learned": product == "chrome" or newest, "outside": True, **({"new": True} if newest else {})}
+            passes = {"always": True, "always.tentative": True, "learned": product == "chrome" or newest, "outside": True, **({"new": True} if newest else {})}
             return {"/" + test: {"s": "P" if passed else "F", "c": [0, 0]} for test, passed in passes.items()}
 
         with (tempfile.TemporaryDirectory() as directory, patch.object(servo_latest, "fetch", fetch),

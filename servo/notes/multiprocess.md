@@ -25,6 +25,8 @@ The 4,500 pages are 3,000 picked by a hash of their address from all of WPT but 
 
 * `trusted-types/ServiceWorkerContainer-register-from-ServiceWorker.https.html` times out in most runs. A service worker calls `register()` and then waits for `updatefound`. From reading the code, the reply comes through the client's channel and the event through the worker's own, so the event can win. It is not fixed. Pages are not affected, since both messages use one channel there.
 
+`unloading-documents/unload/004.html` varies in both modes, but more with content processes: it failed in 5 of 12 runs, and in 1 of 17 with one process. That was not traced.
+
 No page was lost against `hyphensproperty` in one process.
 
 ### Memory and start-up

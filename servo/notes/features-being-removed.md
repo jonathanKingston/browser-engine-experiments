@@ -1,6 +1,6 @@
 # Features being removed
 
-Some WPT tests cover features that a browser plans to remove. This list shows which gaps to leave alone. The tests stay in every score.
+Some WPT tests cover features that a browser plans to remove. This list shows which gaps to leave alone. The tests stay in every score. The dashboard leaves out the 19 whose names say they are tentative, which include every test of the `unload` permissions policy.
 
 [`removals.json`](../removals.json) names the features and their tests. The [dashboard](https://jonathankingston.github.io/browser-engine-experiments/#removals) shows how Servo does on them, using its estimate. The counts below are from the full run at stage 1210, `svgimagesize`.
 
