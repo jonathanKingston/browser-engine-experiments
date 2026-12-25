@@ -1,0 +1,1 @@
+**End a click sequence when text is typed.** A click soon after typing counted as a double click and selected a word. A key that inserts text now ends the sequence. Drop when upstream resets the click count.
