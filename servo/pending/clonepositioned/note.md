@@ -1,0 +1,1 @@
+**Let positioned boxes use the space between repeated borders and padding.** With `box-decoration-break: clone`, an absolutely positioned box that breaks between columns was limited to the content area of each piece. See [csswg-drafts issue 10553](https://github.com/w3c/csswg-drafts/issues/10553). Drop when upstream Servo fragments positioned boxes.

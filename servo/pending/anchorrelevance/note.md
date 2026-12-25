@@ -1,0 +1,1 @@
+**Don't skip contents that a positioned box is anchored to.** An element with `content-visibility: auto` is [relevant to the user](https://drafts.csswg.org/css-anchor-position-1/#anchor-relevance) while it contains the anchor of a box outside it. Drop when upstream Servo has this.

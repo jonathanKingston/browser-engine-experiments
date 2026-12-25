@@ -1,0 +1,1 @@
+**Don't let a percentage height shrink a replaced element to zero in an orthogonal container.** Its minimum contribution was zero, which other browsers only do for the inline axis of the element. `compat_replaced_block_percentage_enabled` turns it off. See [csswg-drafts issue 12133](https://github.com/w3c/csswg-drafts/issues/12133). Drop when upstream Servo does this.

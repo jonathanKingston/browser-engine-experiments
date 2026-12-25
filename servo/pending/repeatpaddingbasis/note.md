@@ -1,0 +1,1 @@
+**Resolve percentage padding for the tracks of a grid with an intrinsic size.** With `box-sizing: border-box` and a maximum width, the padding of a `min-content` or `max-content` grid changes how often its `auto-fill` tracks repeat. Drop when upstream Servo does this.
