@@ -4,9 +4,9 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 
 ## Recommendation
 
-**Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64.** The whole browser builds on both, and no page is lost on either. [The switch](#default) is prepared, but `rtc` is still the default.
+**Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64.** The whole browser builds on both, and no page is lost on either. It is [the default](#default) there from `rtclibnotices` on.
 
-It cannot be the default on every platform Servo supports. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. H.264 and H.265 stay out until someone decides on [their patent position](#licenses), which this page cannot do.
+It cannot be the default on every platform Servo supports, and `--webrtc rtc` still selects `rtc`. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. H.264 and H.265 stay out until someone decides on [their patent position](#licenses), which this page cannot do.
 
 | Cost | `rtc` | libwebrtc |
 | --- | --- | --- |
@@ -99,9 +99,28 @@ Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv
 
 ## Default
 
-Build with `replay_servo.py --webrtc libwebrtc`, which adds the Cargo feature and saves the binary as `STAGE-libwebrtc`. Run it with `servo_wpt.py --webrtc libwebrtc`. The report records the backend, so a pair or a full run can't mix the two. A full run may follow one with the other backend.
+`replay_servo.py` and `servo_wpt.py` use libwebrtc from `rtclibnotices`, stage 1770, on. That stage completes the backend. Some earlier ones do not compile with it, so they keep `rtc`. `--webrtc` selects the other backend, and its build is saved as `STAGE-rtc` or `STAGE-libwebrtc`. The report records the backend, so a pair or a full run can’t mix the two. A full run may follow one with the other backend.
 
-In these builds, `rtclibtracks` adds `dom_webrtc_transceiver_enabled` to the experimental features that the scored runs use. With `rtc`, a transceiver is never negotiated, so it stays off there.
+Builds from before this default have `rtc` under the plain name of their stage. `servo_wpt.py` reads the backend from the build and refuses the wrong one. Build such a stage again.
+
+Sanitizer builds stay on `rtc`, because sanitizers can’t check a prebuilt library. So does the rooting lint: the feature changes no code in `components/script`. The build and sites workflows do too, because Ubuntu 24.04 has no clang 21.
+
+With libwebrtc, `rtclibtracks` adds `dom_webrtc_transceiver_enabled` to the experimental features that the scored runs use. With `rtc`, a transceiver is never negotiated, so it stays off there.
+
+Both backends after stage 2008, `hyphensproperty`, on Servo `158dd1a988` and Linux x86_64, on 774 pages: every WebRTC, capture and recording page, and others that the WebRTC entries change. [The comparison](../results/controls/hyphensproperty-rtc-libwebrtc.json.gz) is saved:
+
+| Build | Pages | Assertions | Timeouts | Crashes | Run time, 4 processes | Binary |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rtc` | 312 / 774 | 3,859 / 6,330 | 12 | 0 | 4 min | 273.0 MB |
+| libwebrtc | 443 / 774 | 4,938 / 6,733 | 46 | 0 | 17 min | 289.6 MB |
+
+A second run of each gave the same status on every page but one with `rtc`, `blob-data.https.html`, which fails either way. Of the 271 pages under `webrtc/`, `rtc` passes 66 and libwebrtc 174. Of the 178 there that Chrome and Safari both pass, `rtc` passes 50 and libwebrtc 135.
+
+* **Gained:** 131 pages, of which 108 are under `webrtc/` and one under `webrtc-stats/`. The other 22 are variants of `MediaRecorder-peerconnection.https.html`. They stopped at `addTransceiver()`, and now pass because `MediaRecorder` refuses every format, which the test accepts. Nothing is recorded.
+* **Lost:** no page, and three assertions. Two no longer run, because their pages now wait for media in an earlier test: `getStats succeeds on a closed peerconnection` and one in `bundle.https.html`. The third checks that a wrong `encodingComplexity` throws, and passed only because `addTransceiver()` was missing.
+* **Worse:** 39 more pages time out, because they get further and then wait for media, and five no longer do. That is what makes the run longer. Three more pages end with an error. They passed no check before either.
+
+The earlier comparisons follow.
 
 Both backends at the end of the pending WebRTC entries, after stage 1504, on the same 571 WebRTC, capture and recording pages and others that the entries change, with [the saved comparison](../results/controls/rtclibnotices-rtc-libwebrtc.json.gz):
 
@@ -154,6 +173,5 @@ It would catch a patch that breaks the shim, the driver or their tests. It would
 
 * A full run with libwebrtc on macOS.
 * Linking and running on Linux arm64 and macOS x86_64.
-* A build with GStreamer.
 * Whether the archives can be reproduced from LiveKit’s scripts.
 * Cisco’s terms for OpenH264, and FFmpeg’s own checklist for the LGPL. Both sites were out of reach.
