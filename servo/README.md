@@ -2839,7 +2839,7 @@ python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
 
-From `hyphensproperty` on, build full runs with `--media-stack gstreamer` and the default libwebrtc, so that pages with audio, video and calls can pass. The tests use fake cameras and microphones, never real ones. Focused pairs can stay on dummy media, but only compare builds with the same backends.
+From `hyphensproperty` on, build full runs with `--media-stack gstreamer` and the default libwebrtc, so that pages with audio, video and calls can pass. The tests use fake cameras and microphones, never real ones. Before the first shard of a new GStreamer build, open a page that plays media in it and close it again. On macOS the first launch can freeze for about 16 seconds, which times out the first pages. Focused pairs can stay on dummy media, but only compare builds with the same backends.
 
 A full run can repeat the stage of the run before it when the setup changes: the WebRTC backend, the media backend or `--multiprocess`. The repeat is saved as the stage and what is new, such as `hyphensproperty-gstreamer`. The two runs share their patches, so their difference is what the setup alone changes. The dashboard marks the place on its chart. Older runs are not converted, because that needs a new build and run of each stage. Do this whenever the setup changes, before scoring new patches on it.
 
@@ -3299,8 +3299,8 @@ These counts leave out tentative tests, as the dashboard does:
 
 * **libwebrtc:** 133 pages gained and 4 lost.
 * **GStreamer:** 243 gained and 20 lost. Eleven of the lost pages are in `mediacapture-streams`, where the fake camera and microphone of a GStreamer build ignored the settings that a page asks for. Timeouts went from 843 to 536. One page newly crashed, `seeking/seek-to-negative-time.htm`.
-* **Repeats:** three more runs of each build show 13 real losses: the 11 capture pages, and `video-default-object-width-constrained-by-max-height.html` and `video-default-object-height-constrained-by-max-width.html`, which give a PNG to a `<video>`. The other losses and the crash didn’t repeat.
-* **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them.
+* **Repeats:** three more runs of each build show 13 real losses: the 11 capture pages, and `video-default-object-width-constrained-by-max-height.html` and `video-default-object-height-constrained-by-max-width.html`, which give a PNG to a `<video>`. The other losses and the crash didn’t repeat. None of the four pages lost with libwebrtc did either.
+* **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them. With it, ten capture pages gave the same results without the variable, and none crashed.
 
 ## Pending patches together
 
