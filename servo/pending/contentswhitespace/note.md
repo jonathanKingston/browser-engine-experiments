@@ -1,0 +1,1 @@
+**Use the style of the text for line breaks in `display: contents`.** The white space and wrapping properties came from the closest inline box instead. Drop when upstream Servo reads them from the text run.

@@ -1,0 +1,1 @@
+**Keep contents that are larger than a transferred block size.** The contents of a box with `aspect-ratio` now count in its intrinsic block size and through size containment. Drop when upstream Servo does this.

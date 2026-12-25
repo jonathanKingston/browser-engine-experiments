@@ -1,0 +1,1 @@
+**Use central baselines in vertical grids.** Items without a baseline are aligned by their center there, and items with the opposite block direction are measured from the right side. Drop when upstream Servo passes both to Taffy.

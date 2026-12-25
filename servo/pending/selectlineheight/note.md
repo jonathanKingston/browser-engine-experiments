@@ -1,0 +1,1 @@
+**Ignore `line-height` on a drop-down `<select>`.** Its computed value is [`normal`](https://github.com/w3c/csswg-drafts/issues/3257), as in other browsers. The code for that was in Stylo but needs the default appearance of the control. Drop when upstream sets the default appearance.

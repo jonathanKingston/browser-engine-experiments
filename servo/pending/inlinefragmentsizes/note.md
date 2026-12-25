@@ -1,0 +1,1 @@
+**Count the decorations at line breaks in intrinsic inline sizes.** `box-decoration-break: clone` adds both sides to each line, and an inline box that starts with a space starts on the line before the break. A line with only out-of-flow contents has no indentation. Drop when upstream Servo counts these.

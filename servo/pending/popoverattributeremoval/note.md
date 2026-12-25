@@ -1,0 +1,1 @@
+**Hide a popover when its attribute is removed.** The steps in the specification stop early, as the element is no longer a popover then. All browsers hide it. Drop when the specification says how to hide it.

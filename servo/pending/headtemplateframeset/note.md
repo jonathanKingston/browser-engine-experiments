@@ -1,0 +1,1 @@
+**Allow a `<frameset>` after a `<template>` in the head.** Text in the template set the [frameset-ok flag](https://html.spec.whatwg.org/multipage/#frameset-ok-flag) to "not ok". The flag is "ok" again when the body starts, as in the [steps](https://html.spec.whatwg.org/multipage/#the-after-head-insertion-mode) after the head. Drop when html5ever fixes this.
