@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 PATH = Path(__file__).resolve().parents[1] / "servo/bench/webdriver-tabs.py"
 SPEC = importlib.util.spec_from_file_location("webdriver_tabs", PATH)
@@ -36,19 +37,16 @@ class JudgeTest(unittest.TestCase):
                 self.assertFalse(self.judge(name, mode, {**expected, **changes, other: "new"})[0])
 
     def test_known_failure_in_one_mode(self):
-        changes, _ = tabs.KNOWN["database-of-ended-process", "multi"]
-        expected = tabs.CASES["database-of-ended-process"][1]
-        self.assertFalse(self.judge("database-of-ended-process", "single", {**expected, **changes})[0])
+        known = {("device-ids", "multi"): ({"same in another tab": False}, "a reason")}
+        result = {**tabs.CASES["device-ids"][1], "same in another tab": False}
+        with patch.object(tabs, "KNOWN", known):
+            self.assertTrue(self.judge("device-ids", "multi", result)[0])
+            self.assertFalse(self.judge("device-ids", "single", result)[0])
 
-    def test_panics(self):
+    def test_any_panic_is_wrong(self):
         expected = tabs.CASES["device-ids"][1]
-        profiler = ("UnregisterReporter: 'system-content-12' name is unknown "
-                    "(thread MemoryProfiler, at components/profile/mem.rs:100)")
-        accepted, message = self.judge("device-ids", "multi", expected, [profiler])
-        self.assertTrue(accepted)
-        self.assertIn("known", message)
-        other = "oops (thread Constellation, at components/a.rs:1)"
-        self.assertFalse(self.judge("device-ids", "multi", expected, [profiler, other])[0])
+        panic = "oops (thread Constellation, at components/a.rs:1)"
+        self.assertFalse(self.judge("device-ids", "multi", expected, [panic])[0])
 
 
 if __name__ == "__main__":

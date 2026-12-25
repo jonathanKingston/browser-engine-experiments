@@ -1,10 +1,65 @@
 # Multiprocess mode
 
-`servoshell --multiprocess` runs pages in content processes, one per registered domain within a browsing context group. It is off by default. These checks compare it with a single process at stage 1289 (`capturedeviceids`) and on the unpatched pin, on Ubuntu x86_64 with four cores.
+`servoshell` runs pages in content processes, one per registered domain within a browsing context group. The pending entry `multiprocessdefault` makes this the default on Linux, macOS and Windows. `--single-process` turns it off. `--multiprocess` still works, and older builds need it.
 
-The modes agree almost everywhere. The one difference traced to this series is media device ids, and the pending entry `sharedids` fixes it.
+Before that entry, one process was the default. The [first comparison](#the-first-comparison) found few differences. The entries in the batch that ends in `multiprocessdefault` fix the ones traced to processes.
 
-## WPT
+## Which mode a tool uses
+
+WPT runs, the fuzzer and the site survey name one process, because their saved results used it. `servo_wpt.py --multiprocess` runs pages in content processes. A report records that, and a pair or full run can't mix the two. `process_flags` in `scripts/replay_servo.py` picks the option for a build, since builds from before the change reject `--single-process`.
+
+Other scripts start the browser as a user would. The page load, benchmark and memory scripts are among them, so their saved Servo results change with the default. Compare a build from before the entry with a later one by passing it the same mode.
+
+## The batch that made it the default
+
+The batch was built on `hyphensproperty` and tested on Ubuntu x86_64 with four cores.
+
+| Check | One process | Default |
+| --- | --- | --- |
+| 404 standard pages, 3,663 results, two runs each | — | no differences |
+| 4,500 pages, 105,395 results, two runs each | 597 and 650 seconds | 583 and 646 seconds |
+| Tab test, 26 cases | as expected | as expected |
+| [Sites kept apart](site-isolation.md) | 0 of 6 | 5 of 6 |
+
+The 4,500 pages are 3,000 picked by a hash of their address from all of WPT but test262, and 1,500 from the areas that cross processes. One result differed between the modes in both runs, and 26 varied within one mode. They are on 13 pages, which ran three more times in each mode. One page then failed every time with content processes:
+
+* `trusted-types/ServiceWorkerContainer-register-from-ServiceWorker.https.html` times out in most runs. A service worker calls `register()` and then waits for `updatefound`. From reading the code, the reply comes through the client's channel and the event through the worker's own, so the event can win. It is not fixed. Pages are not affected, since both messages use one channel there.
+
+No page was lost against `hyphensproperty` in one process.
+
+### Memory and start-up
+
+| | One process | Default |
+| --- | --- | --- |
+| Blank page, peak | 206 MB | 226 MB |
+| Text page, peak | 369 MB | 392 MB |
+| Script page, peak | 342 MB | 367 MB |
+| Image page, peak | 469 MB | 607 MB |
+| Launch to first paint | 80 ms | 107 ms |
+| One tab, settled | 216 MB | 249 MB |
+| Four tabs on four sites | 235 MB | 332 MB |
+| Eight tabs on eight sites | 262 MB | 440 MB |
+
+These are medians of three loads and twelve starts from [servo_footprint.py](../../scripts/servo_footprint.py), and of two runs for the tabs. Builds without release settings, so only the differences count. The tabs hold a small page each, opened over WebDriver, which adds a process per tab for its blank page. The image page decodes 48 pictures of 2.5 MB, so the extra 138 MB is about one more copy of each. That was not traced.
+
+## When a process ends
+
+The operating system or a crash can end a content process. The constellation used to keep its event loop, so a new document of that site joined a process that was gone, and its load hung.
+
+* The constellation now learns of it from the process, and from a message that can't be delivered. It drops the event loop, its WebGPU thread and its documents.
+* A tab or frame that showed one of the documents shows the crash page. Only the frame changes if the page around it is on another site. Other history entries load again when they are visited.
+* A service worker manager that ended starts again for the next request.
+* The storage thread closes the IndexedDB connections of the process and aborts its transactions. It finds them by process id. A sandbox that gives the process another id, as one with its own process namespace would, needs another key.
+* When the browser itself is killed or crashes, its content processes exit. They kept running before `orphanedprocesses`.
+* With `--hard-fail`, a panic on any thread of a content process ends the browser, as it does with one process.
+
+The tab test kills processes to check each of these, except the last one and WebGPU.
+
+## The first comparison
+
+This was at stage 1289 (`capturedeviceids`) and on the unpatched pin, on Ubuntu x86_64 with four cores.
+
+### WPT
 
 4,047 pages, weighted to areas that cross processes, ran twice in each mode. Pages that already timed out or passed nothing were left out. Up to 37 content processes ran at once.
 
@@ -17,14 +72,14 @@ Of 87,201 results, 17 on four pages differ between the modes in every run. Anoth
 
 | Pages | With `--multiprocess` | Cause |
 | --- | --- | --- |
-| `cookiestore/cookieStore_delete_arguments.https.any.html`, the same in a service worker, and `cookieStore_set_limit.https.any.serviceworker.html` | `PASS` to `TIMEOUT` | Upstream. A cookie crosses processes as text, and `hyper_serde` rejects one without a name when it parses it. The network thread logs a deserialization error, drops the message and never replies. The first page fails the same way on the pin. The pin does not have service workers on in WPT, so the other two were not compared. |
+| `cookiestore/cookieStore_delete_arguments.https.any.html`, the same in a service worker, and `cookieStore_set_limit.https.any.serviceworker.html` | `PASS` to `TIMEOUT` | Upstream. A cookie crosses processes as text, and `hyper_serde` rejects one without a name when it parses it. The network thread logs a deserialization error, drops the message and never replies. The first page fails the same way on the pin. The pin does not have service workers on in WPT, so the other two were not compared. `namelesscookies` fixes these. |
 | `dom/nodes/moveBefore/moveBefore-range-iframe-crash.html` | `TIMEOUT` to `PASS` | Not traced. It depends on the pages before it: alone it passes in both modes, on both builds. |
 
-Eight reference tests timed out once each in the multiprocess runs, and none in the single-process runs. The pin does this too. Its 343 reference tests from the sample had two extra timeouts in one multiprocess run and one in another, on different pages. The cause is not known, so repeat a lone reference test timeout before blaming a patch.
+Eight reference tests timed out once each in the multiprocess runs, and none in the single-process runs. The pin does this too. Its 343 reference tests from the sample had two extra timeouts in one multiprocess run and one in another, on different pages. `lateepochs` fixes it: a message that the painter needed for the screenshot could arrive after it was asked for one, and it did not look again.
 
 The remaining pages that vary are service worker, redirect, popup and performance timing tests. Most vary in both modes.
 
-The memory profiler panics about five times in each multiprocess run, with `UnregisterReporter: 'system-content-…' name is unknown`. The constellation unregisters each process that ends, whether or not the process had registered. The pin panics too. `servo_wpt.py` prints these, because only a panic in a page's script thread ends the browser in this mode.
+The memory profiler panics about five times in each multiprocess run, with `UnregisterReporter: 'system-content-…' name is unknown`. The constellation unregisters each process that ends, whether or not the process had registered. The pin panics too. `unknownreporter` fixes it. `servo_wpt.py` still prints panics, because in builds before `endedprocesses` only one in a page's script thread ends the browser in this mode.
 
 ## Tabs
 
@@ -34,15 +89,21 @@ The memory profiler panics about five times in each multiprocess run, with `Unre
 python3 servo/bench/webdriver-tabs.py path/to/servo/target/release/servoshell
 ```
 
-Storage, broadcast channels, shared and service workers, locks, cookies, the clipboard, messages up to 70 MiB, history, input in frames and data channels gave the same results in both modes.
+Storage, broadcast channels, shared and service workers, locks, cookies, the clipboard, messages up to 70 MiB, history, input in frames and data channels give the same results in both modes.
 
-| Case | With `--multiprocess` | Source |
+These cases failed with `--multiprocess` before their fix:
+
+| Case | Before | Fixed by |
 | --- | --- | --- |
-| `device-ids` | Tabs of one origin saw different ids for one device, and new ones after closing | `capturedeviceids` kept them in a static, so each process had its own. With `sharedids`, nine of nine runs agree |
-| `database-of-ended-process` | An upgrade stays blocked by a connection whose process was killed | Upstream |
-| `frame-whose-process-ends` | Loading the same site in a frame again hangs | Upstream. Nothing tells the constellation that the event loop is gone, so it probably reuses it; this was not confirmed |
+| `device-ids` | Tabs of one origin saw different ids for one device, and new ones after closing. `capturedeviceids` kept them in a static, so each process had its own | `sharedids` |
+| `database-of-ended-process`, `transaction-of-ended-process` | An upgrade or a transaction stayed blocked by a process that was killed. The pin does the same with the upgrade. The transaction case is newer | `endedidbclients` |
+| `frame-whose-process-ends`, `frames-after-their-process-ends`, `tab-after-its-process-ends` | Loading the site again hung. The first does so on the pin too, and the others are newer | `endedprocesses` |
+| `service-worker-whose-process-ends` | The worker could not be used again | `endedprocesses` |
+| `browser-that-is-killed` | Its five content processes kept running | `orphanedprocesses` |
 
-The script lists these failures in `KNOWN`, each with its reason, except `device-ids`. It prints them but only exits with an error for anything else that fails, or for a known failure that passes.
+The script lists failures it expects in `KNOWN`, each with its reason. It prints them but only exits with an error for anything else that fails, or for a known failure that passes.
+
+`closing-a-busy-tab` sometimes panics with `parent_proxy.currently_active().is_some()` in `windowproxy.rs`, when a frame starts to load as the page around it closes. It happens in both modes and before these patches: once in 12 runs in one process on `hyphensproperty`. It isn't fixed.
 
 Two checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, and `popup.close()` leaves a popup on another site open. A third, `open("", name)`, did not find a named frame on another site at stage 1504. At stage 1756, `topanchormode`, it does.
 
@@ -90,8 +151,8 @@ It sends messages through IPC inside one process. The device ids matched there, 
 The mode gives sites separate processes, including frames and sandboxed frames, but does not yet protect one from another. [Sandbox and site isolation](site-isolation.md) measures this, and what `--sandbox` does. From reading the code, not from an attack:
 
 * A content process names the origin or URL itself when it asks for cookies or `localStorage`. I found no check against the sites that the process holds.
-* Responses from other sites reach the process that asked, because there is no opaque-response blocking. [#425](https://github.com/jonathanKingston/browser-engine-experiments/pull/425) proposes it. That has not been run in this mode.
-* Processes are grouped by domain without the scheme, so `http` and `https` pages of a domain share one.
+* [Opaque-response blocking](opaque-response-blocking.md) keeps some responses of other sites from the process that asked, but only by what the response looks like. It has no list of what a process may read.
+* `http` and `https` pages of a domain share a process. [Why](site-isolation.md#http-and-https).
 * Processes that run shared or service workers do not install the logger that forwards messages to the constellation.
 
 ## macOS

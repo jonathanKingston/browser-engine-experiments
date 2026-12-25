@@ -87,10 +87,12 @@ class SitesTests(unittest.TestCase):
             self.assertEqual(capabilities["proxy"]["sslProxy"], "127.0.0.1:8899")
             self.assertTrue(capabilities["acceptInsecureCerts"])
             self.assertNotIn("proxy", servo_sites.launch(name, "/usr/bin/" + name, 4444, "/tmp/x")[1])
-        line = servo_sites.launch("servo", "/servo", 4444, "/tmp/x", proxy)[0]
+        with mock.patch.object(servo_sites, "process_flags", return_value=[]):
+            line = servo_sites.launch("servo", "/servo", 4444, "/tmp/x", proxy)[0]
+            direct = servo_sites.launch("servo", "/servo", 4444, "/tmp/x")[0]
         self.assertIn("--pref=network_https_proxy_uri=http://127.0.0.1:8899", line)
         self.assertIn("--certificate-path=/recordings/mitmproxy/mitmproxy-ca-cert.pem", line)
-        self.assertFalse([part for part in servo_sites.launch("servo", "/servo", 4444, "/tmp/x")[0] if "proxy" in part])
+        self.assertFalse([part for part in direct if "proxy" in part])
 
     def test_counts_use_the_sites_chrome_was_let_into(self):
         data = report(

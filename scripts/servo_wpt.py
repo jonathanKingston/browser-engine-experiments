@@ -115,7 +115,7 @@ def panics(log):
 def main():
     # wptrunner workers put a different setup.py on sys.path.
     import servo_sanitizer
-    from replay_servo import WEBRTC, binary_name
+    from replay_servo import WEBRTC, binary_name, process_flags
     from servo_score import PINS, source_pins
     from setup import check_wpt
 
@@ -181,8 +181,9 @@ def main():
         "--enable-webtransport-h3",
         "--processes", str(args.processes or (12 if args.shard else 6)),
     ]
+    options += [f"--binary-arg={flag}" for flag in process_flags(binary, args.multiprocess)]
     if args.multiprocess:
-        options += ["--binary-arg=--multiprocess", "--log-raw", str(log)]
+        options += ["--log-raw", str(log)]
     if args.sanitizer:
         os.environ.update(servo_sanitizer.environment(os.environ))
     # A sanitizer build is slower, and naming the frames of a report takes seconds more.
