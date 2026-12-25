@@ -1,0 +1,1 @@
+**Leave spanners out of distances across columns.** The position of an absolutely positioned box, measured from the end or across a spanner, counted the spanner as a column. Drop when upstream Servo positions boxes across spanners.

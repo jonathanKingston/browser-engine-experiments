@@ -1,0 +1,1 @@
+**Wait to start animations in contents that `content-visibility: auto` skips.** Only `hidden` held them back. An element that hasn't been checked for relevancy yet doesn't. Drop when upstream Servo does this.
