@@ -16,7 +16,7 @@ from servo_dashboard import (
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_dashboard import TEMPLATE
-from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
+from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference, settled
 from setup import ROOT
 
 
@@ -42,6 +42,11 @@ class DashboardTests(unittest.TestCase):
         browsers = dict.fromkeys(PRODUCTS, set())
         summary, _ = run_summary("current", results, browsers, groups, previous=set())
         self.assertEqual(summary["areas"], [["css/e", 2], ["css/a", 1], ["css/b", 1], ["css/c", 1]])
+
+    def test_tentative_tests_are_known_by_file_or_folder(self):
+        tests = {"a/b.html", "a/b.tentative.html?c", "a/tentative/b.html", "a/b-tentative.html"}
+        self.assertEqual(settled(tests), {"a/b.html"})
+        self.assertEqual(settled(dict.fromkeys(tests, "PASS")), {"a/b.html": "PASS"})
 
     def test_estimate_counts_each_url_once_and_only_after_the_full_run(self):
         results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
@@ -320,6 +325,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_saved_results_add_up(self):
         data = build()
+        everything = build(tentative=True)
         latest = data["runs"][-1]
         totals = data["totals"]
         for rows in (data["areas"], data["tops"], data["modules"]):
@@ -343,7 +349,9 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(sum(row["misses"] for row in data["combinations"]), latest["two_misses"])
         self.assertEqual(sum(row["urls"] for row in data["combinations"]
                              if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
-        self.assertEqual(totals["firefox_safari"], 94029)
+        self.assertEqual(everything["totals"]["firefox_safari"], 94029)
+        self.assertEqual(totals["urls"] + totals["tentative"], everything["totals"]["urls"])
+        self.assertNotIn("tentative", json.dumps([data[key] for key in ("alone", "ages", "focus", "removals", "crashes", "recurring")]))
         self.assertEqual([run["product"] for run in data["nightlies"]], ["chrome", "safari"])
         history = data["history"]
         self.assertEqual({run["product"] for run in history["runs"]}, {*PRODUCTS, "servo"})
@@ -377,25 +385,25 @@ class DashboardTests(unittest.TestCase):
                 if not check.get("link", "https://").startswith("https://"):
                     self.assertTrue((ROOT / check["link"]).exists(), check["link"])
 
-        # The same figures appear in the saved tables.
+        # With the tentative tests, the same figures appear in the saved tables.
         with (RESULTS / "areas.csv").open() as stream:
             saved = {row["area"]: row for row in csv.DictReader(stream)}
         self.assertEqual({row["name"]: [row[key] for key in ("urls", "latest", "priority", "priority_pass",
                                                             "chrome", "safari", "firefox", "ladybird")]
-                          for row in data["areas"]},
+                          for row in everything["areas"]},
                          {name: [int(row[key]) for key in ("urls", "servo", "priority", "priority_pass",
                                                           "chrome", "safari", "firefox", "ladybird")]
                           for name, row in saved.items()})
         self.assertEqual({run["name"]: [run[key] for key in ("priority", "broader", "passed", "timeouts",
                                                             "crashes", "skips")]
-                          for run in data["runs"]},
+                          for run in everything["runs"]},
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("progress.md", "| Local [").items()})
         self.assertEqual({row["last"] if row["first"] == row["last"] else f"{row['first']} – {row['last']}":
                           [row[key] for key in ("before", "after", "gains", "losses", "priority_gains",
                                                 "priority_losses", "sub_gains", "sub_losses",
                                                 "left_crash", "new_crash", "new_timeout", "new_error")]
-                          for row in data["focused"]},
+                          for row in everything["focused"]},
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("focused.md", "| [").items()})
 
@@ -423,7 +431,7 @@ class DashboardTests(unittest.TestCase):
         for number, row in enumerate(removals["features"]):
             self.assertEqual(row["urls"] - row["expected"], sum(number in of for _, of, _ in removals["pages"]))
         # The dates cover exactly the pages both browsers pass at the pinned WPT revision.
-        self.assertEqual(len(first_added()), totals["priority"])
+        self.assertEqual(len(first_added()), everything["totals"]["priority"])
         for rows in (data["areas"], data["tops"]):
             left = {key: sum(row[key] for row in rows) for key in rows[0] if key != "name"}
             self.assertEqual(left["expected"], waiting["passed"])

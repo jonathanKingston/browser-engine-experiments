@@ -8,6 +8,9 @@ The areas and the tests with each label come from a saved copy. Refresh it from 
     python3 scripts/servo_interop.py --save interop-data.json metadata.json WPT_REVISION
 
 WPT_REVISION is the head of WPT that day. The labels follow it, not the pin.
+Then rewrite the saved scores, which depend on the labels:
+
+    python3 scripts/servo_interop.py --scores
 
 Name the branches of open pull requests to mark the pages that their entries already gain.
 """
@@ -21,6 +24,7 @@ import subprocess
 import time
 
 import servo_dashboard
+import servo_interop_scores
 from servo_age import source
 from servo_dashboard import focus_areas
 from servo_pending import FOCUSED, PENDING, URLS
@@ -107,12 +111,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--save", nargs=3, metavar=("AREAS", "METADATA", "WPT_REVISION"),
                         help="rewrite the saved areas and labels")
+    parser.add_argument("--scores", action="store_true", help="rewrite the saved Interop scores of public runs")
     parser.add_argument("--wpt", type=Path, help="WPT clone with the pin, to explain tests without a result")
     parser.add_argument("--pages", action="store_true", help="list the pages left instead of the areas")
     parser.add_argument("claimed", nargs="*", metavar="BRANCH", help="branch of an open pull request")
     args = parser.parse_args()
     if args.save:
         save(*(json.loads(Path(path).read_text()) for path in args.save[:2]), args.save[2])
+        return
+    if args.scores:
+        servo_interop_scores.save(servo_dashboard.interop())
         return
     inventory, browsers = reference()
     priority = targets(browsers)[0]

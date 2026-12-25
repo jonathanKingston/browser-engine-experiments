@@ -45,3 +45,30 @@ The fuzz pages are layout seeds 0 to 599 of `scripts/servo_fuzz.py`, with the 14
 All 2,478 WPT pages in `css/css-multicol`, `css/css-break` and `css/css-position` have the same page status before and after, on Linux x86-64. One assertion went from pass to fail, the first in `abspos-in-inline-containing-block-fragmentation`. The patch does not cause this: in three more runs of each build, both passed it once and failed it twice. The page uses a web font without waiting for it.
 
 Finding a box in the positioning context takes a linear search, as moving it already did. A column container with 2,000 such boxes takes about 12 ms to lay out again instead of 9 to 10, and one with 8,000 about 76 ms instead of 40 to 61. Part of that is the work that was skipped by mistake.
+
+## The same bug in MathML
+
+The [fuzzer](../results/fuzz/README.md) reported a stale layout at `topanchormode` as `mixed-26`, where a fixed `<mtd>` inside a `<munder>` moved by one column. It is this bug and needs no MathML. An inline block that holds a fixed box does the same after a line break:
+
+```html
+<div style="column-width: 40px; height: 1px; width: 400px">
+  x <span style="display: inline-block; width: 60px; height: 20px"><span style="position: fixed">y</span></span>
+  <b id="last" style="display: inline-block"></b>
+</div>
+```
+
+Removing `#last` moved the fixed box from 67,8 back to 8,27. Chromium keeps it at 67,8. The [reduced MathML page](../results/fuzz/ours-column-static.html), and seven small pages with fixed and absolute boxes in `munder`, `mrow`, `mfrac`, `mpadded`, a right-to-left `msup` and the inline block above, all give the same answer on each build:
+
+| Build | Reduced page, three runs | Seven small pages |
+|---|---|---|
+| Unpatched pin, no columns | passes | none stale |
+| `formorder` | passes, with the box in the first column | none stale |
+| `columnbreaks` | stale | all stale |
+| `topanchormode` | stale | all stale |
+| `svgcsstransform` | stale | all stale |
+| `columnstatic` | passes | none stale |
+| `hyphensproperty` | passes | none stale |
+
+All 742 WPT pages with `mathml` in their path have the same result for every assertion on `svgcsstransform` and `columnstatic`, on Linux x86-64. On 850 fuzz pages, `columnstatic` fixes the `<mtd>` in `mixed-26` and all of `mathml-97`, and no other page changes.
+
+`mixed-26` still failed then, on another element. Its `ResizeObserver` watches a box in a `hidden=until-found` element, so it was first called while the fuzzer hid the root, and gave an `<svg>` a random width. Chromium calls it at the same point. This is not a stale layout, and the fuzzer now keeps such observers from changing the page during the comparison. With that, `mixed-26` is stale in 8 of 8 runs on `svgcsstransform` and in none of 8 on `columnstatic` and `hyphensproperty`. These runs used the pages that the fuzzer made before its word lists grew. The seed gives another page now.
