@@ -1,0 +1,1 @@
+**Use `scroll-padding` for the `auto` inset of a view timeline.** The `inset` option also takes strings in a list. Turn off `compat_view_timeline_inset_strings_enabled` for numeric values and keywords alone, as specified.

@@ -2890,7 +2890,7 @@ The dashboard counts the tests of features that a browser plans to remove, from 
 
 The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows text on it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. A crash or a hang counts on those sites only, because a recording of a site that kept Chrome out can redirect to itself. A recording has no body for a first page that a script replaced at once, so the proxy redirects that address to the page that came next. A site with no text in Chrome has nothing to compare and doesn't count. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
-`python3 scripts/servo_safari.py` loads the same 100 pages in Servo and in Safari's engine on a Mac, and compares where each element is. [The note](notes/safari-sites.md) has the figures and what still differs. No score uses them.
+`python3 scripts/servo_safari.py` loads the same 100 pages in Servo and in Safari's engine on a Mac, and compares where each element is. [The note](notes/safari-sites.md) has the figures and what still differs. The dashboard shows them from [`results/safari-sites.json`](results/safari-sites.json), under Readiness. No score uses them.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
@@ -3280,6 +3280,26 @@ We ran the 42 pages with a lost page, a lost assertion or a new severe status si
 The other four are not repeatable losses. `align-content-multicol` passed all twelve runs. `embedded-svg-document-fragment-does-not-scroll-parent.tentative`, `for-await-resolution-and-error.test262` and `mousemove-between` pass and fail on both stages.
 
 Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
+
+## Stage 2008 on real media
+
+The runs before this one used dummy media, which plays nothing, and `rtc`, which connects peers but sends no audio or video. Most media and WebRTC pages could not pass on them. Two more full runs of stage 2008 change only that, on the same Mac and with the same patches. The [first](results/full/hyphensproperty-libwebrtc.json.xz) uses libwebrtc, and the [second](results/full/hyphensproperty-gstreamer.json.xz) GStreamer 1.22.3 as well. Later full runs use both.
+
+These counts leave out tentative tests, as the dashboard does:
+
+| Pages | URLs | `rtc`, dummy media | libwebrtc, dummy media | libwebrtc, GStreamer |
+|---|---:|---:|---:|---:|
+| All | 123,550 | 107,554 | 107,683 | 107,906 |
+| Those that Chrome and Safari both pass | 94,145 | 91,093 | 91,198 | 91,318 |
+| `webrtc*` | 330 | 70 | 179 | 179 |
+| `webrtc*` that Chrome and Safari both pass | 194 | 51 | 137 | 137 |
+| Media elements that both pass | 258 | 177 | 177 | 254 |
+| `webcodecs` that both pass | 123 | 49 | 49 | 79 |
+| `mediacapture*` that both pass | 107 | 79 | 101 | 99 |
+
+* **libwebrtc:** 133 pages gained and 4 lost.
+* **GStreamer:** 243 gained and 20 lost. Eleven of the lost pages are in `mediacapture-streams`, where the fake camera and microphone of a GStreamer build ignored the settings that a page asks for. Timeouts went from 843 to 536. One page newly crashed, `seeking/seek-to-negative-time.htm`.
+* **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them.
 
 ## Pending patches together
 
