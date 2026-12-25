@@ -1,0 +1,889 @@
+Subject: [PATCH] servo: Add requestVideoFrameCallback() and getVideoPlaybackQuality()
+
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index a6b007c5b31e9ffa65b369ffcfabddb02331a432..6fbecd8dd2070ca80db7da3804c28becc2f962e8 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -887,25 +887,36 @@ impl GStreamerPlayer {
+                 }
+             };
+ 
++            // The sink has the same buffer again once it plays, which is not another frame.
++            let last_preroll = Arc::new(Mutex::new(None::<gstreamer::Buffer>));
++            let preroll = last_preroll.clone();
++
+             // Set video_sink callbacks.
+             inner.lock().unwrap().video_sink.set_callbacks(
+                 gstreamer_app::AppSinkCallbacks::builder()
+                     .new_preroll({
+                         let render_sample = render_sample.clone();
+                         move |video_sink| {
+-                            render_sample(
+-                                video_sink
+-                                    .pull_preroll()
+-                                    .map_err(|_| gstreamer::FlowError::Eos)?,
+-                            )
++                            let sample = video_sink
++                                .pull_preroll()
++                                .map_err(|_| gstreamer::FlowError::Eos)?;
++                            *preroll.lock().unwrap() = sample.buffer_owned();
++                            render_sample(sample)
+                         }
+                     })
+                     .new_sample(move |video_sink| {
+-                        render_sample(
+-                            video_sink
+-                                .pull_sample()
+-                                .map_err(|_| gstreamer::FlowError::Eos)?,
+-                        )
++                        let sample = video_sink
++                            .pull_sample()
++                            .map_err(|_| gstreamer::FlowError::Eos)?;
++                        let preroll = last_preroll.lock().unwrap().take();
++                        if preroll.is_some_and(|preroll| {
++                            sample
++                                .buffer()
++                                .is_some_and(|buffer| buffer.as_ptr() == preroll.as_ptr())
++                        }) {
++                            return Ok(gstreamer::FlowSuccess::Ok);
++                        }
++                        render_sample(sample)
+                     })
+                     .build(),
+             );
+diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
+index 1da16df270e1c3b2f2899c54299375942ae8770e..6c847458eb4716a1c721c14fa37846024fa6d0f9 100644
+--- a/components/media/backends/gstreamer/render.rs
++++ b/components/media/backends/gstreamer/render.rs
+@@ -3,14 +3,17 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use glib::prelude::*;
+ use gstreamer_video::prelude::*;
++use gstreamer_video::{VideoColorMatrix, VideoColorRange, VideoFormat};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_media_gstreamer_render::Render;
+ use servo_media_player::PlayerError;
+ use servo_media_player::context::PlayerGLContext;
+ use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData};
++use yuv::{YuvBiPlanarImage, YuvConversionMode, YuvPlanarImage, YuvRange, YuvStandardMatrix};
+ 
+ #[cfg(any(
+     target_os = "linux",
+@@ -82,27 +85,128 @@ mod platform {
+     }
+ }
+ 
++/// The formats that [`GStreamerBuffer`] can read. The first ones are those of the decoders:
++/// converting them here is more precise than `videoconvert`, which turns white into light gray.
++const RAW_FORMATS: [VideoFormat; 3] = [VideoFormat::I420, VideoFormat::Nv12, VideoFormat::Bgra];
++
++/// What a sink accepts to render frames without OpenGL.
++pub(crate) fn raw_video_caps() -> gstreamer::Caps {
++    gstreamer::Caps::builder("video/x-raw")
++        .field(
++            "format",
++            gstreamer::List::new(RAW_FORMATS.map(VideoFormat::to_str)),
++        )
++        .field("pixel-aspect-ratio", gstreamer::Fraction::from((1, 1)))
++        .build()
++}
++
++/// A frame in one of [`RAW_FORMATS`].
+ #[derive(MallocSizeOf)]
+ struct GStreamerBuffer {
+     #[ignore_malloc_size_of = "External Type"]
+     frame: gstreamer_video::VideoFrame<gstreamer_video::video_frame::Readable>,
+-    stride: usize,
+-    row_bytes: usize,
+ }
+ 
+-impl Buffer for GStreamerBuffer {
+-    fn to_vec(&self) -> Option<VideoFrameData> {
++impl GStreamerBuffer {
++    /// The number of bytes between two lines of a plane.
++    ///
++    /// This comes from the mapped frame, that respects GstVideoMeta. Caps understate it when the
++    /// decoder aligns rows, as VideoToolbox does on macOS.
++    fn stride(&self, plane: usize) -> Option<usize> {
++        usize::try_from(*self.frame.plane_stride().get(plane)?).ok()
++    }
++
++    /// The lines of a BGRA frame without the padding at the end of each one, since whatever
++    /// consumes VideoFrame expects packed lines.
++    fn packed_bgra(&self) -> Option<Vec<u8>> {
++        let row_bytes = self.frame.width() as usize * 4;
++        let stride = self.stride(0).filter(|stride| *stride >= row_bytes)?;
+         let data = self.frame.plane_data(0).ok()?;
+-        if self.stride == self.row_bytes {
+-            return Some(VideoFrameData::Raw(Arc::new(data.to_vec())));
++        if stride == row_bytes {
++            return Some(data.to_vec());
+         }
+-        // Whatever consumes VideoFrame expects packed lines, so we discard the
+-        // padding at the end of each line.
+-        let mut packed = Vec::with_capacity(self.row_bytes * self.frame.height() as usize);
+-        for row in data.chunks_exact(self.stride) {
+-            packed.extend_from_slice(&row[..self.row_bytes]);
++        let mut packed = Vec::with_capacity(row_bytes * self.frame.height() as usize);
++        for row in data.chunks_exact(stride) {
++            packed.extend_from_slice(&row[..row_bytes]);
+         }
+-        Some(VideoFrameData::Raw(Arc::new(packed)))
++        Some(packed)
++    }
++
++    /// Convert a Y'CbCr frame to BGRA.
++    fn converted_to_bgra(&self) -> Option<Vec<u8>> {
++        let (width, height) = (self.frame.width(), self.frame.height());
++        let colorimetry = self.frame.info().colorimetry();
++        let range = match colorimetry.range() {
++            VideoColorRange::Range0_255 => YuvRange::Full,
++            _ => YuvRange::Limited,
++        };
++        let matrix = match colorimetry.matrix() {
++            VideoColorMatrix::Bt601 => YuvStandardMatrix::Bt601,
++            VideoColorMatrix::Fcc => YuvStandardMatrix::Fcc,
++            VideoColorMatrix::Smpte240m => YuvStandardMatrix::Smpte240,
++            VideoColorMatrix::Bt2020 => YuvStandardMatrix::Bt2020,
++            _ => YuvStandardMatrix::Bt709,
++        };
++        let plane = |index| {
++            Some((
++                self.frame.plane_data(index).ok()?,
++                u32::try_from(self.stride(index as usize)?).ok()?,
++            ))
++        };
++        let row_bytes = width.checked_mul(4)?;
++        let mut bgra = vec![0; row_bytes as usize * height as usize];
++        let (y_plane, y_stride) = plane(0)?;
++        let result = if self.frame.format() == VideoFormat::Nv12 {
++            let (uv_plane, uv_stride) = plane(1)?;
++            yuv::yuv_nv12_to_bgra(
++                &YuvBiPlanarImage {
++                    y_plane,
++                    y_stride,
++                    uv_plane,
++                    uv_stride,
++                    width,
++                    height,
++                },
++                &mut bgra,
++                row_bytes,
++                range,
++                matrix,
++                YuvConversionMode::Balanced,
++            )
++        } else {
++            let (u_plane, u_stride) = plane(1)?;
++            let (v_plane, v_stride) = plane(2)?;
++            yuv::yuv420_to_bgra(
++                &YuvPlanarImage {
++                    y_plane,
++                    y_stride,
++                    u_plane,
++                    u_stride,
++                    v_plane,
++                    v_stride,
++                    width,
++                    height,
++                },
++                &mut bgra,
++                row_bytes,
++                range,
++                matrix,
++            )
++        };
++        result
++            .inspect_err(|error| log::warn!("Failed to convert a video frame: {error}"))
++            .ok()?;
++        Some(bgra)
++    }
++}
++
++impl Buffer for GStreamerBuffer {
++    fn to_vec(&self) -> Option<VideoFrameData> {
++        let data = match self.frame.format() {
++            VideoFormat::Bgra => self.packed_bgra()?,
++            _ => self.converted_to_bgra()?,
++        };
++        Some(VideoFrameData::Raw(Arc::new(data)))
+     }
+ }
+ 
+@@ -119,6 +223,11 @@ impl GStreamerRender {
+         }
+     }
+ 
++    /// Render samples with [`raw_video_caps`].
++    pub(crate) fn without_gl() -> Self {
++        GStreamerRender { render: None }
++    }
++
+     pub fn is_gl(&self) -> bool {
+         if let Some(render) = self.render.as_ref() {
+             render.is_gl()
+@@ -128,31 +237,25 @@ impl GStreamerRender {
+     }
+ 
+     pub fn get_frame_from_sample(&self, sample: gstreamer::Sample) -> Option<VideoFrame> {
+-        if let Some(render) = self.render.as_ref() {
++        let media_time = sample.segment().and_then(|segment| {
++            let timestamp = sample.buffer()?.pts()?;
++            let segment = segment.downcast_ref::<gstreamer::ClockTime>()?;
++            segment.to_stream_time(timestamp).map(Duration::from)
++        });
++        let frame = if let Some(render) = self.render.as_ref() {
+             render.build_frame(sample)
+         } else {
+             let buffer = sample.buffer_owned()?;
+             let caps = sample.caps()?;
+             let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
+             let frame = gstreamer_video::VideoFrame::from_buffer_readable(buffer, &info).ok()?;
+-            let row_bytes = info.width() as usize * 4; // BGRA => 4
+-            // This comes from the mapped frame, that respects GstVideoMeta.
+-            // Caps understate it when the decoder aligns rows, as VideoToolbox
+-            // does on macOS.
+-            let stride = usize::try_from(*frame.plane_stride().first()?)
+-                .ok()
+-                .filter(|stride| *stride >= row_bytes)?;
+-
+             VideoFrame::new(
+                 info.width() as i32,
+                 info.height() as i32,
+-                Arc::new(GStreamerBuffer {
+-                    frame,
+-                    stride,
+-                    row_bytes,
+-                }),
++                Arc::new(GStreamerBuffer { frame }),
+             )
+-        }
++        };
++        frame.map(|frame| frame.with_media_time(media_time))
+     }
+ 
+     pub fn setup_video_sink(
+@@ -168,12 +271,7 @@ impl GStreamerRender {
+         if let Some(render) = self.render.as_ref() {
+             render.build_video_sink(appsink.upcast_ref::<gstreamer::Element>(), pipeline)?
+         } else {
+-            let caps = gstreamer::Caps::builder("video/x-raw")
+-                .field("format", gstreamer_video::VideoFormat::Bgra.to_str())
+-                .field("pixel-aspect-ratio", gstreamer::Fraction::from((1, 1)))
+-                .build();
+-
+-            appsink.set_caps(Some(&caps));
++            appsink.set_caps(Some(&raw_video_caps()));
+             pipeline.set_property("video-sink", &appsink);
+         };
+ 
+@@ -233,6 +331,54 @@ mod tests {
+         }
+     }
+ 
++    /// The first pixel of a frame that has just one color.
++    fn converted_pixel(format: VideoFormat, range: VideoColorRange, planes: &[u8]) -> [u8; 4] {
++        gstreamer::init().unwrap();
++        let (width, height) = (16, 2);
++        let info = gstreamer_video::VideoInfo::builder(format, width, height)
++            .colorimetry(&gstreamer_video::VideoColorimetry::new(
++                range,
++                VideoColorMatrix::Bt709,
++                gstreamer_video::VideoTransferFunction::Bt709,
++                gstreamer_video::VideoColorPrimaries::Bt709,
++            ))
++            .build()
++            .unwrap();
++        let mut data = vec![0; info.size()];
++        for (offset, value) in info.offset().iter().zip(planes) {
++            data[*offset..].fill(*value);
++        }
++        let sample = gstreamer::Sample::builder()
++            .buffer(&gstreamer::Buffer::from_mut_slice(data))
++            .caps(&info.to_caps().unwrap())
++            .build();
++        let data = GStreamerRender { render: None }
++            .get_frame_from_sample(sample)
++            .unwrap()
++            .get_data();
++        assert_eq!(data.len(), (width * height * 4) as usize);
++        data[..4].try_into().unwrap()
++    }
++
++    #[test]
++    fn white_and_black_are_exact() {
++        for (format, chroma) in [
++            (VideoFormat::I420, vec![128; 2]),
++            (VideoFormat::Nv12, vec![128]),
++        ] {
++            for (range, black, white) in [
++                (VideoColorRange::Range16_235, 16, 235),
++                (VideoColorRange::Range0_255, 0, 255),
++            ] {
++                let pixel = |luma: u8| {
++                    converted_pixel(format, range, &[&[luma], chroma.as_slice()].concat())
++                };
++                assert_eq!(pixel(white), [255; 4], "{format:?} {range:?}");
++                assert_eq!(pixel(black), [0, 0, 0, 255], "{format:?} {range:?}");
++            }
++        }
++    }
++
+     // Normal case with no padding, ensure it does not break.
+     #[test]
+     fn packed_rows_are_unchanged() {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index eed704b55cf1ac0c2e6938ddba7d2aba97d90f35..0e68aeaa56d391b6419fad3f41c411890f84e032 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -228,6 +228,7 @@ use crate::dom::html::htmlscriptelement::{
+     HTMLScriptElement, ScriptElement, ScriptResult, TracedScriptResult,
+ };
+ use crate::dom::html::htmltitleelement::HTMLTitleElement;
++use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+ use crate::dom::htmldetailselement::DetailsNameGroups;
+ use crate::dom::intersectionobserver::{IntersectionObserver, is_close_to_the_viewport};
+ use crate::dom::iterators::ShadowIncluding;
+@@ -533,6 +534,8 @@ bitflags! {
+         const RemoteFrameChanged = 1 << 5;
+         /// A text track cue on screen changed, so it needs new boxes or another place.
+         const CueChanged = 1 << 5;
++        /// A video that has frame callbacks presented a new frame.
++        const VideoFramePresented = 1 << 6;
+     }
+ }
+ 
+@@ -658,6 +661,8 @@ pub(crate) struct Document {
+     /// <https://html.spec.whatwg.org/multipage/#list-of-animation-frame-callbacks>
+     /// List of animation frame callbacks
+     animation_frame_list: DomRefCell<VecDeque<(u32, Option<AnimationFrameCallback>)>>,
++    /// The videos with a frame that their callbacks were not told about.
++    videos_with_new_frames: DomRefCell<Vec<Dom<HTMLVideoElement>>>,
+     /// Whether we're in the process of running animation callbacks.
+     ///
+     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
+@@ -3140,18 +3145,45 @@ impl Document {
+         }
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
+-    pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
+-        self.running_animation_callbacks.set(true);
++    /// Run the callbacks of this video in the next rendering update.
++    pub(crate) fn schedule_video_frame_callbacks(&self, video: &HTMLVideoElement) {
++        let mut videos = self.videos_with_new_frames.borrow_mut();
++        if !videos.iter().any(|other| &**other == video) {
++            videos.push(Dom::from_ref(video));
++        }
++        self.add_rendering_update_reason(RenderingUpdateReason::VideoFramePresented);
++    }
++
++    /// <https://wicg.github.io/video-rvfc/#video-rvfc-procedures>
++    pub(crate) fn run_the_video_frame_callbacks(&self, cx: &mut CurrentRealm) {
++        rooted_vec!(let mut videos);
++        videos.append(&mut *self.videos_with_new_frames.borrow_mut());
++        if videos.is_empty() {
++            return;
++        }
++        let now = self.frame_callback_time(cx);
++        for video in videos.iter() {
++            video.run_the_video_frame_callbacks(cx, now);
++        }
++    }
++
++    /// The time that the callbacks of a frame get.
++    fn frame_callback_time(&self, cx: &mut CurrentRealm) -> f64 {
+         // Use the same frame sample and resolution as document.timeline.currentTime.
+         // A test-controlled timeline can be paused independently of frame callbacks.
+-        let timing = if self.layout_animations_test_enabled {
++        if self.layout_animations_test_enabled {
+             *self.global().performance(cx).Now()
+         } else {
+             self.timeline
+                 .upcast::<AnimationTimeline>()
+                 .current_time_in_milliseconds()
+-        };
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
++    pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
++        self.running_animation_callbacks.set(true);
++        let timing = self.frame_callback_time(cx);
+ 
+         let num_callbacks = self.animation_frame_list.borrow().len();
+         for _ in 0..num_callbacks {
+@@ -6393,6 +6425,7 @@ impl Document {
+             asap_scripts_set: Default::default(),
+             animation_frame_ident: Cell::new(0),
+             animation_frame_list: DomRefCell::new(VecDeque::new()),
++            videos_with_new_frames: Default::default(),
+             running_animation_callbacks: Cell::new(false),
+             loader: DomRefCell::new(doc_loader),
+             current_parser: Default::default(),
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 260bd6383ef0fc1e1699b2e22a9b7fa1a5989975..fbdb5bc87689026a7ac32b9a882f16cc734ae8ae 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -1212,6 +1212,11 @@ impl HTMLMediaElement {
+         if ready_state == ReadyState::HaveNothing {
+             self.deactivate_cues(cx);
+         }
++        if ready_state >= ReadyState::HaveCurrentData &&
++            let Some(video) = self.downcast::<HTMLVideoElement>()
++        {
++            video.schedule_video_frame_callbacks();
++        }
+ 
+         // Step 1. Apply the first applicable set of substeps from the following list:
+         match (old_ready_state, ready_state) {
+@@ -3216,6 +3221,8 @@ impl HTMLMediaElement {
+             return;
+         };
+ 
++        video_element.schedule_video_frame_callbacks();
++
+         // Whenever the natural width or natural height of the video changes (including, for
+         // example, because the selected video track was changed), if the element's readyState
+         // attribute is not HAVE_NOTHING, the user agent must queue a media element task given
+@@ -3471,6 +3478,10 @@ impl HTMLMediaElement {
+             .map(|holder| holder.get_frame())
+     }
+ 
++    pub(crate) fn video_renderer(&self) -> &Mutex<MediaFrameRenderer> {
++        &self.video_renderer
++    }
++
+     /// Gets the current frame of the video element to present, if any.
+     /// <https://html.spec.whatwg.org/multipage/#the-video-element:the-video-element-7>
+     pub(crate) fn get_current_frame_to_present(&self) -> Option<MediaFrame> {
+diff --git a/components/script/dom/html/embedded_content/htmlvideoelement.rs b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+index 8bcbaa25f9663c12da4e4b7d0faf49b68eaf0108..3b26ed6fc086d2a79293ec03f1487b928648c983 100644
+--- a/components/script/dom/html/embedded_content/htmlvideoelement.rs
++++ b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+@@ -3,8 +3,10 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::collections::VecDeque;
+ use std::rc::Rc;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use atomic_refcell::AtomicRefCell;
+ use bytes::Bytes;
+@@ -25,15 +27,24 @@ use net_traits::{
+     CoreResourceThread, FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming,
+ };
+ use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
++use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::error::Fallible;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_media::player::video::VideoFrame;
++use servo_media::streams::live;
+ use servo_url::ServoUrl;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+ 
+ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+-use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
++    HTMLMediaElementConstants, HTMLMediaElementMethods,
++};
++use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::{
++    HTMLVideoElementMethods, VideoFrameCallbackMetadata, VideoFrameRequestCallback,
++};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, LayoutDom};
+@@ -47,6 +58,7 @@ use crate::dom::html::htmlmediaelement::{HTMLMediaElement, NetworkState, ReadySt
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::dom::videoplaybackquality::VideoPlaybackQuality;
+ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+ use crate::fetch::fetch::RequestWithGlobalScope;
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+@@ -73,6 +85,13 @@ pub(crate) struct HTMLVideoElement {
+     /// A copy of the last frame
+     #[no_trace]
+     last_frame: DomRefCell<Option<VideoFrame>>,
++    /// <https://wicg.github.io/video-rvfc/#list-of-video-frame-request-callbacks>
++    frame_callbacks: DomRefCell<VecDeque<(u32, TracedCallback<VideoFrameRequestCallback>)>>,
++    /// The handle of the callback that was added last.
++    frame_callback_identifier: Cell<u32>,
++    /// How many frames had been presented when the callbacks last ran.
++    /// <https://wicg.github.io/video-rvfc/#last-presented-frame-indentifier>
++    last_presented_frame: Cell<u32>,
+     #[cfg(feature = "webgpu")]
+     #[conditional_malloc_size_of]
+     /// Planar texture for WebGPU
+@@ -94,6 +113,9 @@ impl HTMLVideoElement {
+             generation_id: Cell::new(0),
+             load_blocker: Default::default(),
+             last_frame: Default::default(),
++            frame_callbacks: Default::default(),
++            frame_callback_identifier: Default::default(),
++            last_presented_frame: Default::default(),
+             #[cfg(feature = "webgpu")]
+             planar_texture: DomRefCell::new(None),
+         }
+@@ -141,6 +163,85 @@ impl HTMLVideoElement {
+         true
+     }
+ 
++    /// Called when there may be a new frame.
++    pub(crate) fn schedule_video_frame_callbacks(&self) {
++        if !self.frame_callbacks.borrow().is_empty() {
++            self.owner_document().schedule_video_frame_callbacks(self);
++        }
++    }
++
++    /// <https://wicg.github.io/video-rvfc/#run-the-video-frame-request-callbacks>
++    pub(crate) fn run_the_video_frame_callbacks(&self, cx: &mut JSContext, now: f64) {
++        // A callback can expect to read the frame, which needs this state. The callbacks are
++        // scheduled again once it is reached.
++        if self.htmlmediaelement.ReadyState() < HTMLMediaElementConstants::HAVE_CURRENT_DATA {
++            return;
++        }
++
++        // Step 1. If the video has no frame, or a frame that callbacks were already told about,
++        // abort these steps.
++        let (frame, presented_frames, presentation_time) = {
++            let renderer = self.htmlmediaelement.video_renderer().lock().unwrap();
++            let Some(holder) = renderer.current_frame_holder() else {
++                return;
++            };
++            (
++                holder.get_frame(),
++                renderer.presented_frames(),
++                renderer.presentation_time(),
++            )
++        };
++        if self.last_presented_frame.replace(presented_frames) == presented_frames {
++            return;
++        }
++
++        let performance = self.global().performance(cx);
++        let received = frame.received().unwrap_or_default();
++        // The backend has another clock.
++        let (backend_now, instant) = (live::now(), CrossProcessInstant::now());
++        let to_timestamp = |time: Duration| {
++            let age = ::time::Duration::try_from(backend_now.saturating_sub(time)).ok()?;
++            Some(performance.to_dom_high_res_time_stamp(instant - age))
++        };
++        let metadata = VideoFrameCallbackMetadata {
++            presentationTime: performance.maybe_to_dom_high_res_time_stamp(presentation_time),
++            // The compositor shows the frame in this rendering update.
++            expectedDisplayTime: Finite::wrap(now),
++            width: frame.get_width() as u32,
++            height: frame.get_height() as u32,
++            mediaTime: Finite::wrap(frame.media_time().map_or_else(
++                || *self.htmlmediaelement.CurrentTime(),
++                |time| time.as_secs_f64(),
++            )),
++            presentedFrames: presented_frames,
++            processingDuration: received
++                .processing_duration
++                .map(|duration| Finite::wrap(duration.as_secs_f64())),
++            captureTime: received.capture_time.and_then(to_timestamp),
++            receiveTime: received.receive_time.and_then(to_timestamp),
++            rtpTimestamp: frame.received().map(|received| received.rtp_timestamp),
++        };
++
++        // Only run those that are there now. A callback can add others for the next frame, and
++        // cancel those that have not run.
++        let last_identifier = self.frame_callback_identifier.get();
++        loop {
++            rooted!(&in(cx) let callback = {
++                let mut callbacks = self.frame_callbacks.borrow_mut();
++                match callbacks.front() {
++                    Some((identifier, _)) if *identifier <= last_identifier => {
++                        callbacks.pop_front().map(|(_, callback)| callback)
++                    },
++                    _ => None,
++                }
++            });
++            let Some(callback) = &*callback else {
++                break;
++            };
++            let _ = callback.Call__(cx, Finite::wrap(now), &metadata, ExceptionHandling::Report);
++        }
++    }
++
+     /// Gets the copy of the video frame at the current playback position,
+     /// if that is available, or else (e.g. when the video is seeking or buffering)
+     /// its previous appearance, if any.
+@@ -427,6 +528,42 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
+     // https://html.spec.whatwg.org/multipage/#dom-video-poster
+     make_url_setter!(SetPoster, "poster");
+ 
++    /// <https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback>
++    fn RequestVideoFrameCallback(
++        &self,
++        callback: RootedCallback<VideoFrameRequestCallback>,
++    ) -> u32 {
++        // Without callbacks, nothing kept track of the frames. Only those from now on count.
++        if self.frame_callbacks.borrow().is_empty() {
++            let renderer = self.htmlmediaelement.video_renderer().lock().unwrap();
++            self.last_presented_frame.set(renderer.presented_frames());
++        }
++        let identifier = self.frame_callback_identifier.get() + 1;
++        self.frame_callback_identifier.set(identifier);
++        self.frame_callbacks
++            .borrow_mut()
++            .push_back((identifier, callback.to_traced()));
++        identifier
++    }
++
++    /// <https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality>
++    fn GetVideoPlaybackQuality(&self, cx: &mut JSContext) -> DomRoot<VideoPlaybackQuality> {
++        let presented_frames = self
++            .htmlmediaelement
++            .video_renderer()
++            .lock()
++            .unwrap()
++            .presented_frames();
++        VideoPlaybackQuality::new(cx, &self.global(), presented_frames)
++    }
++
++    /// <https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-cancelvideoframecallback>
++    fn CancelVideoFrameCallback(&self, handle: u32) {
++        self.frame_callbacks
++            .borrow_mut()
++            .retain(|(identifier, _)| *identifier != handle);
++    }
++
+     // For testing purposes only. This is not an event from
+     // https://html.spec.whatwg.org/multipage/#dom-video-poster
+     event_handler!(postershown, GetOnpostershown, SetOnpostershown);
+diff --git a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+index dba05baa5e7ffac8259c478354283c739c84146f..96c8a7dbc42b61a78bb8f732faf04ae61d03c48f 100644
+--- a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
++++ b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+@@ -9,6 +9,7 @@ use layout_api::MediaFrame;
+ use media::{GLPlayerMsg, GLPlayerMsgForward, WindowGLContext};
+ use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
+ use pixels::RasterImage;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
+ use servo_base::id::WebViewId;
+ use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
+@@ -82,6 +83,10 @@ pub(crate) struct MediaFrameRenderer {
+     current_frame_holder: Option<FrameHolder>,
+     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
+     poster_frame: Option<MediaFrame>,
++    /// How many frames were ever sent to the compositor.
++    presented_frames: u32,
++    /// When the last one was sent.
++    presentation_time: Option<CrossProcessInstant>,
+ }
+ 
+ impl MediaFrameRenderer {
+@@ -101,6 +106,8 @@ impl MediaFrameRenderer {
+             very_old_frame: None,
+             current_frame_holder: None,
+             poster_frame: None,
++            presented_frames: 0,
++            presentation_time: None,
+         }
+     }
+ 
+@@ -112,6 +119,14 @@ impl MediaFrameRenderer {
+         self.poster_frame
+     }
+ 
++    pub(crate) fn presented_frames(&self) -> u32 {
++        self.presented_frames
++    }
++
++    pub(crate) fn presentation_time(&self) -> Option<CrossProcessInstant> {
++        self.presentation_time
++    }
++
+     pub(crate) fn current_frame_holder(&self) -> Option<&FrameHolder> {
+         self.current_frame_holder.as_ref()
+     }
+@@ -366,5 +381,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+         }
+         self.paint_api
+             .update_images(self.webview_id.into(), updates);
++        self.presented_frames += 1;
++        self.presentation_time = Some(CrossProcessInstant::now());
+     }
+ }
+diff --git a/components/script/dom/media/mod.rs b/components/script/dom/media/mod.rs
+index eed1f7cddfbe3a7d8ee76f827da2e3557040b78b..4e75ab472e9e70f43808091e14ca80b830ef1adc 100644
+--- a/components/script/dom/media/mod.rs
++++ b/components/script/dom/media/mod.rs
+@@ -23,6 +23,7 @@ pub(crate) mod mediastreamtrackprocessor;
+ pub(crate) mod overconstrainederror;
+ pub(crate) mod remoteplayback;
+ pub(crate) mod tracksource;
++pub(crate) mod videoplaybackquality;
+ pub(crate) mod videotrack;
+ pub(crate) mod videotrackgenerator;
+ pub(crate) mod videotracklist;
+diff --git a/components/script/dom/media/videoplaybackquality.rs b/components/script/dom/media/videoplaybackquality.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e271cdac5e11784c4e060ad8ae03fc198de582e8
+--- /dev/null
++++ b/components/script/dom/media/videoplaybackquality.rs
+@@ -0,0 +1,64 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::{
++    DOMHighResTimeStamp, PerformanceMethods,
++};
++use crate::dom::bindings::codegen::Bindings::VideoPlaybackQualityBinding::VideoPlaybackQualityMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/media-playback-quality/#videoplaybackquality-interface>
++#[dom_struct]
++pub(crate) struct VideoPlaybackQuality {
++    reflector: Reflector,
++    creation_time: DOMHighResTimeStamp,
++    presented_frames: u32,
++}
++
++impl VideoPlaybackQuality {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        presented_frames: u32,
++    ) -> DomRoot<Self> {
++        let creation_time = global.performance(cx).Now();
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector: Reflector::new(),
++                creation_time,
++                presented_frames,
++            }),
++            global,
++        )
++    }
++}
++
++impl VideoPlaybackQualityMethods<crate::DomTypeHolder> for VideoPlaybackQuality {
++    /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-creationtime>
++    fn CreationTime(&self) -> DOMHighResTimeStamp {
++        self.creation_time
++    }
++
++    /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-droppedvideoframes>
++    fn DroppedVideoFrames(&self) -> u32 {
++        // TODO: The media backends do not say which frames they drop.
++        0
++    }
++
++    /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-totalvideoframes>
++    fn TotalVideoFrames(&self) -> u32 {
++        self.presented_frames
++    }
++
++    /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-corruptedvideoframes>
++    fn CorruptedVideoFrames(&self) -> u32 {
++        0
++    }
++}
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 69b047ec986d7459d79247565b4862411a3f0243..2a0bcae8edcfca2252e17c5585f1707758ea2a07 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1420,6 +1420,9 @@ impl ScriptThread {
+                 // TODO(#31868): Implement the "context lost steps" from
+                 // https://html.spec.whatwg.org/multipage/#context-lost-steps.
+ 
++                // <https://wicg.github.io/video-rvfc/#video-rvfc-procedures> adds a step here.
++                document.run_the_video_frame_callbacks(cx);
++
+                 // > 14. For each doc of docs, run the animation frame callbacks for doc, passing
+                 // > in the relative high resolution time given frameTimestamp and doc's
+                 // > relevant global object as the timestamp.
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 456eb468840ea7106de40d715ada000081672e51..a0b9c8cead546a32625d37cbc8fcb9cb2fb66a00 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1331,6 +1331,7 @@ DOMInterfaces = {
+ },
+ 
+ 'HTMLVideoElement': {
++    'cx': ['GetVideoPlaybackQuality'],
+     'weakReferenceable': True,
+ },
+ 
+diff --git a/components/script_bindings/webidls/HTMLVideoElement.webidl b/components/script_bindings/webidls/HTMLVideoElement.webidl
+index 81491ddc5f72d4387f179f337cbdc9b58a61df95..1c54eb4370d300b9b7d8c3f660dccdb5a6ffb9b0 100644
+--- a/components/script_bindings/webidls/HTMLVideoElement.webidl
++++ b/components/script_bindings/webidls/HTMLVideoElement.webidl
+@@ -14,6 +14,31 @@ interface HTMLVideoElement : HTMLMediaElement {
+   [CEReactions] attribute USVString poster;
+ };
+ 
++// https://wicg.github.io/video-rvfc/
++dictionary VideoFrameCallbackMetadata {
++  required DOMHighResTimeStamp presentationTime;
++  required DOMHighResTimeStamp expectedDisplayTime;
++
++  required unsigned long width;
++  required unsigned long height;
++  required double mediaTime;
++
++  required unsigned long presentedFrames;
++  double processingDuration;
++
++  DOMHighResTimeStamp captureTime;
++  DOMHighResTimeStamp receiveTime;
++  unsigned long rtpTimestamp;
++};
++
++callback VideoFrameRequestCallback =
++    undefined (DOMHighResTimeStamp now, VideoFrameCallbackMetadata metadata);
++
++partial interface HTMLVideoElement {
++  unsigned long requestVideoFrameCallback(VideoFrameRequestCallback callback);
++  undefined cancelVideoFrameCallback(unsigned long handle);
++};
++
+ partial interface HTMLVideoElement {
+   [Pref="media_testing_enabled"]
+   attribute EventHandler onpostershown;
+diff --git a/components/script_bindings/webidls/VideoPlaybackQuality.webidl b/components/script_bindings/webidls/VideoPlaybackQuality.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..2907a264d548bac5ab45f039490f690bb6bcd314
+--- /dev/null
++++ b/components/script_bindings/webidls/VideoPlaybackQuality.webidl
+@@ -0,0 +1,19 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-playback-quality/#videoplaybackquality-interface
++
++[Exposed=Window]
++interface VideoPlaybackQuality {
++  readonly attribute DOMHighResTimeStamp creationTime;
++  readonly attribute unsigned long droppedVideoFrames;
++  readonly attribute unsigned long totalVideoFrames;
++
++  // Deprecated!
++  readonly attribute unsigned long corruptedVideoFrames;
++};
++
++partial interface HTMLVideoElement {
++  VideoPlaybackQuality getVideoPlaybackQuality();
++};

@@ -6,7 +6,7 @@ Before that entry, one process was the default. The [first comparison](#the-firs
 
 ## Which mode a tool uses
 
-WPT runs, the fuzzer and the site survey name one process, because their saved results used it. `servo_wpt.py --multiprocess` runs pages in content processes. A report records that, and a pair or full run can't mix the two. `process_flags` in `scripts/replay_servo.py` picks the option for a build, since builds from before the change reject `--single-process`.
+WPT runs, the fuzzer and the site survey name one process, because their saved results used it. `servo_wpt.py --multiprocess` runs pages in content processes. A report records that, and a pair or full run can't mix the two. Full runs score content processes from `multiprocessdefault` on, after one run of the same build in each mode. [Record full runs](../README.md#record-full-runs) has the steps. `process_flags` in `scripts/replay_servo.py` picks the option for a build, since builds from before the change reject `--single-process`.
 
 Other scripts start the browser as a user would. The page load, benchmark and memory scripts are among them, so their saved Servo results change with the default. Compare a build from before the entry with a later one by passing it the same mode.
 

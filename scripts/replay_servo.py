@@ -19,6 +19,7 @@ from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
 WEBRTC = ("rtc", "libwebrtc")
+MEDIA = ("dummy", "gstreamer")
 # Completes the libwebrtc backend, which builds have used by default since.
 LIBWEBRTC_STAGE = "rtclibnotices"
 HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
@@ -279,6 +280,27 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
+@contextmanager
+def local_gstreamer(engine, root):
+    """Point mach at a copy of the GStreamer framework for a while.
+
+    On macOS it only looks where the installer puts it, which takes an administrator."""
+    if not root:
+        yield
+        return
+    path = engine / "python/servo/platform/macos.py"
+    original = path.read_text()
+    text, count = re.subn(r'^GSTREAMER_ROOT = ".*"$', lambda _: f"GSTREAMER_ROOT = {json.dumps(str(root))}",
+                          original, flags=re.MULTILINE)
+    if count != 1:
+        raise ValueError(f"Unexpected GStreamer path in {path}")
+    try:
+        path.write_text(text)
+        yield
+    finally:
+        path.write_text(original)
+
+
 def default_webrtc(stage, pins=PINS, sanitizer=None):
     names = ["base", *(item["name"] for item in pins["patches"])]
     # Sanitizers can't check a prebuilt library.
@@ -309,16 +331,23 @@ def engine_variables(out, crates):
     return {"MOZJS_ARCHIVE": str(archive)}
 
 
-def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None):
-    """Name a build after its stage, and after its WebRTC backend if that is not the default."""
+def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None, media_stack="dummy"):
+    """Name a build after its stage, and after its WebRTC and media backends if they are not the defaults."""
     backend = "" if webrtc in (None, default_webrtc(stage, pins, sanitizer)) else f"-{webrtc}"
-    return stage + backend + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else "")
+    media = "" if media_stack == "dummy" else f"-{media_stack}"
+    return stage + backend + media + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else "")
 
 
 def built_webrtc(binary):
     """Read the backend from a build. Only libwebrtc has the names of its field trials."""
     with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
+
+
+def built_media(binary):
+    """Read the media backend from a build. Only GStreamer builds name its library."""
+    with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return "gstreamer" if data.find(b"libgstreamer-1.0") >= 0 else "dummy"
 
 
 @functools.cache
@@ -351,7 +380,8 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
                         *webrtc_features(webrtc), "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None,
+          gstreamer=None):
     engine = out / "servo"
     webrtc = webrtc or default_webrtc(name, pins, sanitizer)
     active = source_pins(pins)[name]
@@ -367,7 +397,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
         quick.update(sanitizer_compilers(out, triple))
     # A sanitizer also has to see the code of SpiderMonkey, so mach compiles it.
     env = dict(os.environ, **quick, **({} if sanitizer else engine_variables(out, crates)))
-    with local_sources(out, crates, pins) as config:
+    with local_sources(out, crates, pins) as config, local_gstreamer(engine, gstreamer):
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, *webrtc_features(webrtc), "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
@@ -376,7 +406,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
     if sanitizer:
         # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
         built = engine / "target" / triple / "release"
-    binary = target / binary_name(name, webrtc, pins, optimized, sanitizer)
+    binary = target / binary_name(name, webrtc, pins, optimized, sanitizer, media_stack)
     shutil.copy2(built / "servoshell", binary)
     print(binary)
 
@@ -402,14 +432,18 @@ def main():
     parser.add_argument("--sanitizer", choices=["asan", "tsan"],
                         help="build with AddressSanitizer or ThreadSanitizer, and save STAGE-asan or STAGE-tsan")
     parser.add_argument("--jobs", type=int, default=12)
-    parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
-                        help="media backend to build")
+    parser.add_argument("--media-stack", choices=MEDIA, default="dummy",
+                        help="media backend to build. Full runs use gstreamer, which is saved as STAGE-gstreamer")
+    parser.add_argument("--gstreamer", type=Path, metavar="DIR",
+                        help="GStreamer.framework/Versions/1.0 to build with on macOS, if it is not installed")
     parser.add_argument("--webrtc", choices=WEBRTC,
                         help=f"WebRTC backend to build, by default libwebrtc from {LIBWEBRTC_STAGE} on and rtc "
                              "before it. The other one is saved as STAGE-rtc or STAGE-libwebrtc")
     args = parser.parse_args()
     if args.sanitizer and args.optimized:
         parser.error("--sanitizer has its own build settings")
+    if args.gstreamer and args.media_stack != "gstreamer":
+        parser.error("--gstreamer needs --media-stack gstreamer")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     data = args.series and args.series.resolve()
@@ -425,7 +459,7 @@ def main():
         lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack, args.webrtc or "rtc")
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer,
-              webrtc=args.webrtc)
+              webrtc=args.webrtc, gstreamer=args.gstreamer and args.gstreamer.resolve())
 
 
 if __name__ == "__main__":

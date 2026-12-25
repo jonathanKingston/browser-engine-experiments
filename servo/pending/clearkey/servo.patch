@@ -1,0 +1,1987 @@
+Subject: [PATCH] servo: Add Encrypted Media Extensions with Clear Key
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 5df556337031735d8fb2ba58209d7a558389e2c0..c8bdbbcddbba01148272eb4840cba844a276a3fa 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -410,6 +410,9 @@ pub struct Preferences {
+     /// Whether a fake camera and microphone replace the real ones, which are never opened then.
+     /// Only for tests.
+     pub dom_media_devices_testing_fake_devices: bool,
++    /// Enable the Encrypted Media Extensions API with the Clear Key system.
++    // feature: Encrypted Media Extensions | | Web/API/Encrypted_Media_Extensions_API
++    pub dom_encrypted_media_enabled: bool,
+     /// Enable the Media Source Extensions API: <https://www.w3.org/TR/media-source-2/>
+     pub dom_media_source_enabled: bool,
+     /// Enable `MediaDevices.getDisplayMedia()`.
+@@ -810,6 +813,7 @@ impl Preferences {
+             dom_media_recorder_enabled: false,
+             dom_media_devices_testing_grant_permission: false,
+             dom_media_devices_testing_fake_devices: false,
++            dom_encrypted_media_enabled: false,
+             dom_media_source_enabled: false,
+             dom_screen_capture_enabled: false,
+             dom_mediacapture_transform_enabled: false,
+diff --git a/components/script/dom/eme/clear_key.rs b/components/script/dom/eme/clear_key.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..974d7eec452fda9eef44ea60c0a66e6a794c02dc
+--- /dev/null
++++ b/components/script/dom/eme/clear_key.rs
+@@ -0,0 +1,161 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The messages of the Clear Key system, which has no secrets.
++//!
++//! <https://w3c.github.io/encrypted-media/#clear-key>
++
++use base64::Engine;
++use base64::prelude::BASE64_URL_SAFE_NO_PAD;
++use serde::{Deserialize, Serialize};
++use servo_media::player::content_keys::{ContentKey, SessionKeys};
++
++pub(super) const KEY_SYSTEM: &str = "org.w3.clearkey";
++
++/// How long a key ID can be, in bytes. Chromium has the same limit.
++const MAX_KEY_ID_LENGTH: usize = 512;
++
++/// How long a response can be, in bytes. Chromium has the same limit.
++const MAX_RESPONSE_LENGTH: usize = 64 * 1024;
++
++/// The identifier of the common system in a `pssh` box.
++/// <https://w3c.github.io/encrypted-media/format-registry/initdata/cenc.html#common-system>
++const COMMON_SYSTEM_ID: [u8; 16] = [
++    0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
++];
++
++#[derive(Debug, PartialEq)]
++pub(super) enum InitDataError {
++    Invalid,
++    /// There is nothing for this key system.
++    NotSupported,
++}
++
++/// <https://w3c.github.io/encrypted-media/format-registry/initdata/keyids.html>
++#[derive(Deserialize, Serialize)]
++struct KeyIds {
++    kids: Vec<String>,
++    #[serde(rename = "type")]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    type_: Option<String>,
++}
++
++/// <https://w3c.github.io/encrypted-media/#clear-key-license-format>
++#[derive(Deserialize)]
++struct License {
++    keys: Vec<JsonWebKey>,
++    #[serde(rename = "type")]
++    type_: Option<String>,
++}
++
++#[derive(Deserialize)]
++struct JsonWebKey {
++    #[serde(default)]
++    kty: String,
++    #[serde(default)]
++    k: String,
++    #[serde(default)]
++    kid: String,
++}
++
++pub(super) fn supports_init_data_type(type_: &str) -> bool {
++    matches!(type_, "cenc" | "keyids" | "webm")
++}
++
++fn is_valid_key_id(id: &[u8]) -> bool {
++    (1..=MAX_KEY_ID_LENGTH).contains(&id.len())
++}
++
++/// The key IDs in initialization data.
++pub(super) fn read_init_data(type_: &str, data: &[u8]) -> Result<Vec<Vec<u8>>, InitDataError> {
++    let key_ids = match type_ {
++        "cenc" => read_boxes(data)?,
++        "keyids" => serde_json::from_slice::<KeyIds>(data)
++            .ok()
++            .and_then(|key_ids| {
++                key_ids
++                    .kids
++                    .iter()
++                    .map(|id| BASE64_URL_SAFE_NO_PAD.decode(id).ok())
++                    .collect()
++            })
++            .ok_or(InitDataError::Invalid)?,
++        "webm" => vec![data.to_vec()],
++        _ => return Err(InitDataError::NotSupported),
++    };
++    if key_ids.is_empty() {
++        return Err(InitDataError::NotSupported);
++    }
++    if !key_ids.iter().all(|id| is_valid_key_id(id)) {
++        return Err(InitDataError::Invalid);
++    }
++    Ok(key_ids)
++}
++
++/// <https://w3c.github.io/encrypted-media/format-registry/initdata/cenc.html>
++fn read_boxes(mut data: &[u8]) -> Result<Vec<Vec<u8>>, InitDataError> {
++    let mut key_ids = vec![];
++    while !data.is_empty() {
++        let size = data
++            .first_chunk()
++            .map(|size| u32::from_be_bytes(*size) as usize)
++            .ok_or(InitDataError::Invalid)?;
++        let (contents, rest) = data.split_at_checked(size).ok_or(InitDataError::Invalid)?;
++        read_box(contents, &mut key_ids).ok_or(InitDataError::Invalid)?;
++        data = rest;
++    }
++    Ok(key_ids)
++}
++
++fn read_box(contents: &[u8], key_ids: &mut Vec<Vec<u8>>) -> Option<()> {
++    if contents.get(4..8)? != b"pssh" {
++        return None;
++    }
++    let version = *contents.get(8)?;
++    let system_id = contents.get(12..28)?;
++    if version == 0 || system_id != COMMON_SYSTEM_ID {
++        return Some(());
++    }
++    let (count, ids) = contents.get(28..)?.split_first_chunk()?;
++    let length = (u32::from_be_bytes(*count) as usize).checked_mul(16)?;
++    key_ids.extend(ids.get(..length)?.chunks(16).map(<[u8]>::to_vec));
++    Some(())
++}
++
++/// <https://w3c.github.io/encrypted-media/#clear-key-request-format>
++pub(super) fn license_request(key_ids: &[Vec<u8>], session_type: &str) -> Vec<u8> {
++    serde_json::to_vec(&KeyIds {
++        kids: key_ids
++            .iter()
++            .map(|id| BASE64_URL_SAFE_NO_PAD.encode(id))
++            .collect(),
++        type_: Some(session_type.to_owned()),
++    })
++    .expect("Strings should always be serializable")
++}
++
++/// The keys in a license, or `None` if it is not valid.
++pub(super) fn read_license(response: &[u8], session_type: &str) -> Option<SessionKeys> {
++    if response.len() > MAX_RESPONSE_LENGTH || !response.is_ascii() {
++        return None;
++    }
++    let license: License = serde_json::from_slice(response).ok()?;
++    if license.type_.is_some_and(|type_| type_ != session_type) {
++        return None;
++    }
++    let keys: SessionKeys = license.keys.iter().filter_map(read_key).collect();
++    (!keys.is_empty()).then_some(keys)
++}
++
++fn read_key(key: &JsonWebKey) -> Option<(Vec<u8>, ContentKey)> {
++    if key.kty != "oct" {
++        return None;
++    }
++    let id = BASE64_URL_SAFE_NO_PAD.decode(&key.kid).ok()?;
++    let value = BASE64_URL_SAFE_NO_PAD.decode(&key.k).ok()?;
++    if !is_valid_key_id(&id) {
++        return None;
++    }
++    Some((id, value.try_into().ok()?))
++}
+diff --git a/components/script/dom/eme/mediaencryptedevent.rs b/components/script/dom/eme/mediaencryptedevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..805a35fa4462a852af74fb1ddb8b9f68a6eece69
+--- /dev/null
++++ b/components/script/dom/eme/mediaencryptedevent.rs
+@@ -0,0 +1,131 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::gc::HandleObject;
++use js::jsapi::{Heap, JSObject};
++use js::typedarray::{ArrayBufferU8, HeapArrayBuffer, TypedArray};
++use script_bindings::domstring::TracedDOMString;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::MediaEncryptedEventBinding::{
++    MediaEncryptedEventInit, MediaEncryptedEventMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::event::Event;
++use crate::dom::window::Window;
++
++/// <https://w3c.github.io/encrypted-media/#mediaencryptedevent>
++#[dom_struct]
++pub(crate) struct MediaEncryptedEvent {
++    event: Event,
++    init_data_type: TracedDOMString,
++    /// An `ArrayBuffer`, or null.
++    #[ignore_malloc_size_of = "mozjs"]
++    init_data: Heap<*mut JSObject>,
++}
++
++impl MediaEncryptedEvent {
++    fn new_with_proto(
++        cx: &mut JSContext,
++        global: &Window,
++        proto: Option<HandleObject>,
++        init_data_type: DOMString,
++        init_data: HandleObject,
++    ) -> DomRoot<Self> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self {
++                event: Event::new_inherited(),
++                init_data_type: init_data_type.traced(),
++                init_data: Heap::default(),
++            }),
++            global,
++            proto,
++        );
++        event.init_data.set(init_data.get());
++        event
++    }
++
++    /// Create an `encrypted` event.
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &Window,
++        init_data_type: &'static str,
++        init_data: &[u8],
++    ) -> DomRoot<Self> {
++        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++        // The event has no data if there is not enough memory for it.
++        let _ = create_buffer_source::<ArrayBufferU8>(cx, init_data, buffer.handle_mut());
++        let event = Self::new_with_proto(
++            cx,
++            global,
++            None,
++            DOMString::from_static(init_data_type),
++            buffer.handle(),
++        );
++        event
++            .upcast::<Event>()
++            .init_event(atom!("encrypted"), false, false);
++        event
++    }
++}
++
++impl MediaEncryptedEventMethods<crate::DomTypeHolder> for MediaEncryptedEvent {
++    /// <https://w3c.github.io/encrypted-media/#mediaencryptedevent>
++    #[expect(unsafe_code)]
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &MediaEncryptedEventInit,
++    ) -> DomRoot<Self> {
++        let init_data = init
++            .initData
++            .as_ref()
++            // SAFETY: The object is rooted below before anything else happens.
++            .map_or(std::ptr::null_mut(), |data| unsafe {
++                *data.underlying_object()
++            });
++        rooted!(&in(cx) let init_data = init_data);
++        let event = Self::new_with_proto(
++            cx,
++            global,
++            proto,
++            init.initDataType.clone(),
++            init_data.handle(),
++        );
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediaencryptedevent-initdatatype>
++    fn InitDataType(&self) -> DOMString {
++        self.init_data_type.clone().root()
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediaencryptedevent-initdata>
++    fn GetInitData(&self) -> Option<RootedTraceableBox<HeapArrayBuffer>> {
++        TypedArray::from(self.init_data.get())
++            .ok()
++            .map(RootedTraceableBox::new)
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/eme/mediakeymessageevent.rs b/components/script/dom/eme/mediakeymessageevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..341fde8d24dab63804b47b4a67efaa4b6fe042e2
+--- /dev/null
++++ b/components/script/dom/eme/mediakeymessageevent.rs
+@@ -0,0 +1,113 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::gc::HandleObject;
++use js::jsapi::{Heap, JSObject};
++use js::typedarray::{ArrayBufferU8, HeapArrayBuffer, TypedArray};
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::MediaKeyMessageEventBinding::{
++    MediaKeyMessageEventInit, MediaKeyMessageEventMethods, MediaKeyMessageType,
++};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::event::Event;
++use crate::dom::window::Window;
++
++/// <https://w3c.github.io/encrypted-media/#mediakeymessageevent>
++#[dom_struct]
++pub(crate) struct MediaKeyMessageEvent {
++    event: Event,
++    message_type: MediaKeyMessageType,
++    /// An `ArrayBuffer`.
++    #[ignore_malloc_size_of = "mozjs"]
++    message: Heap<*mut JSObject>,
++}
++
++impl MediaKeyMessageEvent {
++    fn new_with_proto(
++        cx: &mut JSContext,
++        global: &Window,
++        proto: Option<HandleObject>,
++        message_type: MediaKeyMessageType,
++        message: HandleObject,
++    ) -> DomRoot<Self> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self {
++                event: Event::new_inherited(),
++                message_type,
++                message: Heap::default(),
++            }),
++            global,
++            proto,
++        );
++        event.message.set(message.get());
++        event
++    }
++
++    /// Create a `message` event.
++    pub(super) fn new(
++        cx: &mut JSContext,
++        global: &Window,
++        message_type: MediaKeyMessageType,
++        message: &[u8],
++    ) -> Fallible<DomRoot<Self>> {
++        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++        create_buffer_source::<ArrayBufferU8>(cx, message, buffer.handle_mut())
++            .map_err(|_| Error::JSFailed)?;
++        let event = Self::new_with_proto(cx, global, None, message_type, buffer.handle());
++        event
++            .upcast::<Event>()
++            .init_event(atom!("message"), false, false);
++        Ok(event)
++    }
++}
++
++impl MediaKeyMessageEventMethods<crate::DomTypeHolder> for MediaKeyMessageEvent {
++    /// <https://w3c.github.io/encrypted-media/#mediakeymessageevent>
++    #[expect(unsafe_code)]
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &MediaKeyMessageEventInit,
++    ) -> DomRoot<Self> {
++        // SAFETY: The object is rooted before anything else happens.
++        rooted!(&in(cx) let message = unsafe { *init.message.underlying_object() });
++        let event = Self::new_with_proto(cx, global, proto, init.messageType, message.handle());
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeymessageevent-messagetype>
++    fn MessageType(&self) -> MediaKeyMessageType {
++        self.message_type
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeymessageevent-message>
++    fn Message(&self) -> RootedTraceableBox<HeapArrayBuffer> {
++        TypedArray::from(self.message.get())
++            .map(RootedTraceableBox::new)
++            .expect("The message should be an ArrayBuffer")
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/eme/mediakeys.rs b/components/script/dom/eme/mediakeys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4ec316ed234327d651d1741e8162527fac4d6ae
+--- /dev/null
++++ b/components/script/dom/eme/mediakeys.rs
+@@ -0,0 +1,116 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::Arc;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_media::player::content_keys::ContentKeys;
++
++use crate::dom::bindings::codegen::Bindings::MediaKeyStatusMapBinding::MediaKeyStatus;
++use crate::dom::bindings::codegen::Bindings::MediaKeysBinding::{
++    MediaKeySessionType, MediaKeysMethods, MediaKeysPolicy,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::weakref::DOMTracker;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
++use crate::dom::mediakeysession::MediaKeySession;
++use crate::dom::promise::{Promise, RootedPromise};
++
++/// <https://w3c.github.io/encrypted-media/#mediakeys-interface>
++#[dom_struct]
++pub(crate) struct MediaKeys {
++    reflector_: Reflector,
++    /// The keys of all sessions. This is the "CDM instance".
++    #[no_trace]
++    #[ignore_malloc_size_of = "Shared with a player"]
++    content_keys: Arc<ContentKeys>,
++    /// The elements that may use this.
++    elements: DOMTracker<HTMLMediaElement>,
++}
++
++impl MediaKeys {
++    pub(super) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                content_keys: Default::default(),
++                elements: DOMTracker::new(),
++            }),
++            global,
++        )
++    }
++
++    pub(crate) fn content_keys(&self) -> &Arc<ContentKeys> {
++        &self.content_keys
++    }
++
++    pub(crate) fn add_element(&self, element: &HTMLMediaElement) {
++        self.elements.track(element);
++    }
++
++    /// Let the elements try again to play what they had no key for.
++    pub(super) fn keys_changed(&self) {
++        self.elements.for_each(|element| {
++            if element.uses_media_keys(self) {
++                element.update_content_keys();
++            }
++        });
++    }
++}
++
++impl MediaKeysMethods<crate::DomTypeHolder> for MediaKeys {
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-createsession>
++    fn CreateSession(
++        &self,
++        cx: &mut JSContext,
++        session_type: MediaKeySessionType,
++    ) -> Fallible<DomRoot<MediaKeySession>> {
++        // Step 1. If this object's supported session types value does not contain sessionType,
++        // throw a NotSupportedError.
++        if session_type != MediaKeySessionType::Temporary {
++            return Err(Error::NotSupported(Some(
++                "The key system only supports temporary sessions".to_owned(),
++            )));
++        }
++
++        // Steps 3 and 4.
++        Ok(MediaKeySession::new(cx, &self.global(), self))
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-getstatusforpolicy>
++    fn GetStatusForPolicy(&self, cx: &mut CurrentRealm, policy: &MediaKeysPolicy) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        // Step 1. If policy has no present dictionary members, return a promise rejected with a
++        // newly created TypeError.
++        if policy.minHdcpVersion.is_none() {
++            promise.reject_error(cx, Error::Type(c"The policy is empty".to_owned()));
++            return promise;
++        }
++        // <https://w3c.github.io/encrypted-media/#clear-key-capabilities>
++        // > Implementations should always resolve promise with "usable".
++        promise.resolve_native(cx, &MediaKeyStatus::Usable);
++        promise
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeys-setservercertificate>
++    fn SetServerCertificate(
++        &self,
++        cx: &mut CurrentRealm,
++        _: ArrayBufferViewOrArrayBuffer,
++    ) -> RootedPromise {
++        // Step 1. If the Key System implementation represented by this object's cdm implementation
++        // value does not support server certificates, return a promise resolved with false.
++        let promise = Promise::new_in_realm(cx);
++        promise.resolve_native(cx, &false);
++        promise
++    }
++}
+diff --git a/components/script/dom/eme/mediakeysession.rs b/components/script/dom/eme/mediakeysession.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c74f3115bb6050b89d500a6aa0c28481d7ead580
+--- /dev/null
++++ b/components/script/dom/eme/mediakeysession.rs
+@@ -0,0 +1,385 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::sync::atomic::{AtomicU32, Ordering};
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::reflect_dom_object;
++use servo_media::player::content_keys::SessionKeys;
++
++use super::clear_key::{self, InitDataError};
++use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::codegen::Bindings::MediaKeyMessageEventBinding::MediaKeyMessageType;
++use crate::dom::bindings::codegen::Bindings::MediaKeySessionBinding::{
++    MediaKeySessionClosedReason, MediaKeySessionMethods,
++};
++use crate::dom::bindings::codegen::Bindings::MediaKeyStatusMapBinding::MediaKeyStatus;
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediakeymessageevent::MediaKeyMessageEvent;
++use crate::dom::mediakeys::MediaKeys;
++use crate::dom::mediakeystatusmap::MediaKeyStatusMap;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++
++const SESSION_TYPE: &str = "temporary";
++
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
++enum State {
++    Uninitialized,
++    /// `generateRequest()` was called, but the session has no ID yet.
++    Initializing,
++    /// The other methods can be called.
++    Callable,
++    /// <https://w3c.github.io/encrypted-media/#dfn-closing-or-closed>
++    ClosingOrClosed,
++}
++
++/// <https://w3c.github.io/encrypted-media/#mediakeysession-interface>
++#[dom_struct]
++pub(crate) struct MediaKeySession {
++    eventtarget: EventTarget,
++    media_keys: Dom<MediaKeys>,
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-sessionid>
++    session_id: DomRefCell<String>,
++    state: Cell<State>,
++    closed: TracedPromise,
++    key_statuses: Dom<MediaKeyStatusMap>,
++    #[ignore_malloc_size_of = "Small"]
++    keys: DomRefCell<SessionKeys>,
++}
++
++impl MediaKeySession {
++    pub(super) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        media_keys: &MediaKeys,
++    ) -> DomRoot<Self> {
++        let closed = Promise::new(cx, global);
++        let key_statuses = MediaKeyStatusMap::new(cx, global);
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                eventtarget: EventTarget::new_inherited(),
++                media_keys: Dom::from_ref(media_keys),
++                session_id: Default::default(),
++                state: Cell::new(State::Uninitialized),
++                closed: closed.to_traced(),
++                key_statuses: Dom::from_ref(&key_statuses),
++                keys: Default::default(),
++            }),
++            global,
++        )
++    }
++
++    /// Run the last steps of a method in a task.
++    fn queue(
++        &self,
++        promise: &RootedPromise,
++        steps: impl FnOnce(&Self, &mut JSContext, &Promise) + Send + 'static,
++    ) {
++        let this = Trusted::new(self);
++        let promise = TrustedPromise::new(promise);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(media_key_session: move |cx| {
++                let promise = promise.root(cx);
++                steps(&this.root(), cx, &promise);
++            }));
++    }
++
++    /// Why the methods other than `generateRequest()` and `load()` can't be called.
++    fn check_is_callable(&self) -> Result<(), Error> {
++        match self.state.get() {
++            State::Callable => Ok(()),
++            State::ClosingOrClosed => Err(closed_error()),
++            State::Uninitialized | State::Initializing => Err(Error::InvalidState(Some(
++                "The session is not initialized".to_owned(),
++            ))),
++        }
++    }
++
++    /// The first steps of `generateRequest()` and `load()`.
++    fn initialize(&self) -> Result<(), Error> {
++        match self.state.get() {
++            State::Uninitialized => {
++                self.state.set(State::Initializing);
++                Ok(())
++            },
++            State::ClosingOrClosed => Err(closed_error()),
++            State::Initializing | State::Callable => Err(Error::InvalidState(Some(
++                "The session was already used".to_owned(),
++            ))),
++        }
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#queue-message>
++    fn queue_message(&self, type_: MediaKeyMessageType, message: Vec<u8>) {
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(media_key_message: move |cx| {
++                let this = this.root();
++                if let Ok(event) = MediaKeyMessageEvent::new(cx, this.global().as_window(), type_, &message) {
++                    event.upcast::<Event>().fire(cx, this.upcast());
++                }
++            }));
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#update-key-statuses>
++    fn update_key_statuses(&self) {
++        // Steps 1 to 4.
++        let keys = self.keys.borrow().clone();
++        self.key_statuses
++            .replace(keys.keys().cloned().collect(), MediaKeyStatus::Usable);
++
++        // Step 5. Queue a task to fire an event named keystatuseschange at the session.
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue_simple_event(self.upcast(), atom!("keystatuseschange"));
++
++        // Step 6. Queue a task to run the Attempt to Resume Playback If Necessary algorithm on each
++        // of the media element(s) whose mediaKeys attribute is the MediaKeys object that created
++        // the session.
++        self.media_keys
++            .content_keys()
++            .set_session_keys(&self.session_id.borrow(), keys);
++        self.media_keys.keys_changed();
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#session-closed>
++    fn session_closed(&self, cx: &mut JSContext, reason: MediaKeySessionClosedReason) {
++        self.state.set(State::ClosingOrClosed);
++        self.keys.borrow_mut().clear();
++        self.update_key_statuses();
++        self.closed.root(cx).resolve_native(cx, &reason);
++    }
++}
++
++fn closed_error() -> Error {
++    Error::InvalidState(Some("The session is closed".to_owned()))
++}
++
++impl MediaKeySessionMethods<crate::DomTypeHolder> for MediaKeySession {
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-sessionid>
++    fn SessionId(&self) -> DOMString {
++        self.session_id.borrow().as_str().into()
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-expiration>
++    ///
++    /// Clear keys never expire.
++    fn Expiration(&self) -> f64 {
++        f64::NAN
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-closed>
++    fn Closed(&self, cx: &mut JSContext) -> RootedPromise {
++        self.closed.root(cx)
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-keystatuses>
++    fn KeyStatuses(&self) -> DomRoot<MediaKeyStatusMap> {
++        self.key_statuses.as_rooted()
++    }
++
++    // <https://w3c.github.io/encrypted-media/#dom-mediakeysession-onkeystatuseschange>
++    event_handler!(
++        keystatuseschange,
++        GetOnkeystatuseschange,
++        SetOnkeystatuseschange
++    );
++
++    // <https://w3c.github.io/encrypted-media/#dom-mediakeysession-onmessage>
++    event_handler!(message, GetOnmessage, SetOnmessage);
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-generaterequest>
++    fn GenerateRequest(
++        &self,
++        cx: &mut CurrentRealm,
++        init_data_type: DOMString,
++        init_data: ArrayBufferViewOrArrayBuffer,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++
++        // Steps 1 to 3.
++        if let Err(error) = self.initialize() {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4. If initDataType is the empty string, return a promise rejected with a newly
++        // created TypeError.
++        // Step 5. If initData is empty, return a promise rejected with a newly created TypeError.
++        // Step 7. Let init data be the result of get a copy of the bytes held by initData.
++        let init_data_type = init_data_type.to_string();
++        let init_data = get_buffer_source_copy((&init_data).into());
++        if init_data_type.is_empty() || init_data.is_empty() {
++            promise.reject_error(
++                cx,
++                Error::Type(c"The initialization data is empty".to_owned()),
++            );
++            return promise;
++        }
++
++        // Step 6. If the Key System implementation represented by this object's cdm implementation
++        // value does not support initDataType as an Initialization Data Type, return a promise
++        // rejected with a NotSupportedError.
++        // Step 10. Run the following steps in parallel:
++        let key_ids = clear_key::read_init_data(&init_data_type, &init_data);
++        self.queue(&promise, move |this, cx, promise| {
++            let key_ids = match key_ids {
++                Ok(key_ids) => key_ids,
++                Err(InitDataError::Invalid) => {
++                    promise.reject_error(
++                        cx,
++                        Error::Type(c"The initialization data is not valid".to_owned()),
++                    );
++                    return;
++                },
++                Err(InitDataError::NotSupported) => {
++                    promise.reject_error(
++                        cx,
++                        Error::NotSupported(Some(
++                            "The initialization data is not supported".to_owned(),
++                        )),
++                    );
++                    return;
++                },
++            };
++
++            // > The sessionId attribute is a numerical value representable by a 32-bit integer.
++            static NEXT_ID: AtomicU32 = AtomicU32::new(1);
++            *this.session_id.borrow_mut() = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
++            this.state.set(State::Callable);
++            promise.resolve_native(cx, &());
++            this.queue_message(
++                MediaKeyMessageType::License_request,
++                clear_key::license_request(&key_ids, SESSION_TYPE),
++            );
++        });
++        promise
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-load>
++    fn Load(&self, cx: &mut CurrentRealm, _: DOMString) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        // Steps 1 to 3.
++        let error = match self.initialize() {
++            Err(error) => error,
++            // Step 5. If the result of running the Is persistent session type? algorithm on this
++            // object's session type is false, return a promise rejected with a newly created
++            // TypeError.
++            Ok(()) => Error::Type(c"The session is temporary".to_owned()),
++        };
++        promise.reject_error(cx, error);
++        promise
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-update>
++    fn Update(
++        &self,
++        cx: &mut CurrentRealm,
++        response: ArrayBufferViewOrArrayBuffer,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++
++        // Steps 1 and 2.
++        if let Err(error) = self.check_is_callable() {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 3. If response is empty, return a promise rejected with a newly created TypeError.
++        // This is not a valid license either.
++        // Step 7. Run the following steps in parallel:
++        let response = get_buffer_source_copy((&response).into());
++        let keys = clear_key::read_license(&response, SESSION_TYPE);
++        self.queue(&promise, move |this, cx, promise| {
++            let Some(keys) = keys else {
++                promise.reject_error(cx, Error::Type(c"The license is not valid".to_owned()));
++                return;
++            };
++            if let Err(error) = this.check_is_callable() {
++                promise.reject_error(cx, error);
++                return;
++            }
++            let is_changed = {
++                let mut old_keys = this.keys.borrow_mut();
++                let is_changed = keys
++                    .iter()
++                    .any(|(id, key)| old_keys.get(id).is_none_or(|old| old != key));
++                old_keys.extend(keys);
++                is_changed
++            };
++            if is_changed {
++                this.update_key_statuses();
++            }
++            promise.resolve_native(cx, &());
++        });
++        promise
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-close>
++    fn Close(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++
++        // Step 1. If this object's closing or closed value is true, return a promise resolved with
++        // undefined.
++        if self.state.get() == State::ClosingOrClosed {
++            promise.resolve_native(cx, &());
++            return promise;
++        }
++
++        // Step 2. If this object's callable value is false, return a promise rejected with an
++        // InvalidStateError.
++        if let Err(error) = self.check_is_callable() {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4. Set this object's closing or closed value to true.
++        self.state.set(State::ClosingOrClosed);
++
++        // Step 5. Run the following steps in parallel:
++        self.queue(&promise, |this, cx, promise| {
++            promise.resolve_native(cx, &());
++            this.session_closed(cx, MediaKeySessionClosedReason::Closed_by_application);
++        });
++        promise
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysession-remove>
++    fn Remove(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++
++        // Steps 1 and 2.
++        if let Err(error) = self.check_is_callable() {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4. Run the following steps in parallel:
++        self.queue(&promise, |this, cx, promise| {
++            this.keys.borrow_mut().clear();
++            this.update_key_statuses();
++            promise.resolve_native(cx, &());
++        });
++        promise
++    }
++}
+diff --git a/components/script/dom/eme/mediakeystatusmap.rs b/components/script/dom/eme/mediakeystatusmap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b1facda1cc956e8e044bde628322015e9c173ab
+--- /dev/null
++++ b/components/script/dom/eme/mediakeystatusmap.rs
+@@ -0,0 +1,109 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsapi::JSObject;
++use js::rust::MutableHandleValue;
++use js::typedarray::ArrayBufferU8;
++use script_bindings::buffer_source::create_buffer_source;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::codegen::Bindings::MediaKeyStatusMapBinding::{
++    MediaKeyStatus, MediaKeyStatusMapMethods,
++};
++use crate::dom::bindings::codegen::UnionTypes::{
++    ArrayBufferViewOrArrayBuffer, MediaKeyStatusOrUndefined,
++};
++use crate::dom::bindings::iterable::Iterable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/encrypted-media/#mediakeystatusmap-interface>
++#[dom_struct]
++pub(crate) struct MediaKeyStatusMap {
++    reflector_: Reflector,
++    /// These are sorted by their key IDs.
++    statuses: DomRefCell<Vec<(Vec<u8>, MediaKeyStatus)>>,
++}
++
++impl MediaKeyStatusMap {
++    pub(super) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                statuses: Default::default(),
++            }),
++            global,
++        )
++    }
++
++    /// Give all of these key IDs the same status, and remove the others.
++    pub(super) fn replace(&self, mut key_ids: Vec<Vec<u8>>, status: MediaKeyStatus) {
++        key_ids.sort();
++        *self.statuses.borrow_mut() = key_ids.into_iter().map(|id| (id, status)).collect();
++    }
++
++    fn status(&self, key_id: &ArrayBufferViewOrArrayBuffer) -> Option<MediaKeyStatus> {
++        let key_id = get_buffer_source_copy(key_id.into());
++        self.statuses
++            .borrow()
++            .iter()
++            .find(|(id, _)| *id == key_id)
++            .map(|(_, status)| *status)
++    }
++}
++
++impl MediaKeyStatusMapMethods<crate::DomTypeHolder> for MediaKeyStatusMap {
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeystatusmap-size>
++    fn Size(&self) -> u32 {
++        self.statuses.borrow().len() as u32
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeystatusmap-has>
++    fn Has(&self, key_id: ArrayBufferViewOrArrayBuffer) -> bool {
++        self.status(&key_id).is_some()
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeystatusmap-get>
++    fn Get(&self, key_id: ArrayBufferViewOrArrayBuffer) -> MediaKeyStatusOrUndefined {
++        match self.status(&key_id) {
++            Some(status) => MediaKeyStatusOrUndefined::MediaKeyStatus(status),
++            None => MediaKeyStatusOrUndefined::Undefined(()),
++        }
++    }
++}
++
++/// Becomes a new `ArrayBuffer` each time that script gets it.
++pub(crate) struct KeyId(Vec<u8>);
++
++impl ToJSValConvertible for KeyId {
++    fn to_jsval(&self, cx: &mut JSContext, result: MutableHandleValue) {
++        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++        // There is only no memory if the key ID is very long, which it can't be.
++        let _ = create_buffer_source::<ArrayBufferU8>(cx, &self.0, buffer.handle_mut());
++        buffer.to_jsval(cx, result);
++    }
++}
++
++impl Iterable for MediaKeyStatusMap {
++    type Key = KeyId;
++    type Value = MediaKeyStatus;
++
++    fn get_iterable_length(&self, _: &mut JSContext) -> u32 {
++        self.Size()
++    }
++
++    fn get_value_at_index(&self, _: &mut JSContext, index: u32) -> MediaKeyStatus {
++        self.statuses.borrow()[index as usize].1
++    }
++
++    fn get_key_at_index(&self, _: &mut JSContext, index: u32) -> KeyId {
++        KeyId(self.statuses.borrow()[index as usize].0.clone())
++    }
++}
+diff --git a/components/script/dom/eme/mediakeysystemaccess.rs b/components/script/dom/eme/mediakeysystemaccess.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..18e46b716972600cb457d88394644b260a49c895
+--- /dev/null
++++ b/components/script/dom/eme/mediakeysystemaccess.rs
+@@ -0,0 +1,294 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::domstring::TracedDOMString;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_constellation_traits::PolicyFeatures;
++
++use super::clear_key;
++use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::{
++    MediaKeySystemAccessMethods, MediaKeySystemConfiguration, MediaKeySystemMediaCapability,
++    MediaKeysRequirement,
++};
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::refcounted::TrustedPromise;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediakeys::MediaKeys;
++use crate::dom::mediasource::MediaSource;
++use crate::dom::promise::{Promise, RootedPromise};
++
++/// What a [`MediaKeySystemMediaCapability`] has.
++#[derive(Clone, JSTraceable, MallocSizeOf)]
++struct Capability {
++    content_type: String,
++    encryption_scheme: Option<String>,
++}
++
++/// What a [`MediaKeySystemConfiguration`] has. Clear Key never uses identifiers, and does not
++/// store anything, so the other members are always the same.
++#[derive(JSTraceable, MallocSizeOf)]
++struct Configuration {
++    label: String,
++    init_data_types: Vec<String>,
++    audio: Vec<Capability>,
++    video: Vec<Capability>,
++    session_types: Vec<String>,
++}
++
++/// <https://w3c.github.io/encrypted-media/#mediakeysystemaccess-interface>
++#[dom_struct]
++pub(crate) struct MediaKeySystemAccess {
++    reflector_: Reflector,
++    key_system: TracedDOMString,
++    configuration: Configuration,
++}
++
++impl MediaKeySystemAccess {
++    fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        key_system: DOMString,
++        configuration: Configuration,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                key_system: key_system.traced(),
++                configuration,
++            }),
++            global,
++        )
++    }
++
++    /// The access to a key system that supports this configuration, if there is one.
++    pub(crate) fn for_configuration(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        key_system: DOMString,
++        configuration: &MediaKeySystemConfiguration,
++    ) -> Option<DomRoot<Self>> {
++        if key_system != clear_key::KEY_SYSTEM {
++            return None;
++        }
++        let configuration = Configuration::supported(configuration)?;
++        Some(Self::new(cx, global, key_system, configuration))
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
++    pub(crate) fn request(
++        cx: &mut CurrentRealm,
++        global: &GlobalScope,
++        key_system: DOMString,
++        configurations: Vec<MediaKeySystemConfiguration>,
++    ) -> RootedPromise {
++        // Step 6. Let promise be a new promise.
++        let promise = Promise::new_in_realm(cx);
++
++        // Step 1. If this's relevant global object's associated Document is not allowed to use the
++        // encrypted-media feature, then throw a "SecurityError" DOMException and abort these steps.
++        let document = global.as_window().Document();
++        if !document
++            .enabled_features()
++            .contains(PolicyFeatures::ENCRYPTED_MEDIA)
++        {
++            promise.reject_error(
++                cx,
++                Error::Security(Some("This document can't use encrypted media".to_owned())),
++            );
++            return promise;
++        }
++
++        // Step 2. If keySystem is the empty string, return a promise rejected with a newly created
++        // TypeError.
++        if key_system.is_empty() {
++            promise.reject_error(cx, Error::Type(c"The key system is empty".to_owned()));
++            return promise;
++        }
++
++        // Step 3. If supportedConfigurations is empty, return a promise rejected with a newly
++        // created TypeError.
++        if configurations.is_empty() {
++            promise.reject_error(cx, Error::Type(c"There are no configurations".to_owned()));
++            return promise;
++        }
++
++        // Step 7. Run the following steps in parallel:
++        let configuration = (key_system == clear_key::KEY_SYSTEM)
++            .then(|| configurations.iter().find_map(Configuration::supported))
++            .flatten();
++        let trusted_promise = TrustedPromise::new(&promise);
++        let key_system = key_system.to_string();
++        global.task_manager().dom_manipulation_task_source().queue(
++            task!(request_media_key_system_access: move |cx| {
++                let promise = trusted_promise.root(cx);
++                let global = promise.global();
++                let Some(configuration) = configuration else {
++                    promise.reject_error(cx, Error::NotSupported(Some(
++                        "The key system does not support any of the configurations".to_owned(),
++                    )));
++                    return;
++                };
++                let access = Self::new(cx, &global, key_system.into(), configuration);
++                promise.resolve_native(cx, &access);
++            }),
++        );
++
++        // Step 8. Return promise.
++        promise
++    }
++}
++
++impl Configuration {
++    /// <https://w3c.github.io/encrypted-media/#get-supported-configuration-and-consent>
++    fn supported(candidate: &MediaKeySystemConfiguration) -> Option<Self> {
++        let init_data_types: Vec<_> = candidate
++            .initDataTypes
++            .iter()
++            .map(|type_| type_.to_string())
++            .filter(|type_| clear_key::supports_init_data_type(type_))
++            .collect();
++        if init_data_types.is_empty() && !candidate.initDataTypes.is_empty() {
++            return None;
++        }
++
++        if candidate.distinctiveIdentifier == MediaKeysRequirement::Required ||
++            candidate.persistentState == MediaKeysRequirement::Required
++        {
++            return None;
++        }
++
++        let session_types = match &candidate.sessionTypes {
++            Some(session_types) => session_types
++                .iter()
++                .map(|type_| type_.to_string())
++                .collect(),
++            None => vec!["temporary".to_owned()],
++        };
++        if session_types.iter().any(|type_| type_ != "temporary") {
++            return None;
++        }
++
++        if candidate.videoCapabilities.is_empty() && candidate.audioCapabilities.is_empty() {
++            return None;
++        }
++        Some(Self {
++            label: candidate.label.to_string(),
++            init_data_types,
++            audio: supported_capabilities(&candidate.audioCapabilities, "audio/")?,
++            video: supported_capabilities(&candidate.videoCapabilities, "video/")?,
++            session_types,
++        })
++    }
++}
++
++/// <https://w3c.github.io/encrypted-media/#get-supported-capabilities-for-audio-video-type>
++fn supported_capabilities(
++    requested: &[MediaKeySystemMediaCapability],
++    type_prefix: &str,
++) -> Option<Vec<Capability>> {
++    // > If content type is the empty string, return null.
++    if requested
++        .iter()
++        .any(|capability| capability.contentType.is_empty())
++    {
++        return None;
++    }
++    let supported: Vec<_> = requested
++        .iter()
++        .filter(|capability| is_supported(capability, type_prefix))
++        .map(|capability| Capability {
++            content_type: capability.contentType.to_string(),
++            encryption_scheme: capability
++                .encryptionScheme
++                .as_ref()
++                .map(|scheme| scheme.to_string()),
++        })
++        .collect();
++    (requested.is_empty() || !supported.is_empty()).then_some(supported)
++}
++
++fn is_supported(capability: &MediaKeySystemMediaCapability, type_prefix: &str) -> bool {
++    let is_scheme_supported = capability.encryptionScheme.as_ref().is_none_or(|scheme| {
++        ["cenc", "cbcs", "cbcs-1-9"]
++            .iter()
++            .any(|supported| scheme == supported)
++    });
++    if !is_scheme_supported || !capability.robustness.is_empty() {
++        return false;
++    }
++    let content_type = capability.contentType.to_string();
++    let Ok(media_type) = MediaSource::parse_type(&content_type) else {
++        return false;
++    };
++    let is_video = type_prefix == "video/";
++    content_type
++        .trim_start()
++        .to_ascii_lowercase()
++        .starts_with(type_prefix) &&
++        media_type.has_known_codecs() &&
++        media_type
++            .codecs
++            .iter()
++            .all(|codec| codec.is_video() == is_video)
++}
++
++impl MediaKeySystemAccessMethods<crate::DomTypeHolder> for MediaKeySystemAccess {
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysystemaccess-keysystem>
++    fn KeySystem(&self) -> DOMString {
++        self.key_system.clone().root()
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysystemaccess-getconfiguration>
++    fn GetConfiguration(&self) -> MediaKeySystemConfiguration {
++        let to_strings = |values: &[String]| {
++            values
++                .iter()
++                .map(|value| DOMString::from(value.as_str()))
++                .collect()
++        };
++        let to_capabilities = |capabilities: &[Capability]| {
++            capabilities
++                .iter()
++                .map(|capability| MediaKeySystemMediaCapability {
++                    contentType: capability.content_type.as_str().into(),
++                    encryptionScheme: capability.encryption_scheme.as_deref().map(DOMString::from),
++                    robustness: DOMString::new(),
++                })
++                .collect()
++        };
++        MediaKeySystemConfiguration {
++            label: self.configuration.label.as_str().into(),
++            initDataTypes: to_strings(&self.configuration.init_data_types),
++            audioCapabilities: to_capabilities(&self.configuration.audio),
++            videoCapabilities: to_capabilities(&self.configuration.video),
++            distinctiveIdentifier: MediaKeysRequirement::Not_allowed,
++            persistentState: MediaKeysRequirement::Not_allowed,
++            sessionTypes: Some(to_strings(&self.configuration.session_types)),
++        }
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-mediakeysystemaccess-createmediakeys>
++    fn CreateMediaKeys(&self, cx: &mut CurrentRealm) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        let trusted_promise = TrustedPromise::new(&promise);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(create_media_keys: move |cx| {
++                let promise = trusted_promise.root(cx);
++                let global = promise.global();
++                let media_keys = MediaKeys::new(cx, &global);
++                promise.resolve_native(cx, &media_keys);
++            }));
++        promise
++    }
++}
+diff --git a/components/script/dom/eme/mod.rs b/components/script/dom/eme/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b7727068e8b5038f52c7bf181ae3f7a820ef32f
+--- /dev/null
++++ b/components/script/dom/eme/mod.rs
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Encrypted Media Extensions, with the Clear Key system that every browser has to support.
++//!
++//! A page gives the keys to a [`mediakeysession::MediaKeySession`]. They get to the player through
++//! the [`servo_media::player::content_keys::ContentKeys`] of a [`mediakeys::MediaKeys`].
++//!
++//! <https://w3c.github.io/encrypted-media/>
++
++mod clear_key;
++pub(crate) mod mediaencryptedevent;
++pub(crate) mod mediakeymessageevent;
++pub(crate) mod mediakeys;
++pub(crate) mod mediakeysession;
++pub(crate) mod mediakeystatusmap;
++pub(crate) mod mediakeysystemaccess;
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 9f1ffbbeef3373ec8c8d0af869b2523bc47b02a1..d7c570fff821f906f90649da85d727cc19db7ac9 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod media_keys;
+ mod media_source;
+ 
+ use std::cell::{Cell, Ref, RefCell};
+@@ -46,6 +47,7 @@ use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+ use uuid::Uuid;
+ 
++use self::media_keys::MediaKeysAttachment;
+ use self::media_source::MediaSourceAttachment;
+ use crate::dom::audio::audiotrack::AudioTrack;
+ use crate::dom::audio::audiotracklist::AudioTrackList;
+@@ -95,6 +97,7 @@ use crate::dom::html::htmlsourceelement::HTMLSourceElement;
+ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+ use crate::dom::mediaerror::MediaError;
+ use crate::dom::mediafragmentparser::MediaFragmentParser;
++use crate::dom::mediakeys::MediaKeys;
+ use crate::dom::medialist::MediaList;
+ use crate::dom::mediastream::MediaStream;
+ use crate::dom::mediastreamtrack::MediaStreamTrack;
+@@ -321,6 +324,7 @@ pub(crate) struct HTMLMediaElement {
+     /// <https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements>
+     stream_ended: Cell<bool>,
+     media_source: MediaSourceAttachment,
++    media_keys: MediaKeysAttachment,
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
+@@ -450,6 +454,7 @@ impl HTMLMediaElement {
+             stream_was_playable: Cell::new(false),
+             stream_ended: Cell::new(false),
+             media_source: Default::default(),
++            media_keys: Default::default(),
+             muted_state: Default::default(),
+             load_state: Cell::new(LoadState::NotLoaded),
+             node_before_source_pointer: Default::default(),
+@@ -2073,7 +2078,9 @@ impl HTMLMediaElement {
+     fn is_blocked_media_element(&self) -> bool {
+         self.ready_state.get() <= ReadyState::HaveCurrentData ||
+             self.is_paused_for_user_interaction() ||
+-            self.is_paused_for_in_band_content()
++            self.is_paused_for_in_band_content() ||
++            // <https://w3c.github.io/encrypted-media/#htmlmediaelement-extensions>
++            self.is_waiting_for_key()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#paused-for-user-interaction>
+@@ -2644,6 +2651,7 @@ impl HTMLMediaElement {
+         };
+ 
+         *self.player.borrow_mut() = Some(player);
++        self.update_content_keys();
+         self.update_audio_renderer_silence();
+ 
+         let task_source = self
+@@ -2673,6 +2681,7 @@ impl HTMLMediaElement {
+         }
+ 
+         *self.player.borrow_mut() = None;
++        self.media_player_is_gone();
+         self.video_renderer.lock().unwrap().reset();
+         *self.event_handler.borrow_mut() = None;
+ 
+@@ -3896,6 +3905,22 @@ impl HTMLMediaElement {
+ }
+ 
+ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
++    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
++    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
++        self.media_keys()
++    }
++
++    // <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onencrypted>
++    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
++
++    // <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-onwaitingforkey>
++    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
++
++    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
++    fn SetMediaKeys(&self, cx: &mut CurrentRealm, media_keys: Option<&MediaKeys>) -> RootedPromise {
++        self.set_media_keys(cx, media_keys)
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
+     fn NetworkState(&self) -> u16 {
+         self.network_state.get() as u16
+@@ -5213,7 +5238,7 @@ impl HTMLMediaElementEventHandler {
+             },
+             PlayerEvent::SeekDone(position) => element.playback_seek_done(cx, position),
+             PlayerEvent::StateChanged(ref state) => element.playback_state_changed(cx, state),
+-            PlayerEvent::WaitingForKey(_) => {},
++            PlayerEvent::WaitingForKey(is_waiting) => element.set_waiting_for_key(cx, is_waiting),
+             PlayerEvent::VideoFrameUpdated => element.playback_video_frame_updated(cx.no_gc()),
+         }
+     }
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement/media_keys.rs b/components/script/dom/html/embedded_content/htmlmediaelement/media_keys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..948802f05bc6bf7c650f83c40b09b559b65329f5
+--- /dev/null
++++ b/components/script/dom/html/embedded_content/htmlmediaelement/media_keys.rs
+@@ -0,0 +1,148 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The parts of [`HTMLMediaElement`] that are for encrypted media.
++//!
++//! <https://w3c.github.io/encrypted-media/#htmlmediaelement-extensions>
++
++use std::cell::Cell;
++
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use servo_media::player::mse::InitData;
++
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::event::Event;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
++use crate::dom::mediaencryptedevent::MediaEncryptedEvent;
++use crate::dom::mediakeys::MediaKeys;
++use crate::dom::node::NodeTraits;
++use crate::dom::promise::{Promise, RootedPromise};
++
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(super) struct MediaKeysAttachment {
++    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
++    media_keys: MutNullableDom<MediaKeys>,
++    /// <https://w3c.github.io/encrypted-media/#dfn-attaching-media-keys>
++    is_attaching: Cell<bool>,
++    /// <https://w3c.github.io/encrypted-media/#dfn-playback-blocked-waiting-for-key>
++    is_waiting_for_key: Cell<bool>,
++}
++
++impl HTMLMediaElement {
++    pub(super) fn media_keys(&self) -> Option<DomRoot<MediaKeys>> {
++        self.media_keys.media_keys.get()
++    }
++
++    pub(crate) fn uses_media_keys(&self, media_keys: &MediaKeys) -> bool {
++        self.media_keys().is_some_and(|used| &*used == media_keys)
++    }
++
++    pub(super) fn is_waiting_for_key(&self) -> bool {
++        self.media_keys.is_waiting_for_key.get()
++    }
++
++    /// Give the player the keys that there are now.
++    /// <https://w3c.github.io/encrypted-media/#resume-playback>
++    pub(crate) fn update_content_keys(&self) {
++        let content_keys = self
++            .media_keys()
++            .map(|media_keys| media_keys.content_keys().clone());
++        if let Some(player) = &*self.player.borrow() {
++            player.lock().unwrap().set_content_keys(content_keys);
++        }
++    }
++
++    pub(super) fn media_player_is_gone(&self) {
++        self.media_keys.is_waiting_for_key.set(false);
++    }
++
++    /// Whether the player can't go on without a key.
++    /// <https://w3c.github.io/encrypted-media/#wait-for-key>
++    pub(super) fn set_waiting_for_key(&self, cx: &mut JSContext, is_waiting: bool) {
++        let was_waiting = self.media_keys.is_waiting_for_key.replace(is_waiting);
++        self.update_media_source_buffering(cx);
++        if is_waiting && !was_waiting {
++            self.queue_media_element_task_to_fire_event(atom!("waitingforkey"));
++        }
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#initdata-encountered>
++    pub(super) fn init_data_encountered(&self, init_data: InitData) {
++        // The media of a `MediaSource` always has the origin of the page.
++        let this = Trusted::new(self);
++        self.owner_global()
++            .task_manager()
++            .media_element_task_source()
++            .queue(task!(init_data_encountered: move |cx| {
++                let this = this.root();
++                let window = this.owner_window();
++                MediaEncryptedEvent::new(cx, &window, init_data.type_, &init_data.data)
++                    .upcast::<Event>()
++                    .fire(cx, this.upcast());
++            }));
++    }
++
++    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
++    pub(super) fn set_media_keys(
++        &self,
++        cx: &mut CurrentRealm,
++        media_keys: Option<&MediaKeys>,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++
++        // Step 1. If this object's attaching media keys value is true, return a promise rejected
++        // with an InvalidStateError.
++        if self.media_keys.is_attaching.get() {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some("Other keys are being attached".to_owned())),
++            );
++            return promise;
++        }
++
++        // Step 2. If mediaKeys and the mediaKeys attribute are the same object, return a promise
++        // resolved with undefined.
++        if self.media_keys().as_deref() == media_keys {
++            promise.resolve_native(cx, &());
++            return promise;
++        }
++
++        // Step 3. Let this object's attaching media keys value be true.
++        self.media_keys.is_attaching.set(true);
++
++        // Step 5. Run the following steps in parallel:
++        // Several elements can use the same keys, and the keys can be replaced at any time.
++        // Step 5.4. Queue a task to run the following steps:
++        let this = Trusted::new(self);
++        let media_keys = media_keys.map(Trusted::new);
++        let trusted_promise = TrustedPromise::new(&promise);
++        self.owner_global()
++            .task_manager()
++            .media_element_task_source()
++            .queue(task!(set_media_keys: move |cx| {
++                let this = this.root();
++                let media_keys = media_keys.map(|media_keys| media_keys.root());
++                // Step 5.4.1. Set the mediaKeys attribute to mediaKeys.
++                this.media_keys.media_keys.set(media_keys.as_deref());
++                if let Some(media_keys) = media_keys {
++                    media_keys.add_element(&this);
++                }
++                // Step 5.4.2. Let this object's attaching media keys value be false.
++                this.media_keys.is_attaching.set(false);
++                // Step 5.4.3. Resolve promise with undefined.
++                trusted_promise.root(cx).resolve_native(cx, &());
++                // Step 5.4.4. If mediaKeys is not null, run the Attempt to Resume Playback If
++                // Necessary algorithm on the media element.
++                this.update_content_keys();
++            }));
++
++        // Step 6. Return promise.
++        promise
++    }
++}
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement/media_source.rs b/components/script/dom/html/embedded_content/htmlmediaelement/media_source.rs
+index d555e8cc55fff426e58a173e4310a379a56f91ab..e26388ec8e7492b2f33242606127fd63ed2af4a6 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement/media_source.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement/media_source.rs
+@@ -376,7 +376,9 @@ impl HTMLMediaElement {
+             } => {
+                 self.media_source_initialization_segment_received(cx, has_active_track, is_complete)
+             },
+-            MediaElementMessage::InitDataEncountered(_) => {},
++            MediaElementMessage::InitDataEncountered(init_data) => {
++                self.init_data_encountered(init_data)
++            },
+             MediaElementMessage::SourceBufferRemoved(id) => {
+                 self.remove_media_source_tracks(cx, Some(id));
+                 if self.ready_state.get() != ReadyState::HaveNothing {
+@@ -498,7 +500,9 @@ impl HTMLMediaElement {
+             },
+             Some(_) => ReadyState::HaveFutureData,
+         };
+-        let ready_state = if self.seeking.get() {
++        let ready_state = if self.is_waiting_for_key() {
++            ready_state.min(ReadyState::HaveCurrentData)
++        } else if self.seeking.get() {
+             // The seeked event comes before the events that say that playback can go on.
+             ready_state.min(self.ready_state.get().max(ReadyState::HaveCurrentData))
+         } else {
+diff --git a/components/script/dom/mod.rs b/components/script/dom/mod.rs
+index e998038245968045a5da21a1806f15a53db223d2..226c998f072b88b3f40569ef41572ed046a1217b 100644
+--- a/components/script/dom/mod.rs
++++ b/components/script/dom/mod.rs
+@@ -286,6 +286,8 @@ pub(crate) mod media;
+ pub(crate) use self::media::*;
+ pub(crate) mod mimetype;
+ pub(crate) use self::mimetype::*;
++pub(crate) mod eme;
++pub(crate) use self::eme::*;
+ pub(crate) mod mse;
+ pub(crate) use self::mse::*;
+ pub(crate) mod mutationobserver;
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index aa895ebe7758fd7495a3bd1abd949e1408a60e78..9f769f517d3f059d91f4cf21ffe158de3aa4e065 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -37,6 +37,7 @@ use servo_url::ServoUrl;
+ use crate::ScriptThread;
+ use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
+ use crate::dom::bindings::codegen::Bindings::FileBinding::FileMethods;
++use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::MediaKeySystemConfiguration;
+ use crate::dom::bindings::codegen::Bindings::NavigatorBinding::{NavigatorMethods, ShareData};
+ #[cfg(feature = "gamepad")]
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
+@@ -59,6 +60,7 @@ use crate::dom::gamepad::Gamepad;
+ use crate::dom::geolocation::Geolocation;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::mediadevices::MediaDevices;
++use crate::dom::mediakeysystemaccess::MediaKeySystemAccess;
+ use crate::dom::mediasession::MediaSession;
+ use crate::dom::mimetypearray::MimeTypeArray;
+ use crate::dom::navigatorinfo;
+@@ -894,6 +896,15 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+         self.wake_lock.or_init(|| WakeLock::new(cx, &self.global()))
+     }
+ 
++    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
++    fn RequestMediaKeySystemAccess(
++        &self,
++        cx: &mut CurrentRealm,
++        key_system: DOMString,
++        configurations: Vec<MediaKeySystemConfiguration>,
++    ) -> RootedPromise {
++        MediaKeySystemAccess::request(cx, &self.global(), key_system, configurations)
++    }
+     /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+     fn Locks(&self, cx: &mut js::context::JSContext) -> DomRoot<LockManager> {
+         self.locks.or_init(|| LockManager::new(cx, &self.global()))
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 6bbd4b2d7ee16276d7ac6a5127c817c5c93761d1..a2b1db2e82cf20b6cc7003be18b38b38d8da4f27 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1152,7 +1152,7 @@ DOMInterfaces = {
+ },
+ 
+ 'HTMLMediaElement': {
+-    'realm': ['Play'],
++    'realm': ['Play', 'SetMediaKeys'],
+     'weakReferenceable': True,
+     'cx': ['AddTextTrack', 'AudioTracks', 'Buffered', 'FastSeek', 'Played', 'Seekable', 'TextTracks', 'Load', 'Pause', 'Remote', 'VideoTracks'],
+ },
+@@ -1457,6 +1457,20 @@ DOMInterfaces = {
+     'cx': ['Readable'],
+ },
+ 
++'MediaKeys': {
++    'cx': ['CreateSession'],
++    'realm': ['GetStatusForPolicy', 'SetServerCertificate'],
++},
++
++'MediaKeySession': {
++    'cx': ['Closed'],
++    'realm': ['Close', 'GenerateRequest', 'Load', 'Remove', 'Update'],
++},
++
++'MediaKeySystemAccess': {
++    'realm': ['CreateMediaKeys'],
++},
++
+ 'MediaSource': {
+     'cx': ['AddSourceBuffer', 'EndOfStream', 'Handle', 'RemoveSourceBuffer', 'SetDuration'],
+ },
+@@ -1527,9 +1541,9 @@ DOMInterfaces = {
+ },
+ 
+ 'Navigator': {
++    'realm': ['RequestMediaKeySystemAccess', 'Share'],
+     'cx': ['Bluetooth', 'Credentials', 'Clipboard', 'Geolocation', 'Gpu', 'MimeTypes', 'Languages', 'SendBeacon', 'GetServiceWorker', 'Servo',
+         'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads', 'Locks'],
+-    'realm': ['Share'],
+ },
+ 
+ 'Scheduler': {
+diff --git a/components/script_bindings/webidls/MediaEncryptedEvent.webidl b/components/script_bindings/webidls/MediaEncryptedEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..adecc64290c8174a882846f4ca70442987fdc958
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaEncryptedEvent.webidl
+@@ -0,0 +1,25 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/#mediaencryptedevent
++
++[Exposed=Window, Pref="dom_encrypted_media_enabled"]
++interface MediaEncryptedEvent : Event {
++  constructor(DOMString type, optional MediaEncryptedEventInit eventInitDict = {});
++  readonly attribute DOMString initDataType;
++  readonly attribute ArrayBuffer? initData;
++};
++
++dictionary MediaEncryptedEventInit : EventInit {
++  DOMString initDataType = "";
++  ArrayBuffer? initData = null;
++};
++
++partial interface HTMLMediaElement {
++  [SecureContext, Pref="dom_encrypted_media_enabled"] readonly attribute MediaKeys? mediaKeys;
++  [Pref="dom_encrypted_media_enabled"] attribute EventHandler onencrypted;
++  [Pref="dom_encrypted_media_enabled"] attribute EventHandler onwaitingforkey;
++  [SecureContext, Pref="dom_encrypted_media_enabled"]
++  Promise<undefined> setMediaKeys(MediaKeys? mediaKeys);
++};
+diff --git a/components/script_bindings/webidls/MediaKeyMessageEvent.webidl b/components/script_bindings/webidls/MediaKeyMessageEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..99679ded2d38ff1840a5f15040e5458354fb88bd
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaKeyMessageEvent.webidl
+@@ -0,0 +1,24 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/#mediakeymessageevent
++
++enum MediaKeyMessageType {
++  "license-request",
++  "license-renewal",
++  "license-release",
++  "individualization-request"
++};
++
++[Exposed=Window, SecureContext, Pref="dom_encrypted_media_enabled"]
++interface MediaKeyMessageEvent : Event {
++  constructor(DOMString type, MediaKeyMessageEventInit eventInitDict);
++  readonly attribute MediaKeyMessageType messageType;
++  readonly attribute ArrayBuffer message;
++};
++
++dictionary MediaKeyMessageEventInit : EventInit {
++  required MediaKeyMessageType messageType;
++  required ArrayBuffer message;
++};
+diff --git a/components/script_bindings/webidls/MediaKeySession.webidl b/components/script_bindings/webidls/MediaKeySession.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca7b9f3bc0991cbf0a208ea6078df248efdb66eb
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaKeySession.webidl
+@@ -0,0 +1,28 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/#mediakeysession-interface
++
++enum MediaKeySessionClosedReason {
++  "internal-error",
++  "closed-by-application",
++  "release-acknowledged",
++  "hardware-context-reset",
++  "resource-evicted"
++};
++
++[Exposed=Window, SecureContext, Pref="dom_encrypted_media_enabled"]
++interface MediaKeySession : EventTarget {
++  readonly attribute DOMString sessionId;
++  readonly attribute unrestricted double expiration;
++  readonly attribute Promise<MediaKeySessionClosedReason> closed;
++  readonly attribute MediaKeyStatusMap keyStatuses;
++  attribute EventHandler onkeystatuseschange;
++  attribute EventHandler onmessage;
++  Promise<undefined> generateRequest(DOMString initDataType, BufferSource initData);
++  Promise<boolean> load(DOMString sessionId);
++  Promise<undefined> update(BufferSource response);
++  Promise<undefined> close();
++  Promise<undefined> remove();
++};
+diff --git a/components/script_bindings/webidls/MediaKeyStatusMap.webidl b/components/script_bindings/webidls/MediaKeyStatusMap.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..b55c0e1f947511fe5a82807fef76fa061aef243f
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaKeyStatusMap.webidl
+@@ -0,0 +1,24 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/#mediakeystatusmap-interface
++
++enum MediaKeyStatus {
++  "usable",
++  "expired",
++  "released",
++  "output-restricted",
++  "output-downscaled",
++  "usable-in-future",
++  "status-pending",
++  "internal-error"
++};
++
++[Exposed=Window, SecureContext, Pref="dom_encrypted_media_enabled"]
++interface MediaKeyStatusMap {
++  iterable<BufferSource, MediaKeyStatus>;
++  readonly attribute unsigned long size;
++  boolean has(BufferSource keyId);
++  (MediaKeyStatus or undefined) get(BufferSource keyId);
++};
+diff --git a/components/script_bindings/webidls/MediaKeySystemAccess.webidl b/components/script_bindings/webidls/MediaKeySystemAccess.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..35d9b8f20a448ab18f67f67d271df6c802ed2aec
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaKeySystemAccess.webidl
+@@ -0,0 +1,41 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/
++
++partial interface Navigator {
++  [SecureContext, Pref="dom_encrypted_media_enabled"]
++  Promise<MediaKeySystemAccess> requestMediaKeySystemAccess(
++    DOMString keySystem,
++    sequence<MediaKeySystemConfiguration> supportedConfigurations);
++};
++
++enum MediaKeysRequirement {
++  "required",
++  "optional",
++  "not-allowed"
++};
++
++dictionary MediaKeySystemConfiguration {
++  DOMString label = "";
++  sequence<DOMString> initDataTypes = [];
++  sequence<MediaKeySystemMediaCapability> audioCapabilities = [];
++  sequence<MediaKeySystemMediaCapability> videoCapabilities = [];
++  MediaKeysRequirement distinctiveIdentifier = "optional";
++  MediaKeysRequirement persistentState = "optional";
++  sequence<DOMString> sessionTypes;
++};
++
++dictionary MediaKeySystemMediaCapability {
++  DOMString contentType = "";
++  DOMString? encryptionScheme = null;
++  DOMString robustness = "";
++};
++
++[Exposed=Window, SecureContext, Pref="dom_encrypted_media_enabled"]
++interface MediaKeySystemAccess {
++  readonly attribute DOMString keySystem;
++  MediaKeySystemConfiguration getConfiguration();
++  Promise<MediaKeys> createMediaKeys();
++};
+diff --git a/components/script_bindings/webidls/MediaKeys.webidl b/components/script_bindings/webidls/MediaKeys.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ba33fdf117d0e568a22323c0db440893546c70a
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaKeys.webidl
+@@ -0,0 +1,21 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/encrypted-media/#mediakeys-interface
++
++enum MediaKeySessionType {
++  "temporary",
++  "persistent-license"
++};
++
++dictionary MediaKeysPolicy {
++  DOMString minHdcpVersion;
++};
++
++[Exposed=Window, SecureContext, Pref="dom_encrypted_media_enabled"]
++interface MediaKeys {
++  [Throws] MediaKeySession createSession(optional MediaKeySessionType sessionType = "temporary");
++  Promise<MediaKeyStatus> getStatusForPolicy(optional MediaKeysPolicy policy = {});
++  Promise<boolean> setServerCertificate(BufferSource serverCertificate);
++};
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index e93cab985e08afb1b9df4ee6f1de8b921a95349b..29c03e7e9b80ff726a439ce47b9084d80f87c542 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -49,6 +49,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_credential_management_enabled",
+     "dom_intersection_observer_enabled",
+     "dom_media_devices_enabled",
++    "dom_encrypted_media_enabled",
+     "dom_media_source_enabled",
+     "dom_screen_capture_enabled",
+     "dom_mediacapture_transform_enabled",

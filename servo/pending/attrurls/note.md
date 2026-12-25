@@ -1,0 +1,1 @@
+**Never let `attr()` provide a `<url>`.** CSS Values 5 forbids this, so that a style sheet can't be used to load the address in an attribute, but an attribute with the type `<url>` was still accepted. Drop when upstream Stylo refuses it.

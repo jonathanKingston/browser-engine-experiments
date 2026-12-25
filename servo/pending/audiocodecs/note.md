@@ -1,0 +1,1 @@
+**Decode AAC, FLAC, MP3 and Vorbis in `AudioDecoder`.** It needs GStreamer, and reports a codec as unsupported if no installed element decodes it. See [the results](../../notes/safari-gap-media.md#webcodecs).

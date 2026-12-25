@@ -1,0 +1,1855 @@
+Subject: [PATCH] servo: Record tracks with MediaRecorder
+
+diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
+index b408e978fbd34d08d2ebdd515a5450f6edc10a36..6b5cf26a18ef09f4a390a4ecb198b6f25604f028 100644
+--- a/components/media/backends/gstreamer/lib.rs
++++ b/components/media/backends/gstreamer/lib.rs
+@@ -15,6 +15,7 @@ mod media_source_player;
+ pub mod media_stream;
+ mod media_stream_source;
+ pub mod player;
++mod recorder;
+ mod registry_scanner;
+ mod render;
+ mod source;
+@@ -59,6 +60,7 @@ use servo_media_player::{Player, PlayerEvent, StreamType};
+ use servo_media_streams::capture::MediaTrackConstraintSet;
+ use servo_media_streams::device_monitor::{FakeDeviceMonitor, MediaDeviceMonitor};
+ use servo_media_streams::fake_capture::FakeCaptureStream;
++use servo_media_streams::recorder::{RecorderConfig, RecordingOutput, RecordingWriter};
+ use servo_media_streams::registry::MediaStreamId;
+ use servo_media_streams::{MediaOutput, MediaStreamType};
+ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
+@@ -383,6 +385,21 @@ impl Backend for GStreamerBackend {
+     ) -> Option<Box<dyn EncodedAudioDecoder>> {
+         Some(Box::new(audio_codec::GStreamerAudioDecoder::new(config)?))
+     }
++
++    fn is_recording_supported(&self, config: &RecorderConfig) -> bool {
++        recorder::is_supported(config)
++    }
++
++    fn create_recording_writer(
++        &self,
++        config: &RecorderConfig,
++        output: RecordingOutput,
++    ) -> Option<Box<dyn RecordingWriter>> {
++        Some(Box::new(recorder::GStreamerRecordingWriter::new(
++            config, output,
++        )?))
++    }
++
+     fn create_video_encoder(
+         &self,
+         config: &VideoEncoderConfig,
+diff --git a/components/media/backends/gstreamer/recorder.rs b/components/media/backends/gstreamer/recorder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..23d224e538ea4e3d35a1f26ae0385e7e924cb2d9
+--- /dev/null
++++ b/components/media/backends/gstreamer/recorder.rs
+@@ -0,0 +1,399 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Encodes live media and writes it to a file, for media recorders.
++
++use std::time::Duration;
++
++use byte_slice_cast::*;
++use gstreamer::prelude::*;
++use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
++use gstreamer_video::UpstreamForceKeyUnitEvent;
++use log::warn;
++use servo_media_streams::live::{LiveAudio, LiveMedia, LiveVideoFrame, PixelFormat};
++use servo_media_streams::recorder::{
++    KeyFrameInterval, RecorderAudioCodec, RecorderConfig, RecorderContainer, RecorderVideoCodec,
++    RecordingOutput, RecordingWriter,
++};
++
++/// How long to wait for the encoders at the end.
++const FINISH_TIMEOUT: gstreamer::ClockTime = gstreamer::ClockTime::from_seconds(10);
++
++fn muxer_name(container: RecorderContainer) -> &'static str {
++    match container {
++        RecorderContainer::WebM => "webmmux",
++        RecorderContainer::Matroska => "matroskamux",
++    }
++}
++
++fn video_encoder_name(codec: RecorderVideoCodec) -> &'static str {
++    match codec {
++        RecorderVideoCodec::Vp8 => "vp8enc",
++        RecorderVideoCodec::Vp9 => "vp9enc",
++    }
++}
++
++fn audio_encoder_name(codec: RecorderAudioCodec) -> &'static str {
++    match codec {
++        RecorderAudioCodec::Opus => "opusenc",
++    }
++}
++
++/// Whether everything that [`GStreamerRecordingWriter`] needs is installed.
++pub(crate) fn is_supported(config: &RecorderConfig) -> bool {
++    let common = ["appsrc", "appsink", muxer_name(config.container)];
++    let video = config
++        .video
++        .map(|codec| ["videoconvert", "videoscale", video_encoder_name(codec)]);
++    let audio = config
++        .audio
++        .map(|codec| ["audioconvert", "audioresample", audio_encoder_name(codec)]);
++    common
++        .into_iter()
++        .chain(video.into_iter().flatten())
++        .chain(audio.into_iter().flatten())
++        .all(|name| gstreamer::ElementFactory::find(name).is_some())
++}
++
++struct VideoInput {
++    source: AppSrc,
++    /// Holds the size of the first frame, because the size can't change within a file.
++    size_filter: gstreamer::Element,
++    encoder: gstreamer::Element,
++    has_size: bool,
++    key_frame_interval: Option<Duration>,
++    last_key_frame: Duration,
++}
++
++pub(crate) struct GStreamerRecordingWriter {
++    pipeline: gstreamer::Pipeline,
++    video: Option<VideoInput>,
++    audio: Option<AppSrc>,
++}
++
++impl GStreamerRecordingWriter {
++    pub(crate) fn new(config: &RecorderConfig, output: RecordingOutput) -> Option<Self> {
++        if !is_supported(config) {
++            return None;
++        }
++        Self::build(config, output)
++            .inspect_err(|error| warn!("Could not create a pipeline to record: {error}"))
++            .ok()
++    }
++
++    fn build(config: &RecorderConfig, output: RecordingOutput) -> Result<Self, glib::BoolError> {
++        let pipeline = gstreamer::Pipeline::new();
++        // From here on, dropping this stops the pipeline.
++        let mut this = Self {
++            pipeline: pipeline.clone(),
++            video: None,
++            audio: None,
++        };
++
++        let muxer = gstreamer::ElementFactory::make(muxer_name(config.container))
++            // The start of the file is already gone when the end is written.
++            .property("streamable", true)
++            .build()?;
++        let sink = AppSink::builder().sync(false).build();
++        pipeline.add_many([&muxer, sink.upcast_ref()])?;
++        muxer.link(&sink)?;
++        let output = std::sync::Arc::new(output);
++        let on_error = output.clone();
++        sink.set_callbacks(
++            AppSinkCallbacks::builder()
++                .new_sample(move |sink| {
++                    let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
++                    if let Some(buffer) = sample.buffer() {
++                        let data = buffer
++                            .map_readable()
++                            .map_err(|_| gstreamer::FlowError::Error)?;
++                        output(Some(&data));
++                    }
++                    Ok(gstreamer::FlowSuccess::Ok)
++                })
++                .build(),
++        );
++        if let Some(bus) = pipeline.bus() {
++            bus.set_sync_handler(move |_, message| {
++                if let gstreamer::MessageView::Error(error) = message.view() {
++                    warn!("Could not record: {} {:?}", error.error(), error.debug());
++                    on_error(None);
++                }
++                gstreamer::BusSyncReply::Pass
++            });
++        }
++
++        if let Some(codec) = config.video {
++            this.video = Some(add_video(&pipeline, &muxer, codec, config)?);
++        }
++        if let Some(codec) = config.audio {
++            this.audio = Some(add_audio(&pipeline, &muxer, codec, config)?);
++        }
++        pipeline
++            .set_state(gstreamer::State::Playing)
++            .map_err(|_| glib::bool_error!("Could not start the pipeline"))?;
++        Ok(this)
++    }
++}
++
++fn source() -> AppSrc {
++    AppSrc::builder()
++        .is_live(true)
++        .format(gstreamer::Format::Time)
++        // The encoders take their time, and what waits for them is all still wanted.
++        .max_bytes(0)
++        .build()
++}
++
++fn add_video(
++    pipeline: &gstreamer::Pipeline,
++    muxer: &gstreamer::Element,
++    codec: RecorderVideoCodec,
++    config: &RecorderConfig,
++) -> Result<VideoInput, glib::BoolError> {
++    let source = source();
++    let convert = gstreamer::ElementFactory::make("videoconvert").build()?;
++    let scale = gstreamer::ElementFactory::make("videoscale")
++        .property("add-borders", true)
++        .build()?;
++    let size_filter = gstreamer::ElementFactory::make("capsfilter").build()?;
++    let mut encoder = gstreamer::ElementFactory::make(video_encoder_name(codec))
++        .property(
++            "target-bitrate",
++            i32::try_from(config.video_bits_per_second.max(1000)).unwrap_or(i32::MAX),
++        )
++        // Encode in real time, without looking at the frames that follow.
++        .property("deadline", 1_i64)
++        .property("cpu-used", 8)
++        .property("lag-in-frames", 0)
++        .property_from_str("end-usage", "vbr");
++    let mut key_frame_interval = None;
++    match config.key_frame_interval {
++        Some(KeyFrameInterval::Frames(frames)) => {
++            encoder = encoder.property(
++                "keyframe-max-dist",
++                i32::try_from(frames).unwrap_or(i32::MAX),
++            );
++        },
++        Some(KeyFrameInterval::Duration(duration)) => key_frame_interval = Some(duration),
++        None => {},
++    }
++    let encoder = encoder.build()?;
++    // The encoders of the two kinds of media run on their own threads.
++    let queue = gstreamer::ElementFactory::make("queue").build()?;
++    let elements = [
++        source.upcast_ref(),
++        &queue,
++        &convert,
++        &scale,
++        &size_filter,
++        &encoder,
++    ];
++    pipeline.add_many(elements)?;
++    gstreamer::Element::link_many(elements)?;
++    encoder.link(muxer)?;
++    Ok(VideoInput {
++        source,
++        size_filter,
++        encoder,
++        has_size: false,
++        key_frame_interval,
++        last_key_frame: Duration::ZERO,
++    })
++}
++
++fn add_audio(
++    pipeline: &gstreamer::Pipeline,
++    muxer: &gstreamer::Element,
++    codec: RecorderAudioCodec,
++    config: &RecorderConfig,
++) -> Result<AppSrc, glib::BoolError> {
++    let source = source();
++    let queue = gstreamer::ElementFactory::make("queue").build()?;
++    let convert = gstreamer::ElementFactory::make("audioconvert").build()?;
++    let resample = gstreamer::ElementFactory::make("audioresample").build()?;
++    // The format can't change within a file either.
++    let filter = gstreamer::ElementFactory::make("capsfilter")
++        .property(
++            "caps",
++            gstreamer::Caps::builder("audio/x-raw")
++                .field("rate", 48000)
++                .field("channels", 2)
++                .build(),
++        )
++        .build()?;
++    let encoder = gstreamer::ElementFactory::make(audio_encoder_name(codec))
++        .property(
++            "bitrate",
++            // What Opus can do.
++            config.audio_bits_per_second.clamp(6000, 510_000) as i32,
++        )
++        .build()?;
++    let elements = [
++        source.upcast_ref(),
++        &queue,
++        &convert,
++        &resample,
++        &filter,
++        &encoder,
++    ];
++    pipeline.add_many(elements)?;
++    gstreamer::Element::link_many(elements)?;
++    encoder.link(muxer)?;
++    Ok(source)
++}
++
++fn clock_time(time: Duration) -> gstreamer::ClockTime {
++    gstreamer::ClockTime::try_from(time).unwrap_or(gstreamer::ClockTime::ZERO)
++}
++
++impl VideoInput {
++    fn write(&mut self, frame: &LiveVideoFrame, time: Duration) {
++        let format = match frame.format {
++            PixelFormat::Bgra => gstreamer_video::VideoFormat::Bgrx,
++            PixelFormat::I420 => gstreamer_video::VideoFormat::I420,
++        };
++        // Otherwise GStreamer takes BT.709 for large frames.
++        let colorimetry = gstreamer_video::VideoColorimetry::new(
++            gstreamer_video::VideoColorRange::Range16_235,
++            gstreamer_video::VideoColorMatrix::Bt601,
++            gstreamer_video::VideoTransferFunction::Bt709,
++            gstreamer_video::VideoColorPrimaries::Bt709,
++        );
++        let Ok(info) = gstreamer_video::VideoInfo::builder(format, frame.width, frame.height)
++            .fps(gstreamer::Fraction::new(0, 1))
++            .colorimetry_if_some((frame.format == PixelFormat::I420).then_some(&colorimetry))
++            .build()
++        else {
++            return;
++        };
++        let Ok(caps) = info.to_caps() else {
++            return;
++        };
++        if !self.has_size {
++            self.has_size = true;
++            self.size_filter.set_property(
++                "caps",
++                gstreamer::Caps::builder("video/x-raw")
++                    .field("width", frame.width as i32)
++                    .field("height", frame.height as i32)
++                    .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
++                    .build(),
++            );
++        }
++        if self.source.caps().as_ref() != Some(&caps) {
++            self.source.set_caps(Some(&caps));
++        }
++        if let Some(interval) = self.key_frame_interval &&
++            time >= self.last_key_frame + interval
++        {
++            self.last_key_frame = time;
++            self.encoder.send_event(
++                UpstreamForceKeyUnitEvent::builder()
++                    .running_time(clock_time(time))
++                    .build(),
++            );
++        }
++        let Some(mut buffer) = to_buffer(frame, &info) else {
++            return;
++        };
++        if let Some(buffer) = buffer.get_mut() {
++            buffer.set_pts(clock_time(time));
++        }
++        // This only fails after an error, which the bus reports.
++        let _ = self.source.push_buffer(buffer);
++    }
++}
++
++/// Copy a frame, whose rows have no padding, to a buffer with the layout of `info`.
++fn to_buffer(
++    frame: &LiveVideoFrame,
++    info: &gstreamer_video::VideoInfo,
++) -> Option<gstreamer::Buffer> {
++    let mut buffer = gstreamer::Buffer::with_size(info.size()).ok()?;
++    {
++        let mut data = buffer.get_mut()?.map_writable().ok()?;
++        let width = frame.width as usize;
++        let planes: Vec<(&[u8], usize)> = match frame.planes() {
++            Some([y, u, v]) => {
++                let chroma = width.div_ceil(2);
++                vec![(y, width), (u, chroma), (v, chroma)]
++            },
++            None => vec![(&frame.data, width * 4)],
++        };
++        for (index, (plane, row_length)) in planes.into_iter().enumerate() {
++            let stride = usize::try_from(*info.stride().get(index)?).ok()?;
++            let target = data.get_mut(*info.offset().get(index)?..)?;
++            for (row, target) in plane
++                .chunks_exact(row_length)
++                .zip(target.chunks_mut(stride))
++            {
++                target.get_mut(..row_length)?.copy_from_slice(row);
++            }
++        }
++    }
++    Some(buffer)
++}
++
++fn write_audio(source: &AppSrc, audio: &LiveAudio, time: Duration) {
++    let caps = gstreamer::Caps::builder("audio/x-raw")
++        .field("format", gstreamer_audio::AUDIO_FORMAT_S16.to_str())
++        .field("layout", "interleaved")
++        .field("rate", audio.sample_rate as i32)
++        .field("channels", audio.channels as i32)
++        .build();
++    if source.caps().as_ref() != Some(&caps) {
++        source.set_caps(Some(&caps));
++    }
++    let mut buffer = gstreamer::Buffer::from_slice(audio.samples.as_byte_slice().to_vec());
++    let frames = audio.samples.len() as f64 / f64::from(audio.channels.max(1));
++    if let Some(buffer) = buffer.get_mut() {
++        buffer.set_pts(clock_time(time));
++        buffer.set_duration(clock_time(Duration::from_secs_f64(
++            frames / f64::from(audio.sample_rate.max(1)),
++        )));
++    }
++    let _ = source.push_buffer(buffer);
++}
++
++impl RecordingWriter for GStreamerRecordingWriter {
++    fn write(&mut self, media: &LiveMedia, time: Duration) {
++        match media {
++            LiveMedia::Video(frame) => {
++                if let Some(video) = &mut self.video {
++                    video.write(frame, time);
++                }
++            },
++            LiveMedia::Audio(audio) => {
++                if let Some(source) = &self.audio {
++                    write_audio(source, audio, time);
++                }
++            },
++        }
++    }
++
++    fn finish(&mut self) {
++        if let Some(video) = &self.video {
++            let _ = video.source.end_of_stream();
++        }
++        if let Some(audio) = &self.audio {
++            let _ = audio.end_of_stream();
++        }
++        if let Some(bus) = self.pipeline.bus() {
++            bus.timed_pop_filtered(
++                FINISH_TIMEOUT,
++                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
++            );
++        }
++    }
++}
++
++impl Drop for GStreamerRecordingWriter {
++    fn drop(&mut self) {
++        if let Some(bus) = self.pipeline.bus() {
++            bus.unset_sync_handler();
++        }
++        let _ = self.pipeline.set_state(gstreamer::State::Null);
++    }
++}
+diff --git a/components/media/servo-media/lib.rs b/components/media/servo-media/lib.rs
+index caf6d56877b4653a87d9012a07530d2401940c25..368ee216e090cf3093378473796ec497fefa0091 100644
+--- a/components/media/servo-media/lib.rs
++++ b/components/media/servo-media/lib.rs
+@@ -26,6 +26,7 @@ use player::{Player, PlayerEvent, StreamType};
+ use servo_base::generic_channel::GenericCallback;
+ use streams::capture::MediaTrackConstraintSet;
+ use streams::device_monitor::MediaDeviceMonitor;
++use streams::recorder::{RecorderConfig, RecordingOutput, RecordingWriter};
+ use streams::registry::MediaStreamId;
+ use streams::{MediaOutput, MediaStreamType};
+ pub use traits::*;
+@@ -130,6 +131,20 @@ pub trait Backend: Send + Sync {
+     fn create_audio_decoder(&self, _config: &AudioDecoderConfig) -> Option<Box<dyn AudioDecoder>> {
+         None
+     }
++    /// Whether [`Backend::create_recording_writer`] can return a writer for the given
++    /// configuration.
++    fn is_recording_supported(&self, _config: &RecorderConfig) -> bool {
++        false
++    }
++    /// Create what encodes the media of a [`streams::recorder::Recorder`].
++    /// Returns `None` if the configuration is not supported.
++    fn create_recording_writer(
++        &self,
++        _config: &RecorderConfig,
++        _output: RecordingOutput,
++    ) -> Option<Box<dyn RecordingWriter>> {
++        None
++    }
+     /// Whether to use fake capture devices, in place of any real ones.
+     fn set_capture_mocking(&self, _mock: bool) {}
+     /// Allow muting/unmuting the media instances associated with the given client context identifier.
+diff --git a/components/media/streams/lib.rs b/components/media/streams/lib.rs
+index 71d3d7e02c4fd97076626a80d2e41629d5248e5a..330b6291bf590e6f00e26186b137c6de1d9185df 100644
+--- a/components/media/streams/lib.rs
++++ b/components/media/streams/lib.rs
+@@ -6,6 +6,7 @@ pub mod capture;
+ pub mod device_monitor;
+ pub mod fake_capture;
+ pub mod live;
++pub mod recorder;
+ pub mod registry;
+ pub mod settings;
+ 
+diff --git a/components/media/streams/recorder.rs b/components/media/streams/recorder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7541360aaf128bc7cf3fbdeef3bd078c80432054
+--- /dev/null
++++ b/components/media/streams/recorder.rs
+@@ -0,0 +1,455 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Turns live media into the parts of a file, for
++//! [media recorders](https://w3c.github.io/mediacapture-record/). A media backend encodes the media
++//! and writes the file.
++
++use std::sync::Arc;
++use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
++use std::thread;
++use std::time::Duration;
++
++use crate::live::{LiveAudio, LiveMedia, LiveVideoFrame, now};
++
++/// How often the recorder looks for media that is missing.
++const CHECK_INTERVAL: Duration = Duration::from_millis(100);
++/// How far silence stays behind, because audio can still come.
++const AUDIO_DELAY: Duration = Duration::from_millis(300);
++/// How long a frame lasts before it is recorded again. Without that, the file would not go on while
++/// a page doesn't draw to its canvas.
++const MAX_FRAME_DURATION: Duration = Duration::from_secs(1);
++/// How far the times of audio can be apart from the number of its samples.
++const MAX_AUDIO_DRIFT: Duration = Duration::from_millis(80);
++/// The size of the black frames that are recorded when a track never has had a frame.
++const UNKNOWN_SIZE: (u32, u32) = (640, 480);
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum RecorderContainer {
++    WebM,
++    Matroska,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum RecorderVideoCodec {
++    Vp8,
++    Vp9,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum RecorderAudioCodec {
++    Opus,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum KeyFrameInterval {
++    Frames(u32),
++    Duration(Duration),
++}
++
++#[derive(Clone, Debug)]
++pub struct RecorderConfig {
++    pub container: RecorderContainer,
++    /// `None` without a video track.
++    pub video: Option<RecorderVideoCodec>,
++    /// `None` without an audio track.
++    pub audio: Option<RecorderAudioCodec>,
++    pub video_bits_per_second: u32,
++    pub audio_bits_per_second: u32,
++    pub key_frame_interval: Option<KeyFrameInterval>,
++}
++
++/// Called with each part of the file, or with `None` when it can't be written any more.
++pub type RecordingOutput = Box<dyn Fn(Option<&[u8]>) + Send + Sync>;
++
++/// Encodes media and writes a file.
++pub trait RecordingWriter: Send {
++    /// Add media that starts at `time`, counted from the start of the file. The time of each kind of
++    /// media does not go back.
++    fn write(&mut self, media: &LiveMedia, time: Duration);
++    /// Write everything that is left, and wait for that.
++    fn finish(&mut self);
++}
++
++#[derive(Debug, PartialEq)]
++pub enum RecorderEvent {
++    /// There is something in the file.
++    Started,
++    /// The next part of the file, which can be empty.
++    Data {
++        data: Vec<u8>,
++        /// When the first of the data came, counted from the first data of the recording.
++        time: Duration,
++        /// Whether nothing follows this.
++        is_last: bool,
++    },
++    Failed,
++}
++
++enum Command {
++    Media(LiveMedia),
++    Output(Option<Vec<u8>>),
++    SetPaused(bool),
++    RequestData,
++    Stop,
++}
++
++/// Records until this is dropped.
++pub struct Recorder {
++    sender: Sender<Command>,
++}
++
++impl Recorder {
++    /// Start to record. `create_writer` returns `None` when the media backend can't do that.
++    pub fn new(
++        config: &RecorderConfig,
++        timeslice: Option<Duration>,
++        create_writer: impl FnOnce(RecordingOutput) -> Option<Box<dyn RecordingWriter>>,
++        on_event: impl Fn(RecorderEvent) + Send + 'static,
++    ) -> Option<Self> {
++        let (sender, receiver) = channel();
++        let writer = create_writer(Box::new({
++            let sender = sender.clone();
++            move |data| {
++                let _ = sender.send(Command::Output(data.map(<[u8]>::to_vec)));
++            }
++        }))?;
++        let worker = Worker {
++            writer,
++            on_event: Box::new(on_event),
++            timeslice,
++            start: now(),
++            paused_at: None,
++            has_started: false,
++            data: vec![],
++            data_time: None,
++            first_data_time: None,
++            video: config.video.map(|_| Default::default()),
++            audio: config.audio.map(|_| Default::default()),
++        };
++        thread::Builder::new()
++            .name("MediaRecorder".to_owned())
++            .spawn(move || worker.run(&receiver))
++            .ok()?;
++        Some(Self { sender })
++    }
++
++    /// A sink for the media of the tracks.
++    pub fn sink(&self) -> impl FnMut(&LiveMedia) + Send + 'static {
++        let sender = self.sender.clone();
++        move |media| {
++            let _ = sender.send(Command::Media(media.clone()));
++        }
++    }
++
++    pub fn set_paused(&self, paused: bool) {
++        let _ = self.sender.send(Command::SetPaused(paused));
++    }
++
++    /// Ask for a [`RecorderEvent::Data`] with what there is now.
++    pub fn request_data(&self) {
++        let _ = self.sender.send(Command::RequestData);
++    }
++}
++
++impl Drop for Recorder {
++    fn drop(&mut self) {
++        let _ = self.sender.send(Command::Stop);
++    }
++}
++
++#[derive(Default)]
++struct VideoState {
++    last_frame: Option<LiveVideoFrame>,
++    last_time: Option<Duration>,
++}
++
++#[derive(Default)]
++struct AudioState {
++    /// The sample rate and the number of channels.
++    format: Option<(u32, u32)>,
++    /// Where the next samples belong.
++    end: Duration,
++}
++
++struct Worker {
++    writer: Box<dyn RecordingWriter>,
++    on_event: Box<dyn Fn(RecorderEvent) + Send>,
++    timeslice: Option<Duration>,
++    /// When the recording started, as in [`now`]. This moves on when the recording was paused.
++    start: Duration,
++    paused_at: Option<Duration>,
++    has_started: bool,
++    data: Vec<u8>,
++    data_time: Option<Duration>,
++    first_data_time: Option<Duration>,
++    video: Option<VideoState>,
++    audio: Option<AudioState>,
++}
++
++impl Worker {
++    fn run(mut self, receiver: &Receiver<Command>) {
++        let mut next_check = now() + CHECK_INTERVAL;
++        loop {
++            match receiver.recv_timeout(next_check.saturating_sub(now())) {
++                Ok(Command::Media(media)) => {
++                    if self.paused_at.is_none() {
++                        self.write(&media);
++                    }
++                },
++                Ok(Command::Output(data)) => self.handle_output(data),
++                Ok(Command::SetPaused(paused)) => self.set_paused(paused),
++                Ok(Command::RequestData) => self.send_data(false),
++                Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
++                Err(RecvTimeoutError::Timeout) => {},
++            }
++            if now() >= next_check {
++                self.fill_gaps(AUDIO_DELAY);
++                next_check = now() + CHECK_INTERVAL;
++            }
++            if let (Some(timeslice), Some(data_time)) = (self.timeslice, self.data_time) &&
++                now() >= data_time + timeslice
++            {
++                self.send_data(false);
++            }
++        }
++
++        if self.has_started {
++            self.fill_gaps(Duration::ZERO);
++        }
++        self.writer.finish();
++        while let Ok(command) = receiver.try_recv() {
++            if let Command::Output(data) = command {
++                self.handle_output(data);
++            }
++        }
++        self.send_data(true);
++    }
++
++    /// The time in the file for a time as in [`now`].
++    fn file_time(&self, time: Duration) -> Duration {
++        time.saturating_sub(self.start)
++    }
++
++    fn set_paused(&mut self, paused: bool) {
++        if paused {
++            self.paused_at.get_or_insert_with(now);
++        } else if let Some(paused_at) = self.paused_at.take() {
++            self.start += now().saturating_sub(paused_at);
++        }
++    }
++
++    fn handle_output(&mut self, data: Option<Vec<u8>>) {
++        let Some(data) = data else {
++            (self.on_event)(RecorderEvent::Failed);
++            return;
++        };
++        if data.is_empty() {
++            return;
++        }
++        let time = now();
++        self.data_time.get_or_insert(time);
++        self.first_data_time.get_or_insert(time);
++        self.data.extend(data);
++        if !self.has_started {
++            self.has_started = true;
++            (self.on_event)(RecorderEvent::Started);
++        }
++    }
++
++    fn send_data(&mut self, is_last: bool) {
++        let time = self.data_time.take().unwrap_or_else(now);
++        (self.on_event)(RecorderEvent::Data {
++            data: std::mem::take(&mut self.data),
++            time: time.saturating_sub(self.first_data_time.unwrap_or(time)),
++            is_last,
++        });
++    }
++
++    fn write(&mut self, media: &LiveMedia) {
++        match media {
++            LiveMedia::Video(frame) => self.write_frame(frame, self.file_time(frame.time)),
++            LiveMedia::Audio(audio) => self.write_audio(audio),
++        }
++    }
++
++    fn write_frame(&mut self, frame: &LiveVideoFrame, time: Duration) {
++        let Some(video) = &mut self.video else {
++            return;
++        };
++        if frame.width == 0 || frame.height == 0 {
++            return;
++        }
++        // Two frames can't have the same time.
++        let time = match video.last_time {
++            Some(last_time) => time.max(last_time + Duration::from_millis(1)),
++            None => time,
++        };
++        video.last_time = Some(time);
++        video.last_frame = Some(frame.clone());
++        self.writer.write(&LiveMedia::Video(frame.clone()), time);
++    }
++
++    fn write_audio(&mut self, audio: &LiveAudio) {
++        let time = self.file_time(audio.time);
++        if audio.sample_rate == 0 || audio.channels == 0 || self.audio.is_none() {
++            return;
++        }
++        let state = self.audio.get_or_insert_default();
++        state.format = Some((audio.sample_rate, audio.channels));
++        if time > state.end + MAX_AUDIO_DRIFT {
++            self.write_silence(time);
++        }
++        let Some(state) = &mut self.audio else {
++            return;
++        };
++        let frames = audio.samples.len() as f64 / f64::from(audio.channels);
++        let time = state.end;
++        state.end += Duration::from_secs_f64(frames / f64::from(audio.sample_rate));
++        self.writer.write(&LiveMedia::Audio(audio.clone()), time);
++    }
++
++    fn write_silence(&mut self, end: Duration) {
++        let Some(state) = &mut self.audio else {
++            return;
++        };
++        let (sample_rate, channels) = state.format.unwrap_or((48000, 1));
++        // In pieces, because a page can leave its audio stopped for a long time.
++        let length = Duration::from_millis(100);
++        while state.end < end {
++            let samples = sample_rate / 10 * channels;
++            let silence = LiveAudio {
++                sample_rate,
++                channels,
++                samples: Arc::new(vec![0; samples as usize]),
++                time: state.end,
++            };
++            self.writer.write(&LiveMedia::Audio(silence), state.end);
++            state.end += length;
++        }
++    }
++
++    /// > If a track is muted or disabled, record black frames or silence.
++    ///
++    /// The tracks do that themselves while they have media, so this is for the ones that have none.
++    fn fill_gaps(&mut self, delay: Duration) {
++        if self.paused_at.is_some() {
++            return;
++        }
++        let time = self.file_time(now());
++        if let Some(state) = &self.audio {
++            let end = time.saturating_sub(delay);
++            if state.end + delay < end || (state.end < end && delay.is_zero()) {
++                self.write_silence(end);
++            }
++        }
++        let Some(video) = &self.video else {
++            return;
++        };
++        let is_due = time >= video.last_time.unwrap_or_default() + MAX_FRAME_DURATION;
++        if !is_due && !(delay.is_zero() && video.last_frame.is_some()) {
++            return;
++        }
++        let frame = video.last_frame.clone().unwrap_or_else(|| {
++            let (width, height) = UNKNOWN_SIZE;
++            LiveVideoFrame::black(width, height, time)
++        });
++        self.write_frame(&frame, time);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Mutex;
++
++    use super::*;
++
++    struct FakeWriter {
++        output: RecordingOutput,
++        written: Arc<Mutex<Vec<(bool, Duration)>>>,
++    }
++
++    impl RecordingWriter for FakeWriter {
++        fn write(&mut self, media: &LiveMedia, time: Duration) {
++            let is_video = matches!(media, LiveMedia::Video(_));
++            self.written.lock().unwrap().push((is_video, time));
++            (self.output)(Some(b"x"));
++        }
++
++        fn finish(&mut self) {
++            (self.output)(Some(b"end"));
++        }
++    }
++
++    #[test]
++    fn events_and_times() {
++        let config = RecorderConfig {
++            container: RecorderContainer::WebM,
++            video: Some(RecorderVideoCodec::Vp8),
++            audio: Some(RecorderAudioCodec::Opus),
++            video_bits_per_second: 1000,
++            audio_bits_per_second: 1000,
++            key_frame_interval: None,
++        };
++        let written = Arc::new(Mutex::new(vec![]));
++        let (sender, events) = channel();
++        let recorder = Recorder::new(
++            &config,
++            None,
++            |output| {
++                Some(Box::new(FakeWriter {
++                    output,
++                    written: written.clone(),
++                }))
++            },
++            move |event| sender.send(event).unwrap(),
++        )
++        .unwrap();
++        recorder.request_data();
++        assert!(matches!(
++            events.recv().unwrap(),
++            RecorderEvent::Data { data, .. } if data.is_empty()
++        ));
++        let mut sink = recorder.sink();
++        sink(&LiveMedia::Video(LiveVideoFrame::black(2, 2, now())));
++        assert_eq!(events.recv().unwrap(), RecorderEvent::Started);
++        for _ in 0..50 {
++            sink(&LiveMedia::Audio(LiveAudio {
++                sample_rate: 48000,
++                channels: 2,
++                samples: Arc::new(vec![0; 960]),
++                time: now(),
++            }));
++            thread::sleep(Duration::from_millis(10));
++        }
++        recorder.set_paused(true);
++        thread::sleep(Duration::from_millis(1500));
++        recorder.set_paused(false);
++        drop(recorder);
++        assert!(matches!(
++            events.recv().unwrap(),
++            RecorderEvent::Data { data, is_last: true, .. } if data.ends_with(b"end")
++        ));
++        assert!(events.recv().is_err());
++
++        let written = written.lock().unwrap();
++        for kind in [true, false] {
++            let times: Vec<_> = written
++                .iter()
++                .filter(|(is_video, _)| *is_video == kind)
++                .map(|(_, time)| *time)
++                .collect();
++            assert!(times.is_sorted());
++            // The time while it was paused doesn't count.
++            assert!(
++                *times.last().unwrap() < Duration::from_millis(1200),
++                "{times:?}"
++            );
++            assert!(
++                *times.last().unwrap() > Duration::from_millis(400),
++                "{times:?}"
++            );
++        }
++    }
++}
+diff --git a/components/script/dom/media/blobevent.rs b/components/script/dom/media/blobevent.rs
+index c3330f92758cb2c06295c74c7dabf89f14e7cdf8..de42336ea1bcc443726e2627834ee64d9748435a 100644
+--- a/components/script/dom/media/blobevent.rs
++++ b/components/script/dom/media/blobevent.rs
+@@ -33,6 +33,23 @@ impl BlobEvent {
+             timecode,
+         }
+     }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        type_: Atom,
++        data: &Blob,
++        timecode: f64,
++    ) -> DomRoot<BlobEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(BlobEvent::new_inherited(data, timecode)),
++            window,
++            None,
++        );
++        event.upcast::<Event>().init_event(type_, false, false);
++        event
++    }
+ }
+ 
+ impl BlobEventMethods<crate::DomTypeHolder> for BlobEvent {
+diff --git a/components/script/dom/media/mediacapabilities.rs b/components/script/dom/media/mediacapabilities.rs
+index 58c30391d0a65402b2630c72bdbfa693bf58d0d5..8de9dbbc39e03199a21e28e19924672be9434f3b 100644
+--- a/components/script/dom/media/mediacapabilities.rs
++++ b/components/script/dom/media/mediacapabilities.rs
+@@ -27,6 +27,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::trace::RootedTraceableBox;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::mediakeysystemaccess::MediaKeySystemAccess;
++use crate::dom::mediarecorder::can_record;
+ use crate::dom::mediasource::MediaSource;
+ use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::window::Window;
+@@ -226,7 +227,7 @@ fn is_type_supported(content_type: &DOMString, kind: MediaStreamType, purpose: P
+         },
+         Purpose::MediaSource => MediaSource::parse_type(&content_type.str())
+             .is_ok_and(|media_type| media_type.has_known_codecs()),
+-        Purpose::Record => false,
++        Purpose::Record => can_record(&content_type.str()),
+         Purpose::WebRtc { is_sending } => {
+             let capabilities = ServoMedia::get().webrtc_capabilities(kind);
+             let capabilities = if is_sending {
+diff --git a/components/script/dom/media/mediarecorder.rs b/components/script/dom/media/mediarecorder.rs
+index 8c8b826c4bc1c8a63000fe8187cd941b6a94fcda..b98661848cd6a5c7e74a67b54cfda9952e447375 100644
+--- a/components/script/dom/media/mediarecorder.rs
++++ b/components/script/dom/media/mediarecorder.rs
+@@ -2,21 +2,54 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::{Cell, RefCell};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::Duration;
++
++use data_url::mime::Mime;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsval::UndefinedValue;
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
++use servo_constellation_traits::BlobImpl;
++use servo_media::ServoMedia;
++use servo_media::streams::MediaStreamType;
++use servo_media::streams::live::Subscription;
++use servo_media::streams::recorder::{
++    KeyFrameInterval, Recorder, RecorderAudioCodec, RecorderConfig, RecorderContainer,
++    RecorderEvent, RecorderVideoCodec,
++};
++use stylo_atoms::Atom;
+ 
++use crate::dom::bindings::codegen::Bindings::DOMExceptionBinding::DOMExceptionMethods;
+ use crate::dom::bindings::codegen::Bindings::MediaRecorderBinding::{
+     BitrateMode, MediaRecorderMethods, MediaRecorderOptions, RecordingState,
+ };
++use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
++use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
++    MediaStreamTrackMethods, MediaStreamTrackState,
++};
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::blob::Blob;
++use crate::dom::blobevent::BlobEvent;
++use crate::dom::domexception::{DOMErrorName, DOMException};
++use crate::dom::errorevent::ErrorEvent;
++use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::mediastream::MediaStream;
++use crate::dom::mediastreamtrack::MediaStreamTrack;
+ use crate::dom::window::Window;
++use crate::realms::enter_auto_realm;
+ 
+ const DEFAULT_VIDEO_BITS_PER_SECOND: u32 = 2_500_000;
+ const DEFAULT_AUDIO_BITS_PER_SECOND: u32 = 128_000;
+@@ -25,20 +58,183 @@ const DEFAULT_AUDIO_BITS_PER_SECOND: u32 = 128_000;
+ const MIN_VIDEO_BITS_PER_SECOND: u32 = 10_000;
+ const MIN_AUDIO_BITS_PER_SECOND: u32 = 6_000;
+ 
+-/// <https://w3c.github.io/mediacapture-record/#mediarecorder-api>
++/// The least time between two events with data, however small a page wants the timeslice to be.
++const MIN_TIMESLICE: Duration = Duration::from_millis(20);
++
++/// Codecs that a page can expect a browser to know about without asking the encoders. The
++/// constructor refuses the ones that can't be used.
+ ///
+-/// Servo has no encoder or container writer for this yet. The recorder supports no type and
+-/// `start()` always fails, so its state never leaves "inactive" and it never fires an event.
++/// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-istypesupported>
++const KNOWN_CODECS: [&str; 13] = [
++    "av01", "av1", "avc1", "avc3", "hev1", "hvc1", "mp4a", "opus", "pcm", "vorbis", "vp8", "vp9",
++    "vp09",
++];
++
++/// What a page asked for with the type.
++#[derive(Clone, Debug, PartialEq)]
++struct RecordingType {
++    container: RecorderContainer,
++    subtype: String,
++    is_audio: bool,
++    video: Option<RecorderVideoCodec>,
++    audio: Option<RecorderAudioCodec>,
++    /// Whether all codecs are known.
++    is_known: bool,
++}
++
++impl Default for RecordingType {
++    fn default() -> Self {
++        Self {
++            container: RecorderContainer::WebM,
++            subtype: "webm".to_owned(),
++            is_audio: false,
++            video: None,
++            audio: None,
++            is_known: true,
++        }
++    }
++}
++
++impl RecordingType {
++    /// Returns `None` if the type can't be recorded.
++    fn parse(type_: &str) -> Option<Self> {
++        if type_.is_empty() {
++            return Some(Self::default());
++        }
++        let mime: Mime = type_.parse().ok()?;
++        let container = match mime.subtype.as_str() {
++            "webm" => RecorderContainer::WebM,
++            "matroska" | "x-matroska" => RecorderContainer::Matroska,
++            _ => return None,
++        };
++        let is_audio = match mime.type_.as_str() {
++            "audio" => true,
++            "video" => false,
++            _ => return None,
++        };
++        let mut this = Self {
++            container,
++            subtype: mime.subtype.clone(),
++            is_audio,
++            ..Self::default()
++        };
++        let codecs = mime.get_parameter("codecs").unwrap_or_default();
++        for codec in codecs.split(',').map(str::trim) {
++            // The profile is ignored.
++            let name = codec
++                .split('.')
++                .next()
++                .unwrap_or_default()
++                .to_ascii_lowercase();
++            match name.as_str() {
++                "" if codecs.trim().is_empty() => {},
++                "vp8" if !is_audio => this.video = Some(RecorderVideoCodec::Vp8),
++                "vp9" if !is_audio => this.video = Some(RecorderVideoCodec::Vp9),
++                "opus" => this.audio = Some(RecorderAudioCodec::Opus),
++                name if KNOWN_CODECS.contains(&name) => return None,
++                _ => this.is_known = false,
++            }
++        }
++        this.config(true, !is_audio, None)
++            .is_supported()
++            .then_some(this)
++    }
++
++    fn config(
++        &self,
++        has_audio: bool,
++        has_video: bool,
++        key_frame_interval: Option<KeyFrameInterval>,
++    ) -> RecorderConfig {
++        RecorderConfig {
++            container: self.container,
++            video: has_video.then(|| self.video.unwrap_or(RecorderVideoCodec::Vp8)),
++            audio: has_audio.then(|| self.audio.unwrap_or(RecorderAudioCodec::Opus)),
++            video_bits_per_second: DEFAULT_VIDEO_BITS_PER_SECOND,
++            audio_bits_per_second: DEFAULT_AUDIO_BITS_PER_SECOND,
++            key_frame_interval,
++        }
++    }
++
++    /// The type of a file with `config`, with all codecs.
++    fn full_type(&self, config: &RecorderConfig) -> String {
++        let video = config.video.map(|codec| match codec {
++            RecorderVideoCodec::Vp8 => "vp8",
++            RecorderVideoCodec::Vp9 => "vp9",
++        });
++        let audio = config.audio.map(|codec| match codec {
++            RecorderAudioCodec::Opus => "opus",
++        });
++        let codecs: Vec<_> = video.into_iter().chain(audio).collect();
++        let type_ = if video.is_some() { "video" } else { "audio" };
++        format!("{type_}/{};codecs={}", self.subtype, codecs.join(","))
++    }
++}
++
++trait IsSupported {
++    fn is_supported(&self) -> bool;
++}
++
++impl IsSupported for RecorderConfig {
++    fn is_supported(&self) -> bool {
++        ServoMedia::get().is_recording_supported(self)
++    }
++}
++
++/// Whether media of the type can be recorded, for media capabilities.
++pub(crate) fn can_record(type_: &str) -> bool {
++    RecordingType::parse(type_).is_some_and(|type_| type_.is_known)
++}
++
++/// What the tasks for one recording need, which can still come when the next one has started.
++struct RecordingInfo {
++    mime_type: String,
++    is_start_fired: AtomicBool,
++}
++
++/// What is needed until a recording stops.
++struct ActiveRecording {
++    info: Arc<RecordingInfo>,
++    // This comes first, so that no media arrives after the end.
++    _subscriptions: Vec<Subscription>,
++    /// `None` when the recording is about to fail.
++    recorder: Option<Recorder>,
++}
++
++/// <https://w3c.github.io/mediacapture-record/#mediarecorder-api>
+ #[dom_struct]
+ pub(crate) struct MediaRecorder {
+     eventtarget: EventTarget,
+     stream: Dom<MediaStream>,
+-    video_bits_per_second: u32,
+-    audio_bits_per_second: u32,
++    /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-mimetype>
++    mime_type: DomRefCell<String>,
++    /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-constrainedmimetype-slot>
++    #[no_trace]
++    #[ignore_malloc_size_of = "Has only a short string"]
++    constrained_type: RecordingType,
++    /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-constrainedbitspersecond-slot>
++    constrained_bits_per_second: Option<u32>,
++    video_bits_per_second: Cell<u32>,
++    audio_bits_per_second: Cell<u32>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Has nothing on the heap"]
++    key_frame_interval: Option<KeyFrameInterval>,
++    state: Cell<RecordingState>,
++    /// The tracks that the current recording started with.
++    tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Belongs to another thread"]
++    recording: RefCell<Option<ActiveRecording>>,
++    /// Why the recording stopped, until the event for that is fired.
++    error: Cell<Option<DOMErrorName>>,
+ }
+ 
+ impl MediaRecorder {
+-    fn new_inherited(stream: &MediaStream, options: &MediaRecorderOptions) -> MediaRecorder {
++    fn new_inherited(
++        stream: &MediaStream,
++        constrained_type: RecordingType,
++        options: &MediaRecorderOptions,
++    ) -> MediaRecorder {
+         let (video, audio) = match options.bitsPerSecond {
+             Some(total) => split_bits_per_second(total),
+             None => (
+@@ -50,12 +246,259 @@ impl MediaRecorder {
+                     .unwrap_or(DEFAULT_AUDIO_BITS_PER_SECOND),
+             ),
+         };
++        let key_frame_interval = options
++            .videoKeyFrameIntervalCount
++            .map(KeyFrameInterval::Frames)
++            .or(options.videoKeyFrameIntervalDuration.map(|duration| {
++                let duration = Duration::try_from_secs_f64(*duration / 1000.);
++                KeyFrameInterval::Duration(duration.unwrap_or_default())
++            }));
+         MediaRecorder {
+             eventtarget: EventTarget::new_inherited(),
+             stream: Dom::from_ref(stream),
+-            video_bits_per_second: video,
+-            audio_bits_per_second: audio,
++            mime_type: DomRefCell::new(String::from(&*options.mimeType.str())),
++            constrained_type,
++            constrained_bits_per_second: options.bitsPerSecond,
++            video_bits_per_second: Cell::new(video),
++            audio_bits_per_second: Cell::new(audio),
++            key_frame_interval,
++            state: Cell::new(RecordingState::Inactive),
++            tracks: Default::default(),
++            recording: Default::default(),
++            error: Default::default(),
++        }
++    }
++
++    /// The media of the stream for a new recording.
++    fn start_recording(
++        &self,
++        tracks: &[DomRoot<MediaStreamTrack>],
++        config: &RecorderConfig,
++        timeslice: Option<Duration>,
++        info: &Arc<RecordingInfo>,
++    ) -> Option<ActiveRecording> {
++        let task_source = self
++            .global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .to_sendable();
++        let this = Trusted::new(self);
++        let event_info = info.clone();
++        let recorder = Recorder::new(
++            config,
++            timeslice,
++            |output| ServoMedia::get().create_recording_writer(config, output),
++            move |event| {
++                let (this, info) = (this.clone(), event_info.clone());
++                task_source.queue(task!(recorder_event: move |cx| {
++                    this.root().handle_event(cx, &info, event);
++                }));
++            },
++        )?;
++        let subscriptions = tracks
++            .iter()
++            .map(|track| track.live_media().subscribe(recorder.sink()))
++            .collect();
++        Some(ActiveRecording {
++            info: info.clone(),
++            _subscriptions: subscriptions,
++            recorder: Some(recorder),
++        })
++    }
++
++    fn handle_event(&self, cx: &mut JSContext, info: &Arc<RecordingInfo>, event: RecorderEvent) {
++        match event {
++            RecorderEvent::Started => self.fire_start(cx, info),
++            RecorderEvent::Failed => {
++                let is_current = self
++                    .recording
++                    .borrow()
++                    .as_ref()
++                    .is_some_and(|recording| Arc::ptr_eq(&recording.info, info));
++                if is_current {
++                    self.error.set(Some(DOMErrorName::OperationError));
++                    self.inactivate();
++                }
++            },
++            RecorderEvent::Data {
++                data,
++                time,
++                is_last,
++            } => {
++                if is_last {
++                    self.fire_start(cx, info);
++                    if let Some(error) = self.error.take() {
++                        self.fire_error(cx, error);
++                    }
++                }
++                self.fire_data(cx, info, data, time);
++                if is_last {
++                    self.upcast::<EventTarget>()
++                        .fire_event(cx, Atom::from("stop"));
++                }
++            },
++        }
++    }
++
++    fn fire_start(&self, cx: &mut JSContext, info: &RecordingInfo) {
++        if info.is_start_fired.swap(true, Ordering::Relaxed) {
++            return;
+         }
++        self.mime_type.borrow_mut().clone_from(&info.mime_type);
++        self.upcast::<EventTarget>()
++            .fire_event(cx, Atom::from("start"));
++    }
++
++    /// <https://w3c.github.io/mediacapture-record/#fire-a-blob-event>
++    fn fire_data(&self, cx: &mut JSContext, info: &RecordingInfo, data: Vec<u8>, time: Duration) {
++        let global = self.global();
++        let blob = BlobImpl::new_from_bytes(data.into(), info.mime_type.clone());
++        let blob = Blob::new(cx, &global, blob);
++        let event = BlobEvent::new(
++            cx,
++            global.as_window(),
++            Atom::from("dataavailable"),
++            &blob,
++            time.as_secs_f64() * 1000.,
++        );
++        event.upcast::<Event>().fire(cx, self.upcast());
++    }
++
++    fn fire_error(&self, cx: &mut JSContext, error: DOMErrorName) {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, self);
++        let cx = &mut realm.current_realm();
++        let exception = DOMException::new(cx, &global, error);
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        exception.to_jsval(cx, value.handle_mut());
++        let event = ErrorEvent::new(
++            cx,
++            &global,
++            atom!("error"),
++            EventBubbles::DoesNotBubble,
++            EventCancelable::NotCancelable,
++            exception.Message(),
++            DOMString::new(),
++            0,
++            0,
++            value.handle(),
++        );
++        event.upcast::<Event>().fire(cx, self.upcast());
++    }
++
++    /// <https://w3c.github.io/mediacapture-record/#inactivate-the-recorder>
++    fn inactivate(&self) {
++        self.state.set(RecordingState::Inactive);
++        self.stream.remove_recorder(self);
++        self.global().as_window().remove_media_recorder(self);
++        self.tracks.borrow_mut().clear();
++        // The recorder reports the rest of its data when it is dropped.
++        let _recording = self.recording.borrow_mut().take();
++    }
++
++    /// Stop because the document goes away.
++    pub(crate) fn abort(&self) {
++        if self.state.get() != RecordingState::Inactive {
++            self.inactivate();
++        }
++    }
++
++    /// Something happened to the tracks of the stream.
++    pub(crate) fn stream_tracks_changed(&self) {
++        let Some(info) = self
++            .recording
++            .borrow()
++            .as_ref()
++            .map(|recording| recording.info.clone())
++        else {
++            return;
++        };
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(recorder_tracks_changed: move || {
++                this.root().check_tracks(&info);
++            }));
++    }
++
++    fn check_tracks(&self, info: &Arc<RecordingInfo>) {
++        let is_current = self
++            .recording
++            .borrow()
++            .as_ref()
++            .is_some_and(|recording| Arc::ptr_eq(&recording.info, info));
++        if !is_current {
++            return;
++        }
++        // > If at any point, a track is added to or removed from stream's track set, the UA MUST
++        // > inactivate the recorder and fire an error named InvalidModificationError.
++        // Ended tracks that were there from the start are not in the list.
++        let tracks = self.stream.GetTracks();
++        let recorded = self.tracks.borrow();
++        let is_live = |track: &MediaStreamTrack| track.ReadyState() == MediaStreamTrackState::Live;
++        let is_removed = recorded
++            .iter()
++            .any(|track| !tracks.iter().any(|other| **other == **track));
++        let is_added = tracks
++            .iter()
++            .any(|track| is_live(track) && !recorded.iter().any(|other| **other == **track));
++        let is_ended = !recorded.iter().any(|track| is_live(track));
++        drop(recorded);
++        if is_removed || is_added {
++            self.error.set(Some(DOMErrorName::InvalidModificationError));
++        } else if !is_ended {
++            // > If all recorded tracks become ended, inactivate the recorder.
++            return;
++        }
++        self.inactivate();
++    }
++
++    /// Fail with an event, because a page can't know in advance whether the codecs are supported.
++    fn fail_to_start(&self, info: &Arc<RecordingInfo>) {
++        let this = Trusted::new(self);
++        let info = info.clone();
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(recorder_not_supported: move |cx| {
++                let this = this.root();
++                let is_current = this
++                    .recording
++                    .borrow()
++                    .as_ref()
++                    .is_some_and(|recording| Arc::ptr_eq(&recording.info, &info));
++                if is_current {
++                    this.inactivate();
++                }
++                this.fire_error(cx, DOMErrorName::NotSupportedError);
++                this.fire_data(cx, &info, vec![], Duration::ZERO);
++                this.upcast::<EventTarget>().fire_event(cx, Atom::from("stop"));
++            }));
++    }
++
++    fn set_paused(&self, paused: bool, name: Atom) -> ErrorResult {
++        let state = if paused {
++            RecordingState::Paused
++        } else {
++            RecordingState::Recording
++        };
++        if self.state.get() == RecordingState::Inactive {
++            return Err(inactive());
++        }
++        if self.state.replace(state) == state {
++            return Ok(());
++        }
++        if let Some(recording) = &*self.recording.borrow() &&
++            let Some(recorder) = &recording.recorder
++        {
++            recorder.set_paused(paused);
++        }
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue_simple_event(self.upcast(), name);
++        Ok(())
+     }
+ }
+ 
+@@ -80,11 +523,11 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
+                 "The document is not fully active".into(),
+             )));
+         }
+-        if !options.mimeType.is_empty() {
++        let Some(constrained_type) = RecordingType::parse(&options.mimeType.str()) else {
+             return Err(Error::NotSupported(Some(
+                 "The type is not supported".into(),
+             )));
+-        }
++        };
+         if options.videoKeyFrameIntervalDuration.is_some() &&
+             options.videoKeyFrameIntervalCount.is_some()
+         {
+@@ -95,7 +538,11 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
+         }
+         Ok(reflect_dom_object_with_proto(
+             cx,
+-            Box::new(MediaRecorder::new_inherited(stream, options)),
++            Box::new(MediaRecorder::new_inherited(
++                stream,
++                constrained_type,
++                options,
++            )),
+             window,
+             proto,
+         ))
+@@ -108,13 +555,12 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-mimetype>
+     fn MimeType(&self) -> DOMString {
+-        // The constructor refuses all other types.
+-        DOMString::new()
++        self.mime_type.borrow().as_str().into()
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-state>
+     fn State(&self) -> RecordingState {
+-        RecordingState::Inactive
++        self.state.get()
+     }
+ 
+     // https://w3c.github.io/mediacapture-record/#dom-mediarecorder-onstart
+@@ -137,12 +583,12 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-videobitspersecond>
+     fn VideoBitsPerSecond(&self) -> u32 {
+-        self.video_bits_per_second
++        self.video_bits_per_second.get()
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-audiobitspersecond>
+     fn AudioBitsPerSecond(&self) -> u32 {
+-        self.audio_bits_per_second
++        self.audio_bits_per_second.get()
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-audiobitratemode>
+@@ -151,36 +597,127 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-start>
+-    fn Start(&self, _timeslice: Option<u32>) -> ErrorResult {
+-        Err(Error::NotSupported(Some(
+-            "Recording is not implemented".into(),
+-        )))
++    fn Start(&self, timeslice: Option<u32>) -> ErrorResult {
++        // Step 5. If the value of recorder's state attribute is not inactive, throw an
++        // InvalidStateError.
++        if self.state.get() != RecordingState::Inactive {
++            return Err(Error::InvalidState(Some(
++                "The recorder is already active".into(),
++            )));
++        }
++        if !self.global().as_window().Document().is_fully_active() {
++            return Err(Error::NotSupported(Some(
++                "The document is not fully active".into(),
++            )));
++        }
++        // Step 7. If stream is inactive, throw a NotSupportedError.
++        let tracks: Vec<_> = self
++            .stream
++            .GetTracks()
++            .into_iter()
++            .filter(|track| track.ReadyState() == MediaStreamTrackState::Live)
++            .collect();
++        if tracks.is_empty() {
++            return Err(Error::NotSupported(Some("The stream is inactive".into())));
++        }
++        // Step 8. If the [[ConstrainedMimeType]] slot specifies a media type, container, or codec,
++        // then run the following sub steps: if it can't be recorded with these tracks, throw a
++        // NotSupportedError.
++        let has = |kind| tracks.iter().any(|track| track.ty() == kind);
++        let (has_audio, has_video) = (has(MediaStreamType::Audio), has(MediaStreamType::Video));
++        let type_ = &self.constrained_type;
++        if type_.is_audio && has_video {
++            return Err(Error::NotSupported(Some(
++                "A type for audio can't have a video track".into(),
++            )));
++        }
++
++        // Step 9. If recorder's [[ConstrainedBitsPerSecond]] slot is not undefined, set recorder's
++        // videoBitsPerSecond and audioBitsPerSecond attributes to values the User Agent deems
++        // reasonable for the respective media types, for recording all tracks in tracks, such that
++        // the sum of them is close to that value.
++        if let Some(total) = self.constrained_bits_per_second {
++            let (video, audio) = match (has_video, has_audio) {
++                (true, true) => split_bits_per_second(total),
++                (true, false) => (total, 0),
++                (false, _) => (0, total),
++            };
++            self.video_bits_per_second.set(video);
++            self.audio_bits_per_second.set(audio);
++        }
++
++        let config = RecorderConfig {
++            video_bits_per_second: self.video_bits_per_second.get(),
++            audio_bits_per_second: self.audio_bits_per_second.get(),
++            ..type_.config(has_audio, has_video, self.key_frame_interval)
++        };
++        let info = Arc::new(RecordingInfo {
++            mime_type: type_.full_type(&config),
++            is_start_fired: Default::default(),
++        });
++        let recording = if type_.is_known {
++            let timeslice =
++                timeslice.map(|time| Duration::from_millis(time.into()).max(MIN_TIMESLICE));
++            self.start_recording(&tracks, &config, timeslice, &info)
++                .ok_or_else(|| Error::NotSupported(Some("The media can't be recorded".into())))?
++        } else {
++            self.fail_to_start(&info);
++            ActiveRecording {
++                info,
++                _subscriptions: vec![],
++                recorder: None,
++            }
++        };
++
++        // Step 13. Set recorder's state to recording.
++        self.state.set(RecordingState::Recording);
++        self.error.set(None);
++        *self.recording.borrow_mut() = Some(recording);
++        *self.tracks.borrow_mut() = tracks.iter().map(|track| Dom::from_ref(&**track)).collect();
++        self.stream.add_recorder(self);
++        self.global().as_window().add_media_recorder(self);
++        Ok(())
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-stop>
+     fn Stop(&self) {
+-        // Stopping an inactive recorder does nothing.
++        // Step 2. If recorder's state attribute is inactive, abort these steps.
++        if self.state.get() == RecordingState::Inactive {
++            return;
++        }
++        // Step 3. Inactivate the recorder with recorder.
++        // Step 4. Queue a task that stops gathering data, fires a blob event with the data that has
++        // been gathered, and fires an event named stop.
++        self.inactivate();
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-pause>
+     fn Pause(&self) -> ErrorResult {
+-        Err(inactive())
++        self.set_paused(true, atom!("pause"))
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-resume>
+     fn Resume(&self) -> ErrorResult {
+-        Err(inactive())
++        self.set_paused(false, Atom::from("resume"))
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-requestdata>
+     fn RequestData(&self) -> ErrorResult {
+-        Err(inactive())
++        if self.state.get() == RecordingState::Inactive {
++            return Err(inactive());
++        }
++        if let Some(recording) = &*self.recording.borrow() &&
++            let Some(recorder) = &recording.recorder
++        {
++            recorder.request_data();
++        }
++        Ok(())
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-record/#dom-mediarecorder-istypesupported>
+     fn IsTypeSupported(_: &Window, type_: DOMString) -> bool {
+         // The empty string names no type, so the specification always accepts it.
+-        type_.is_empty()
++        type_.is_empty() || can_record(&type_.str())
+     }
+ }
+ 
+diff --git a/components/script/dom/media/mediastream.rs b/components/script/dom/media/mediastream.rs
+index bf39dfabb68663e2d727713919e92f19c22c46d0..0eceaa71ad4aeef9dc9270d32109624eaf56b0d8 100644
+--- a/components/script/dom/media/mediastream.rs
++++ b/components/script/dom/media/mediastream.rs
+@@ -31,6 +31,7 @@ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlmediaelement::{HTMLMediaElement, MediaElementWeakRef};
++use crate::dom::media::mediarecorder::MediaRecorder;
+ use crate::dom::media::mediastreamtrack::MediaStreamTrack;
+ use crate::dom::media::mediastreamtrackevent::MediaStreamTrackEvent;
+ use crate::dom::window::Window;
+@@ -43,6 +44,8 @@ pub(crate) struct MediaStream {
+     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
+     /// The media elements that have this stream as their source.
+     media_elements: DomRefCell<Vec<MediaElementWeakRef>>,
++    /// The recorders that record this stream now.
++    recorders: DomRefCell<Vec<Dom<MediaRecorder>>>,
+ }
+ 
+ impl MediaStream {
+@@ -56,6 +59,7 @@ impl MediaStream {
+             id,
+             tracks: DomRefCell::new(vec![]),
+             media_elements: Default::default(),
++            recorders: Default::default(),
+         }
+     }
+ 
+@@ -139,7 +143,7 @@ impl MediaStream {
+ 
+     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
+         self.tracks.borrow_mut().push(Dom::from_ref(track));
+-        if !self.media_elements.borrow().is_empty() {
++        if self.has_listeners() {
+             track.add_playing_stream(self);
+             self.notify_media_elements();
+         }
+@@ -176,10 +180,35 @@ impl MediaStream {
+     pub(crate) fn remove_media_element(&self, element: &HTMLMediaElement) {
+         let mut elements = self.media_elements.borrow_mut();
+         elements.retain(|other| other.root().is_some_and(|other| &*other != element));
+-        if elements.is_empty() {
+-            for track in self.tracks.borrow().iter() {
+-                track.remove_playing_stream(self);
+-            }
++        drop(elements);
++        self.stop_listening();
++    }
++
++    pub(crate) fn add_recorder(&self, recorder: &MediaRecorder) {
++        self.recorders.borrow_mut().push(Dom::from_ref(recorder));
++        for track in self.tracks.borrow().iter() {
++            track.add_playing_stream(self);
++        }
++    }
++
++    pub(crate) fn remove_recorder(&self, recorder: &MediaRecorder) {
++        self.recorders
++            .borrow_mut()
++            .retain(|other| *other != recorder);
++        self.stop_listening();
++    }
++
++    /// Whether anything wants to know when the tracks change or end.
++    fn has_listeners(&self) -> bool {
++        !self.media_elements.borrow().is_empty() || !self.recorders.borrow().is_empty()
++    }
++
++    fn stop_listening(&self) {
++        if self.has_listeners() {
++            return;
++        }
++        for track in self.tracks.borrow().iter() {
++            track.remove_playing_stream(self);
+         }
+     }
+ 
+@@ -189,6 +218,9 @@ impl MediaStream {
+                 element.stream_tracks_changed();
+             }
+         }
++        for recorder in self.recorders.borrow().iter() {
++            recorder.stream_tracks_changed();
++        }
+     }
+ }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 61a2d9907aa72c166d516db960c912d708b7c3eb..b4037abbc7394ab58e3c0035ae3784e16c03f09f 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -192,6 +192,7 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::idbfactory::IDBFactory;
+ use crate::dom::inputevent::HitTestResult;
+ use crate::dom::location::Location;
++use crate::dom::media::mediarecorder::MediaRecorder;
+ use crate::dom::mediadevices::MediaDevices;
+ use crate::dom::medialist::MediaList;
+ use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
+@@ -375,6 +376,8 @@ pub(crate) struct Window {
+     /// <https://cookiestore.spec.whatwg.org/#globals>
+     cookie_store: MutNullableDom<CookieStore>,
+     speech_synthesis: MutNullableDom<SpeechSynthesis>,
++    /// The media recorders that record now.
++    media_recorders: DomRefCell<Vec<Dom<MediaRecorder>>>,
+     status: DomRefCell<TracedDOMString>,
+ 
+     /// Whether the agent cluster of this window
+@@ -769,6 +772,27 @@ impl Window {
+         if let Some(speech_synthesis) = self.speech_synthesis.get() {
+             speech_synthesis.stop();
+         }
++        let recorders: Vec<_> = self
++            .media_recorders
++            .borrow()
++            .iter()
++            .map(|recorder| recorder.as_rooted())
++            .collect();
++        for recorder in recorders {
++            recorder.abort();
++        }
++    }
++
++    pub(crate) fn add_media_recorder(&self, recorder: &MediaRecorder) {
++        self.media_recorders
++            .borrow_mut()
++            .push(Dom::from_ref(recorder));
++    }
++
++    pub(crate) fn remove_media_recorder(&self, recorder: &MediaRecorder) {
++        self.media_recorders
++            .borrow_mut()
++            .retain(|other| *other != recorder);
+     }
+ 
+     /// Turn on the devices of tracks that were enabled while the document was not in view.
+@@ -5331,6 +5355,7 @@ impl Window {
+             local_storage: Default::default(),
+             cookie_store: Default::default(),
+             speech_synthesis: Default::default(),
++            media_recorders: Default::default(),
+             status: DomRefCell::new(DOMString::new().traced()),
+             is_origin_keyed: Default::default(),
+             parent_info,

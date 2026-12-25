@@ -1,0 +1,1 @@
+**Render WebVTT cues as the specification does.** Cues get their boxes in the shadow tree of the video, `::cue` and `::cue()` style them, and `:past` and `:future` match around timestamps. Boxes that would overlap move, and all are placed again when the video changes size. See [the results](../../notes/safari-gap-media.md#captions).

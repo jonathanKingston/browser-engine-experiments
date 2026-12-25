@@ -52,10 +52,14 @@ class DashboardTests(unittest.TestCase):
         results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
         measured = [{"from": n, "to": n} for n in (1, 2, 3, 4)]
         # The full run already covers the first pair, and the last is beyond the estimate.
-        statuses = [{"d": "PASS"}, {"a": "PASS", "b": "CRASH"}, {"a": "PASS", "b": "PASS"}, {"c": "FAIL"}]
+        statuses = [{"d": ("FAIL", "PASS")}, {"a": ("FAIL", "PASS"), "b": ("PASS", "CRASH")},
+                    {"a": ("FAIL", "PASS"), "b": ("CRASH", "PASS")}, {"c": ("PASS", "FAIL")}]
         self.assertEqual(estimate(results, 1, 3, measured, statuses),
                          {"a": "PASS", "b": "PASS", "c": "PASS", "d": "FAIL"})
         self.assertEqual(results["a"], "FAIL")
+        # A pair on a backend that never passes the page can't take a pass away.
+        self.assertEqual(estimate(results, 1, 2, measured, [{}, {"a": ("FAIL", "TIMEOUT"), "b": ("FAIL", "TIMEOUT")}]),
+                         {**results, "a": "TIMEOUT"})
 
     def test_equal_gains_and_losses_keep_their_own_urls(self):
         priority = {"fixed", "lost", "stable"}

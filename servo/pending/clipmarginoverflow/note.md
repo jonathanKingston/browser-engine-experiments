@@ -1,0 +1,1 @@
+**Count content in the `overflow-clip-margin` as scrollable overflow.** What is painted in the margin of a box with `overflow: clip` can now be scrolled to in an ancestor. Drop when upstream Servo does this.
