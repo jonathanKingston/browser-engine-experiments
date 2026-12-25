@@ -1,0 +1,1 @@
+**Space synthetic bold text as Safari does on a Mac.** Each glyph was widened by whole pixels, 1px in small text. That made a line of 100 letters about 60px too long at 14px. The extra width is now a 36th of the font size. The strokes themselves are drawn as before. No page changes on 3,681 font and text pages. Drop when upstream does the same.

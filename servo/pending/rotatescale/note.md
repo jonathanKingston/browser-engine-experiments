@@ -1,0 +1,1 @@
+**Apply the `scale` property before `rotate`.** An element with both, and different scales for x and y, came out skewed the wrong way. [CSS Transforms](https://drafts.csswg.org/css-transforms-2/#ctm) puts them in the order `translate`, `rotate`, `scale`, so a point is scaled first. On 1,096 transform pages, two more pass and nothing is lost. Drop when upstream fixes the order.
