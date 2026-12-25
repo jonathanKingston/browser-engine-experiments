@@ -9,11 +9,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, build, burndown,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, browser_name, build, burndown,
     by_age, by_removal, devtools_measure, estimate,
     first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness, safari_sites,
     multiprocess_measure, paired, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
-    site_report_measure, speed_changes, tls_measure, webgl_measure, webgl_suite, write,
+    site_report_measure, speed, speed_changes, tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_dashboard import TEMPLATE
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference, settled
@@ -358,6 +358,36 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("svgroot", TEMPLATE.read_text().split('<details id="recurring">')[1].split("</details>")[0])
         self.assertNotRegex(TEMPLATE.read_text(), r"r\.svgroot")
 
+    def check_speed(self, speed):
+        ratios = [row["ratio"] for row in speed["suites"]]
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        # The time of all suites is the geometric mean of their own ratios.
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["runs"][-1]["against"]["ratio"], places=3)
+        for run in speed["runs"]:
+            self.assertEqual(PINS["patches"][run["number"] - 1]["name"], run["stage"])
+        for row in [*speed["suites"], *(run["against"] for run in speed["runs"])]:
+            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
+        self.assertFalse(set(speed["left_out"]) & {row["name"] for row in speed["suites"]})
+
+    def test_browser_versions_are_short(self):
+        self.assertEqual(browser_name("chrome", "Google Chrome 159.0.8154.112"), "Chrome 159")
+        self.assertEqual(browser_name("firefox", "Mozilla Firefox 153.0.1"), "Firefox 153.0.1")
+        self.assertEqual(browser_name("safari", "unknown"), "Safari")
+
+    def test_speed_leaves_out_a_score_without_every_test(self):
+        def result(scores, **times):
+            return {"scores": scores, "ms": times}
+
+        run = {"stage": "builtin", "date": "2026-12-25", "machine": {}, "browsers": {"series": "Servo", "base": "Servo", "chrome": "159.0"},
+               "results": {"series": result([10, 12], A=[4, 4], B=[2, 2]), "base": {**result([9, 9], A=[2, 2]), "skipped": ["B"]},
+                           "chrome": result([20, None], A=[1, None], B=[1, None])}}
+        found = speed("jetstream", {"runs": [run]}, {"builtin": 1})
+        self.assertNotIn("base", found["runs"][0])
+        self.assertEqual((found["runs"][0]["series"]["score"], found["runs"][0]["chrome"]["rounds"]), (11, 1))
+        self.assertAlmostEqual(found["runs"][0]["against"]["ratio"], 2)
+        self.assertEqual((found["left_out"], [row["name"] for row in found["suites"]]), (["B"], ["A"]))
+        self.assertEqual(found["suites"][0]["ms"], {"series": 4, "base": 2, "chrome": 1})
+
     def test_saved_results_add_up(self):
         data = build()
         everything = build(tentative=True)
@@ -492,16 +522,9 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
-        speed = data["speed"]
-        ratios = [row["ratio"] for row in speed["suites"]]
-        self.assertEqual(ratios, sorted(ratios, reverse=True))
-        # The time of all suites is the geometric mean of their own ratios.
-        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["runs"][-1]["against"]["ratio"], places=3)
-        for run in speed["runs"]:
-            self.assertEqual(PINS["patches"][run["number"] - 1]["name"], run["stage"])
-        for row in [*speed["suites"], *(run["against"] for run in speed["runs"])]:
-            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
-        self.assertFalse(set(speed["left_out"]) & {row["name"] for row in speed["suites"]})
+        for benchmark in data["speed"]:
+            with self.subTest(benchmark["key"]):
+                self.check_speed(benchmark)
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
