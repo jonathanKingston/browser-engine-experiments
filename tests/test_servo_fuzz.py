@@ -15,6 +15,8 @@ import servo_fuzz as fuzz
 # process and directory, then hang.
 BROWSER = """#!/usr/bin/env python3
 import os, sys, time
+if "--help" in sys.argv:
+    sys.exit()
 here = os.path.dirname(os.path.abspath(__file__))
 try:
     os.close(os.open(os.path.join(here, "first"), os.O_CREAT | os.O_EXCL))

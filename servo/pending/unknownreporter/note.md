@@ -1,0 +1,1 @@
+**Ignore a memory reporter that never registered.** The constellation unregisters the reporter of each content process that ends, but a process can end before it registers one, and the memory profiler panicked. Drop when upstream Servo does the same.

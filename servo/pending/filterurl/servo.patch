@@ -1,0 +1,1047 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9480,6 +9480,7 @@ dependencies = [
+  "phf",
+  "quickcheck",
+  "rayon",
++ "resvg",
+  "rustc-hash 2.1.4",
+  "selectors",
+  "serde",
+diff --git a/components/layout/Cargo.toml b/components/layout/Cargo.toml
+--- a/components/layout/Cargo.toml
++++ b/components/layout/Cargo.toml
+@@ -52,6 +52,7 @@ phf = { workspace = true }
+ pixels = { workspace = true }
+ profile_traits = { workspace = true }
+ rayon = { workspace = true }
++resvg = { workspace = true }
+ rustc-hash = { workspace = true }
+ script = { workspace = true }
+ script_traits = { workspace = true }
+diff --git a/components/layout/display_list/filter.rs b/components/layout/display_list/filter.rs
+new file mode 100644
+--- /dev/null
++++ b/components/layout/display_list/filter.rs
+@@ -0,0 +1,483 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! References to SVG `<filter>` elements in `filter` and `backdrop-filter`.
++//!
++//! An SVG document with one box resolves the units, defaults and references of the primitives.
++//! WebRender then draws the resulting graph.
++
++use std::fmt::Write;
++
++use layout_api::SVGFilters;
++use resvg::usvg;
++use resvg::usvg::filter::Filter;
++use resvg::usvg::filtra_types::{
++    BlendMode, ColorInterpolation, ColorMatrix, CompositeOperator, Input, MorphologyOperator,
++    Primitive, Rect, TransferFunction,
++};
++use style::color::{AbsoluteColor, ColorSpace};
++use style::properties::ComputedValues;
++use style::values::computed::Filter as ComputedFilter;
++use style::values::computed::url::ComputedUrl;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
++use webrender_api::{
++    ColorF, ComponentTransferFuncType, FilterData, FilterOp, FilterOpGraphNode,
++    FilterOpGraphPictureBufferId, FilterOpGraphPictureReference, SVGFE_GRAPH_MAX,
++};
++
++use crate::display_list::conversions::FilterToWebRender;
++
++#[derive(Default)]
++pub(super) struct WebRenderFilters {
++    pub operations: Vec<FilterOp>,
++    pub data: Vec<FilterData>,
++}
++
++impl WebRenderFilters {
++    /// The filters for a box with this border box. Without `svg_filters`, references to `<filter>`
++    /// elements have no effect.
++    pub(super) fn new(
++        filters: &[ComputedFilter],
++        style: &ComputedValues,
++        border_box: LayoutRect,
++        svg_filters: Option<&SVGFilters>,
++    ) -> Self {
++        if let Some(svg_filters) = svg_filters &&
++            filters
++                .iter()
++                .any(|filter| matches!(filter, ComputedFilter::Url(_))) &&
++            let Some(graph) = FilterGraph::new(filters, style, border_box, svg_filters)
++        {
++            return graph.filters;
++        }
++        Self {
++            operations: filters
++                .iter()
++                .map(|filter| FilterToWebRender::to_webrender(filter, style))
++                .collect(),
++            data: Vec::new(),
++        }
++    }
++}
++
++/// <https://drafts.csswg.org/css-values-4/#local-urls>
++fn referenced_filter<'a>(url: &ComputedUrl, svg_filters: &'a SVGFilters) -> Option<&'a str> {
++    let key = if url.is_fragment() {
++        svg_filters.get(&format!("#{}", url.url()?.fragment()?))
++    } else {
++        svg_filters.get(url.url()?.as_str())
++    };
++    key.map(|filter| &**filter)
++}
++
++fn css_color(color: AbsoluteColor) -> String {
++    let color = color.to_color_space(ColorSpace::Srgb);
++    let [red, green, blue] = [color.components.0, color.components.1, color.components.2]
++        .map(|component| (component.clamp(0.0, 1.0) * 255.0).round());
++    format!("rgba({red}, {green}, {blue}, {})", color.alpha)
++}
++
++/// The filter functions as SVG markup, and the definitions of the filters that they refer to.
++fn write_filters(
++    filters: &[ComputedFilter],
++    style: &ComputedValues,
++    svg_filters: &SVGFilters,
++) -> Option<(String, String)> {
++    // The lengths in the elements do not have the zoom.
++    let zoom = style.effective_zoom.value();
++    let mut functions = String::new();
++    let mut definitions = String::new();
++    for (index, filter) in filters.iter().enumerate() {
++        match filter {
++            ComputedFilter::Blur(radius) => write!(functions, "blur({}px) ", radius.px() / zoom),
++            ComputedFilter::Brightness(amount) => write!(functions, "brightness({}) ", amount.0),
++            ComputedFilter::Contrast(amount) => write!(functions, "contrast({}) ", amount.0),
++            ComputedFilter::Grayscale(amount) => write!(functions, "grayscale({}) ", amount.0),
++            ComputedFilter::HueRotate(angle) => {
++                write!(functions, "hue-rotate({}deg) ", angle.degrees())
++            },
++            ComputedFilter::Invert(amount) => write!(functions, "invert({}) ", amount.0),
++            ComputedFilter::Opacity(amount) => write!(functions, "opacity({}) ", amount.0),
++            ComputedFilter::Saturate(amount) => write!(functions, "saturate({}) ", amount.0),
++            ComputedFilter::Sepia(amount) => write!(functions, "sepia({}) ", amount.0),
++            ComputedFilter::DropShadow(shadow) => write!(
++                functions,
++                "drop-shadow({} {}px {}px {}px) ",
++                css_color(style.resolve_color(&shadow.color)),
++                shadow.horizontal.px() / zoom,
++                shadow.vertical.px() / zoom,
++                shadow.blur.px() / zoom,
++            ),
++            ComputedFilter::Url(url) => {
++                // A reference to an element that does not exist has no effect.
++                let Some(filter) = referenced_filter(url, svg_filters) else {
++                    continue;
++                };
++                // Other documents and other filters can use the same ID.
++                let id = format!("servo-filter-{index}");
++                definitions.push_str(&filter.replacen(layout_api::SVG_FILTER_ID, &id, 1));
++                write!(functions, "url(#{id}) ")
++            },
++        }
++        .ok()?;
++    }
++    Some((functions, definitions))
++}
++
++struct FilterGraph {
++    filters: WebRenderFilters,
++    origin: LayoutPoint,
++    zoom: f32,
++}
++
++impl FilterGraph {
++    fn new(
++        filters: &[ComputedFilter],
++        style: &ComputedValues,
++        border_box: LayoutRect,
++        svg_filters: &SVGFilters,
++    ) -> Option<Self> {
++        let zoom = style.effective_zoom.value();
++        let (functions, definitions) = write_filters(filters, style, svg_filters)?;
++        if functions.is_empty() {
++            return Some(Self {
++                filters: Default::default(),
++                origin: border_box.min,
++                zoom,
++            });
++        }
++        let (width, height) = (border_box.width() / zoom, border_box.height() / zoom);
++        let (viewport_width, viewport_height) = (width.max(1.0), height.max(1.0));
++        let source = format!(
++            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
++             width=\"{viewport_width}\" height=\"{viewport_height}\"><defs>{definitions}</defs>\
++             <g filter=\"{functions}\"><rect width=\"{width}\" height=\"{height}\"/></g></svg>"
++        );
++        let tree = usvg::Tree::from_str(
++            &source,
++            &usvg::Options::default(),
++            &usvg::Resolvers::default(),
++        )
++        .ok()?;
++        let mut graph = Self {
++            filters: Default::default(),
++            origin: border_box.min,
++            zoom,
++        };
++        let filtered = tree.root().children().iter().find_map(|node| match node {
++            usvg::Node::Group(group) if !group.filters().is_empty() => Some(group),
++            _ => None,
++        });
++        let Some(group) = filtered else {
++            // A filter without primitives, or with an invalid region, disables the drawing.
++            graph.flood(border_box, ColorF::TRANSPARENT);
++            return Some(graph);
++        };
++        let mut source = None;
++        for filter in group.filters() {
++            source = Some(graph.add_filter(filter, source)?);
++        }
++        (graph.filters.operations.len() < SVGFE_GRAPH_MAX).then_some(graph)
++    }
++
++    fn push(&mut self, operation: FilterOp) -> i16 {
++        self.filters.operations.push(operation);
++        (self.filters.operations.len() - 1) as i16
++    }
++
++    fn flood(&mut self, subregion: LayoutRect, color: ColorF) -> i16 {
++        self.push(FilterOp::SVGFEFlood {
++            node: node(false, &[], subregion),
++            color,
++        })
++    }
++
++    fn rect(&self, rect: Rect) -> LayoutRect {
++        let origin = LayoutPoint::new(
++            self.origin.x + rect.x * self.zoom,
++            self.origin.y + rect.y * self.zoom,
++        );
++        let size = LayoutSize::new(rect.width.max(0.0), rect.height.max(0.0)) * self.zoom;
++        LayoutRect::from_origin_and_size(origin, size)
++    }
++
++    /// Add the primitives of one filter. Its source graphic is the drawing of the box
++    /// or the output of the preceding filter.
++    fn add_filter(&mut self, filter: &Filter, source: Option<i16>) -> Option<i16> {
++        let region = self.rect(filter.region);
++        let graphic = match source {
++            // The filter region clips the source graphic.
++            Some(source) => self.push(FilterOp::SVGFEIdentity {
++                node: node(false, &[source], region),
++            }),
++            None => self.push(FilterOp::SVGFESourceGraphic {
++                node: node(false, &[], region),
++            }),
++        };
++        let mut alpha = None;
++        let mut results = Vec::with_capacity(filter.nodes().len());
++        for (primitive, subregion) in filter.nodes().iter().zip(filter.subregions()) {
++            let subregion = self.rect(subregion).intersection(&region).unwrap_or(
++                LayoutRect::from_origin_and_size(region.min, LayoutSize::zero()),
++            );
++            let inputs: Vec<_> = primitive
++                .inputs
++                .iter()
++                .map(|input| match input {
++                    Input::SourceGraphic => graphic,
++                    Input::SourceAlpha => *alpha.get_or_insert_with(|| {
++                        self.push(FilterOp::SVGFEToAlpha {
++                            node: node(false, &[graphic], region),
++                        })
++                    }),
++                    Input::Result(index) => results[*index],
++                })
++                .collect();
++            let linear = primitive.color_interpolation == ColorInterpolation::LinearRgb;
++            let result = self.add_primitive(&primitive.primitive, &inputs, linear, subregion)?;
++            results.push(result);
++            if self.filters.operations.len() >= SVGFE_GRAPH_MAX {
++                return None;
++            }
++        }
++        results.last().copied()
++    }
++
++    /// The output of a primitive, or `None` if WebRender cannot draw it.
++    fn add_primitive(
++        &mut self,
++        primitive: &Primitive<usvg::Group>,
++        inputs: &[i16],
++        linear: bool,
++        subregion: LayoutRect,
++    ) -> Option<i16> {
++        let zoom = self.zoom;
++        let node = node(linear, inputs, subregion);
++        let operation = match primitive {
++            Primitive::Blend(blend) => match blend.mode {
++                BlendMode::Normal => FilterOp::SVGFEBlendNormal { node },
++                BlendMode::Multiply => FilterOp::SVGFEBlendMultiply { node },
++                BlendMode::Screen => FilterOp::SVGFEBlendScreen { node },
++                BlendMode::Overlay => FilterOp::SVGFEBlendOverlay { node },
++                BlendMode::Darken => FilterOp::SVGFEBlendDarken { node },
++                BlendMode::Lighten => FilterOp::SVGFEBlendLighten { node },
++                BlendMode::ColorDodge => FilterOp::SVGFEBlendColorDodge { node },
++                BlendMode::ColorBurn => FilterOp::SVGFEBlendColorBurn { node },
++                BlendMode::HardLight => FilterOp::SVGFEBlendHardLight { node },
++                BlendMode::SoftLight => FilterOp::SVGFEBlendSoftLight { node },
++                BlendMode::Difference => FilterOp::SVGFEBlendDifference { node },
++                BlendMode::Exclusion => FilterOp::SVGFEBlendExclusion { node },
++                BlendMode::Hue => FilterOp::SVGFEBlendHue { node },
++                BlendMode::Saturation => FilterOp::SVGFEBlendSaturation { node },
++                BlendMode::Color => FilterOp::SVGFEBlendColor { node },
++                BlendMode::Luminosity => FilterOp::SVGFEBlendLuminosity { node },
++            },
++            Primitive::ColorMatrix(matrix) => FilterOp::SVGFEColorMatrix {
++                node,
++                // WebRender reads the matrix by columns.
++                values: {
++                    let rows = color_matrix(matrix);
++                    std::array::from_fn(|index| rows[index % 4 * 5 + index / 4])
++                },
++            },
++            Primitive::ComponentTransfer(transfer) => {
++                let functions = [
++                    &transfer.red,
++                    &transfer.green,
++                    &transfer.blue,
++                    &transfer.alpha,
++                ];
++                // WebRender's shader reads one table with the four channels of each entry together.
++                // WebRender writes 256 numbers of it for each function.
++                let table: Vec<f32> = (0..=u8::MAX)
++                    .flat_map(|value| {
++                        functions.map(|function| transfer_value(function, f32::from(value) / 255.0))
++                    })
++                    .collect();
++                let [r_values, g_values, b_values, a_values] =
++                    std::array::from_fn(|index| table[index * 256..(index + 1) * 256].to_vec());
++                self.filters.data.push(FilterData {
++                    func_r_type: ComponentTransferFuncType::Table,
++                    r_values,
++                    func_g_type: ComponentTransferFuncType::Table,
++                    g_values,
++                    func_b_type: ComponentTransferFuncType::Table,
++                    b_values,
++                    func_a_type: ComponentTransferFuncType::Table,
++                    a_values,
++                });
++                FilterOp::SVGFEComponentTransfer { node }
++            },
++            Primitive::Composite(composite) => match composite.operator {
++                CompositeOperator::Over => FilterOp::SVGFECompositeOver { node },
++                CompositeOperator::In => FilterOp::SVGFECompositeIn { node },
++                CompositeOperator::Out => FilterOp::SVGFECompositeOut { node },
++                CompositeOperator::Atop => FilterOp::SVGFECompositeATop { node },
++                CompositeOperator::Xor => FilterOp::SVGFECompositeXOR { node },
++                CompositeOperator::Lighter => FilterOp::SVGFECompositeLighter { node },
++                CompositeOperator::Arithmetic { k1, k2, k3, k4 } => {
++                    FilterOp::SVGFECompositeArithmetic {
++                        node,
++                        k1,
++                        k2,
++                        k3,
++                        k4,
++                    }
++                },
++            },
++            Primitive::DropShadow(shadow) => FilterOp::SVGFEDropShadow {
++                node,
++                color: color(shadow.color, shadow.opacity),
++                dx: shadow.dx * zoom,
++                dy: shadow.dy * zoom,
++                std_deviation_x: shadow.std_dev_x * zoom,
++                std_deviation_y: shadow.std_dev_y * zoom,
++            },
++            Primitive::Flood(flood) => FilterOp::SVGFEFlood {
++                node,
++                color: color(flood.color, flood.opacity),
++            },
++            Primitive::GaussianBlur(blur) => FilterOp::SVGFEGaussianBlur {
++                node,
++                std_deviation_x: blur.std_dev_x * zoom,
++                std_deviation_y: blur.std_dev_y * zoom,
++            },
++            Primitive::Merge(_) => {
++                let mut inputs = inputs.iter();
++                let Some(first) = inputs.next() else {
++                    return Some(self.flood(subregion, ColorF::TRANSPARENT));
++                };
++                let mut bottom = self.push(FilterOp::SVGFEIdentity {
++                    node: self::node(linear, &[*first], subregion),
++                });
++                for top in inputs {
++                    bottom = self.push(FilterOp::SVGFECompositeOver {
++                        node: self::node(linear, &[*top, bottom], subregion),
++                    });
++                }
++                return Some(bottom);
++            },
++            Primitive::Morphology(morphology) => {
++                let (radius_x, radius_y) = (morphology.radius_x * zoom, morphology.radius_y * zoom);
++                match morphology.operator {
++                    MorphologyOperator::Dilate => FilterOp::SVGFEMorphologyDilate {
++                        node,
++                        radius_x,
++                        radius_y,
++                    },
++                    MorphologyOperator::Erode => FilterOp::SVGFEMorphologyErode {
++                        node,
++                        radius_x,
++                        radius_y,
++                    },
++                }
++            },
++            Primitive::Offset(offset) => FilterOp::SVGFEOffset {
++                node,
++                offset_x: offset.dx * zoom,
++                offset_y: offset.dy * zoom,
++            },
++            // TODO: WebRender has the operations, but its shader does not draw them.
++            Primitive::ConvolveMatrix(_) |
++            Primitive::DiffuseLighting(_) |
++            Primitive::DisplacementMap(_) |
++            Primitive::Image(_) |
++            Primitive::SpecularLighting(_) |
++            Primitive::Tile(_) |
++            Primitive::Turbulence(_) => return None,
++        };
++        Some(self.push(operation))
++    }
++}
++
++fn node(linear: bool, inputs: &[i16], subregion: LayoutRect) -> FilterOpGraphNode {
++    let input = |index: usize| FilterOpGraphPictureReference {
++        buffer_id: inputs
++            .get(index)
++            .map_or(FilterOpGraphPictureBufferId::None, |input| {
++                FilterOpGraphPictureBufferId::BufferId(*input)
++            }),
++    };
++    FilterOpGraphNode {
++        linear,
++        input: input(0),
++        input2: input(1),
++        subregion,
++    }
++}
++
++fn color(color: usvg::filtra_types::Color, opacity: f32) -> ColorF {
++    let color = color.with_opacity(opacity);
++    ColorF::new(color.r, color.g, color.b, color.a)
++}
++
++/// <https://drafts.fxtf.org/filter-effects-1/#feColorMatrixElement>
++fn color_matrix(matrix: &ColorMatrix) -> [f32; 20] {
++    const LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
++    let mut values = ColorMatrix::IDENTITY;
++    match *matrix {
++        ColorMatrix::Matrix(matrix) => return matrix,
++        ColorMatrix::Saturate(amount) => {
++            const WEIGHTS: [f32; 3] = [0.213, 0.715, 0.072];
++            for row in 0..3 {
++                for column in 0..3 {
++                    let identity = if row == column { amount } else { 0.0 };
++                    values[row * 5 + column] = WEIGHTS[column] * (1.0 - amount) + identity;
++                }
++            }
++        },
++        ColorMatrix::HueRotate(angle) => {
++            const BASE: [f32; 9] = [
++                0.213, 0.715, 0.072, 0.213, 0.715, 0.072, 0.213, 0.715, 0.072,
++            ];
++            const COSINE: [f32; 9] = [
++                0.787, -0.715, -0.072, -0.213, 0.285, -0.072, -0.213, -0.715, 0.928,
++            ];
++            const SINE: [f32; 9] = [
++                -0.213, -0.715, 0.928, 0.143, 0.140, -0.283, -0.787, 0.715, 0.072,
++            ];
++            let (sine, cosine) = angle.to_radians().sin_cos();
++            for index in 0..9 {
++                values[index / 3 * 5 + index % 3] =
++                    BASE[index] + cosine * COSINE[index] + sine * SINE[index];
++            }
++        },
++        ColorMatrix::LuminanceToAlpha => {
++            values = [0.0; 20];
++            values[15..18].copy_from_slice(&LUMINANCE);
++        },
++    }
++    values
++}
++
++/// <https://drafts.fxtf.org/filter-effects-1/#feComponentTransferElement>
++fn transfer_value(function: &TransferFunction, value: f32) -> f32 {
++    let result = match function {
++        TransferFunction::Identity => value,
++        TransferFunction::Table(table) => match table.len() {
++            0 => value,
++            1 => table[0],
++            count => {
++                let position = value * (count - 1) as f32;
++                let index = (position as usize).min(count - 2);
++                table[index] + (position - index as f32) * (table[index + 1] - table[index])
++            },
++        },
++        TransferFunction::Discrete(table) => match table.len() {
++            0 => value,
++            count => table[((value * count as f32) as usize).min(count - 1)],
++        },
++        TransferFunction::Linear { slope, intercept } => slope * value + intercept,
++        TransferFunction::Gamma {
++            amplitude,
++            exponent,
++            offset,
++        } => amplitude * value.powf(*exponent) + offset,
++    };
++    if result.is_finite() {
++        result.clamp(0.0, 1.0)
++    } else {
++        0.0
++    }
++}
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -20,13 +20,15 @@ use fonts::{
+ };
+ use gradient::WebRenderGradient;
+ use kurbo::{Affine, BezPath, Shape};
+-use layout_api::{LayoutImageDestination, ReflowStatistics, SnapshotAreas, WritingModeExt};
++use layout_api::{
++    LayoutImageDestination, ReflowStatistics, SVGFilters, SnapshotAreas, WritingModeExt,
++};
+ use net_traits::image_cache::{
+     Image as CachedImage, ImageCacheRequest, RasterizationSize, VectorImageMetadata,
+ };
+ use net_traits::request::InternalRequest;
+ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, TouchAction};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+@@ -73,8 +75,8 @@ use wr::units::LayoutVector2D;
+ 
+ use crate::context::{ImageResolver, ResolveImageError, ResolvedImage};
+ use crate::display_list::background::{BackgroundLayers, BackgroundPainter};
+-use crate::display_list::conversions::FilterToWebRender;
+ pub(crate) use crate::display_list::conversions::ToWebRender;
++use crate::display_list::filter::WebRenderFilters;
+ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+ use crate::fieldset::LegendGap;
+ use crate::flow::inline::TypesetOrientation;
+@@ -101,6 +103,7 @@ mod column_slice;
+ mod conversions;
+ mod custom_highlight;
+ mod emphasis_marks;
++mod filter;
+ pub(crate) mod gradient;
+ mod hit_test;
+ mod hit_test_bounds;
+@@ -291,6 +294,11 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// The elements that are painted into images.
+     captured_nodes: &'a CapturedNodes,
+ 
++    /// The SVG filters that the `filter` properties can refer to.
++    svg_filters: &'a SVGFilters,
++    /// The frames that `svg_filters` must not apply to.
++    cross_origin_frames: &'a FxHashSet<PipelineId>,
++
+     /// The areas of all the images of a view transition.
+     snapshot_areas: &'a SnapshotAreas,
+ }
+@@ -350,6 +358,8 @@ impl DisplayListBuilder<'_> {
+         font_palette_values: &FontPaletteValues,
+         font_context: &FontContext,
+         color_glyph_images: &mut ColorGlyphImages,
++        svg_filters: &SVGFilters,
++        cross_origin_frames: &FxHashSet<PipelineId>,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -408,6 +418,8 @@ impl DisplayListBuilder<'_> {
+             column_slices: column_slice::ColumnSlices::new(&stacking_context_tree.column_fragments),
+             highlighted_text,
+             captured_nodes: &stacking_context_tree.captured_nodes,
++            svg_filters,
++            cross_origin_frames,
+             snapshot_areas,
+         };
+ 
+@@ -869,6 +881,7 @@ impl DisplayListBuilder<'_> {
+ 
+         let mix_blend_mode;
+         let mut filters: Vec<_>;
++        let filter_data;
+         let mut stacking_context_flags = StackingContextFlags::empty();
+         let mut needs_backdrop_root_surface = false;
+         match &stacking_context.fragment {
+@@ -904,12 +917,24 @@ impl DisplayListBuilder<'_> {
+                 }
+ 
+                 // Create the filter pipeline.
+-                filters = effects
+-                    .filter
+-                    .0
+-                    .iter()
+-                    .map(|filter| FilterToWebRender::to_webrender(filter, &style))
+-                    .collect();
++                let border_box = fragment
++                    .border_rect()
++                    .translate(stacking_context.containing_block_origin.to_vector())
++                    .to_webrender();
++                WebRenderFilters {
++                    operations: filters,
++                    data: filter_data,
++                } = WebRenderFilters::new(
++                    &effects.filter.0,
++                    &style,
++                    border_box,
++                    // Timing the filters would tell this page what such a frame shows.
++                    stacking_context
++                        .frames
++                        .iter()
++                        .all(|frame| !self.cross_origin_frames.contains(frame))
++                        .then_some(self.svg_filters),
++                );
+                 if effects.opacity != 1.0 {
+                     filters.push(wr::FilterOp::Opacity(
+                         effects.opacity.into(),
+@@ -922,6 +947,7 @@ impl DisplayListBuilder<'_> {
+             StackingContextFragments::Root if is_blend_container => {
+                 mix_blend_mode = MixBlendMode::Normal;
+                 filters = Vec::new();
++                filter_data = Vec::new();
+             },
+             _ => return false,
+         };
+@@ -971,7 +997,7 @@ impl DisplayListBuilder<'_> {
+             TransformStyle::Flat,
+             mix_blend_mode,
+             &filters,
+-            &[], // filter_datas
++            &filter_data,
+             wr::RasterSpace::Screen,
+             stacking_context_flags,
+             None, // snapshot
+@@ -2751,18 +2777,24 @@ impl<'a> BuilderForBoxFragment<'a> {
+         }
+         let effects = style.get_effects();
+ 
+-        let filters: Vec<_> = effects
+-            .backdrop_filter
+-            .0
+-            .iter()
+-            .map(|filter| FilterToWebRender::to_webrender(filter, style))
+-            .collect();
++        let filters = WebRenderFilters::new(
++            &effects.backdrop_filter.0,
++            style,
++            self.border_rect,
++            // Any frame of the page can be behind this box.
++            builder
++                .cross_origin_frames
++                .is_empty()
++                .then_some(builder.svg_filters),
++        );
+ 
+         let mut common = builder.common_properties(state, self.border_rect, style);
+         if let Some(clip_chain_id) = self.border_edge_clip(builder, state, false) {
+             common.clip_chain_id = clip_chain_id;
+         }
+-        builder.wr().push_backdrop_filter(&common, &filters, &[]);
++        builder
++            .wr()
++            .push_backdrop_filter(&common, &filters.operations, &filters.data);
+     }
+ 
+     fn build_background(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -15,7 +15,7 @@ use paint_api::display_list::{
+     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+ };
+ use rustc_hash::{FxHashMap, FxHashSet};
+-use servo_base::id::ScrollTreeNodeId;
++use servo_base::id::{PipelineId, ScrollTreeNodeId};
+ use servo_base::print_tree::PrintTree;
+ use servo_config::compat;
+ use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+@@ -663,6 +663,10 @@ pub struct StackingContext {
+ 
+     /// Whether or not any descendant of this [`StackingContext`] has a backdrop filter.
+     pub(crate) contains_backdrop_filter: bool,
++
++    /// The frames in this [`StackingContext`] and its descendants.
++    pub(crate) frames: Vec<PipelineId>,
++
+     /// Whether this belongs to a captured element that is painted into the image of an earlier
+     /// or a surrounding [`StackingContext`]. All boxes of an element are painted into one image.
+     pub(crate) continues_snapshot: bool,
+@@ -684,6 +688,7 @@ impl StackingContext {
+             reference_frame_info: None,
+             participates_in_a_3d_rendering_context: false,
+             contains_backdrop_filter: false,
++            frames: Vec::new(),
+             continues_snapshot: false,
+         }
+     }
+@@ -711,6 +716,7 @@ impl StackingContext {
+             fragment: StackingContextFragments::CapturedPage(key),
+             children: page,
+             contains_backdrop_filter: self.contains_backdrop_filter,
++            frames: self.frames.clone(),
+             ..Self::root(self.scroll_tree_node_id)
+         }];
+         self.children.extend(view_transition);
+@@ -745,6 +751,7 @@ impl StackingContext {
+             participates_in_a_3d_rendering_context: parent_info
+                 .participates_in_a_3d_rendering_context,
+             contains_backdrop_filter: false,
++            frames: Vec::new(),
+             continues_snapshot: false,
+         }
+     }
+@@ -939,7 +946,8 @@ impl Fragment {
+                     parent_info,
+                 );
+             },
+-            Fragment::Text(_) | Fragment::Image(_) | Fragment::IFrame(_) => {},
++            Fragment::IFrame(fragment) => stacking_context.frames.push(fragment.pipeline_id),
++            Fragment::Text(_) | Fragment::Image(_) => {},
+         }
+     }
+ }
+@@ -1358,6 +1366,9 @@ impl BoxFragment {
+         parent_stacking_context.contains_backdrop_filter |= child_stacking_context
+             .contains_backdrop_filter ||
+             style.has_backdrop_filter(self.base.flags);
++        parent_stacking_context
++            .frames
++            .extend_from_slice(&child_stacking_context.frames);
+ 
+         // Paint all the boxes of a split inline into the same image if they are siblings.
+         let captured_nodes = &stacking_context_tree.captured_nodes;
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -404,6 +404,10 @@ pub struct LayoutThread {
+ 
+     /// Same-document paths may change independently of the boxes that reference them.
+     svg_path_clips: Arc<layout_api::SVGPathClips>,
++    /// The markup of the `<filter>` elements in the document.
++    svg_filters: layout_api::SVGFilters,
++    /// The frames that `svg_filters` must not apply to.
++    cross_origin_frames: FxHashSet<PipelineId>,
+ 
+     /// The custom highlights to paint. These are kept out of the box tree, so that they can change
+     /// without layout.
+@@ -1578,6 +1582,8 @@ impl LayoutThread {
+             view_transition_captures: Default::default(),
+             old_snapshot_areas: Default::default(),
+             svg_path_clips: Default::default(),
++            svg_filters: Default::default(),
++            cross_origin_frames: Default::default(),
+             highlighted_text: Default::default(),
+             font_palette_values: Default::default(),
+             color_glyph_images: Default::default(),
+@@ -1803,6 +1809,14 @@ impl LayoutThread {
+             self.need_new_display_list.set(true);
+         }
+ 
++        if self.svg_filters != reflow_request.svg_filters ||
++            self.cross_origin_frames != reflow_request.cross_origin_frames
++        {
++            self.svg_filters = std::mem::take(&mut reflow_request.svg_filters);
++            self.cross_origin_frames = std::mem::take(&mut reflow_request.cross_origin_frames);
++            self.need_new_display_list.set(true);
++        }
++
+         // If there is a restyle, wait for the new styles.
+         if reflow_request.restyle.is_none() {
+             self.update_highlighted_text(&reflow_request);
+@@ -2727,6 +2741,8 @@ impl LayoutThread {
+                 &self.font_palette_values,
+                 &self.font_context,
+                 &mut color_glyph_images,
++                &self.svg_filters,
++                &self.cross_origin_frames,
+             );
+             self.paint_color_glyph_images(&mut color_glyph_images);
+             self.paint_api.send_display_list(
+@@ -2752,6 +2768,8 @@ impl LayoutThread {
+             &self.font_palette_values,
+             &self.font_context,
+             &mut color_glyph_images,
++            &self.svg_filters,
++            &self.cross_origin_frames,
+         );
+         self.paint_color_glyph_images(&mut color_glyph_images);
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -255,6 +255,7 @@ use crate::dom::selection::Selection;
+ use crate::dom::servoparser::ServoParser;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::storageevent::StorageEvent;
++use crate::dom::svg::svgfilterelement::SVGFilterElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::text::Text;
+@@ -734,6 +735,8 @@ pub(crate) struct Document {
+ 
+     /// Only visit potential local clip resources when preparing a reflow.
+     connected_clip_paths: DomRefCell<FxHashSet<Dom<Element>>>,
++    /// The connected SVG `<filter>` elements.
++    connected_filters: DomRefCell<FxHashSet<Dom<SVGFilterElement>>>,
+ 
+     /// [`NavigationTiming`] information for this [`Document`].
+     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
+@@ -4826,6 +4829,68 @@ impl Document {
+         clips
+     }
+ 
++    pub(crate) fn register_filter(&self, filter: &SVGFilterElement) {
++        self.connected_filters
++            .borrow_mut()
++            .insert(Dom::from_ref(filter));
++    }
++
++    pub(crate) fn unregister_filter(&self, filter: &SVGFilterElement) {
++        self.connected_filters
++            .borrow_mut()
++            .remove(&Dom::from_ref(filter));
++    }
++
++    /// The markup of the filters that CSS boxes can refer to.
++    pub(crate) fn svg_filters(&self, cx: &mut JSContext) -> layout_api::SVGFilters {
++        let mut markup = layout_api::SVGFilters::default();
++        let filters: Vec<_> = self
++            .connected_filters
++            .borrow()
++            .iter()
++            .map(|filter| DomRoot::from_ref(&**filter))
++            .collect();
++        for filter in filters {
++            let element = filter.upcast::<Element>();
++            let Some(id) = element.get_id() else { continue };
++            // Only the first element with this id in the document tree is a target.
++            if id.is_empty() || self.get_element_by_id(cx.no_gc(), &id).as_deref() != Some(element)
++            {
++                continue;
++            }
++            let Some(source) = filter.markup(cx) else {
++                continue;
++            };
++            let mut url = self.url();
++            url.set_fragment(Some(&id));
++            if let Some(fragment) = url.fragment() {
++                markup.insert(format!("#{fragment}"), source.clone());
++            }
++            markup.insert(url.as_str().to_owned(), source);
++        }
++        markup
++    }
++
++    /// Find the frames that show a document of another origin, or one that contains such a frame.
++    pub(crate) fn collect_cross_origin_frames(&self, frames: &mut FxHashSet<PipelineId>) -> bool {
++        let mut found = false;
++        for frame in self.iframes().iter() {
++            let Some(pipeline_id) = frame.pipeline_id() else {
++                continue;
++            };
++            let has_cross_origin =
++                ScriptThread::find_document(pipeline_id).is_none_or(|document| {
++                    !self.origin().same_origin(&*document.origin()) ||
++                        document.collect_cross_origin_frames(frames)
++                });
++            if has_cross_origin {
++                frames.insert(pipeline_id);
++                found = true;
++            }
++        }
++        found
++    }
++
+     pub(crate) fn register_embed(&self, embed: &Element) {
+         self.connected_embeds
+             .borrow_mut()
+@@ -6280,6 +6345,7 @@ impl Document {
+             responsive_images: Default::default(),
+             connected_embeds: Default::default(),
+             connected_clip_paths: Default::default(),
++            connected_filters: Default::default(),
+             navigation_timing: Default::default(),
+             resource_fetch_timing: RefCell::new(None),
+             was_created_via_cross_origin_redirects: Cell::new(false),
+diff --git a/components/script/dom/svg/svgfilterelement.rs b/components/script/dom/svg/svgfilterelement.rs
+--- a/components/script/dom/svg/svgfilterelement.rs
++++ b/components/script/dom/svg/svgfilterelement.rs
+@@ -3,28 +3,38 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+-use html5ever::{LocalName, Prefix};
++use html5ever::{LocalName, Prefix, local_name};
++use js::context::JSContext;
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
++use style::attr::AttrValue;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGFilterElementBinding::SVGFilterElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+-use crate::dom::node::Node;
++use crate::dom::element::Element;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
+ use crate::dom::svg::svganimatedenumeration::{
+     SVGAnimatedEnumeration, animated_enumeration_getter,
+ };
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::xmlserialization::serialize_node;
+ 
+ #[dom_struct]
+ pub(crate) struct SVGFilterElement {
+     svgelement: SVGElement,
+     animated_enumerations: MutNullableDom<SVGAnimatedEnumeration>,
+     animated_lengths: MutNullableDom<SVGAnimatedLength>,
++    /// The markup for layout, and the version of the subtree that it came from.
++    #[ignore_malloc_size_of = "Shared with layout"]
++    #[no_trace]
++    markup: DomRefCell<Option<(u64, Arc<str>)>>,
+ }
+ 
+ impl SVGFilterElement {
+@@ -37,6 +47,7 @@ impl SVGFilterElement {
+             svgelement: SVGElement::new_inherited(local_name, prefix, document),
+             animated_enumerations: Default::default(),
+             animated_lengths: Default::default(),
++            markup: Default::default(),
+         }
+     }
+ 
+@@ -56,6 +67,37 @@ impl SVGFilterElement {
+             proto,
+         )
+     }
++
++    /// This element as XML, with the ID that layout expects.
++    pub(crate) fn markup(&self, cx: &mut JSContext) -> Option<Arc<str>> {
++        let node = self.upcast::<Node>();
++        let version = node.inclusive_descendants_version();
++        if let Some((markup_version, markup)) = &*self.markup.borrow() &&
++            *markup_version == version
++        {
++            return Some(markup.clone());
++        }
++        // An inert document keeps the copy from loading resources.
++        let inert_document = self
++            .owner_document()
++            .appropriate_template_contents_owner_document(cx);
++        let copy = Node::clone(
++            cx,
++            node,
++            Some(&inert_document),
++            CloneChildrenFlag::CloneChildren,
++            None,
++        );
++        copy.downcast::<Element>()?.set_attribute(
++            cx,
++            &local_name!("id"),
++            AttrValue::from_atomic(layout_api::SVG_FILTER_ID.to_owned()),
++        );
++        // TODO: Resolve the styles and references that come from outside of the element.
++        let markup: Arc<str> = String::from(serialize_node(cx, &copy, false).ok()?).into();
++        *self.markup.borrow_mut() = Some((version, markup.clone()));
++        Some(markup)
++    }
+ }
+ 
+ impl SVGFilterElementMethods<crate::DomTypeHolder> for SVGFilterElement {
+@@ -71,4 +113,16 @@ impl VirtualMethods for SVGFilterElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
+     }
++
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.owner_document().register_filter(self);
++        }
++    }
++
++    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
++        self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.owner_document().unregister_filter(self);
++    }
+ }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3325,6 +3325,12 @@ impl Window {
+             registry.highlighted_text_for_reflow(cx.no_gc(), &document, restyle.is_some())
+         });
+ 
++        let svg_filters = document.svg_filters(cx);
++        let mut cross_origin_frames = Default::default();
++        if !svg_filters.is_empty() {
++            document.collect_cross_origin_frames(&mut cross_origin_frames);
++        }
++
+         // Send new document and relevant styles to layout.
+         let reflow = ReflowRequest {
+             document: document.upcast::<Node>().to_trusted_node_address(),
+@@ -3348,6 +3354,8 @@ impl Window {
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
+             scroll_snap_preferences: self.scroll_snap_preferences(),
+             svg_path_clips: document.svg_path_clips(cx.no_gc()),
++            svg_filters,
++            cross_origin_frames,
+             highlighted_text,
+             view_transition_captures: document.view_transition_captures(),
+         };
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -264,6 +264,12 @@ pub struct SVGPathClip {
+ /// which do not depend on the base URL.
+ pub type SVGPathClips = FxHashMap<String, SVGPathClip>;
+ 
++/// The ID of the filter in its markup in [`SVGFilters`].
++pub const SVG_FILTER_ID: &str = "servo-svg-filter";
++
++/// The markup of the SVG `<filter>` elements, by the same keys as [`SVGPathClips`].
++pub type SVGFilters = FxHashMap<String, Arc<str>>;
++
+ pub struct SVGElementData<'dom> {
+     /// The SVG's XML source represented as a base64 encoded `data:` url.
+     pub source: Option<Result<ServoUrl, ()>>,
+@@ -1187,6 +1193,11 @@ pub struct ReflowRequest {
+     pub scroll_snap_preferences: ScrollSnapPreferences,
+     /// Local SVG clip paths indexed by their resolved URLs.
+     pub svg_path_clips: SVGPathClips,
++    /// The `<filter>` elements that CSS boxes can refer to.
++    pub svg_filters: SVGFilters,
++    /// The frames that show, at any depth, a document of another origin. Those cannot be the
++    /// input of the filters above. This is empty if there are no filters.
++    pub cross_origin_frames: FxHashSet<PipelineId>,
+     /// The text with custom highlights, or `None` if neither that nor its style changed.
+     pub highlighted_text: Option<Vec<HighlightedText>>,
+     /// The elements that a view transition paints into images instead of into the page.

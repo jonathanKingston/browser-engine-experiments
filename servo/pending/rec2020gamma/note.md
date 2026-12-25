@@ -1,0 +1,1 @@
+**Use the 2.4 gamma for `rec2020`.** CSS Color 4 changed the transfer function of `color(rec2020 …)` from the camera curve of BT.2020 to the display curve of BT.1886, a power of 2.4. The conversions follow it. Drop when upstream changes the transfer function.

@@ -1,0 +1,1 @@
+**Reflect lists of elements in ARIA attributes.** `ariaLabelledByElements` and the other attributes with a list of elements work on elements and `ElementInternals`. The frozen array stays the same object until the elements change. Send upstream.

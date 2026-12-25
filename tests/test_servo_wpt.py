@@ -80,11 +80,12 @@ class ServoWptTest(unittest.TestCase):
 
 
 class RunInfoTest(unittest.TestCase):
-    def start(self, *extra, stage="base", binary="base", built="", ipv6=True, running=0, error=None):
+    def start(self, *extra, stage="base", binary="base", built="", ipv6=True, running=0, error=None,
+              script=""):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
-                f"out/servo/target/release/{binary}": f"#!/bin/sh\n# {built}\n", "urls.txt": "/a.html\n",
+                f"out/servo/target/release/{binary}": f"#!/bin/sh\n# {built}\n{script}\n", "urls.txt": "/a.html\n",
                 "wpt/tools/localpaths.py": "", "wpt/wptrunner/__init__.py": "",
                 "wpt/tools/webtransport/h3/webtransport_h3_server.py":
                     "async def _connect_to_server(host, port):\n    pass\n",
@@ -125,6 +126,14 @@ class RunInfoTest(unittest.TestCase):
         self.assertEqual(info["webrtc"], "libwebrtc")
         self.assertTrue(options[options.index("--binary") + 1].endswith("/base-libwebrtc"))
         self.assertEqual(options[options.index("--browser-version") + 1], "base")
+
+    def test_a_run_names_its_process_mode_if_the_build_can_change_it(self):
+        self.assertNotIn("--binary-arg=--single-process", self.start()[2])
+        options = self.start(script="echo --single-process")[2]
+        self.assertIn("--binary-arg=--single-process", options)
+        options = self.start("--multiprocess", running=2, script="echo --single-process")[2]
+        self.assertIn("--binary-arg=--multiprocess", options)
+        self.assertNotIn("--binary-arg=--single-process", options)
 
     def test_libwebrtc_is_the_default_from_its_last_stage(self):
         names = [item["name"] for item in PINS["patches"]]

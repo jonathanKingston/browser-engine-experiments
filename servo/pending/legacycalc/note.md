@@ -1,0 +1,1 @@
+**Serialize legacy colors with a math function as numbers.** `rgb(100% calc(…) 0%)` with a function that depends on the element kept its percentages. The components that are known are now numbers, as in the other color functions. Drop when upstream serializes these components as numbers.

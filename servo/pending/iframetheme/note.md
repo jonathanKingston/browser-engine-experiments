@@ -1,0 +1,1 @@
+**Give an `<iframe>` the color scheme of its element.** `prefers-color-scheme` in a frame followed the system. It now follows the used `color-scheme` of the `<iframe>` element, also across origins and in nested frames, and changes when that does. A theme that the frame sets for itself still wins. Drop when upstream passes the color scheme to frames.
