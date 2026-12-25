@@ -48,7 +48,7 @@ The `mozjs_sys` crate downloads a library that GCC 11.4 compiled. In `mozglue/mi
 
 The nine tests furthest behind Firefox score 34.8 as shipped, and 50.0 with that one file from Clang. `gbemu` goes from 44 to 134, and Firefox has 99.
 
-Clang's code is right. [The library this project publishes](spidermonkey.md) is compiled with Clang, so a build with the patched SpiderMonkey should not have the fault. That library was not measured. macOS builds use Clang too.
+Clang's code is right. [The library this project publishes](spidermonkey.md) is compiled with Clang, so a build with the patched SpiderMonkey should not have the fault. With it, `gbemu` scores 148 and `pdfjs` 167. A build that compiled the same SpiderMonkey with GCC scored 47 and 69. So `replay_servo.py` picks Clang on Linux when it compiles SpiderMonkey, unless `CC` or `CXX` is set. macOS builds use Clang too.
 
 ### 2. Every promise job asks for a new checkpoint
 
@@ -108,7 +108,7 @@ The function `JSContext::resetJitStackLimit` writes the limit to one field, read
 
 SpiderMonkey has many settings, and Servo's were compared with those of Firefox's content processes. Batches of jobs were one difference. The others:
 
-* **Compiled code stays writable in Firefox.** SpiderMonkey can keep the memory of compiled code read-only, and make it writable only while it changes it. Firefox turns that off in content processes, and Servo leaves it on. Turning it off gained about 7% in one set of six rounds, on ten tests that compile a lot, and 3% in a shorter one. It isn't changed here, because it is a choice about security: a script that can already write to any memory could then replace compiled code directly. Firefox's content processes run in a sandbox. Servo's don't by default. `--sandbox` turns one on, but only on x86-64 Linux and on Intel Macs.
+* **Compiled code stays writable in Firefox.** SpiderMonkey can keep the memory of compiled code read-only, and make it writable only while it changes it. Firefox turns that off in content processes, and Servo leaves it on. Turning it off gained about 7% in one set of six rounds, on ten tests that compile a lot, and 3% in a shorter one. Over the whole of JetStream it gained 2.5% in four rounds, and one of the four was slower. SpiderMonkey was compiled with GCC in those runs, in both modes. It isn't changed here, because it is a choice about security: a script that can already write to any memory could then replace compiled code directly. Firefox's content processes run in a sandbox. Servo's don't by default. `--sandbox` turns one on, but only on x86-64 Linux and on Intel Macs.
 * **Firefox collects single zones.** That gained 3% in the same tests, which is within the noise.
 
 ## WPT
@@ -142,6 +142,6 @@ JetStream is in the first table and shows no loss. The links are medians of 100 
 
 ## Not checked
 
-* The published library next to one compiled with GCC. Its machine code has the missing instruction in all the places that need it, and the whole benchmark ran with it.
+* The published library and one compiled with GCC in the same run. The scores above come from two runs.
 * An Arm processor, macOS, or an AMD processor. The first cause can't affect Arm.
 * Real sites over a network in both modes.

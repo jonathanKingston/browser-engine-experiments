@@ -236,6 +236,24 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
+def newest_clang():
+    """Return the suffix of the newest clang that can compile SpiderMonkey, or an empty one."""
+    versions = (f"-{number}" for number in range(40, 18, -1))
+    return next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+
+
+def engine_compilers():
+    """Name clang for a build of SpiderMonkey, unless the caller chose a compiler.
+
+    GCC, the default on Linux, leaves out an instruction that much of SpiderMonkey's speed depends on.
+    See servo/notes/javascript-speed.md.
+    """
+    suffix = newest_clang()
+    if platform.system() != "Linux" or not suffix or "CC" in os.environ or "CXX" in os.environ:
+        return {}
+    return {"CC": f"clang{suffix}", "CXX": f"clang++{suffix}"}
+
+
 def sanitizer_compilers(out, triple):
     """Write compilers that leave build scripts alone, and return the variables that name them.
 
@@ -243,8 +261,7 @@ def sanitizer_compilers(out, triple):
     them without the sanitizer's runtime. Their files are outside the target's own directory.
     A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
     """
-    versions = (f"-{number}" for number in range(40, 18, -1))
-    suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+    suffix = newest_clang()
     # bindgen must read the headers of the libclang that it loads.
     resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
     found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
@@ -320,7 +337,7 @@ def engine_variables(out, crates):
     library = json.loads(record.read_text()) if record.exists() else {}
     if (library.get("tree") != git(out / "mozjs", "write-tree")
             or library["system"] != f"{platform.machine()}-{platform.system()}"):
-        return {"MOZJS_FROM_SOURCE": "1"}
+        return {"MOZJS_FROM_SOURCE": "1", **engine_compilers()}
     archive = out / "mozjs-library" / f"{library['sha256']}.tar.gz"
     if not archive.exists():
         archive.parent.mkdir(exist_ok=True)
