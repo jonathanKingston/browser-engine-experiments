@@ -1,14 +1,16 @@
 import json
+import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import servo_sites
-from servo_sites import check, counts, encode, load, save, sites, summary, visit
+from servo_sites import check, counts, encode, load, record, save, sites, summary, visit
 from servo_score import PINS
 
 # Stands in for servoshell: a WebDriver server that loads, fails, times out, hangs or panics by URL.
@@ -59,7 +61,28 @@ def report(*rows):
             "browsers": {"servo": "Servo 1", "nightly": "Servo 0", "chrome": "Chrome 159"}, "sites": found}
 
 
+# Stands in for recording a site. It runs in its own process, so it can't be a mock.
+def capture(chrome, url, folder, limit, found):
+    os.setsid()
+    host = url.split("/")[2]
+    with (folder / "tries").open("a") as tries:
+        tries.write(host + " ")
+    if host == "hang.example":
+        time.sleep(600)
+    found.put({"status": 200, "answers": 3})
+
+
 class SitesTests(unittest.TestCase):
+    def test_a_site_that_hangs_is_kept_without_answers_and_the_next_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch("builtins.print"):
+            record("chrome", ["https://hang.example/", "https://a.example/"], Path(temp), 1, capture)
+            index = json.loads(Path(temp, "index.json").read_text())
+            self.assertEqual(index, {
+                "https://hang.example/": {"status": None, "error": "The recorder hung", "answers": 0},
+                "https://a.example/": {"status": 200, "answers": 3}})
+            self.assertEqual(json.loads(Path(temp, "hang.example.har").read_text()), {"log": {"entries": []}})
+            self.assertEqual(Path(temp, "tries").read_text(), "hang.example hang.example a.example ")
+
     def test_a_visit_ends_as_a_load_an_error_a_timeout_or_a_crash(self):
         with tempfile.TemporaryDirectory() as temp:
             driver = Path(temp) / "servoshell"
