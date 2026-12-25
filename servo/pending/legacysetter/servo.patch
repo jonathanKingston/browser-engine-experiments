@@ -1,0 +1,233 @@
+Subject: [PATCH] servo: Call the named setter of a legacy platform object once, and before the prototype chain
+
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index e82ec6250d8fdb4a768c0ab5506d47a7cb67c790..57b4b9d930409cbb499f7deb78d4426fa42e45e7 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -4387,6 +4387,8 @@ class CGDefineProxyHandler(CGAbstractMethod):
+             assert not self.descriptor.operations["IndexedGetter"]
+             assert not self.descriptor.operations["NamedGetter"]
+             customSet = "Some(proxyhandler::maybe_cross_origin_set_rawcx::<D>)"
++        elif self.descriptor.operations["NamedSetter"]:
++            customSet = "Some(set::<D>)"
+ 
+         getOwnEnumerablePropertyKeys = "own_property_keys::<D>"
+         if (
+@@ -7343,6 +7345,39 @@ class CGDOMJSProxyHandler_defineProperty(CGAbstractExternMethod):
+         return CGGeneric(self.getBody())
+ 
+ 
++class CGDOMJSProxyHandler_set(CGAbstractExternMethod):
++    def __init__(self, descriptor: Descriptor) -> None:
++        args = [
++            Argument("*mut RawJSContext", "cx"),
++            Argument("RawHandleObject", "proxy"),
++            Argument("RawHandleId", "id"),
++            Argument("RawHandleValue", "v"),
++            Argument("RawHandleValue", "receiver"),
++            Argument("*mut ObjectOpResult", "opresult"),
++        ]
++        CGAbstractExternMethod.__init__(self, descriptor, "set", "bool", args, templateArgs=["D: DomTypes"])
++        self.descriptor = descriptor
++
++    def getBody(self) -> str:
++        return dedent(
++            """
++            let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());
++            proxyhandler::set_with_named_setter(
++                &mut cx,
++                proxy,
++                id,
++                v,
++                receiver,
++                opresult,
++                defineProperty::<D>,
++            )
++            """
++        )
++
++    def definition_body(self) -> CGThing:
++        return CGGeneric(self.getBody())
++
++
+ class CGDOMJSProxyHandler_delete(CGAbstractExternMethod):
+     def __init__(self, descriptor: Descriptor) -> None:
+         args = [
+@@ -7395,22 +7430,27 @@ class CGDOMJSProxyHandler_delete(CGAbstractExternMethod):
+         elif self.descriptor.supportsNamedProperties() and not self.descriptor.hasLegacyUnforgeableMembers:
+             # <https://webidl.spec.whatwg.org/#legacy-platform-object-delete>
+             # A visible named property cannot be deleted without a named property deleter.
+-            condition = "id.is_string() || id.is_int()"
++            # An own property that was added before the name became supported hides the named property,
++            # also with [LegacyOverrideBuiltIns], as in other browsers.
++            set += dedent(
++                """
++                rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
++                get_expando_object(proxy, expando.handle_mut());
++                let mut is_hidden = false;
++                if !expando.is_null() && !JS_HasPropertyById(cx, expando.handle(), id, &mut is_hidden) {
++                    return false;
++                }
++                """
++            )
+             if not self.descriptor.overridesBuiltIns():
+                 set += dedent(
+                     """
+-                    rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+-                    get_expando_object(proxy, expando.handle_mut());
+-                    let mut is_hidden = false;
+-                    if !expando.is_null() && !JS_HasPropertyById(cx, expando.handle(), id, &mut is_hidden) {
+-                        return false;
+-                    }
+                     if !is_hidden && !has_property_on_prototype(cx, proxy, id, &mut is_hidden) {
+                         return false;
+                     }
+                     """
+                 )
+-                condition = f"!is_hidden && ({condition})"
++            condition = "!is_hidden && (id.is_string() || id.is_int())"
+             set += (
+                 f"if {condition} {{\n"
+                 f"{CGIndenter(CGProxyNamedGetter(self.descriptor)).define()}\n"
+@@ -8364,6 +8404,9 @@ class CGDescriptor(CGThing):
+                 if descriptor.needsCustomDefineProperty():
+                     cgThings.append(CGDOMJSProxyHandler_defineProperty(descriptor))
+ 
++                if descriptor.operations["NamedSetter"] and not descriptor.isMaybeCrossOriginObject():
++                    cgThings.append(CGDOMJSProxyHandler_set(descriptor))
++
+                 # We want to prevent indexed deleters from compiling at all.
+                 assert not descriptor.operations["IndexedDeleter"]
+ 
+diff --git a/components/script_bindings/proxyhandler.rs b/components/script_bindings/proxyhandler.rs
+index d4f40f359cba4ba0e74e63c2896652650b7aee38..8190700d2fd1f894c3f80ea3fe369384a62fb0c1 100644
+--- a/components/script_bindings/proxyhandler.rs
++++ b/components/script_bindings/proxyhandler.rs
+@@ -20,8 +20,8 @@ use js::jsapi::{
+     Handle as RawHandle, HandleId as RawHandleId, HandleObject as RawHandleObject,
+     HandleValue as RawHandleValue, HandleValueArray, IsWeakMapObject, IsWindowProxy,
+     JS_IsDeadWrapper, JSCLASS_EMULATES_UNDEFINED, JSClass, JSErrNum, JSFunctionSpec, JSITER_HIDDEN,
+-    JSITER_OWNONLY, JSITER_SYMBOLS, JSObject, JSPROP_READONLY, JSPropertySpec, JSString,
+-    MutableHandleIdVector as RawMutableHandleIdVector,
++    JSITER_OWNONLY, JSITER_SYMBOLS, JSObject, JSPROP_ENUMERATE, JSPROP_READONLY, JSPropertySpec,
++    JSString, MutableHandleIdVector as RawMutableHandleIdVector,
+     MutableHandleObject as RawMutableHandleObject, ObjectOpResult, PropertyDescriptor, ProxyClass,
+     SetDOMProxyInformation, SymbolCode, jsid,
+ };
+@@ -768,23 +768,28 @@ pub(crate) unsafe extern "C" fn maybe_cross_origin_set_rawcx<D: DomTypes>(
+ 
+         // Safe to enter the Realm of proxy now.
+         let mut realm = AutoRealm::new_from_handle(&mut realm, proxy);
++        ordinary_set(&mut realm, proxy, id, v, receiver, result)
++    }
++}
+ 
+-        // OrdinarySet
+-        // <https://tc39.es/ecma262/#sec-ordinaryset>
+-        rooted!(&in(&mut realm) let mut own_desc = PropertyDescriptor::default());
++/// <https://tc39.es/ecma262/#sec-ordinaryset>
++unsafe fn ordinary_set(
++    cx: &mut JSContext,
++    proxy: HandleObject,
++    id: HandleId,
++    v: HandleValue,
++    receiver: HandleValue,
++    result: *mut ObjectOpResult,
++) -> bool {
++    unsafe {
++        rooted!(&in(cx) let mut own_desc = PropertyDescriptor::default());
+         let mut is_none = false;
+-        if !JS_GetOwnPropertyDescriptorById(
+-            &mut realm,
+-            proxy,
+-            id,
+-            own_desc.handle_mut(),
+-            &mut is_none,
+-        ) {
++        if !JS_GetOwnPropertyDescriptorById(cx, proxy, id, own_desc.handle_mut(), &mut is_none) {
+             return false;
+         }
+ 
+         SetPropertyIgnoringNamedGetter(
+-            &mut realm,
++            cx,
+             proxy,
+             id,
+             v,
+@@ -799,6 +804,63 @@ pub(crate) unsafe extern "C" fn maybe_cross_origin_set_rawcx<D: DomTypes>(
+     }
+ }
+ 
++/// The type of the `defineProperty` trap of a proxy handler.
++type DefinePropertyTrap = unsafe extern "C" fn(
++    *mut RawJSContext,
++    RawHandleObject,
++    RawHandleId,
++    RawHandle<PropertyDescriptor>,
++    *mut ObjectOpResult,
++) -> bool;
++
++/// The `[[Set]]` method of a legacy platform object that has a named property setter:
++/// <https://webidl.spec.whatwg.org/#legacy-platform-object-set>
++///
++/// `define_property` is the `[[DefineOwnProperty]]` method of the object, which invokes the
++/// setter for every string.
++pub(crate) unsafe fn set_with_named_setter(
++    cx: &mut JSContext,
++    proxy: RawHandleObject,
++    id: RawHandleId,
++    v: RawHandleValue,
++    receiver: RawHandleValue,
++    result: *mut ObjectOpResult,
++    define_property: DefinePropertyTrap,
++) -> bool {
++    unsafe {
++        let proxy = HandleObject::from_raw(proxy);
++        let id = Handle::from_raw(id);
++        let v = Handle::from_raw(v);
++        let receiver = Handle::from_raw(receiver);
++
++        // Step 1. If O and Receiver are the same object, then:
++        // Step 1.1. If O implements an interface with an indexed property setter and P is an array
++        // index, then: (no interface has both setters)
++        // Step 1.2. If O implements an interface with a named property setter and P is a String,
++        // then:
++        if (id.is_string() || id.is_int()) &&
++            receiver.is_object() &&
++            receiver.to_object() == proxy.get()
++        {
++            // Step 1.2.1. Invoke the named property setter on O with P and V.
++            // Step 1.2.2. Return true.
++            rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
++            SetDataPropertyDescriptor(desc.handle_mut(), v, JSPROP_ENUMERATE as u32);
++            return define_property(
++                cx.raw_cx(),
++                proxy.into(),
++                id.into(),
++                desc.handle().into(),
++                result,
++            );
++        }
++
++        // Step 2. Let ownDesc be ? LegacyPlatformObjectGetOwnProperty(O, P, true).
++        // Step 3. Perform ? OrdinarySetWithOwnDescriptor(O, P, V, Receiver, ownDesc).
++        ordinary_set(cx, proxy, id, v, receiver, result)
++    }
++}
++
+ /// Implementation of `[[GetPrototypeOf]]` for [`Location`].
+ ///
+ /// [`Location`]: https://html.spec.whatwg.org/multipage/#location-getprototypeof
+diff --git a/components/script_bindings/webidls/HTMLFormElement.webidl b/components/script_bindings/webidls/HTMLFormElement.webidl
+index 21d23b68d9b6d0b97c30fa3bd396d6b879301db9..2d7b250a3b93822aeda231c3d4ec1c763e1c827f 100644
+--- a/components/script_bindings/webidls/HTMLFormElement.webidl
++++ b/components/script_bindings/webidls/HTMLFormElement.webidl
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ // https://html.spec.whatwg.org/multipage/#htmlformelement
+-[Exposed=Window, LegacyUnenumerableNamedProperties]
++[Exposed=Window, LegacyOverrideBuiltIns, LegacyUnenumerableNamedProperties]
+ interface HTMLFormElement : HTMLElement {
+   [HTMLConstructor] constructor();
+ 

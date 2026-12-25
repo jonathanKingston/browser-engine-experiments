@@ -1,0 +1,1 @@
+**Find a `<meta charset>` after the first 1024 bytes.** The scan goes on until the end of the `<head>`, as WebKit and Blink do. The specification stops at 1024 bytes and reads any tag before it. This also covers UTF-16 XML declarations, and XHR responses. `compat_meta_charset_in_long_head_enabled` controls it. Drop when the specification or the other browsers change.

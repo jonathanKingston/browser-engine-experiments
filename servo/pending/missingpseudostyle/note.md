@@ -1,0 +1,1 @@
+**Return the style of pseudo-elements that do not exist.** `getComputedStyle(element, "::before")` returned empty strings when the pseudo-element had no box. It now returns the style that the cascade gives, as CSSOM asks and other browsers do. Drop when upstream returns a style for these pseudo-elements.

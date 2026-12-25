@@ -1,0 +1,1 @@
+**Support `outline-offset: inset`.** The keyword from CSS UI 4 puts the outer edge of the outline on the border edge. It did not parse. Animations between it and a length are discrete. Drop when upstream supports `outline-offset: inset`.

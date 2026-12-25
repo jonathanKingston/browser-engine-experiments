@@ -1,0 +1,2233 @@
+diff --git a/components/layout/display_list/background.rs b/components/layout/display_list/background.rs
+--- a/components/layout/display_list/background.rs
++++ b/components/layout/display_list/background.rs
+@@ -230,6 +230,34 @@ impl<'a> BackgroundPainter<'a> {
+         }
+     }
+ 
++    /// Where this layer is clipped, relative to the border edge, if it paints on the box
++    /// itself and not on the scrollable area in it.
++    pub(super) fn clip_insets(
++        &self,
++        fragment_builder: &'a super::BuilderForBoxFragment,
++        layer_index: usize,
++    ) -> Option<units::LayoutSideOffsets> {
++        if self.painting_area_override.is_some() {
++            return None;
++        }
++        if self.positioning_area_override.is_some() {
++            return Some(units::LayoutSideOffsets::zero());
++        }
++        Some(
++            match get_cyclic(&self.style.get_background().background_clip.0, layer_index) {
++                Clip::ContentBox | Clip::FillBox => fragment_builder.content_edge_insets(),
++                Clip::PaddingBox => fragment_builder.padding_edge_insets(),
++                _ if self
++                    .local_scrollable_area(fragment_builder, layer_index)
++                    .is_some() =>
++                {
++                    fragment_builder.padding_edge_insets()
++                },
++                _ => units::LayoutSideOffsets::zero(),
++            },
++        )
++    }
++
+     /// Get the [`wr::CommonItemProperties`] for this background. This includes any clipping
+     /// established by border radii as well as special clipping and spatial node assignment
+     /// necessary for `background-attachment`.
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -12,7 +12,7 @@ use style::dom::OpaqueNode;
+ use style::values::computed::basic_shape::{BasicShape, ClipPath, PathOrShapeFunction};
+ use style::values::generics::basic_shape::{FillRule, ShapeBox, ShapeGeometryBox};
+ use webrender_api::BorderRadius;
+-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutVector2D};
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutVector2D};
+ 
+ use super::mask::{ContainingRects, MaskImage, MaskedContent};
+ use super::{BuilderForBoxFragment, ToWebRender, compute_margin_box_radius, offset_radii};
+@@ -84,20 +84,63 @@ pub(crate) struct ClipMask {
+     /// The origin of the reference box. The mask moves with it when WebRender
+     /// snaps the box to device pixels.
+     pub origin: LayoutPoint,
+-    /// The mask is the union of these paths.
++    /// Each path shows or hides what is inside it, over the ones before it.
+     #[ignore_malloc_size_of = "BezPath does not implement MallocSizeOf"]
+-    pub paths: Vec<(BezPath, FillRule)>,
++    pub paths: Vec<MaskPath>,
++    /// Whether each of the masked boxes needs the mask, since they have no stacking
++    /// context of their own that is clipped to it.
++    pub is_shared: bool,
+ }
+ 
+-impl ClipMask {
+-    pub(crate) fn bounds(&self) -> kurbo::Rect {
+-        self.paths
++pub(crate) struct MaskPath {
++    pub path: BezPath,
++    pub fill_rule: FillRule,
++    pub visible: bool,
++}
++
++impl MaskPath {
++    pub(crate) fn visible(path: BezPath, fill_rule: FillRule) -> Self {
++        Self {
++            path,
++            fill_rule,
++            visible: true,
++        }
++    }
++
++    /// An area that contains everything the paths show.
++    pub(crate) fn bounds(paths: &[Self]) -> kurbo::Rect {
++        // Every kind of mask that hides something starts with the area that it is for.
++        let is_union = paths.iter().all(|path| path.visible);
++        paths
+             .iter()
+-            .map(|(path, _)| path.bounding_box())
++            .take(if is_union { paths.len() } else { 1 })
++            .map(|path| path.path.bounding_box())
+             .reduce(|bounds, path| bounds.union(path))
+             .unwrap_or_default()
+     }
+ 
++    /// Whether the paths show `point`.
++    pub(crate) fn show_point(paths: &[Self], point: LayoutPoint) -> bool {
++        let point = Point::new(point.x.into(), point.y.into());
++        paths
++            .iter()
++            .rfind(|path| {
++                let winding = path.path.winding(point);
++                if path.fill_rule == FillRule::Evenodd {
++                    winding % 2 != 0
++                } else {
++                    winding != 0
++                }
++            })
++            .is_some_and(|path| path.visible)
++    }
++}
++
++impl ClipMask {
++    pub(crate) fn bounds(&self) -> kurbo::Rect {
++        MaskPath::bounds(&self.paths)
++    }
++
+     /// An `image/svg+xml` data URL that fills the paths, offset by `offset`, over
+     /// `rect`. Coordinates are relative to `rect`, so a box that moves by whole
+     /// pixels reuses the image.
+@@ -110,15 +153,30 @@ impl ClipMask {
+             rect.width(),
+             rect.height(),
+         );
+-        for (path, rule) in &self.paths {
++        let has_holes = self.paths.iter().any(|path| !path.visible);
++        let area = format!(
++            "x='0' y='0' width='{}' height='{}'",
++            rect.width(),
++            rect.height()
++        );
++        if has_holes {
++            svg.push_str(&format!("<mask id='m' maskUnits='userSpaceOnUse' {area}>"));
++        }
++        for path in &self.paths {
+             svg.push_str(&format!(
+-                "<path fill='white' fill-rule='{}' d='{}'/>",
+-                if *rule == FillRule::Evenodd {
++                "<path fill='{}' fill-rule='{}' d='{}'/>",
++                if path.visible { "white" } else { "black" },
++                if path.fill_rule == FillRule::Evenodd {
+                     "evenodd"
+                 } else {
+                     "nonzero"
+                 },
+-                (offset * path).to_svg(),
++                (offset * &path.path).to_svg(),
++            ));
++        }
++        if has_holes {
++            svg.push_str(&format!(
++                "</mask><rect fill='white' mask='url(#m)' {area}/>"
+             ));
+         }
+         svg.push_str("</svg>");
+@@ -135,15 +193,7 @@ impl ClipMask {
+     }
+ 
+     pub(crate) fn contains(&self, point: LayoutPoint) -> bool {
+-        let point = Point::new(point.x.into(), point.y.into());
+-        self.paths.iter().any(|(path, rule)| {
+-            let winding = path.winding(point);
+-            if *rule == FillRule::Evenodd {
+-                winding % 2 != 0
+-            } else {
+-                winding != 0
+-            }
+-        })
++        MaskPath::show_point(&self.paths, point)
+     }
+ }
+ 
+@@ -228,20 +278,17 @@ impl StackingContextTreeClipStore {
+         Some(id)
+     }
+ 
+-    /// Clip to the union of the given paths through an image mask over its bounds.
+-    fn add_mask(
++    /// Clip to what the given paths show, through an image mask over its bounds.
++    pub(super) fn add_mask(
+         &mut self,
+         node: OpaqueNode,
+         origin: LayoutPoint,
+-        paths: Vec<(BezPath, FillRule)>,
++        paths: Vec<MaskPath>,
++        is_shared: bool,
+         parent_scroll_node_id: ScrollTreeNodeId,
+         parent_clip_id: ClipId,
+     ) -> ClipId {
+-        let bounds = paths
+-            .iter()
+-            .map(|(path, _)| path.bounding_box())
+-            .reduce(|bounds, path| bounds.union(path))
+-            .unwrap_or_default();
++        let bounds = MaskPath::bounds(&paths);
+         let rect = LayoutRect::new(
+             LayoutPoint::new(bounds.x0 as f32, bounds.y0 as f32),
+             LayoutPoint::new(bounds.x1 as f32, bounds.y1 as f32),
+@@ -264,6 +311,7 @@ impl StackingContextTreeClipStore {
+             node,
+             origin,
+             paths,
++            is_shared,
+         }));
+         id
+     }
+@@ -327,13 +375,14 @@ impl StackingContextTreeClipStore {
+                     } else {
+                         FillRule::Nonzero
+                     };
+-                    path.is_finite().then_some((path, rule))
++                    path.is_finite().then(|| MaskPath::visible(path, rule))
+                 })
+                 .collect::<Option<Vec<_>>>()?;
+             return Some(self.add_mask(
+                 box_fragment.base.tag?.node,
+                 layout_rect.min,
+                 paths,
++                false,
+                 parent_scroll_node_id,
+                 parent_clip_chain_id,
+             ));
+@@ -358,7 +407,8 @@ impl StackingContextTreeClipStore {
+                     Some(self.add_mask(
+                         node,
+                         layout_rect.min,
+-                        vec![(path, polygon.fill)],
++                        vec![MaskPath::visible(path, polygon.fill)],
++                        false,
+                         parent_scroll_node_id,
+                         parent_clip_chain_id,
+                     ))
+@@ -381,12 +431,31 @@ impl StackingContextTreeClipStore {
+                     Some(self.add_mask(
+                         node,
+                         layout_rect.min,
+-                        vec![(path, fill)],
++                        vec![MaskPath::visible(path, fill)],
++                        false,
+                         parent_scroll_node_id,
+                         parent_clip_chain_id,
+                     ))
+                 },
+             }
++        } else if let Some(contour) = fragment_builder.contour() &&
++            let Some(tag) = box_fragment.base.tag
++        {
++            let paths = contour.area(match geometry_box {
++                ShapeBox::MarginBox => -box_fragment.margin().to_webrender(),
++                ShapeBox::HalfBorderBox => box_fragment.half_border().to_webrender(),
++                ShapeBox::PaddingBox => fragment_builder.padding_edge_insets(),
++                ShapeBox::ContentBox => fragment_builder.content_edge_insets(),
++                ShapeBox::BorderBox => LayoutSideOffsets::zero(),
++            });
++            Some(self.add_mask(
++                tag.node,
++                layout_rect.min,
++                paths,
++                false,
++                parent_scroll_node_id,
++                parent_clip_chain_id,
++            ))
+         } else {
+             Some(self.add(
+                 match geometry_box {
+diff --git a/components/layout/display_list/contour.rs b/components/layout/display_list/contour.rs
+new file mode 100644
+--- /dev/null
++++ b/components/layout/display_list/contour.rs
+@@ -0,0 +1,687 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The edges of boxes whose corners are not round, for `corner-shape`.
++//! <https://drafts.csswg.org/css-borders-4/#corner-shaping>
++
++use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, SQRT_2};
++
++use kurbo::{BezPath, Line, Point, Vec2};
++use malloc_size_of_derive::MallocSizeOf;
++use style::properties::ComputedValues;
++use style::values::generics::basic_shape::FillRule;
++use webrender_api::BorderRadius;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize};
++
++use super::clip::MaskPath;
++
++/// The superellipse parameters of the corners, from the top left one clockwise.
++#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
++pub(crate) struct CornerShapes([f32; 4]);
++
++impl Default for CornerShapes {
++    fn default() -> Self {
++        Self([1.; 4])
++    }
++}
++
++/// An animation that ends at `round` can miss it by a rounding error.
++fn is_round(shape: f32) -> bool {
++    (shape - 1.).abs() < 1e-4
++}
++
++impl CornerShapes {
++    pub(crate) fn new(style: &ComputedValues) -> Self {
++        let border = style.get_border();
++        Self([
++            border.corner_top_left_shape.k,
++            border.corner_top_right_shape.k,
++            border.corner_bottom_right_shape.k,
++            border.corner_bottom_left_shape.k,
++        ])
++    }
++
++    fn are_round(&self) -> bool {
++        self.0.iter().copied().all(is_round)
++    }
++
++    /// The factor that keeps diagonally opposite corners from overlapping.
++    /// <https://drafts.csswg.org/css-borders-4/#opposite-corner-scale-factor>
++    pub(super) fn opposite_corner_scale_factor(
++        &self,
++        size: LayoutSize,
++        radii: &BorderRadius,
++    ) -> f32 {
++        // Only concave corners reach beyond the line between their ends.
++        if self.0.iter().all(|shape| *shape >= 0.) {
++            return 1.;
++        }
++        let [top_left, top_right, bottom_right, bottom_left] = self.0;
++        let size = Vec2::new(size.width.into(), size.height.into());
++        diagonal_scale_factor(
++            size,
++            (top_left, radii.top_left),
++            (bottom_right, radii.bottom_right),
++        )
++        .min(diagonal_scale_factor(
++            size,
++            (top_right, radii.top_right),
++            (bottom_left, radii.bottom_left),
++        )) as f32
++    }
++}
++
++/// The largest factor, up to 1, at which the hulls of two opposite corners of a box do not
++/// intersect. The corners are taken to be at the top left and at the bottom right, since
++/// mirroring the box changes nothing.
++fn diagonal_scale_factor(
++    size: Vec2,
++    (first_shape, first_radius): (f32, LayoutSize),
++    (second_shape, second_radius): (f32, LayoutSize),
++) -> f64 {
++    if first_radius.is_empty() || second_radius.is_empty() {
++        return 1.;
++    }
++    let hull = |shape, radius: LayoutSize, direction: f64| {
++        normalized_inner_corner_hull(shape)
++            .into_iter()
++            .map(|point| {
++                Vec2::new(
++                    direction * (1. - point.x) * f64::from(radius.width),
++                    direction * (1. - point.y) * f64::from(radius.height),
++                )
++            })
++            .collect::<Vec<_>>()
++    };
++    // Both hulls are relative to their own corner of the box, so scaling the radii scales them.
++    let first = hull(first_shape, first_radius, 1.);
++    let second = hull(second_shape, second_radius, -1.);
++    // Convex polygons are apart if and only if a line along one of their edges is between them.
++    let mut factor = 0f64;
++    for polygon in [&first, &second] {
++        for (index, start) in polygon.iter().enumerate() {
++            let edge = polygon[(index + 1) % polygon.len()] - *start;
++            for normal in [Vec2::new(edge.y, -edge.x), Vec2::new(-edge.y, edge.x)] {
++                let distance = normal.dot(size);
++                if distance <= 0. {
++                    continue;
++                }
++                let furthest = first
++                    .iter()
++                    .map(|point| normal.dot(*point))
++                    .fold(f64::NEG_INFINITY, f64::max);
++                let nearest = second
++                    .iter()
++                    .map(|point| normal.dot(*point))
++                    .fold(f64::INFINITY, f64::min);
++                let extent = furthest - nearest;
++                if extent <= distance {
++                    return 1.;
++                }
++                factor = factor.max(distance / extent);
++            }
++        }
++    }
++    factor
++}
++
++/// <https://drafts.csswg.org/css-borders-4/#normalized-inner-corner-hull>
++fn normalized_inner_corner_hull(shape: f32) -> Vec<Point> {
++    let mut hull = vec![Point::new(1., 1.), Point::new(1., 0.)];
++    if shape < 0. {
++        // The tangent at the middle of the curve is perpendicular to the diagonal.
++        let intersection = 2. * normalized_superellipse_half_corner(shape);
++        hull.push(Point::new(intersection, 0.));
++        hull.push(Point::new(0., intersection));
++    }
++    hull.push(Point::new(0., 1.));
++    hull
++}
++
++/// <https://drafts.csswg.org/css-borders-4/#normalized-superellipse-half-corner>
++fn normalized_superellipse_half_corner(shape: f32) -> f64 {
++    let convex_half_corner = 0.5f64.powf(1. / f64::from(shape.abs()).exp2());
++    if shape < 0. {
++        1. - convex_half_corner
++    } else {
++        convex_half_corner
++    }
++}
++
++/// The border edge of a box, and the edges inside and outside it that follow from it.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Contour {
++    border_rect: LayoutRect,
++    radii: BorderRadius,
++    shapes: CornerShapes,
++}
++
++/// An edge at some distance from the border edge.
++struct Edge {
++    rect: LayoutRect,
++    /// The outline of each corner, clockwise from one side of the rectangle to the next,
++    /// starting with the top left corner. Empty where the rectangle keeps its corner.
++    corners: [Vec<Point>; 4],
++}
++
++impl Contour {
++    /// Returns `None` if WebRender's rounded rectangles can represent the box.
++    pub(crate) fn new(
++        border_rect: LayoutRect,
++        radii: BorderRadius,
++        shapes: CornerShapes,
++    ) -> Option<Self> {
++        if shapes.are_round() || border_rect.is_empty() {
++            return None;
++        }
++        let corners = [
++            radii.top_left,
++            radii.top_right,
++            radii.bottom_right,
++            radii.bottom_left,
++        ];
++        if corners
++            .iter()
++            .zip(shapes.0)
++            .all(|(radius, shape)| radius.is_empty() || is_round(shape))
++        {
++            return None;
++        }
++        Some(Self {
++            border_rect,
++            radii,
++            shapes,
++        })
++    }
++
++    /// <https://drafts.csswg.org/css-borders-4/#adjusting-border-radius>
++    fn corner_inset(&self, radius: LayoutSize, inset_x: f32, inset_y: f32) -> (f64, f64) {
++        let coverage = 2. *
++            (radius.width / self.border_rect.width())
++                .min(radius.height / self.border_rect.height());
++        let adjust = |radius: f32, inset: f32| {
++            let outset = -inset;
++            if radius > outset || coverage > 1. {
++                return f64::from(inset);
++            }
++            let ratio = radius / outset;
++            f64::from(inset * (1. - (1. - ratio).powi(3) * (1. - coverage.powi(3))))
++        };
++        (
++            adjust(radius.width, inset_x),
++            adjust(radius.height, inset_y),
++        )
++    }
++
++    fn edge(&self, insets: LayoutSideOffsets) -> Edge {
++        let border = self.border_rect;
++        let rect = LayoutRect::new(
++            LayoutPoint::new(border.min.x + insets.left, border.min.y + insets.top),
++            LayoutPoint::new(border.max.x - insets.right, border.max.y - insets.bottom),
++        );
++        let (left, top) = (f64::from(rect.min.x), f64::from(rect.min.y));
++        let (right, bottom) = (f64::from(rect.max.x), f64::from(rect.max.y));
++        // The start of a corner is on the side before it.
++        let corner = |index: usize, radius: LayoutSize, inset_x, inset_y, outer, v3, v2| {
++            let (inset_x, inset_y) = self.corner_inset(radius, inset_x, inset_y);
++            let (radius_x, radius_y) = (f64::from(radius.width), f64::from(radius.height));
++            let (start_radius, end_radius, start_inset, end_inset) = if index % 2 == 0 {
++                (radius_x, radius_y, inset_x, inset_y)
++            } else {
++                (radius_y, radius_x, inset_y, inset_x)
++            };
++            Corner {
++                start_radius,
++                end_radius,
++                start_inset,
++                end_inset,
++                outer,
++                v3,
++                v2,
++                shape: self.shapes.0[index],
++            }
++            .points()
++        };
++        let radii = &self.radii;
++        Edge {
++            rect,
++            corners: [
++                corner(
++                    0,
++                    radii.top_left,
++                    insets.left,
++                    insets.top,
++                    Point::new(left, top),
++                    Vec2::new(0., 1.),
++                    Vec2::new(1., 0.),
++                ),
++                corner(
++                    1,
++                    radii.top_right,
++                    insets.right,
++                    insets.top,
++                    Point::new(right, top),
++                    Vec2::new(-1., 0.),
++                    Vec2::new(0., 1.),
++                ),
++                corner(
++                    2,
++                    radii.bottom_right,
++                    insets.right,
++                    insets.bottom,
++                    Point::new(right, bottom),
++                    Vec2::new(0., -1.),
++                    Vec2::new(-1., 0.),
++                ),
++                corner(
++                    3,
++                    radii.bottom_left,
++                    insets.left,
++                    insets.bottom,
++                    Point::new(left, bottom),
++                    Vec2::new(1., 0.),
++                    Vec2::new(0., -1.),
++                ),
++            ],
++        }
++    }
++
++    pub(super) fn rect(&self, insets: LayoutSideOffsets) -> LayoutRect {
++        self.edge(insets).rect
++    }
++
++    /// One closed path along the edge, starting after the top left corner. Use
++    /// [`Self::area`] to fill it, since corners inside the border edge can overlap.
++    pub(crate) fn path(&self, insets: LayoutSideOffsets) -> BezPath {
++        let edge = self.edge(insets);
++        let mut path = BezPath::new();
++        let mut line_to = |point: Point| {
++            if path.elements().is_empty() {
++                path.move_to(point);
++            } else {
++                path.line_to(point);
++            }
++        };
++        let rect = edge.rect;
++        let outer = [
++            rect.min,
++            LayoutPoint::new(rect.max.x, rect.min.y),
++            rect.max,
++            LayoutPoint::new(rect.min.x, rect.max.y),
++        ];
++        if let Some(point) = edge.corners[0].last() {
++            line_to(*point);
++        }
++        for index in [1, 2, 3, 0] {
++            if edge.corners[index].is_empty() {
++                line_to(Point::new(outer[index].x.into(), outer[index].y.into()));
++            }
++            for point in &edge.corners[index] {
++                line_to(*point);
++            }
++        }
++        path.close_path();
++        path
++    }
++
++    /// The area inside the edge.
++    pub(super) fn area(&self, insets: LayoutSideOffsets) -> Vec<MaskPath> {
++        let edge = self.edge(insets);
++        if edge.rect.is_empty() {
++            return Vec::new();
++        }
++        let mut paths = vec![mask_rect(edge.rect, true)];
++        paths.extend(edge.corner_areas(false));
++        paths
++    }
++
++    /// The part of `area` that is outside the edge, once that is moved by `offset`.
++    pub(super) fn area_outside(
++        &self,
++        area: LayoutRect,
++        insets: LayoutSideOffsets,
++        offset: Vec2,
++    ) -> Vec<MaskPath> {
++        let edge = self.edge(insets);
++        let mut paths = vec![mask_rect(area, true)];
++        if !edge.rect.is_empty() {
++            paths.push(mask_rect(edge.rect, false));
++            paths.extend(edge.corner_areas(true));
++        }
++        for path in &mut paths[1..] {
++            path.path.apply_affine(kurbo::Affine::translate(offset));
++        }
++        paths
++    }
++
++    /// The area between two edges.
++    pub(super) fn ring(
++        &self,
++        outer_insets: LayoutSideOffsets,
++        inner_insets: LayoutSideOffsets,
++    ) -> Vec<MaskPath> {
++        let outer = self.edge(outer_insets);
++        if outer.rect.is_empty() {
++            return Vec::new();
++        }
++        let mut inner = self.edge(inner_insets);
++        let mut paths = vec![mask_rect(outer.rect, true)];
++        if !inner.rect.is_empty() {
++            // Where the edges meet, leave no trace between them.
++            for (inner, outer) in inner.corners.iter_mut().zip(&outer.corners) {
++                if *inner == *outer {
++                    inner.clear();
++                }
++            }
++            paths.push(mask_rect(inner.rect, false));
++            paths.extend(inner.corner_areas(true));
++        }
++        paths.extend(outer.corner_areas(false));
++        paths
++    }
++
++    /// The part of the box that belongs to a side, counted clockwise from the top one.
++    pub(super) fn side_area(
++        &self,
++        side: usize,
++        outer_insets: LayoutSideOffsets,
++        inner_insets: LayoutSideOffsets,
++    ) -> Vec<MaskPath> {
++        let outer = self.rect(outer_insets);
++        let inner = self.rect(inner_insets);
++        let radii = &self.radii;
++        let point = |x: f32, y: f32| Point::new(x.into(), y.into());
++        // Split a corner along the line through the corners of the two rectangles, up to
++        // where the sides no longer meet.
++        let corner = |outer: LayoutPoint, inner: LayoutPoint, radius: LayoutSize| {
++            let offset = inner - outer;
++            let scale = if offset.x == 0. || offset.y == 0. {
++                1.
++            } else {
++                (radius.width / offset.x.abs())
++                    .max(radius.height / offset.y.abs())
++                    .max(1.)
++            };
++            let end = outer + offset * scale;
++            [point(outer.x, outer.y), point(end.x, end.y)]
++        };
++        let corners = [
++            corner(outer.min, inner.min, radii.top_left),
++            corner(
++                LayoutPoint::new(outer.max.x, outer.min.y),
++                LayoutPoint::new(inner.max.x, inner.min.y),
++                radii.top_right,
++            ),
++            corner(outer.max, inner.max, radii.bottom_right),
++            corner(
++                LayoutPoint::new(outer.min.x, outer.max.y),
++                LayoutPoint::new(inner.min.x, inner.max.y),
++                radii.bottom_left,
++            ),
++        ];
++        let start = corners[side];
++        let end = corners[(side + 1) % 4];
++        vec![MaskPath {
++            path: polygon(&[start[0], start[1], end[1], end[0]]),
++            fill_rule: FillRule::Nonzero,
++            visible: true,
++        }]
++    }
++}
++
++impl Edge {
++    /// What the corners cut from the rectangle.
++    fn corner_areas(&self, visible: bool) -> impl Iterator<Item = MaskPath> + '_ {
++        let rect = self.rect;
++        let outer = [
++            rect.min,
++            LayoutPoint::new(rect.max.x, rect.min.y),
++            rect.max,
++            LayoutPoint::new(rect.min.x, rect.max.y),
++        ];
++        self.corners
++            .iter()
++            .zip(outer)
++            .filter(|(points, _)| !points.is_empty())
++            .map(move |(points, outer)| {
++                let mut points = points.clone();
++                points.push(Point::new(outer.x.into(), outer.y.into()));
++                MaskPath {
++                    path: polygon(&points),
++                    fill_rule: FillRule::Evenodd,
++                    visible,
++                }
++            })
++    }
++}
++
++fn polygon(points: &[Point]) -> BezPath {
++    let mut path = BezPath::new();
++    for (index, point) in points.iter().enumerate() {
++        if index == 0 {
++            path.move_to(*point);
++        } else {
++            path.line_to(*point);
++        }
++    }
++    path.close_path();
++    path
++}
++
++fn mask_rect(rect: LayoutRect, visible: bool) -> MaskPath {
++    let point = |x: f32, y: f32| Point::new(x.into(), y.into());
++    MaskPath {
++        path: polygon(&[
++            point(rect.min.x, rect.min.y),
++            point(rect.max.x, rect.min.y),
++            point(rect.max.x, rect.max.y),
++            point(rect.min.x, rect.max.y),
++        ]),
++        fill_rule: FillRule::Nonzero,
++        visible,
++    }
++}
++
++/// The input of <https://drafts.csswg.org/css-borders-4/#corner-path>, with the names used
++/// there. `v3` and `v2` are unit vectors from the corner towards its start and its end.
++struct Corner {
++    start_radius: f64,
++    end_radius: f64,
++    start_inset: f64,
++    end_inset: f64,
++    outer: Point,
++    v3: Vec2,
++    v2: Vec2,
++    shape: f32,
++}
++
++impl Corner {
++    /// The points along the corner, or none if the corner cuts nothing.
++    fn points(&self) -> Vec<Point> {
++        let &Self {
++            start_radius,
++            end_radius,
++            start_inset,
++            end_inset,
++            outer,
++            v3,
++            v2,
++            shape,
++        } = self;
++        if start_radius <= 0. || end_radius <= 0. || shape == f32::INFINITY {
++            return Vec::new();
++        }
++
++        let original_outer = outer - v3 * end_inset - v2 * start_inset;
++        let original_start = original_outer + v3 * end_radius;
++        let original_end = original_outer + v2 * start_radius;
++
++        let half_corner = normalized_superellipse_half_corner(shape);
++        let control_point = (half_corner / (SQRT_2 - 1.) - FRAC_1_SQRT_2).clamp(0., 1.);
++        let inset_difference = (end_inset - start_inset).clamp(-start_radius, end_radius);
++        if shape <= 0. && (inset_difference == -start_radius || inset_difference == end_radius) {
++            return Vec::new();
++        }
++
++        let mut start_control_point = control_point;
++        let mut end_control_point = control_point;
++        if inset_difference != 0. {
++            let delta = (start_radius.powi(2) + end_radius.powi(2) - inset_difference.powi(2))
++                .max(0.)
++                .sqrt();
++            let normal_x = end_radius * inset_difference + start_radius * delta;
++            let normal_y = -start_radius * inset_difference + end_radius * delta;
++            let bevel_control_point =
++                start_radius * normal_y / (start_radius * normal_y + end_radius * normal_x);
++            start_control_point = if shape < 0. {
++                bevel_control_point * 2. * control_point
++            } else {
++                1. - (1. - bevel_control_point) * 2. * (1. - control_point)
++            };
++            end_control_point = 2. * control_point - start_control_point;
++        }
++
++        let normalize = |vector: Vec2| {
++            let length = vector.hypot();
++            if length == 0. {
++                vector
++            } else {
++                vector / length
++            }
++        };
++        let start_normal = normalize(Vec2::new(
++            (1. - start_control_point) * start_radius,
++            start_control_point * end_radius,
++        ));
++        let end_normal = normalize(Vec2::new(
++            end_control_point * start_radius,
++            (1. - end_control_point) * end_radius,
++        ));
++        let start_normal = v3 * start_normal.x + v2 * start_normal.y;
++        let end_normal = v3 * end_normal.x + v2 * end_normal.y;
++        let start_tangent = -start_normal.turn_90();
++        let end_tangent = end_normal.turn_90();
++
++        let mut start = original_start + start_normal * start_inset;
++        let mut end = original_end + end_normal * end_inset;
++        let line = |point: Point, direction: Vec2| Line::new(point, point + direction);
++        let mut miter_start = start;
++        let mut miter_end = end;
++        if start_inset < 0. {
++            miter_start = line(start, start_tangent)
++                .crossing_point(line(outer, v3))
++                .unwrap_or(start);
++            if shape >= 0. {
++                start = miter_start;
++            }
++        }
++        if end_inset < 0. {
++            miter_end = line(end, end_tangent)
++                .crossing_point(line(outer, v2))
++                .unwrap_or(end);
++            if shape >= 0. {
++                end = miter_end;
++            }
++        }
++
++        let height = (end - start).dot(v2);
++        let adjusted_outer = end - v2 * height;
++        let adjusted_center = start + v2 * height;
++
++        let mut points = vec![miter_start];
++        let self_intersection = if shape < 0. && start_inset < 0. && end_inset < 0. {
++            let start_miter = Line::new(miter_start, start);
++            let end_miter = Line::new(miter_end, end);
++            (-end_inset >= start_radius)
++                .then(|| segment_line_intersection(start_miter, end_miter))
++                .flatten()
++                .or_else(|| {
++                    (-start_inset >= end_radius)
++                        .then(|| segment_line_intersection(end_miter, start_miter))
++                        .flatten()
++                })
++        } else {
++            None
++        };
++
++        if let Some(point) = self_intersection {
++            points.push(point);
++        } else if shape == f32::NEG_INFINITY {
++            points.push(start);
++            points.push(adjusted_center);
++            points.push(end);
++        } else if shape == 0. {
++            points.push(start);
++            points.push(end);
++        } else {
++            // A curve that is flatter than a scoop has to meet its miter.
++            let is_shallow = shape > -1. && shape < 0.;
++            let center = if is_shallow {
++                line(start, start_tangent)
++                    .crossing_point(line(end, end_tangent))
++                    .unwrap_or(start)
++            } else if shape < 0. {
++                adjusted_outer
++            } else {
++                adjusted_center
++            };
++            let exponent = if is_shallow {
++                0.5
++            } else {
++                1. / f64::from(shape.abs()).exp2()
++            };
++            let radius = (end - start).hypot();
++            for t in curve_parameters(exponent, radius) {
++                let (x, y) = if is_shallow {
++                    (1. - (1. - t).powf(exponent), 1. - t.powf(exponent))
++                } else {
++                    (t.powf(exponent), (1. - t).powf(exponent))
++                };
++                points.push(center + (end - center) * x + (start - center) * y);
++            }
++        }
++        points.push(miter_end);
++        points
++    }
++}
++
++/// Where to evaluate a superellipse with the given reciprocal of its exponent, so that lines
++/// between the points follow it closely.
++fn curve_parameters(exponent: f64, radius: f64) -> Vec<f64> {
++    if !radius.is_finite() {
++        return vec![0., 1.];
++    }
++    let steps = (radius.sqrt() * 2.).clamp(8., 64.) as usize;
++    let half_corner = 0.5f64.powf(exponent);
++    let mut parameters = Vec::with_capacity(2 * steps + 2);
++    // The angle is best near the ends of the curve, and the coordinates are best near its
++    // middle when it is almost square.
++    for step in 0..=steps {
++        let step = step as f64 / steps as f64;
++        parameters.push((step * FRAC_PI_2).sin().powi(2));
++    }
++    for step in 1..steps / 2 {
++        let coordinate = step as f64 / (steps / 2) as f64 * half_corner;
++        let parameter = coordinate.powf(1. / exponent);
++        parameters.push(parameter);
++        parameters.push(1. - parameter);
++    }
++    parameters.sort_by(f64::total_cmp);
++    parameters.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
++    parameters
++}
++
++/// Where the line through the ends of `line` crosses `segment`.
++fn segment_line_intersection(segment: Line, line: Line) -> Option<Point> {
++    let direction = segment.p1 - segment.p0;
++    let line_direction = line.p1 - line.p0;
++    let denominator = direction.cross(line_direction);
++    if denominator.abs() < 1e-6 {
++        return None;
++    }
++    let position = (line.p0 - segment.p0).cross(line_direction) / denominator;
++    (0. ..=1.)
++        .contains(&position)
++        .then(|| segment.p0 + direction * position)
++}
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -21,9 +21,10 @@ use style::values::computed::Overflow;
+ use style::values::computed::ui::{CursorImage, CursorKind};
+ use style_traits::CSSPixel;
+ use webrender_api::BorderRadius;
+-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, RectExt};
+ 
+-use crate::display_list::clip::{Clip, ClipId};
++use crate::display_list::clip::{Clip, ClipId, MaskPath};
++use crate::display_list::contour::{Contour, CornerShapes};
+ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
+ use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
+ use crate::fragment_tree::{
+@@ -328,6 +329,7 @@ impl Fragment {
+             |style: &ComputedValues,
+              fragment_rect: PhysicalRect<Au>,
+              border_radius: BorderRadius,
++             corner_shapes: CornerShapes,
+              fragment_flags: FragmentFlags,
+              auto_cursor: CursorKind| {
+                 // The contents of an inline SVG can be hit where its box is not, because
+@@ -366,9 +368,10 @@ impl Fragment {
+                     if !viewport_rect.contains(hit_test.point_to_test) {
+                         return false;
+                     }
+-                } else if !rounded_rect_contains_point(
++                } else if !box_contains_point(
+                     fragment_rect.to_webrender(),
+                     &border_radius,
++                    corner_shapes,
+                     point_in_spatial_node,
+                 ) {
+                     if !is_replaced || style.get_box().overflow_x != Overflow::Visible {
+@@ -423,6 +426,7 @@ impl Fragment {
+                 &box_fragment.style(),
+                 box_fragment.border_rect(),
+                 box_fragment.border_radius(),
++                CornerShapes::new(&box_fragment.style()),
+                 box_fragment.base.flags,
+                 CursorKind::Default,
+             ),
+@@ -432,6 +436,7 @@ impl Fragment {
+                     &style,
+                     text.base.rect(),
+                     BorderRadius::zero(),
++                    CornerShapes::default(),
+                     FragmentFlags::empty(),
+                     CursorKind::Text,
+                 )
+@@ -458,6 +463,22 @@ fn has_anonymous_cell_at(fragments: &[Fragment], point: PhysicalPoint<Au>) -> bo
+     })
+ }
+ 
++/// Whether `point` is within the border edge of a box.
++fn box_contains_point(
++    rect: LayoutRect,
++    border_radius: &BorderRadius,
++    corner_shapes: CornerShapes,
++    point: LayoutPoint,
++) -> bool {
++    match Contour::new(rect, *border_radius, corner_shapes) {
++        Some(contour) => {
++            rect.contains(point) &&
++                MaskPath::show_point(&contour.area(LayoutSideOffsets::zero()), point)
++        },
++        None => rounded_rect_contains_point(rect, border_radius, point),
++    }
++}
++
+ fn rounded_rect_contains_point(
+     rect: LayoutRect,
+     border_radius: &BorderRadius,
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -12,14 +12,15 @@ use std::sync::{Arc, LazyLock};
+ 
+ use app_units::{AU_PER_PX, Au};
+ pub(crate) use clip::ClipId;
+-use clip::{Clip, ClipMask};
++use clip::{Clip, ClipMask, MaskPath};
++use contour::{Contour, CornerShapes};
+ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+ use fonts::{
+     ColorGlyphLayerColor, Font, FontContext, FontMetrics, FontPaletteValues, GlyphInfo,
+     ShapedTextSlice, TypographicMode,
+ };
+ use gradient::WebRenderGradient;
+-use kurbo::{Affine, BezPath, Shape};
++use kurbo::{Affine, BezPath, Cap, Shape, Stroke, StrokeOpts};
+ use layout_api::{
+     LayoutImageDestination, ReflowStatistics, SVGFilters, SVGMasks, SnapshotAreas, WritingModeExt,
+ };
+@@ -52,11 +53,12 @@ use style::values::computed::basic_shape::{
+     ClipPath as ComputedClipPath, ObjectViewBox, ShapeOutside,
+ };
+ use style::values::computed::{
+-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
++    BorderImageSideWidth, BorderImageWidth, BorderStyle, BoxShadow, LengthPercentage,
+     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle, Overflow as ComputedOverflow,
+     Resize,
+ };
+ use style::values::generics::NonNegative;
++use style::values::generics::basic_shape::FillRule;
+ use style::values::generics::color::ColorOrAuto;
+ use style::values::generics::rect::Rect as StyleRect;
+ use style::values::specified::text::TextDecorationLine;
+@@ -102,6 +104,7 @@ mod border_image;
+ mod clip;
+ mod color_glyph_images;
+ mod column_slice;
++pub(crate) mod contour;
+ mod conversions;
+ mod custom_highlight;
+ mod emphasis_marks;
+@@ -165,6 +168,8 @@ const OUTLINE_AUTO_WIDTH: f32 = 2.0;
+ /// The width of the border radius to use for `outline: auto` when the element does
+ /// not already have a border radius.
+ const OUTLINE_AUTO_BORDER_RADIUS: f32 = 2.0;
++/// How much darker the shaded parts of a border are than its color, like in WebRender.
++const CONTOURED_BORDER_SHADE: f32 = 0.7;
+ 
+ /// A struct which stores the details of the previously added hit test item. This is used
+ /// to avoid pushing redundant hit test items to the display list.
+@@ -237,6 +242,13 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// The WebRender image mask and parent of each clip that has one, until a stacking
+     /// context applies it.
+     unapplied_masks: FxHashMap<ClipId, (wr::ClipId, ClipId)>,
++    /// The masks that every box clipped by them needs, unless it is in a group that has
++    /// the mask already.
++    shared_masks: FxHashMap<ClipId, wr::ClipId>,
++    /// The clips in `shared_masks` that apply to the current group.
++    applied_shared_masks: Vec<ClipId>,
++    /// The parent of each clip in `clip_map`.
++    clip_parents: Vec<ClipId>,
+ 
+     /// An [`ImageResolver`] to use during display list construction.
+     image_resolver: Arc<ImageResolver>,
+@@ -406,6 +418,9 @@ impl DisplayListBuilder<'_> {
+             paint_body_background: true,
+             clip_map: Default::default(),
+             unapplied_masks: Default::default(),
++            shared_masks: Default::default(),
++            applied_shared_masks: Vec::new(),
++            clip_parents: Vec::new(),
+             image_resolver,
+             device_pixel_ratio,
+             paint_timing_handler,
+@@ -515,6 +530,10 @@ impl DisplayListBuilder<'_> {
+             masks.push(mask);
+             parent_clip_id = parent;
+         }
++        for (shared_id, mask) in self.missing_shared_masks(id) {
++            self.applied_shared_masks.push(shared_id);
++            masks.push(mask);
++        }
+         let clip_chain_id = self.clip_chain_id(parent_clip_id);
+         if masks.is_empty() {
+             return clip_chain_id;
+@@ -523,6 +542,82 @@ impl DisplayListBuilder<'_> {
+         self.wr().define_clip_chain(parent, masks)
+     }
+ 
++    /// The shared masks of `id` and its ancestors that do not apply to the current group.
++    fn missing_shared_masks(&self, id: ClipId) -> Vec<(ClipId, wr::ClipId)> {
++        if self.shared_masks.is_empty() {
++            return Vec::new();
++        }
++        std::iter::successors(Some(id), |id| self.clip_parents.get(id.0).copied())
++            .take_while(|id| *id != ClipId::INVALID)
++            .filter(|id| !self.applied_shared_masks.contains(id))
++            .filter_map(|id| Some((id, *self.shared_masks.get(&id)?)))
++            .collect()
++    }
++
++    /// Start a stacking context that is clipped by the given clip, and by its masks.
++    fn push_clip_group(
++        &mut self,
++        state: &TraversalState,
++        clip_id: ClipId,
++        filters: &[wr::FilterOp],
++        flags: StackingContextFlags,
++    ) {
++        let clip_chain_id = self.stacking_context_clip_chain_id(clip_id);
++        let spatial_id = self.spatial_id(state.spatial_id);
++        self.wr().push_stacking_context(
++            spatial_id,
++            PrimitiveFlags::default(),
++            (clip_chain_id != ClipChainId::INVALID).then_some(clip_chain_id),
++            TransformStyle::Flat,
++            MixBlendMode::Normal,
++            filters,
++            &[],
++            RasterSpace::Screen,
++            flags,
++            None,
++        );
++    }
++
++    /// Paint only where `paths` show the contents. `origin` is a corner of the box that
++    /// the paths belong to.
++    fn with_mask(
++        &mut self,
++        state: &TraversalState,
++        node: OpaqueNode,
++        origin: units::LayoutPoint,
++        paths: Vec<MaskPath>,
++        flags: StackingContextFlags,
++        paint: impl FnOnce(&mut Self),
++    ) {
++        let bounds = MaskPath::bounds(&paths);
++        if bounds.is_zero_area() {
++            return;
++        }
++        let clip = Clip {
++            id: ClipId(self.clip_map.len()),
++            radii: wr::BorderRadius::zero(),
++            rect: units::LayoutRect::new(
++                units::LayoutPoint::new(bounds.x0 as f32, bounds.y0 as f32),
++                units::LayoutPoint::new(bounds.x1 as f32, bounds.y1 as f32),
++            ),
++            parent_scroll_node_id: state.spatial_id,
++            parent_clip_id: state.clip_id,
++            mask: Some(Arc::new(ClipMask {
++                node,
++                origin,
++                paths,
++                is_shared: false,
++            })),
++            mask_image: None,
++        };
++        self.add_clip_to_display_list(&clip);
++        let applied = self.applied_shared_masks.len();
++        self.push_clip_group(state, clip.id, &[], flags);
++        paint(self);
++        self.wr().pop_stacking_context();
++        self.applied_shared_masks.truncate(applied);
++    }
++
+     pub(crate) fn add_all_spatial_nodes(&mut self) {
+         // A count of the number of SpatialTree nodes pushed to the WebRender display
+         // list. This is merely to ensure that the currently-unused SpatialTreeItemKey
+@@ -619,6 +714,7 @@ impl DisplayListBuilder<'_> {
+             self.clip_map.len(),
+             "Clips should be added in order"
+         );
++        self.clip_parents.push(clip.parent_clip_id);
+ 
+         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
+         let mask_image = match (&clip.mask, &clip.mask_image) {
+@@ -638,8 +734,12 @@ impl DisplayListBuilder<'_> {
+                     // WebRender can only mask surfaces, and forgets the clips of a stacking
+                     // context with effects when it clips the contents. So leave the mask to
+                     // the stacking context.
+-                    self.unapplied_masks
+-                        .insert(clip.id, (mask, clip.parent_clip_id));
++                    if clip.mask.as_ref().is_some_and(|mask| mask.is_shared) {
++                        self.shared_masks.insert(clip.id, mask);
++                    } else {
++                        self.unapplied_masks
++                            .insert(clip.id, (mask, clip.parent_clip_id));
++                    }
+                     let clip_chain_id = self.clip_chain_id(clip.parent_clip_id);
+                     self.clip_map.push(clip_chain_id);
+                     return clip_chain_id;
+@@ -1342,16 +1442,33 @@ impl DisplayListBuilder<'_> {
+ }
+ 
+ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+-    /// A tuple composed of the number of real WebRender stacking contexts pushed
+-    /// and the previous `Self::current_reference_frame_scroll_node_id` value of
++    /// A tuple composed of the number of real WebRender stacking contexts pushed,
++    /// the previous `Self::current_reference_frame_scroll_node_id` value of
+     /// the `DisplayListBuilder` when a stacking context was visited (or `None` if
+-    /// the value was unmodified).
+-    type StackingContextState = (usize, Option<ScrollTreeNodeId>);
++    /// the value was unmodified), and the previous number of applied shared masks.
++    type StackingContextState = (usize, Option<ScrollTreeNodeId>, usize);
++
++    fn enter_clip_group(&mut self, state: &TraversalState) -> Option<usize> {
++        if self.missing_shared_masks(state.clip_id).is_empty() {
++            return None;
++        }
++        let applied = self.applied_shared_masks.len();
++        self.push_clip_group(state, state.clip_id, &[], StackingContextFlags::empty());
++        Some(applied)
++    }
++
++    fn leave_clip_group(&mut self, group: Option<usize>) {
++        if let Some(applied) = group {
++            self.wr().pop_stacking_context();
++            self.applied_shared_masks.truncate(applied);
++        }
++    }
+ 
+     fn visit_stacking_context(
+         &mut self,
+         stacking_context: &StackingContext,
+     ) -> Self::StackingContextState {
++        let applied_shared_masks = self.applied_shared_masks.len();
+         let (mut stacking_contexts_pushed, old_reference_frame) =
+             self.visit_stacking_context_reference_frame_info(stacking_context);
+         let is_snapshot = self.push_snapshot_stacking_context_if_necessary(stacking_context);
+@@ -1367,7 +1484,11 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         if self.push_webrender_stacking_context_if_necessary(stacking_context) {
+             stacking_contexts_pushed += 1;
+         }
+-        (stacking_contexts_pushed, old_reference_frame)
++        (
++            stacking_contexts_pushed,
++            old_reference_frame,
++            applied_shared_masks,
++        )
+     }
+ 
+     fn leave_stacking_context(
+@@ -1375,7 +1496,9 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         _: &TraversalState,
+         stacking_context_state: Self::StackingContextState,
+     ) {
+-        let (stacking_contexts_pushed, old_reference_frame) = stacking_context_state;
++        let (stacking_contexts_pushed, old_reference_frame, applied_shared_masks) =
++            stacking_context_state;
++        self.applied_shared_masks.truncate(applied_shared_masks);
+         for _ in 0..stacking_contexts_pushed {
+             self.wr().pop_stacking_context();
+         }
+@@ -2504,6 +2627,7 @@ struct BuilderForBoxFragment<'a> {
+     padding_rect: OnceCell<units::LayoutRect>,
+     content_rect: OnceCell<units::LayoutRect>,
+     border_radius: OnceCell<wr::BorderRadius>,
++    contour: OnceCell<Option<Contour>>,
+     border_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
+     padding_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
+     content_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
+@@ -2523,6 +2647,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+             border_rect: border_rect.to_webrender(),
+             legend_gap: None,
+             border_radius: OnceCell::new(),
++            contour: OnceCell::new(),
+             margin_rect: OnceCell::new(),
+             padding_rect: OnceCell::new(),
+             content_rect: OnceCell::new(),
+@@ -2538,6 +2663,47 @@ impl<'a> BuilderForBoxFragment<'a> {
+             .get_or_init(|| self.fragment.border_radius_with_extension(-self.inset()))
+     }
+ 
++    /// The edges of this box, if it has corners that are not round.
++    fn contour(&self) -> Option<&Contour> {
++        self.contour
++            .get_or_init(|| {
++                Contour::new(
++                    self.border_rect,
++                    self.border_radius(),
++                    CornerShapes::new(self.fragment.style()),
++                )
++            })
++            .as_ref()
++    }
++
++    /// Paint only within the edge that is at `insets` from the border edge, if the box has
++    /// corners that are not round. Otherwise, the painted items have to be clipped.
++    fn with_contour(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        insets: Option<LayoutSideOffsets>,
++        flags: StackingContextFlags,
++        paint: impl FnOnce(&mut DisplayListBuilder),
++    ) {
++        let (Some(contour), Some(insets), Some(tag)) =
++            (self.contour(), insets, self.fragment.base.tag)
++        else {
++            return paint(builder);
++        };
++        let origin = self.border_rect.min;
++        builder.with_mask(state, tag.node, origin, contour.area(insets), flags, paint);
++    }
++
++    /// The radii for WebRender to clip with. Corners that are not round need a mask.
++    fn clip_radii(&self, radii: BorderRadius) -> BorderRadius {
++        if self.contour().is_some() {
++            BorderRadius::zero()
++        } else {
++            radii
++        }
++    }
++
+     /// The space between the border box and the painted border.
+     fn inset(&self) -> PhysicalSides<Au> {
+         self.legend_gap
+@@ -2586,7 +2752,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+ 
+         let maybe_clip = builder.maybe_create_clip(
+             state,
+-            self.border_radius(),
++            self.clip_radii(self.border_radius()),
+             self.border_rect,
+             force_clip_creation,
+         );
+@@ -2595,14 +2761,21 @@ impl<'a> BuilderForBoxFragment<'a> {
+     }
+ 
+     fn padding_edge_radii(&self) -> BorderRadius {
+-        offset_radii(self.border_radius(), -self.fragment.border().to_webrender())
++        offset_radii(self.border_radius(), -self.padding_edge_insets())
++    }
++
++    /// The distance from the border edge to the padding edge.
++    fn padding_edge_insets(&self) -> LayoutSideOffsets {
++        self.fragment.border().to_webrender()
++    }
++
++    /// The distance from the border edge to the content edge.
++    fn content_edge_insets(&self) -> LayoutSideOffsets {
++        (self.fragment.border() + self.fragment.padding()).to_webrender()
+     }
+ 
+     fn content_edge_radii(&self) -> BorderRadius {
+-        offset_radii(
+-            self.border_radius(),
+-            -(self.fragment.border() + self.fragment.padding()).to_webrender(),
+-        )
++        offset_radii(self.border_radius(), -self.content_edge_insets())
+     }
+ 
+     fn padding_edge_clip(
+@@ -2615,7 +2788,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+             return Some(clip);
+         }
+ 
+-        let radii = self.padding_edge_radii();
++        let radii = self.clip_radii(self.padding_edge_radii());
+         let maybe_clip =
+             builder.maybe_create_clip(state, radii, *self.padding_rect(), force_clip_creation);
+         *self.padding_edge_clip_chain_id.borrow_mut() = maybe_clip;
+@@ -2632,7 +2805,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+             return Some(clip);
+         }
+ 
+-        let radii = self.content_edge_radii();
++        let radii = self.clip_radii(self.content_edge_radii());
+         let maybe_clip =
+             builder.maybe_create_clip(state, radii, *self.content_rect(), force_clip_creation);
+         *self.content_edge_clip_chain_id.borrow_mut() = maybe_clip;
+@@ -2791,28 +2964,13 @@ impl<'a> BuilderForBoxFragment<'a> {
+             mask: Some(Arc::new(ClipMask {
+                 node: tag.node,
+                 origin: self.border_rect.min,
+-                paths: vec![(
+-                    path,
+-                    style::values::generics::basic_shape::FillRule::Nonzero,
+-                )],
++                paths: vec![MaskPath::visible(path, FillRule::Nonzero)],
++                is_shared: false,
+             })),
+             mask_image: None,
+         };
+         builder.add_clip_to_display_list(&clip);
+-        let clip_chain_id = builder.stacking_context_clip_chain_id(clip.id);
+-        let spatial_id = builder.spatial_id(state.spatial_id);
+-        builder.wr().push_stacking_context(
+-            spatial_id,
+-            PrimitiveFlags::default(),
+-            (clip_chain_id != ClipChainId::INVALID).then_some(clip_chain_id),
+-            TransformStyle::Flat,
+-            MixBlendMode::Normal,
+-            &[],
+-            &[],
+-            RasterSpace::Screen,
+-            StackingContextFlags::empty(),
+-            None,
+-        );
++        builder.push_clip_group(state, clip.id, &[], StackingContextFlags::empty());
+         true
+     }
+ 
+@@ -2843,9 +3001,17 @@ impl<'a> BuilderForBoxFragment<'a> {
+         if let Some(clip_chain_id) = self.border_edge_clip(builder, state, false) {
+             common.clip_chain_id = clip_chain_id;
+         }
+-        builder
+-            .wr()
+-            .push_backdrop_filter(&common, &filters.operations, &filters.data);
++        self.with_contour(
++            builder,
++            state,
++            Some(LayoutSideOffsets::zero()),
++            StackingContextFlags::WRAPS_BACKDROP_FILTER,
++            |builder| {
++                builder
++                    .wr()
++                    .push_backdrop_filter(&common, &filters.operations, &filters.data);
++            },
++        );
+     }
+ 
+     fn build_background(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+@@ -3361,6 +3527,18 @@ impl<'a> BuilderForBoxFragment<'a> {
+             return;
+         }
+ 
++        if let Some(contour) = self.contour() {
++            self.build_contoured_border(
++                builder,
++                state,
++                contour,
++                LayoutSideOffsets::zero(),
++                border_widths,
++                BorderStyleColor::from_style(style),
++            );
++            return;
++        }
++
+         let details = self.border_details(BorderStyleColor::from_style(style));
+         let common = self.border_properties(builder, state, self.border_rect);
+         builder
+@@ -3379,8 +3557,102 @@ impl<'a> BuilderForBoxFragment<'a> {
+         })
+     }
+ 
++    /// Paint a border between two edges of a box with corners that are not round. The
++    /// insets are the distances from the border edge.
++    fn build_contoured_border(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        contour: &Contour,
++        outer: LayoutSideOffsets,
++        inner: LayoutSideOffsets,
++        sides: PhysicalSides<BorderStyleColor>,
++    ) {
++        let Some(tag) = self.fragment.base.tag else {
++            return;
++        };
++        let origin = self.border_rect.min;
++        let style = self.fragment.style();
++        let rect = contour.rect(outer);
++        let common = builder.common_properties(state, rect, style);
++        let none = StackingContextFlags::empty;
++        let paint_ring = |builder: &mut DisplayListBuilder, start: f32, end: f32, color| {
++            let at = |position: f32| outer + (inner - outer) * position;
++            let ring = contour.ring(at(start), at(end));
++            builder.with_mask(state, tag.node, origin, ring, none(), |builder| {
++                builder.wr().push_rect(&common, rect, rgba(color));
++            });
++        };
++
++        let sides = [sides.top, sides.right, sides.bottom, sides.left];
++        let widths = inner - outer;
++        let widths = [widths.top, widths.right, widths.bottom, widths.left];
++        let visible = || {
++            sides
++                .iter()
++                .zip(widths)
++                .filter(|(side, width)| *width > 0.0 && !side.style.none_or_hidden())
++                .map(|(side, _)| side)
++        };
++        let Some(first) = visible().next() else {
++            return;
++        };
++        if first.style == BorderStyle::Solid && visible().all(|side| side == first) {
++            paint_ring(builder, 0.0, 1.0, first.color);
++            return;
++        }
++
++        for (index, (side, width)) in sides.iter().zip(widths).enumerate() {
++            if width <= 0.0 || side.style.none_or_hidden() {
++                continue;
++            }
++            let area = contour.side_area(index, outer, inner);
++            builder.with_mask(state, tag.node, origin, area, none(), |builder| {
++                let dark = || {
++                    let mut color = side.color;
++                    color.components.0 *= CONTOURED_BORDER_SHADE;
++                    color.components.1 *= CONTOURED_BORDER_SHADE;
++                    color.components.2 *= CONTOURED_BORDER_SHADE;
++                    color
++                };
++                let is_top_or_left = index == 0 || index == 3;
++                match side.style {
++                    BorderStyle::None | BorderStyle::Hidden => {},
++                    BorderStyle::Solid => paint_ring(builder, 0.0, 1.0, side.color),
++                    BorderStyle::Double => {
++                        paint_ring(builder, 0.0, 1.0 / 3.0, side.color);
++                        paint_ring(builder, 2.0 / 3.0, 1.0, side.color);
++                    },
++                    BorderStyle::Inset | BorderStyle::Outset => {
++                        let is_dark = is_top_or_left == (side.style == BorderStyle::Inset);
++                        let color = if is_dark { dark() } else { side.color };
++                        paint_ring(builder, 0.0, 1.0, color);
++                    },
++                    BorderStyle::Groove | BorderStyle::Ridge => {
++                        let is_dark = is_top_or_left == (side.style == BorderStyle::Groove);
++                        let (outside, inside) = if is_dark {
++                            (dark(), side.color)
++                        } else {
++                            (side.color, dark())
++                        };
++                        paint_ring(builder, 0.0, 0.5, outside);
++                        paint_ring(builder, 0.5, 1.0, inside);
++                    },
++                    BorderStyle::Dotted | BorderStyle::Dashed => {
++                        let middle = contour.path(outer + (inner - outer) * 0.5);
++                        let path = dashed_stroke(&middle, side.style, width.into());
++                        let paths = vec![MaskPath::visible(path, FillRule::Nonzero)];
++                        builder.with_mask(state, tag.node, origin, paths, none(), |builder| {
++                            paint_ring(builder, 0.0, 1.0, side.color);
++                        });
++                    },
++                }
++            });
++        }
++    }
++
+     /// Paint a background layer within the area that `background-clip` asks for, which is
+-    /// more than the clip of the painted items can do for some values.
++    /// more than the clip of the painted items can do for some values and shapes.
+     fn with_background_clip(
+         &self,
+         builder: &mut DisplayListBuilder,
+@@ -3389,11 +3661,25 @@ impl<'a> BuilderForBoxFragment<'a> {
+         layer_index: usize,
+         paint: impl FnOnce(&mut DisplayListBuilder),
+     ) {
+-        let has_group = self.push_border_area_group(builder, state, painter, layer_index);
+-        paint(builder);
+-        if has_group {
+-            builder.wr().pop_stacking_context();
+-        }
++        if let Some(contour) = self.contour() &&
++            let Some(tag) = self.fragment.base.tag &&
++            painter.clips_to_border_area(layer_index)
++        {
++            let none = LayoutSideOffsets::zero();
++            let ring = contour.ring(none, self.padding_edge_insets());
++            let flags = StackingContextFlags::empty();
++            let origin = self.border_rect.min;
++            return builder.with_mask(state, tag.node, origin, ring, flags, paint);
++        }
++        let insets = painter.clip_insets(self, layer_index);
++        let flags = StackingContextFlags::empty();
++        self.with_contour(builder, state, insets, flags, |builder| {
++            let has_group = self.push_border_area_group(builder, state, painter, layer_index);
++            paint(builder);
++            if has_group {
++                builder.wr().pop_stacking_context();
++            }
++        });
+     }
+ 
+     /// Start a stacking context that shows a background layer only where the border would
+@@ -3717,6 +4003,19 @@ impl<'a> BuilderForBoxFragment<'a> {
+             color,
+         });
+ 
++        if let Some(contour) = self.contour() {
++            let style_color = || BorderStyleColor::new(border_style, color);
++            self.build_contoured_border(
++                builder,
++                state,
++                contour,
++                SideOffsets2D::new_all_same(-offset),
++                SideOffsets2D::new_all_same(-offset_from_style),
++                PhysicalSides::new(style_color(), style_color(), style_color(), style_color()),
++            );
++            return;
++        }
++
+         let mut radius = offset_radii(self.border_radius(), SideOffsets2D::new_all_same(offset));
+         if matches!(outline.outline_style, OutlineStyle::Auto) &&
+             radius.top_left.is_empty() &&
+@@ -3751,6 +4050,60 @@ impl<'a> BuilderForBoxFragment<'a> {
+             .push_border(&common, outline_rect, widths, details)
+     }
+ 
++    /// Paint a shadow whose shape WebRender can't draw as a rounded rectangle.
++    fn build_contoured_box_shadow(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        contour: &Contour,
++        node: OpaqueNode,
++        box_shadow: &BoxShadow,
++        bounds: units::LayoutRect,
++    ) {
++        let style = self.fragment.style();
++        let color = rgba(style.resolve_color(&box_shadow.base.color));
++        let offset = kurbo::Vec2::new(
++            box_shadow.base.horizontal.px().into(),
++            box_shadow.base.vertical.px().into(),
++        );
++        let spread = LayoutSideOffsets::new_all_same(box_shadow.spread.px());
++        let blur = box_shadow.base.blur.px();
++        let origin = self.border_rect.min;
++        let flags = StackingContextFlags::empty;
++        let extent = (blur * 3.0).ceil();
++        let (visible_area, shadow) = if box_shadow.inset {
++            let padding = self.padding_edge_insets();
++            (
++                contour.area(padding),
++                contour.area_outside(bounds.inflate(extent, extent), padding + spread, offset),
++            )
++        } else {
++            let mut shadow = contour.area(-spread);
++            for path in &mut shadow {
++                path.path.apply_affine(Affine::translate(offset));
++            }
++            let zero = LayoutSideOffsets::zero();
++            (
++                contour.area_outside(bounds, zero, kurbo::Vec2::ZERO),
++                shadow,
++            )
++        };
++        builder.with_mask(state, node, origin, visible_area, flags(), |builder| {
++            if blur > 0.0 {
++                let filter = wr::FilterOp::Blur(blur / 2.0, blur / 2.0);
++                builder.push_clip_group(state, ClipId::INVALID, &[filter], flags());
++            }
++            let rect = bounds.inflate(extent, extent);
++            let common = builder.common_properties(state, rect, style);
++            builder.with_mask(state, node, origin, shadow, flags(), |builder| {
++                builder.wr().push_rect(&common, rect, color);
++            });
++            if blur > 0.0 {
++                builder.wr().pop_stacking_context();
++            }
++        });
++    }
++
+     fn build_box_shadow(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+         let style = self.fragment.style();
+         let box_shadows = &style.get_effects().box_shadow.0;
+@@ -3810,6 +4163,15 @@ impl<'a> BuilderForBoxFragment<'a> {
+                     BoxShadowClipMode::Outset => spread,
+                 }),
+             );
++            if slice.is_none() &&
++                let Some(contour) = self.contour() &&
++                let Some(tag) = self.fragment.base.tag
++            {
++                self.build_contoured_box_shadow(
++                    builder, state, contour, tag.node, box_shadow, clip_rect,
++                );
++                continue;
++            }
+             let common = builder.common_properties(state, clip_rect, style);
+             builder.wr().push_box_shadow(
+                 &common,
+@@ -3948,6 +4310,27 @@ fn append_glyphs<'a>(
+     largest_advance
+ }
+ 
++/// The outline of a dotted or dashed line along a closed path, with a whole number of dots
++/// or dashes.
++fn dashed_stroke(path: &BezPath, style: BorderStyle, width: f64) -> BezPath {
++    const TOLERANCE: f64 = 0.1;
++    let is_dotted = style == BorderStyle::Dotted;
++    let length = path.perimeter(TOLERANCE);
++    // Dots are lines without a length, but with round ends.
++    let (dash, period) = if is_dotted {
++        (0.0, 2.0 * width)
++    } else {
++        (2.0 * width, 3.0 * width)
++    };
++    let count = (length / period).round().clamp(1.0, 10_000.0);
++    let period = length / count;
++    let cap = if is_dotted { Cap::Round } else { Cap::Butt };
++    let stroke = Stroke::new(width)
++        .with_caps(cap)
++        .with_dashes(0.0, [dash, period - dash]);
++    kurbo::stroke(path, &stroke, &StrokeOpts::default(), TOLERANCE)
++}
++
+ /// Given a set of corner radii for a rectangle, this function returns the corresponding radii
+ /// for the [outer rectangle][`Rect::outer_rect`] resulting from expanding the original
+ /// rectangle by the given offsets.
+@@ -4111,6 +4494,10 @@ fn resolve_border_image_slice(
+ }
+ 
+ pub(super) fn normalize_radii(rect: &units::LayoutRect, radius: &mut wr::BorderRadius) {
++    scale_radii(radius, corner_overlap_factor(rect, radius));
++}
++
++fn corner_overlap_factor(rect: &units::LayoutRect, radius: &wr::BorderRadius) -> f32 {
+     // Normalize radii that add up to > 100%.
+     // https://www.w3.org/TR/css-backgrounds-3/#corner-overlap
+     // > Let f = min(L_i/S_i), where i ∈ {top, right, bottom, left},
+@@ -4118,15 +4505,18 @@ pub(super) fn normalize_radii(rect: &units::LayoutRect, radius: &mut wr::BorderR
+     // > and L_top = L_bottom = the width of the box,
+     // > and L_left = L_right = the height of the box.
+     // > If f < 1, then all corner radii are reduced by multiplying them by f.
+-    let f = (rect.width() / (radius.top_left.width + radius.top_right.width))
++    (rect.width() / (radius.top_left.width + radius.top_right.width))
+         .min(rect.width() / (radius.bottom_left.width + radius.bottom_right.width))
+         .min(rect.height() / (radius.top_left.height + radius.bottom_left.height))
+-        .min(rect.height() / (radius.top_right.height + radius.bottom_right.height));
+-    if f < 1.0 {
+-        radius.top_left *= f;
+-        radius.top_right *= f;
+-        radius.bottom_right *= f;
+-        radius.bottom_left *= f;
++        .min(rect.height() / (radius.top_right.height + radius.bottom_right.height))
++}
++
++fn scale_radii(radius: &mut wr::BorderRadius, factor: f32) {
++    if factor < 1.0 {
++        radius.top_left *= factor;
++        radius.top_right *= factor;
++        radius.bottom_right *= factor;
++        radius.bottom_left *= factor;
+     }
+ }
+ 
+@@ -4226,7 +4616,12 @@ impl BoxFragment {
+             bottom_left: corner(&border.border_bottom_left_radius),
+         };
+ 
+-        normalize_radii(&border_rect.to_webrender(), &mut radius);
++        let border_rect = border_rect.to_webrender();
++        let scale = CornerShapes::new(&self.style())
++            .opposite_corner_scale_factor(border_rect.size(), &radius)
++            // Both factors apply to the computed radii.
++            .min(corner_overlap_factor(&border_rect, &radius));
++        scale_radii(&mut radius, scale);
+         radius
+     }
+ }
+diff --git a/components/layout/display_list/paint_traversal.rs b/components/layout/display_list/paint_traversal.rs
+--- a/components/layout/display_list/paint_traversal.rs
++++ b/components/layout/display_list/paint_traversal.rs
+@@ -166,7 +166,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // > current invocation of this algorithm) into canvas.
+         if old_outlines_length < self.outlines.len() {
+             for (state, outline_fragment) in &self.outlines.split_off(old_outlines_length) {
++                let group = self.handler.enter_clip_group(state);
+                 self.handler.visit_box_for_outline(state, outline_fragment);
++                self.handler.leave_clip_group(group);
+             }
+         }
+ 
+@@ -203,8 +205,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // Collapsed table borders are painted after block-level descendants. This isn't
+         // well specified, but is being discussed in <https://github.com/w3c/csswg-drafts/issues/11570>.
+         if root.is_table_grid_with_collapsed_borders() {
++            let group = self.handler.enter_clip_group(state);
+             self.handler
+                 .visit_box_for_collapsed_table_borders(state, root);
++            self.handler.leave_clip_group(group);
+         }
+ 
+         // > Step 7: For each of root’s non-positioned floating descendants, in tree order,
+@@ -283,7 +287,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // > current invocation of this algorithm) into canvas.
+         if old_outlines_length < self.outlines.len() {
+             for (state, outline_fragment) in &self.outlines.split_off(old_outlines_length) {
++                let group = self.handler.enter_clip_group(state);
+                 self.handler.visit_box_for_outline(state, outline_fragment);
++                self.handler.leave_clip_group(group);
+             }
+         }
+     }
+@@ -359,8 +365,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 // Collapsed table borders are painted after block-level descendants. This isn't
+                 // well specified, but is being discussed in <https://github.com/w3c/csswg-drafts/issues/11570>.
+                 if box_fragment.is_table_grid_with_collapsed_borders() {
++                    let group = self.handler.enter_clip_group(state);
+                     self.handler
+                         .visit_box_for_collapsed_table_borders(state, box_fragment);
++                    self.handler.leave_clip_group(group);
+                 }
+             },
+             Fragment::Float(float_box_fragment) => {
+@@ -429,7 +437,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+         // backgrounds, using the same scroll and clip state as its children.
+         // <https://w3c.github.io/mathml-core/#stacking-contexts>
+         if fragment.style().get_box().display.inside() == DisplayInside::Math {
++            let group = self.handler.enter_clip_group(&inner_state);
+             self.handler.visit_math_decoration(&inner_state, fragment);
++            self.handler.leave_clip_group(group);
+         }
+     }
+ 
+@@ -521,7 +531,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 )
+             },
+             Fragment::Text(text_fragment) => {
++                let group = self.handler.enter_clip_group(state);
+                 self.handler.visit_text(state, line_box_rect, text_fragment);
++                self.handler.leave_clip_group(group);
+             },
+             Fragment::AbsoluteOrFixedPositionedPlaceholder(..) | Fragment::Float(..) => {},
+             // Ruby annotations have line boxes of their own.
+@@ -609,11 +621,15 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 Fragment::Image(image_fragment) => {
+                     let containing_block =
+                         PhysicalRect::new(state.origin, box_fragment.content_rect().size);
++                    let group = self.handler.enter_clip_group(state);
+                     self.handler
+                         .visit_image(state, containing_block, image_fragment);
++                    self.handler.leave_clip_group(group);
+                 },
+                 Fragment::IFrame(iframe_fragment) => {
++                    let group = self.handler.enter_clip_group(state);
+                     self.handler.visit_iframe(state, iframe_fragment);
++                    self.handler.leave_clip_group(group);
+                 },
+                 Fragment::Box(box_fragment) => {
+                     self.traverse_stacking_container(
+@@ -643,7 +659,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+             self.outlines
+                 .push((state.clone(), fragment.box_fragment.clone()));
+         }
++        let group = self.handler.enter_clip_group(state);
+         self.handler.visit_box(state, fragment);
++        self.handler.leave_clip_group(group);
+     }
+ }
+ 
+@@ -660,6 +678,12 @@ pub(crate) trait PaintTraversalHandler {
+         stacking_context_state: Self::StackingContextState,
+     );
+ 
++    /// Called before and after anything is visited in `state`.
++    fn enter_clip_group(&mut self, _state: &TraversalState) -> Option<usize> {
++        None
++    }
++    fn leave_clip_group(&mut self, _group: Option<usize>) {}
++
+     /// Whether the handler has no use for this box, nor for anything that the traversal
+     /// reaches through it. The traversal still visits the stacking contexts and the
+     /// positioned boxes inside the box, which it finds in the stacking context tree.
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -1661,6 +1661,7 @@ impl BoxFragmentWithStyle<'_> {
+ 
+             // The clipping region only gets rounded corners if both axes have `overflow: clip`.
+             // https://drafts.csswg.org/css-overflow-3/#corner-clipping
++            let mut contour = None;
+             let radii =
+                 if overflow.x == ComputedOverflow::Clip && overflow.y == ComputedOverflow::Clip {
+                     let builder = BuilderForBoxFragment::new(self, containing_block_rect.origin);
+@@ -1674,6 +1675,10 @@ impl BoxFragmentWithStyle<'_> {
+                         },
+                         OverflowClipMarginBox::BorderBox => {},
+                     };
++                    contour = builder
++                        .contour()
++                        .zip(self.base.tag)
++                        .map(|(contour, tag)| (*contour, -offsets_from_border, tag.node));
+                     offset_radii(builder.border_radius(), offsets_from_border)
+                 } else if overflow.x != ComputedOverflow::Clip {
+                     let max = LayoutRect::max_rect();
+@@ -1687,12 +1692,23 @@ impl BoxFragmentWithStyle<'_> {
+                     BorderRadius::zero()
+                 };
+ 
+-            let clip_id = stacking_context_tree.clip_store.add(
+-                radii,
+-                overflow_clip_rect,
+-                parent_scroll_node_id,
+-                parent_clip_id,
+-            );
++            let clip_id = if let Some((contour, insets, node)) = contour {
++                stacking_context_tree.clip_store.add_mask(
++                    node,
++                    overflow_clip_rect.min,
++                    contour.area(insets),
++                    true,
++                    parent_scroll_node_id,
++                    parent_clip_id,
++                )
++            } else {
++                stacking_context_tree.clip_store.add(
++                    radii,
++                    overflow_clip_rect,
++                    parent_scroll_node_id,
++                    parent_clip_id,
++                )
++            };
+ 
+             return Some(OverflowFrameData {
+                 clip_id,
+@@ -1709,14 +1725,26 @@ impl BoxFragmentWithStyle<'_> {
+             .translate(containing_block_rect.origin.to_vector())
+             .to_webrender();
+ 
+-        let clip_id = stacking_context_tree.clip_store.add(
+-            BuilderForBoxFragment::new(self, containing_block_rect.origin).border_radius(),
+-            scroll_frame_rect,
+-            parent_scroll_node_id,
+-            parent_clip_id,
+-        );
+-
+         let tag = self.base.tag?;
++        let builder = BuilderForBoxFragment::new(self, containing_block_rect.origin);
++        let clip_id = if let Some(contour) = builder.contour() {
++            stacking_context_tree.clip_store.add_mask(
++                tag.node,
++                scroll_frame_rect.min,
++                contour.area(builder.padding_edge_insets()),
++                true,
++                parent_scroll_node_id,
++                parent_clip_id,
++            )
++        } else {
++            stacking_context_tree.clip_store.add(
++                builder.border_radius(),
++                scroll_frame_rect,
++                parent_scroll_node_id,
++                parent_clip_id,
++            )
++        };
++
+         let external_scroll_id = wr::ExternalScrollId(
+             tag.to_display_list_fragment_id(),
+             stacking_context_tree.paint_info.pipeline_id,
+diff --git a/components/layout/flow/float/shape.rs b/components/layout/flow/float/shape.rs
+--- a/components/layout/flow/float/shape.rs
++++ b/components/layout/flow/float/shape.rs
+@@ -8,7 +8,7 @@ use std::ops::Range;
+ 
+ use app_units::Au;
+ use euclid::num::Zero;
+-use kurbo::PathEl;
++use kurbo::{BezPath, PathEl, Point};
+ use layout_api::WritingModeExt;
+ use pixels::PixelFormat;
+ use servo_arc::Arc;
+@@ -24,6 +24,7 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
+ 
+ use super::{FloatSide, PlacementInfo};
+ use crate::context::LayoutContext;
++use crate::display_list::contour::{Contour as BoxContour, CornerShapes};
+ use crate::display_list::{ToWebRender, compute_margin_box_radius, normalize_radii, offset_radii};
+ use crate::fragment_tree::BoxFragment;
+ use crate::geom::{
+@@ -116,6 +117,52 @@ impl FloatShape {
+         }
+     }
+ 
++    /// The area inside `path`, whose origin is at `insets` in the margin box.
++    fn from_path(
++        placement: &PlacementInfo,
++        writing_mode: WritingMode,
++        insets: &PhysicalSides<Au>,
++        path: BezPath,
++    ) -> Option<Self> {
++        let mut shape = Self::rectangle(placement.size);
++        let mut top = None;
++        let mut bottom = None;
++        let mut logical = |point: Point| {
++            let origin = PhysicalPoint::new(
++                insets.left + Au::from_f64_px(point.x),
++                insets.top + Au::from_f64_px(point.y),
++            );
++            let point = LogicalRect::from_physical(
++                PhysicalRect::new(origin, PhysicalSize::zero()),
++                writing_mode,
++                placement.size,
++            )
++            .start_corner;
++            top = Some(point.block.min(top.unwrap_or(point.block)));
++            bottom = Some(point.block.max(bottom.unwrap_or(point.block)));
++            point
++        };
++        // Resolve curves once, then find where lines intersect the polygons. Bound the
++        // number of subdivisions per command for oversized coordinates.
++        let bounds = path.control_box();
++        let tolerance = (bounds.width().max(bounds.height()) * 1e-5).max(0.02);
++        let mut polygons = Polygons::new();
++        kurbo::flatten(path, tolerance, |element| {
++            if matches!(element, PathEl::MoveTo(_)) {
++                polygons.push(Vec::new());
++            }
++            if let PathEl::MoveTo(point) | PathEl::LineTo(point) = element {
++                if let Some(contour) = polygons.last_mut() {
++                    contour.push(logical(point));
++                }
++            }
++        });
++        shape.contour = Contour::Polygons(Arc::new(polygons));
++        shape.area.start_corner.block = top?;
++        shape.area.size.block = bottom? - shape.area.start_corner.block;
++        Some(shape)
++    }
++
+     /// <https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values>
+     pub fn new(
+         layout_context: &LayoutContext,
+@@ -219,70 +266,41 @@ impl FloatShape {
+         let size = placement.size.to_physical_size(writing_mode);
+         let width = (size.width - insets.left - insets.right).max(Au::zero());
+         let height = (size.height - insets.top - insets.bottom).max(Au::zero());
++        if shape.is_none() {
++            let margin = fragment.margin();
++            let border_rect = PhysicalRect::new(
++                PhysicalPoint::new(margin.left - insets.left, margin.top - insets.top),
++                fragment.border_rect().size,
++            );
++            if let Some(contour) = BoxContour::new(
++                border_rect.to_webrender(),
++                fragment.border_radius(),
++                CornerShapes::new(style),
++            ) {
++                let path = contour.path((insets - margin).to_webrender());
++                return Self::from_path(placement, writing_mode, &insets, path);
++            }
++        }
+         let mut radii = match shape {
+             Some(BasicShape::Rect(rect)) => {
+                 let (offsets, corners) = crate::shape::inset_geometry(rect, width, height);
+                 insets += offsets;
+                 corners
+             },
+-            Some(BasicShape::Polygon(_) | BasicShape::PathOrShape(_)) => {
+-                let mut shape_box = Self::rectangle(placement.size);
+-                let mut top = None;
+-                let mut bottom = None;
+-                let mut logical = |x, y| {
+-                    let origin = PhysicalPoint::new(insets.left + x, insets.top + y);
+-                    let point = LogicalRect::from_physical(
+-                        PhysicalRect::new(origin, PhysicalSize::zero()),
+-                        writing_mode,
+-                        placement.size,
+-                    )
+-                    .start_corner;
+-                    top = Some(point.block.min(top.unwrap_or(point.block)));
+-                    bottom = Some(point.block.max(bottom.unwrap_or(point.block)));
+-                    point
+-                };
+-                let mut polygons = Polygons::new();
+-                match shape? {
+-                    BasicShape::Polygon(polygon) => polygons.push(
+-                        polygon
+-                            .coordinates
+-                            .iter()
+-                            .map(|point| {
+-                                logical(point.0.to_used_value(width), point.1.to_used_value(height))
+-                            })
+-                            .collect(),
+-                    ),
+-                    BasicShape::PathOrShape(function) => {
+-                        let path = crate::shape::path::resolve_path(
+-                            function,
+-                            LayoutSize::new(width.to_f32_px(), height.to_f32_px()),
+-                            style.effective_zoom.value(),
+-                        )?;
+-                        // Resolve curves once, then use the same line intersection
+-                        // and margin expansion as polygon(). Bound the number of
+-                        // subdivisions per command for oversized coordinates.
+-                        let bounds = path.control_box();
+-                        let tolerance = (bounds.width().max(bounds.height()) * 1e-5).max(0.02);
+-                        kurbo::flatten(path, tolerance, |element| {
+-                            if matches!(element, PathEl::MoveTo(_)) {
+-                                polygons.push(Vec::new());
+-                            }
+-                            if let PathEl::MoveTo(point) | PathEl::LineTo(point) = element {
+-                                if let Some(contour) = polygons.last_mut() {
+-                                    contour.push(logical(
+-                                        Au::from_f64_px(point.x),
+-                                        Au::from_f64_px(point.y),
+-                                    ));
+-                                }
+-                            }
+-                        });
+-                    },
+-                    _ => unreachable!(),
+-                }
+-                shape_box.contour = Contour::Polygons(Arc::new(polygons));
+-                shape_box.area.start_corner.block = top?;
+-                shape_box.area.size.block = bottom? - shape_box.area.start_corner.block;
+-                return Some(shape_box);
++            Some(BasicShape::Polygon(polygon)) => {
++                let path = crate::shape::polygon_path(
++                    polygon,
++                    LayoutSize::new(width.to_f32_px(), height.to_f32_px()),
++                );
++                return Self::from_path(placement, writing_mode, &insets, path);
++            },
++            Some(BasicShape::PathOrShape(function)) => {
++                let path = crate::shape::path::resolve_path(
++                    function,
++                    LayoutSize::new(width.to_f32_px(), height.to_f32_px()),
++                    style.effective_zoom.value(),
++                )?;
++                return Self::from_path(placement, writing_mode, &insets, path);
+             },
+             Some(shape) => {
+                 let reference = LayoutRect::from_origin_and_size(
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -28,6 +28,7 @@ use webrender_api::FontInstanceKey;
+ 
+ use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
+ use crate::SharedStyle;
++use crate::display_list::contour::CornerShapes;
+ use crate::display_list::{ClipId, HitTestChildSpans, ToWebRender};
+ use crate::flexbox::FlexLines;
+ use crate::flow::{ColumnFlow, Columns};
+@@ -943,6 +944,7 @@ impl BoxFragment {
+             padding: self.padding(),
+             border: self.border(),
+             border_radius: self.border_radius(),
++            corner_shapes: CornerShapes::new(&self.style()),
+         }
+     }
+ }
+diff --git a/components/layout/motion.rs b/components/layout/motion.rs
+--- a/components/layout/motion.rs
++++ b/components/layout/motion.rs
+@@ -20,6 +20,8 @@ use style::values::specified::motion::CoordBox;
+ use webrender_api::BorderRadius;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform};
+ 
++use crate::display_list::ToWebRender;
++use crate::display_list::contour::{Contour, CornerShapes};
+ use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize};
+ 
+ /// The boxes of the element that establishes the containing block. Their
+@@ -30,6 +32,7 @@ pub(crate) struct ContainingBoxes {
+     pub padding: PhysicalSides<Au>,
+     pub border: PhysicalSides<Au>,
+     pub border_radius: BorderRadius,
++    pub corner_shapes: CornerShapes,
+ }
+ 
+ impl ContainingBoxes {
+@@ -40,6 +43,7 @@ impl ContainingBoxes {
+             padding: PhysicalSides::zero(),
+             border: PhysicalSides::zero(),
+             border_radius: BorderRadius::zero(),
++            corner_shapes: CornerShapes::default(),
+         }
+     }
+ 
+@@ -58,6 +62,22 @@ impl ContainingBoxes {
+     }
+ }
+ 
++impl ContainingBoxes {
++    /// The edge of a reference box that covers `bounds`, if it has corners that are not
++    /// round.
++    fn contour_path(&self, coord_box: CoordBox, bounds: LayoutRect) -> Option<BezPath> {
++        let insets = match coord_box {
++            CoordBox::ContentBox | CoordBox::FillBox => self.padding + self.border,
++            CoordBox::PaddingBox => self.border,
++            CoordBox::BorderBox | CoordBox::StrokeBox | CoordBox::ViewBox => PhysicalSides::zero(),
++        }
++        .to_webrender();
++        let border_rect = bounds.to_rect().outer_rect(insets).to_box2d();
++        let path = Contour::new(border_rect, self.border_radius, self.corner_shapes)?.path(insets);
++        path.is_finite().then_some(path)
++    }
++}
++
+ /// Return the point and the direction of travel along a path, without
+ /// allocating a flattened copy of the curve.
+ fn sample(path: &BezPath, distance: &LengthPercentage) -> Option<(LayoutPoint, f32)> {
+@@ -306,7 +326,10 @@ pub(crate) fn offset_transform(
+     let (point, tangent) = match path {
+         None => {
+             let bounds = LayoutRect::from_size(containing_size);
+-            let path = rectangle_path(bounds, containing_boxes.border_radius)?;
++            let path = match containing_boxes.contour_path(coord_box, bounds) {
++                Some(path) => path,
++                None => rectangle_path(bounds, containing_boxes.border_radius)?,
++            };
+             sample(&path, &style_box.offset_distance)?
+         },
+         Some(OffsetPathFunction::Shape(shape)) => {

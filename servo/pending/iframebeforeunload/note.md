@@ -1,0 +1,1 @@
+**Ask the page in a frame before it unloads.** [Navigating an `<iframe>`](https://html.spec.whatwg.org/multipage/#navigate) fired no `beforeunload` event in it, so the page could not stop it. The loop over child frames also asked the parent document in place of the child. Frames in another process are not asked. Drop when upstream checks this for frames.
