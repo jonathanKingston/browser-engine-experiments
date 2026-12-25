@@ -127,6 +127,8 @@ PERF = os.environ.get("PERF", "perf")
 
 class Quiet(ThreadingHTTPServer):
     daemon_threads = True
+    # Python's default of 5 drops connections when a page loads many scripts at once.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         pass
