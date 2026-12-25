@@ -6,7 +6,7 @@
 
 ## What counts as a visit
 
-The constellation keeps the record, in [`visited_links.rs`](../patches/visitedlinks.patch). An entry is a hash of the address. It is filed under the top-level site and the origin of the document that started the navigation, whether by a link, a script, a form or the `src` of a frame. The full address counts, with its fragment.
+The constellation keeps the record. An entry is a hash of the address. It is filed under the top-level site and the origin of the document that started the navigation, whether by a link, a script, a form or the `src` of a frame. The full address counts, with its fragment.
 
 - A redirect files the address that the document asked for. It doesn't file the one that the redirect led to, because the document must not learn that.
 - The address of a top-level document, or of a frame with the same origin as the top-level document, is also filed for that document itself. Script there knows it already. The explainer calls these self-links.
@@ -30,7 +30,7 @@ The same script ran against Chrome for Testing through ChromeDriver, before the 
 - It didn't mark a link when its address loaded in a frame, which [Acid3 needs](acid-reference-pictures.md).
 - It marks the address that a redirect led to, for the site that followed the link.
 
-WPT ran 1,732 pages on both builds: `css/selectors`, links, history, navigation, first paint, and each reference test with a link in it. Twelve more pages pass, Acid3 among them, and none is lost. Four history and navigation pages are unsteady on both builds. In eight more runs of each they failed 12 times on `hyphensproperty` and 8 times on `visitedlinks`. The saved comparison has one of them, `iframe-src-204.html`, as a loss.
+WPT ran 1,732 pages on both builds: `css/selectors`, links, history, navigation, first paint, and each reference test with a link in it. Twelve more pages pass, Acid3 among them. Four history and navigation pages are unsteady on both builds. The saved comparison counts one of them, `iframe-src-204.html`, as a loss. In eight more runs of the four pages there were 12 failures on `hyphensproperty` and 8 on `visitedlinks`, out of 32.
 
 On a page with 10,000 links, on 4 cores of Linux x86_64, the median of 7 in two runs of each build:
 
