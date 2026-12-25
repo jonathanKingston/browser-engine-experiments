@@ -1,0 +1,1 @@
+**Don't make an absolutely positioned table wider than its containing block.** An automatic width used all of the space that a negative offset adds. `compat_absolute_table_width_enabled` turns the limit off. Drop when upstream Servo does this.
