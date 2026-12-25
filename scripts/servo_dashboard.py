@@ -27,6 +27,7 @@ import servo_devtools
 import servo_flaky
 import servo_extra_results
 import servo_footprint
+import servo_interop_scores
 import servo_latest
 import servo_media
 import servo_modes
@@ -848,6 +849,8 @@ def build(tentative=False):
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
         "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
+        # The official scores count tentative tests, so these do too.
+        "interop_scores": servo_interop_scores.load(interop(), full),
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
