@@ -32,4 +32,4 @@ The bounds and spans for [hit tests](hit-testing.md) hold the number of their tr
 
 ## Checks
 
-[`stacking-reuse-check.patch`](../bench/stacking-reuse-check.patch) makes a build also do the full walk for each box that the entry leaves out, and print the box if any position, spatial node or count differs. With `PLAIN_ABORT=1` in the environment it aborts too. It is not part of the entry. It found two mistakes in earlier versions: pieces of a box in a column counted as plain, and the clamped positions above.
+[`stacking-reuse-check.patch`](../bench/stacking-reuse-check.patch) makes a build also do the full walk for each box that the entry leaves out, and print the box if any position, spatial node or count differs. With `PLAIN_ABORT=1` in the environment it aborts too. It is not part of the entry. It found three mistakes in earlier versions. Pieces of a box in a column counted as plain, clamped positions compared as equal, and a box that moved too far out did not stop a new box around it from counting as plain.
