@@ -1,0 +1,1 @@
+**Finish the parts of `content-visibility` that depend on skipped contents.** `innerText`, scrolling into view, selections and animations now know which contents are skipped, also for `auto`. Tables and table cells don't support it. Drop each part when upstream Servo has it.
