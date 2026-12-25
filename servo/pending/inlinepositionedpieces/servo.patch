@@ -1,0 +1,158 @@
+Subject: [PATCH] layout: break positioned boxes whose containing block is an inline box over columns
+
+diff --git a/components/layout/flow/fragmentation.rs b/components/layout/flow/fragmentation.rs
+index da2ba0d055aa856facb81d6c134b79812d7ea0aa..eb0e8d2d0b942d1dedbf54f188d74e72998d4cec 100644
+--- a/components/layout/flow/fragmentation.rs
++++ b/components/layout/flow/fragmentation.rs
+@@ -3277,6 +3277,18 @@ fn has_placeholder(children: &[Fragment]) -> bool {
+     })
+ }
+ 
++/// Whether the content has the placeholder of a positioned box.
++fn has_placeholder_of(children: &[Fragment], positioned: &Arc<BoxFragment>) -> bool {
++    children.iter().any(|child| match child {
++        Fragment::AbsoluteOrFixedPositionedPlaceholder(shared) => {
++            matches!(&shared.borrow().fragment, Some(Fragment::Box(inner)) if Arc::ptr_eq(inner, positioned))
++        },
++        _ => child
++            .children()
++            .is_some_and(|children| has_placeholder_of(&children, positioned)),
++    })
++}
++
+ /// Whether a line contains a block, a float or a positioned box, directly
+ /// or in inline boxes.
+ fn wraps_flow(children: &[Fragment]) -> bool {
+@@ -3288,6 +3300,16 @@ fn wraps_flow(children: &[Fragment]) -> bool {
+     }) || wraps_block(children)
+ }
+ 
++/// Whether an inline box in a line is the containing block of a positioned box.
++fn has_positioned_in_inline_box(children: &[Fragment]) -> bool {
++    children.iter().any(|child| {
++        child
++            .retrieve_box_fragment()
++            .is_some_and(|inner| inner.style().get_box().position.is_absolutely_positioned()) ||
++            has_inner(child, has_positioned_in_inline_box)
++    })
++}
++
+ /// Anonymous blocks have the initial `display`.
+ fn is_inline_box(fragment: &BoxFragment) -> bool {
+     let style = fragment.style();
+@@ -3325,6 +3347,8 @@ struct Piece {
+ struct PositionedPieces {
+     level: usize,
+     pieces: Vec<(i32, ArcRefCell<HoistedSharedFragment>)>,
++    /// Whether the pieces are already next to the box, instead of where the placeholder is.
++    has_placeholders: bool,
+ }
+ 
+ /// Turns positions into fragments.
+@@ -3341,6 +3365,8 @@ struct Slicer<'a> {
+     inline: Au,
+     /// The last column of the positioned box that is being split.
+     last_piece: Option<i32>,
++    /// The line whose inline boxes are the containing blocks of positioned boxes.
++    line_with_positioned: Option<Arc<PositioningFragment>>,
+     /// How far each unresolved static position moved.
+     moved: Vec<Moved>,
+     /// The columns, row group and row around a table cell.
+@@ -3544,7 +3570,28 @@ impl Slicer<'_> {
+         let inner = region.without(placed.repeated);
+         let mut in_order: Vec<_> = node.children.iter().zip(&placed.children).collect();
+         in_order.sort_by_key(|(child, _)| child.index);
++        // The last fragment of an inline box has the positioned boxes for which the inline box is
++        // the containing block. Their placeholders can be in the lines before it.
++        let mut lines_with_positioned = FxHashMap::default();
++        for (child, position) in &in_order {
++            let fragment = &fragments[child.index];
++            if let Fragment::Positioning(line) = fragment &&
++                line.is_line_box() &&
++                has_positioned_in_inline_box(&line.children)
++            {
++                let rect = self.logical_rect(fragment, size);
++                let mut output = Vec::new();
++                let outer = self.line_with_positioned.replace(line.clone());
++                self.slice(fragment, child, position, rect, inner, &mut output);
++                self.line_with_positioned = outer;
++                lines_with_positioned.insert(child.index, output);
++            }
++        }
+         for (child, position) in in_order {
++            if let Some(line) = lines_with_positioned.remove(&child.index) {
++                pieces.extend(line);
++                continue;
++            }
+             if let Arrangement::Columns(flow) = &child.arrangement {
+                 self.columns(flow, child, position, inner, columns, &mut pieces);
+                 continue;
+@@ -4064,6 +4111,12 @@ impl Slicer<'_> {
+             self.last_piece = outer;
+             pieces
+         };
++        // The position of the pieces is relative to the fragment of the inline box in this line, so
++        // they can't be in an earlier line.
++        let has_placeholders = self
++            .line_with_positioned
++            .as_ref()
++            .is_some_and(|line| !has_placeholder_of(&line.children, &original));
+         let mut hoisted = Vec::with_capacity(pieces.len());
+         for (column, piece, rect) in pieces {
+             if clip.as_ref().is_some_and(|clip| !clip.contains(&column)) {
+@@ -4071,17 +4124,28 @@ impl Slicer<'_> {
+             }
+             let mut shared = HoistedSharedFragment::new(Default::default());
+             shared.fragment = Some(Fragment::Box(piece.clone()));
+-            hoisted.push((column, ArcRefCell::new(shared)));
++            let shared = ArcRefCell::new(shared);
+             output.push(Piece {
+                 column,
+                 child: FragmentAndLogicalRect::new(Fragment::Box(piece), rect),
+             });
++            if has_placeholders {
++                output.push(Piece {
++                    column,
++                    child: FragmentAndLogicalRect::new(
++                        Fragment::AbsoluteOrFixedPositionedPlaceholder(shared.clone()),
++                        LogicalRect::zero(),
++                    ),
++                });
++            }
++            hoisted.push((column, shared));
+         }
+         self.positioned.insert(
+             Arc::as_ptr(&original),
+             PositionedPieces {
+                 level: self.level,
+                 pieces: hoisted,
++                has_placeholders,
+             },
+         );
+     }
+@@ -4106,6 +4170,9 @@ impl Slicer<'_> {
+             _ => ptr::null(),
+         };
+         if let Some(positioned) = self.positioned.get(&original) {
++            if positioned.has_placeholders {
++                return;
++            }
+             let pieces = positioned
+                 .pieces
+                 .iter()
+@@ -4186,6 +4253,7 @@ impl Slicer<'_> {
+                 };
+                 let mut pieces = Vec::new();
+                 self.placeholder(hoisted, position, start, &mut pieces);
++                replaced |= pieces.is_empty();
+                 for piece in pieces {
+                     replaced |= !matches!(
+                         &piece.child.fragment,
+@@ -4895,6 +4963,7 @@ impl BreakTree {
+             escaped: Vec::new(),
+             inline: Au::zero(),
+             last_piece: None,
++            line_with_positioned: None,
+             moved: Vec::new(),
+             tracks: Vec::new(),
+             rules: Vec::new(),

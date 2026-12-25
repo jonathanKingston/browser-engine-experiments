@@ -1,0 +1,1 @@
+**Support `overscroll-behavior`.** `contain` and `none` keep scrolling with a wheel, touch or the keyboard from going on in an outer scroll container or document. There is no overscroll effect to turn off. It uses `layout_css_scrollbars_enabled`. Drop when upstream Servo supports the property.

@@ -1,0 +1,1 @@
+**Take the flags of a grid container from its box when it is laid out.** The container kept a copy from when it was built, which became stale if only the flags changed. Drop when upstream Servo reads them from the box.
