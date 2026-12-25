@@ -87,7 +87,7 @@ Nobody reads a blocked response, so its download stops. The cache can’t use su
 * The state of a media request, and which requests are from `fetch()`, come from the page’s process. So does the origin. A compromised process can lie about them until the browser checks which site a process may ask about.
 * The headers of an opaque response still reach the page’s process with the parts of it that Servo needs. Only the page can’t see them.
 * A preload does not say which encoding its script will have, so the check uses UTF-8 if the server does not say. The text does the same.
-* The text has no signature for AVIF and JPEG XL images. Servo adds its own, since it can show them.
+* AVIF and JPEG XL images have no signature. Servo can’t show them.
 
 ## Results
 
