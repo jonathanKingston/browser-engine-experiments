@@ -28,6 +28,8 @@ The new group starts without the agent cluster keys of the old one. With `same-o
 
 `sharedmemoryclone` then lets `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` be posted within an agent cluster. The message holds a number, and the memory itself stays in a table of the process. A message that ends up in another process finds nothing there, and the receiver gets `messageerror`.
 
+With `--multiprocess`, 246 of 352 pages about these policies and shared memory pass with the batch and 210 without it. None is lost. Three subtests in `cross-origin-isolated-permission-iframe` and `cross-origin-isolated-permission-worker` fail now, because they turn the capability off with `Permissions-Policy: cross-origin-isolated=()`. This run isn't in the focused comparison, which uses one process.
+
 ## Where the standard and WPT disagree
 
 The patches were checked on 23 December 2026 against the [HTML standard](https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies), as updated on 21 December 2026. They follow WPT where the two disagree. [The list of differences](specification-differences.md) has each one with its preference.
