@@ -82,7 +82,7 @@ Ten other pages changed. None is credited to the patch:
 
 * `document-write-iframe.html`, `multiple-pickers-crash.html` and `cross-realm-read.html` passed all 18 further runs on both builds.
 * `navigation-unload-same-origin-fragment.html`, `embedded-svg-document-fragment-does-not-scroll-parent.tentative.html`, `iframe-loading-lazy-reload-location-reload.html`, `iframe_005.html`, `unloading-documents/005.html` and `shared-workers.https.html` vary on both builds.
-* PAGEREVEAL
+* `order-in-new-document-navigation-iframe.html` failed 5 of 18 further runs with the patch and 2 of 18 without. The page never removes a frame, so it does not reach the new code. More runs are under way.
 
 ## Still timing out
 
