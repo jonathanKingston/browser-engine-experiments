@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes 5 to 6% less time than stage 1522, but two suites take 12 to 14% longer. Both are traced to one stage each. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes 5 to 6% less time than stage 1522, but two suites take 12 to 14% longer. Both are traced to one stage each, and [two later stages](#svgclipinline-and-capsgroupcheck) fix them. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
@@ -269,8 +269,22 @@ A trial of both changes on stage 1605, in release builds and 16 rounds:
 | `Editor-TipTap` | 0.896 (0.888–0.906) | 1.026 (1.017–1.036) |
 
 * An earlier trial only left out the lookup of each character's script, which `fontvariantcaps` also added. It still read from the font, and TipTap was no faster (1.002).
-* [The trial](../bench/compare/stage1605/trial.patch) is not a stage. It hasn't run any WPT pages.
+* [The trial](../bench/compare/stage1605/trial.patch) is not a stage. Its two changes landed later as [`svgclipinline` and `capsgroupcheck`](#svgclipinline-and-capsgroupcheck).
 * The longer whole run of `NewsSite-Next` wasn't traced.
+
+### `svgclipinline` and `capsgroupcheck`
+
+These two stages are the trial's changes, refitted to the end of the series on Servo `158dd1a988`. The new end was timed against the one before it, `hyphensproperty`, on 25 December 2026, with a second copy of `hyphensproperty` for the noise. Both are release builds with the `rtc` WebRTC backend, on the same M5 Max, with nothing else running. The six browser orders ran twice each.
+
+| Suite | Suite time, after against before | Noise | Before | After | Rounds |
+|---|---|---|---:|---:|---:|
+| `Editor-TipTap` | 0.892 (0.881–0.903) | 0.998 (0.992–1.003) | 96 ms | 86 ms | 12 |
+| `React-Stockcharts-SVG` | 0.985 (0.974–0.998) | 1.008 (0.998–1.022) | 69 ms | 68 ms | 12 |
+
+* **TipTap** gains as much as in the trial.
+* **The chart** gains about 1.5%, close to the noise, where the trial gained 10%. The chart already takes 69 ms before the change, against 110 ms at stage 1605. Since then `svgserializelate` has stopped layout queries from serializing a changed SVG, which is the work that `svgclipshapes` had made slower. That is the likely reason, but the stages in between weren't timed.
+* The other suites weren't timed. [The rounds](../bench/compare/stage2010) are saved.
+* On 3,512 pages, one page and one subtest changed, and both vary without the patches. `old-content-captures-clip-path.html` failed 2 of 20 repeats on each build. `at-font-face-font-matching.html` lost one assertion. It passed in 20 repeats of the page alone and in six runs of all the `css-fonts` pages, on both builds. In those six runs another assertion of the page failed once, on the build before.
 
 ## `svgdisplay` has no fix
 
