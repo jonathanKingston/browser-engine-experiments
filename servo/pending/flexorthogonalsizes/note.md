@@ -1,0 +1,1 @@
+**Measure orthogonal flex items in their own axes.** Their block size for `flex-basis: content` came from the sizes of the wrong axis. Drop when upstream Servo resolves the sizes in the axes of the item.

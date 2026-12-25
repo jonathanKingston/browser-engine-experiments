@@ -1,0 +1,1 @@
+**Make room for the captions of a table that is a flex item.** Flex layout sizes the table wrapper, but the grid took all that space. A stretched table also contains its rows. Drop when upstream Servo sizes the wrapper.

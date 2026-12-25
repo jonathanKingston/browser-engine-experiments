@@ -1,0 +1,1 @@
+**Let `align-self: stretch` determine the width of a grid item with an aspect ratio.** `justify-self: normal` doesn't stretch such an item, but its height was still computed from its content. Drop when upstream Taffy does this.

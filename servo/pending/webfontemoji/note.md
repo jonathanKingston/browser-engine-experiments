@@ -1,0 +1,1 @@
+**Let a web font draw emoji without a color glyph.** Characters that are emoji by default skipped a web font with a plain glyph for them. [The author knows best](https://drafts.csswg.org/css-fonts-4/#char-handling-issues), so only a variation selector or `font-variant-emoji` skips it now. Drop when upstream does this.

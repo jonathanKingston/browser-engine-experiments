@@ -1,0 +1,1747 @@
+Subject: [PATCH] mozjs: Defer the evaluation of modules
+
+diff --git a/mozjs-sys/mozjs/js/public/CompileOptions.h b/mozjs-sys/mozjs/js/public/CompileOptions.h
+index e10bdf8bce01007a112acd3148618424c5089f66..4e59f4ba69d6a6ce32e7ba9e59cb2192bbd3c446 100644
+--- a/mozjs-sys/mozjs/js/public/CompileOptions.h
++++ b/mozjs-sys/mozjs/js/public/CompileOptions.h
+@@ -131,6 +131,7 @@ class JS_PUBLIC_API __attribute__((__packed__)) PrefableCompileOptions {
+             JS::Prefs::experimental_explicit_resource_management()),
+ #endif
+         sourcePhaseImports_(JS::Prefs::experimental_source_phase_imports()),
++        deferImportEval_(JS::Prefs::experimental_defer_import_eval()),
+         throwOnAsmJSValidationFailure_(false) {
+   }
+ 
+@@ -150,6 +151,12 @@ class JS_PUBLIC_API __attribute__((__packed__)) PrefableCompileOptions {
+     return *this;
+   }
+ 
++  bool deferImportEval() const { return deferImportEval_; }
++  PrefableCompileOptions& setDeferImportEval(bool enabled) {
++    deferImportEval_ = enabled;
++    return *this;
++  }
++
+   // Enable/disable support for parsing '//(#@) source(Mapping)?URL=' pragmas.
+   bool sourcePragmas() const { return sourcePragmas_; }
+   PrefableCompileOptions& setSourcePragmas(bool flag) {
+@@ -190,6 +197,7 @@ class JS_PUBLIC_API __attribute__((__packed__)) PrefableCompileOptions {
+     PrintFields_(explicitResourceManagement_);
+ #  endif
+     PrintFields_(sourcePhaseImports_);
++    PrintFields_(deferImportEval_);
+ #  undef PrintFields_
+ 
+     switch (asmJSOption_) {
+@@ -226,6 +234,8 @@ class JS_PUBLIC_API __attribute__((__packed__)) PrefableCompileOptions {
+ 
+   bool sourcePhaseImports_ : 1;
+ 
++  bool deferImportEval_ : 1;
++
+   // ==== asm.js options. ====
+   bool throwOnAsmJSValidationFailure_ : 1;
+ 
+@@ -415,6 +425,7 @@ class JS_PUBLIC_API __attribute__((__packed__)) TransitiveCompileOptions {
+   bool sourcePhaseImports() const {
+     return prefableOptions_.sourcePhaseImports();
+   }
++  bool deferImportEval() const { return prefableOptions_.deferImportEval(); }
+   bool throwOnAsmJSValidationFailure() const {
+     return prefableOptions_.throwOnAsmJSValidationFailure();
+   }
+diff --git a/mozjs-sys/mozjs/js/public/friend/ErrorNumbers.msg b/mozjs-sys/mozjs/js/public/friend/ErrorNumbers.msg
+index 717ab4915dd16b818e3c9cb7ec09c89107ecb250..4f159c0066fdf561e256a5540a2df360f5ada638 100644
+--- a/mozjs-sys/mozjs/js/public/friend/ErrorNumbers.msg
++++ b/mozjs-sys/mozjs/js/public/friend/ErrorNumbers.msg
+@@ -782,6 +782,7 @@ MSG_DEF(JSMSG_DYNAMIC_IMPORT_NOT_SUPPORTED, 0, JSEXN_TYPEERR, "Dynamic import no
+ MSG_DEF(JSMSG_BAD_MODULE_TYPE,              0, JSEXN_TYPEERR, "invalid module type")
+ MSG_DEF(JSMSG_ABSTRACT_MODULE_SOURCE_CTOR,  0, JSEXN_TYPEERR, "AbstractModuleSource cannot be constructed directly")
+ MSG_DEF(JSMSG_MODULE_SOURCE_NOT_AVAILABLE,  0, JSEXN_SYNTAXERR, "Source phase imports not supported for this module type")
++MSG_DEF(JSMSG_MODULE_SYNC_EVALUATION_NOT_READY, 0, JSEXN_TYPEERR, "Deferred module is not ready for synchronous evaluation")
+ MSG_DEF(JSMSG_WASM_ESM_EVAL_NOT_SUPPORTED, 0, JSEXN_SYNTAXERR, "Evaluation phase imports of wasm modules are unsupported")
+ 
+ // Import maps
+diff --git a/mozjs-sys/mozjs/js/src/builtin/ModuleObject.cpp b/mozjs-sys/mozjs/js/src/builtin/ModuleObject.cpp
+index 06a43a9b73125d4d516d4d729837a4db2dd93077..d884cf9b35fc8dd0828ab6f34dfe63479b03475c 100644
+--- a/mozjs-sys/mozjs/js/src/builtin/ModuleObject.cpp
++++ b/mozjs-sys/mozjs/js/src/builtin/ModuleObject.cpp
+@@ -376,6 +376,13 @@ bool IndirectBindingMap::lookup(jsid name, ModuleEnvironmentObject** envOut,
+ ///////////////////////////////////////////////////////////////////////////
+ // ModuleNamespaceObject
+ 
++// Module namespace objects need more reserved slots than the default proxy class
++// has.
++static const JSClass moduleNamespaceProxyClass =
++    PROXY_CLASS_DEF("Module Namespace",
++                    JSCLASS_HAS_RESERVED_SLOTS(
++                        ModuleNamespaceObject::ModuleNamespaceSlot::SlotCount));
++
+ /* static */
+ constexpr ModuleNamespaceObject::ProxyHandler
+     ModuleNamespaceObject::proxyHandler;
+@@ -389,10 +396,11 @@ bool ModuleNamespaceObject::isInstance(HandleValue value) {
+ ModuleNamespaceObject* ModuleNamespaceObject::create(
+     JSContext* cx, Handle<ModuleObject*> module,
+     MutableHandle<UniquePtr<ExportNameVector>> exports,
+-    MutableHandle<UniquePtr<IndirectBindingMap>> bindings) {
++    MutableHandle<UniquePtr<IndirectBindingMap>> bindings, ImportPhase phase) {
+   RootedValue priv(cx, ObjectValue(*module));
+   ProxyOptions options;
+   options.setLazyProto(true);
++  options.setClass(&moduleNamespaceProxyClass);
+ 
+   RootedObject object(
+       cx, NewProxyObject(cx, &proxyHandler, priv, nullptr, options));
+@@ -409,6 +417,9 @@ ModuleNamespaceObject* ModuleNamespaceObject::create(
+   AddCellMemory(object, sizeof(IndirectBindingMap),
+                 MemoryUse::ModuleBindingMap);
+ 
++  SetProxyReservedSlot(object, DeferredSlot,
++                       BooleanValue(phase == ImportPhase::Deferred));
++
+   return &object->as<ModuleNamespaceObject>();
+ }
+ 
+@@ -436,6 +447,10 @@ IndirectBindingMap& ModuleNamespaceObject::bindings() {
+   return *bindings;
+ }
+ 
++bool ModuleNamespaceObject::isDeferred() const {
++  return GetProxyReservedSlot(this, DeferredSlot).toBoolean();
++}
++
+ bool ModuleNamespaceObject::hasExports() const {
+   // Exports may not be present if we hit OOM in initialization.
+   return !GetProxyReservedSlot(this, ExportsSlot).isUndefined();
+@@ -510,13 +525,40 @@ bool ModuleNamespaceObject::ProxyHandler::preventExtensions(
+   return true;
+ }
+ 
++// https://tc39.es/proposal-defer-import-eval/#sec-IsSymbolLikeNamespaceKey
++static bool IsSymbolLikeNamespaceKey(JSContext* cx, jsid id,
++                                     ModuleNamespaceObject* ns) {
++  // Deferred namespaces never have a "then" property, so that a promise can be
++  // resolved with one without evaluating the module.
++  return id.isSymbol() || (ns->isDeferred() && id.isAtom(cx->names().then));
++}
++
++static JSAtom* NamespaceToStringTag(JSContext* cx, ModuleNamespaceObject* ns) {
++  return ns->isDeferred() ? cx->names().DeferredModule : cx->names().Module;
++}
++
++// https://tc39.es/proposal-defer-import-eval/#sec-GetModuleExportsList
++//
++// This does the evaluation part of that operation. The callers read the
++// namespace's bindings themselves.
++static bool EnsureDeferredModuleEvaluated(JSContext* cx,
++                                          Handle<ModuleNamespaceObject*> ns) {
++  if (!ns->isDeferred() || ns->module().isSuccessfullyEvaluated()) {
++    return true;
++  }
++
++  Rooted<ModuleObject*> module(cx, &ns->module());
++  return EvaluateModuleSync(cx, module);
++}
++
+ bool ModuleNamespaceObject::ProxyHandler::getOwnPropertyDescriptor(
+     JSContext* cx, HandleObject proxy, HandleId id,
+     MutableHandle<mozilla::Maybe<PropertyDescriptor>> desc) const {
+   Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
+-  if (id.isSymbol()) {
++  if (IsSymbolLikeNamespaceKey(cx, id, ns)) {
+     if (id.isWellKnownSymbol(JS::SymbolCode::toStringTag)) {
+-      desc.set(Some(PropertyDescriptor::Data(StringValue(cx->names().Module))));
++      desc.set(Some(
++          PropertyDescriptor::Data(StringValue(NamespaceToStringTag(cx, ns)))));
+       return true;
+     }
+ 
+@@ -524,6 +566,10 @@ bool ModuleNamespaceObject::ProxyHandler::getOwnPropertyDescriptor(
+     return true;
+   }
+ 
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
+   const IndirectBindingMap& bindings = ns->bindings();
+   ModuleEnvironmentObject* env;
+   mozilla::Maybe<PropertyInfo> prop;
+@@ -581,17 +627,21 @@ static bool ValidatePropertyDescriptor(
+ bool ModuleNamespaceObject::ProxyHandler::defineProperty(
+     JSContext* cx, HandleObject proxy, HandleId id,
+     Handle<PropertyDescriptor> desc, ObjectOpResult& result) const {
+-  if (id.isSymbol()) {
++  Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
++  if (IsSymbolLikeNamespaceKey(cx, id, ns)) {
+     if (id.isWellKnownSymbol(JS::SymbolCode::toStringTag)) {
+-      RootedValue value(cx, StringValue(cx->names().Module));
++      RootedValue value(cx, StringValue(NamespaceToStringTag(cx, ns)));
+       return ValidatePropertyDescriptor(cx, desc, false, false, false, value,
+                                         result);
+     }
+     return result.fail(JSMSG_CANT_DEFINE_PROP_OBJECT_NOT_EXTENSIBLE);
+   }
+ 
+-  const IndirectBindingMap& bindings =
+-      proxy->as<ModuleNamespaceObject>().bindings();
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
++  const IndirectBindingMap& bindings = ns->bindings();
+   ModuleEnvironmentObject* env;
+   mozilla::Maybe<PropertyInfo> prop;
+   if (!bindings.lookup(id, &env, &prop)) {
+@@ -610,11 +660,15 @@ bool ModuleNamespaceObject::ProxyHandler::defineProperty(
+ bool ModuleNamespaceObject::ProxyHandler::has(JSContext* cx, HandleObject proxy,
+                                               HandleId id, bool* bp) const {
+   Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
+-  if (id.isSymbol()) {
++  if (IsSymbolLikeNamespaceKey(cx, id, ns)) {
+     *bp = id.isWellKnownSymbol(JS::SymbolCode::toStringTag);
+     return true;
+   }
+ 
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
+   *bp = ns->bindings().has(id);
+   return true;
+ }
+@@ -623,9 +677,9 @@ bool ModuleNamespaceObject::ProxyHandler::get(JSContext* cx, HandleObject proxy,
+                                               HandleValue receiver, HandleId id,
+                                               MutableHandleValue vp) const {
+   Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
+-  if (id.isSymbol()) {
++  if (IsSymbolLikeNamespaceKey(cx, id, ns)) {
+     if (id.isWellKnownSymbol(JS::SymbolCode::toStringTag)) {
+-      vp.setString(cx->names().Module);
++      vp.setString(NamespaceToStringTag(cx, ns));
+       return true;
+     }
+ 
+@@ -633,6 +687,10 @@ bool ModuleNamespaceObject::ProxyHandler::get(JSContext* cx, HandleObject proxy,
+     return true;
+   }
+ 
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
+   ModuleEnvironmentObject* env;
+   mozilla::Maybe<PropertyInfo> prop;
+   if (!ns->bindings().lookup(id, &env, &prop)) {
+@@ -661,7 +719,7 @@ bool ModuleNamespaceObject::ProxyHandler::delete_(
+     JSContext* cx, HandleObject proxy, HandleId id,
+     ObjectOpResult& result) const {
+   Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
+-  if (id.isSymbol()) {
++  if (IsSymbolLikeNamespaceKey(cx, id, ns)) {
+     if (id.isWellKnownSymbol(JS::SymbolCode::toStringTag)) {
+       return result.failCantDelete();
+     }
+@@ -669,6 +727,10 @@ bool ModuleNamespaceObject::ProxyHandler::delete_(
+     return result.succeed();
+   }
+ 
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
+   if (ns->bindings().has(id)) {
+     return result.failCantDelete();
+   }
+@@ -679,6 +741,10 @@ bool ModuleNamespaceObject::ProxyHandler::delete_(
+ bool ModuleNamespaceObject::ProxyHandler::ownPropertyKeys(
+     JSContext* cx, HandleObject proxy, MutableHandleIdVector props) const {
+   Rooted<ModuleNamespaceObject*> ns(cx, &proxy->as<ModuleNamespaceObject>());
++  if (!EnsureDeferredModuleEvaluated(cx, ns)) {
++    return false;
++  }
++
+   uint32_t count = ns->exports().length();
+   if (!props.reserve(props.length() + count + 1)) {
+     return false;
+@@ -1142,8 +1208,15 @@ IndirectBindingMap& ModuleObject::importBindings() {
+   return cyclicModuleFields()->importBindings;
+ }
+ 
+-ModuleNamespaceObject* ModuleObject::namespace_() {
+-  Value value = getReservedSlot(NamespaceSlot);
++static uint32_t NamespaceSlotForPhase(ImportPhase phase) {
++  MOZ_ASSERT(phase == ImportPhase::Evaluation ||
++             phase == ImportPhase::Deferred);
++  return phase == ImportPhase::Deferred ? ModuleObject::DeferredNamespaceSlot
++                                        : ModuleObject::NamespaceSlot;
++}
++
++ModuleNamespaceObject* ModuleObject::namespace_(ImportPhase phase) {
++  Value value = getReservedSlot(NamespaceSlotForPhase(phase));
+   if (value.isUndefined()) {
+     return nullptr;
+   }
+@@ -1257,6 +1330,25 @@ static inline void AssertValidModuleStatus(ModuleStatus status) {
+              status <= ModuleStatus::Evaluated_Error);
+ }
+ 
++// Whether the module and the cycle that it is part of finished evaluating
++// without an error.
++bool ModuleObject::isSuccessfullyEvaluated() const {
++  if (hasSyntheticModuleFields()) {
++    return true;
++  }
++
++  if (status() != ModuleStatus::Evaluated || hadEvaluationError()) {
++    return false;
++  }
++
++  if (!hasCycleRoot()) {
++    return true;
++  }
++  ModuleObject* root = getCycleRoot();
++  return root->status() == ModuleStatus::Evaluated &&
++         !root->hadEvaluationError();
++}
++
+ ModuleStatus ModuleObject::status() const {
+   // Always return `ModuleStatus::Evaluated` so we can assert a module's status
+   // without checking which kind it is, even though synthetic modules don't have
+@@ -1571,8 +1663,8 @@ void ModuleObject::onTopLevelEvaluationFinished(ModuleObject* module) {
+ /* static */
+ ModuleNamespaceObject* ModuleObject::createNamespace(
+     JSContext* cx, Handle<ModuleObject*> self,
+-    MutableHandle<UniquePtr<ExportNameVector>> exports) {
+-  MOZ_ASSERT(!self->namespace_());
++    MutableHandle<UniquePtr<ExportNameVector>> exports, ImportPhase phase) {
++  MOZ_ASSERT(!self->namespace_(phase));
+ 
+   Rooted<UniquePtr<IndirectBindingMap>> bindings(cx);
+   bindings = cx->make_unique<IndirectBindingMap>();
+@@ -1580,17 +1672,17 @@ ModuleNamespaceObject* ModuleObject::createNamespace(
+     return nullptr;
+   }
+ 
+-  auto* ns = ModuleNamespaceObject::create(cx, self, exports, &bindings);
++  auto* ns = ModuleNamespaceObject::create(cx, self, exports, &bindings, phase);
+   if (!ns) {
+     return nullptr;
+   }
+ 
+-  self->initReservedSlot(NamespaceSlot, ObjectValue(*ns));
++  self->initReservedSlot(NamespaceSlotForPhase(phase), ObjectValue(*ns));
+   return ns;
+ }
+ 
+-void ModuleObject::clearNamespaceOnFailure() {
+-  setReservedSlot(NamespaceSlot, UndefinedValue());
++void ModuleObject::clearNamespaceOnFailure(ImportPhase phase) {
++  setReservedSlot(NamespaceSlotForPhase(phase), UndefinedValue());
+ }
+ 
+ /* static */
+@@ -1616,9 +1708,9 @@ bool ModuleObject::createSyntheticEnvironment(JSContext* cx,
+     return false;
+   }
+ 
+-  // We expect one property per synthetic value plus one for the *namespace*
+-  // binding.
+-  MOZ_ASSERT(env->shape()->propMapLength() == values.length() + 1);
++  // We expect one property per synthetic value plus two for the *namespace* and
++  // *deferred-namespace* bindings.
++  MOZ_ASSERT(env->shape()->propMapLength() == values.length() + 2);
+ 
+   for (uint32_t i = 0; i < values.length(); i++) {
+     env->setAliasedBinding(env->firstSyntheticValueSlot() + i, values[i]);
+@@ -2171,7 +2263,8 @@ bool ModuleBuilder::processImport(frontend::BinaryNode* importNode) {
+   using namespace js::frontend;
+ 
+   MOZ_ASSERT(importNode->isKind(ParseNodeKind::ImportDecl) ||
+-             importNode->isKind(ParseNodeKind::ImportSourceDecl));
++             importNode->isKind(ParseNodeKind::ImportSourceDecl) ||
++             importNode->isKind(ParseNodeKind::ImportDeferDecl));
+ 
+   auto* moduleRequest = &importNode->right()->as<BinaryNode>();
+   MOZ_ASSERT(moduleRequest->isKind(ParseNodeKind::ImportModuleRequest));
+@@ -2215,8 +2308,11 @@ bool ModuleBuilder::processImport(frontend::BinaryNode* importNode) {
+   auto* attributeList = &moduleRequest->right()->as<ListNode>();
+   MOZ_ASSERT(attributeList->isKind(ParseNodeKind::ImportAttributeList));
+ 
++  ImportPhase phase = importNode->isKind(ParseNodeKind::ImportDeferDecl)
++                          ? ImportPhase::Deferred
++                          : ImportPhase::Evaluation;
+   MaybeModuleRequestIndex moduleRequestIndex =
+-      appendModuleRequest(specifier, attributeList);
++      appendModuleRequest(specifier, attributeList, phase);
+   if (!moduleRequestIndex.isSome()) {
+     return false;
+   }
+@@ -2563,7 +2659,7 @@ frontend::MaybeModuleRequestIndex ModuleBuilder::appendModuleRequest(
+   auto request = frontend::StencilModuleRequest(specifier);
+ 
+   request.phase = phase;
+-  if (phase == ImportPhase::Evaluation) {
++  if (phase != ImportPhase::Source) {
+     if (!processAttributes(request, attributeList)) {
+       return MaybeModuleRequestIndex();
+     }
+diff --git a/mozjs-sys/mozjs/js/src/builtin/ModuleObject.h b/mozjs-sys/mozjs/js/src/builtin/ModuleObject.h
+index 0a65574bb915198c852f5e7e208a9cc0a44dea32..1da58229f378cf6324f855f41f28058676457413 100644
+--- a/mozjs-sys/mozjs/js/src/builtin/ModuleObject.h
++++ b/mozjs-sys/mozjs/js/src/builtin/ModuleObject.h
+@@ -65,7 +65,8 @@ class ImportAttribute {
+ using ImportAttributeVector = GCVector<ImportAttribute, 0, SystemAllocPolicy>;
+ 
+ // https://tc39.es/proposal-source-phase-imports/#sec-modulerequest-record
+-enum class ImportPhase : uint8_t { Source, Evaluation, Limit };
++// https://tc39.es/proposal-defer-import-eval/#modulerequest-record
++enum class ImportPhase : uint8_t { Source, Evaluation, Deferred, Limit };
+ 
+ class ModuleRequestObject : public NativeObject {
+  public:
+@@ -243,18 +244,27 @@ using ExportNameVector = GCVector<HeapPtr<JSAtom*>, 0, SystemAllocPolicy>;
+ 
+ class ModuleNamespaceObject : public ProxyObject {
+  public:
+-  enum ModuleNamespaceSlot { ExportsSlot = 0, BindingsSlot };
++  enum ModuleNamespaceSlot {
++    ExportsSlot = 0,
++    BindingsSlot,
++    DeferredSlot,
++    SlotCount
++  };
+ 
+   static bool isInstance(HandleValue value);
+   static ModuleNamespaceObject* create(
+       JSContext* cx, Handle<ModuleObject*> module,
+       MutableHandle<UniquePtr<ExportNameVector>> exports,
+-      MutableHandle<UniquePtr<IndirectBindingMap>> bindings);
++      MutableHandle<UniquePtr<IndirectBindingMap>> bindings, ImportPhase phase);
+ 
+   ModuleObject& module();
+   const ExportNameVector& exports() const;
+   IndirectBindingMap& bindings();
+ 
++  // Whether this is the namespace that |import defer| provides, which evaluates
++  // its module when a property is first used.
++  bool isDeferred() const;
++
+   bool addBinding(JSContext* cx, Handle<JSAtom*> exportedName,
+                   Handle<ModuleObject*> targetModule,
+                   Handle<JSAtom*> targetName);
+@@ -397,6 +407,7 @@ class ModuleObject : public NativeObject {
+     ScriptSlot = 0,
+     EnvironmentSlot,
+     NamespaceSlot,
++    DeferredNamespaceSlot,
+     CyclicModuleFieldsSlot,
+     // `SyntheticModuleFields` if a synthetic module. Otherwise `undefined`.
+     SyntheticModuleFieldsSlot,
+@@ -441,10 +452,12 @@ class ModuleObject : public NativeObject {
+   const char* filename() const;
+   ModuleEnvironmentObject& initialEnvironment() const;
+   ModuleEnvironmentObject* environment() const;
+-  ModuleNamespaceObject* namespace_();
++  ModuleNamespaceObject* namespace_(
++      ImportPhase phase = ImportPhase::Evaluation);
+   JSObject* moduleSource() const;
+   bool isSourcePhaseModule() const { return moduleSource() != nullptr; }
+   ModuleStatus status() const;
++  bool isSuccessfullyEvaluated() const;
+   mozilla::Maybe<uint32_t> maybeDfsAncestorIndex() const;
+   uint32_t dfsAncestorIndex() const;
+   bool hadEvaluationError() const;
+@@ -506,8 +519,8 @@ class ModuleObject : public NativeObject {
+ 
+   static ModuleNamespaceObject* createNamespace(
+       JSContext* cx, Handle<ModuleObject*> self,
+-      MutableHandle<UniquePtr<ExportNameVector>> exports);
+-  void clearNamespaceOnFailure();
++      MutableHandle<UniquePtr<ExportNameVector>> exports, ImportPhase phase);
++  void clearNamespaceOnFailure(ImportPhase phase);
+ 
+   static bool createEnvironment(JSContext* cx, Handle<ModuleObject*> self);
+   static bool createSyntheticEnvironment(JSContext* cx,
+diff --git a/mozjs-sys/mozjs/js/src/builtin/ReflectParse.cpp b/mozjs-sys/mozjs/js/src/builtin/ReflectParse.cpp
+index 00ead68744802673f7011666a873589520b343f9..96cf7f9b679f9890aed1b9fe9ed380810258d60e 100644
+--- a/mozjs-sys/mozjs/js/src/builtin/ReflectParse.cpp
++++ b/mozjs-sys/mozjs/js/src/builtin/ReflectParse.cpp
+@@ -513,7 +513,8 @@ class NodeBuilder {
+                                      TokenPos* pos, MutableHandleValue dst);
+ 
+   [[nodiscard]] bool importDeclaration(NodeVector& elts, HandleValue moduleSpec,
+-                                       TokenPos* pos, MutableHandleValue dst);
++                                       TokenPos* pos, MutableHandleValue dst,
++                                       bool isDefer = false);
+ 
+   [[nodiscard]] bool importSourceDeclaration(HandleValue bindingName,
+                                              HandleValue moduleSpec,
+@@ -646,7 +647,7 @@ class NodeBuilder {
+                                           HandleValue property,
+                                           NodeVector& args, TokenPos* pos,
+                                           MutableHandleValue dst,
+-                                          bool isImportSource = false);
++                                          ASTType type = AST_CALL_IMPORT);
+ 
+   [[nodiscard]] bool super(TokenPos* pos, MutableHandleValue dst);
+ 
+@@ -1165,13 +1166,14 @@ bool NodeBuilder::importAttribute(HandleValue key, HandleValue value,
+ }
+ 
+ bool NodeBuilder::importDeclaration(NodeVector& elts, HandleValue moduleRequest,
+-                                    TokenPos* pos, MutableHandleValue dst) {
++                                    TokenPos* pos, MutableHandleValue dst,
++                                    bool isDefer /* = false */) {
+   RootedValue array(cx);
+   if (!newArray(elts, &array)) {
+     return false;
+   }
+ 
+-  return newNode(AST_IMPORT_DECL, pos, "specifiers", array, "moduleRequest",
++  return newNode(isDefer ? AST_IMPORT_DEFER_DECL : AST_IMPORT_DECL, pos, "specifiers", array, "moduleRequest",
+                  moduleRequest, dst);
+ }
+ 
+@@ -1401,14 +1403,14 @@ bool NodeBuilder::metaProperty(HandleValue meta, HandleValue property,
+ bool NodeBuilder::callImportExpression(HandleValue meta, HandleValue property,
+                                        NodeVector& args, TokenPos* pos,
+                                        MutableHandleValue dst,
+-                                       bool isImportSource /* = false */) {
++                                       ASTType type /* = AST_CALL_IMPORT */) {
+   RootedValue array(cx);
+   if (!newArray(args, &array)) {
+     return false;
+   }
+ 
+-  if (isImportSource) {
+-    return newNode(AST_CALL_IMPORT_SOURCE, pos, "meta", meta, "property",
++  if (type != AST_CALL_IMPORT) {
++    return newNode(type, pos, "meta", meta, "property",
+                    property, "arguments", array, dst);
+   } else {
+     return newNode(AST_CALL_IMPORT, pos, "ident", meta, "arguments", array,
+@@ -1846,7 +1848,8 @@ bool ASTSerializer::variableDeclarator(ParseNode* pn, MutableHandleValue dst) {
+ 
+ bool ASTSerializer::importDeclaration(BinaryNode* importNode,
+                                       MutableHandleValue dst) {
+-  MOZ_ASSERT(importNode->isKind(ParseNodeKind::ImportDecl));
++  MOZ_ASSERT(importNode->isKind(ParseNodeKind::ImportDecl) ||
++             importNode->isKind(ParseNodeKind::ImportDeferDecl));
+ 
+   ListNode* specList = &importNode->left()->as<ListNode>();
+   MOZ_ASSERT(specList->isKind(ParseNodeKind::ImportSpecList));
+@@ -1897,8 +1900,9 @@ bool ASTSerializer::importDeclaration(BinaryNode* importNode,
+     return false;
+   }
+ 
+-  return builder.importDeclaration(elts, moduleRequestValue,
+-                                   &importNode->pn_pos, dst);
++  return builder.importDeclaration(
++      elts, moduleRequestValue, &importNode->pn_pos, dst,
++      importNode->isKind(ParseNodeKind::ImportDeferDecl));
+ }
+ 
+ bool ASTSerializer::importSourceDeclaration(BinaryNode* importNode,
+@@ -2311,6 +2315,7 @@ bool ASTSerializer::statement(ParseNode* pn, MutableHandleValue dst) {
+       return declaration(pn, dst);
+ 
+     case ParseNodeKind::ImportDecl:
++    case ParseNodeKind::ImportDeferDecl:
+       return importDeclaration(&pn->as<BinaryNode>(), dst);
+ 
+     case ParseNodeKind::ImportSourceDecl:
+@@ -3279,6 +3284,7 @@ bool ASTSerializer::expression(ParseNode* pn, MutableHandleValue dst) {
+     }
+ 
+     case ParseNodeKind::CallImportSourceExpr:
++    case ParseNodeKind::CallImportDeferExpr:
+     case ParseNodeKind::CallImportExpr: {
+       BinaryNode* node = &pn->as<BinaryNode>();
+       ParseNode* identNode = node->left();
+@@ -3303,11 +3309,19 @@ bool ASTSerializer::expression(ParseNode* pn, MutableHandleValue dst) {
+         return false;
+       }
+ 
++      ASTType type = AST_CALL_IMPORT;
+       if (pn->isKind(ParseNodeKind::CallImportSourceExpr)) {
+         Rooted<JSAtom*> sourceStr(cx, cx->names().source);
+         if (!identifier(sourceStr, &identNode->pn_pos, &property)) {
+           return false;
+         }
++        type = AST_CALL_IMPORT_SOURCE;
++      } else if (pn->isKind(ParseNodeKind::CallImportDeferExpr)) {
++        Rooted<JSAtom*> deferStr(cx, cx->names().defer);
++        if (!identifier(deferStr, &identNode->pn_pos, &property)) {
++          return false;
++        }
++        type = AST_CALL_IMPORT_DEFER;
+       } else {
+         property = NullValue();
+       }
+@@ -3332,11 +3346,8 @@ bool ASTSerializer::expression(ParseNode* pn, MutableHandleValue dst) {
+         }
+       }
+ 
+-      bool isImportSource = false;
+-      isImportSource = pn->isKind(ParseNodeKind::CallImportSourceExpr);
+-
+       return builder.callImportExpression(meta, property, args, &pn->pn_pos,
+-                                          dst, isImportSource);
++                                          dst, type);
+     }
+ 
+     case ParseNodeKind::SetThis: {
+diff --git a/mozjs-sys/mozjs/js/src/frontend/BytecodeEmitter.cpp b/mozjs-sys/mozjs/js/src/frontend/BytecodeEmitter.cpp
+index 11ee032b75434af5bfde6f99e0e6e93c6fd5be21..9b9b03280956daf7321c1b7c1ddf41a30c3c58ab 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/BytecodeEmitter.cpp
++++ b/mozjs-sys/mozjs/js/src/frontend/BytecodeEmitter.cpp
+@@ -1130,6 +1130,7 @@ restart:
+     // These affect visible names in this code, or in other code.
+     case ParseNodeKind::ImportDecl:
+     case ParseNodeKind::ImportSourceDecl:
++    case ParseNodeKind::ImportDeferDecl:
+     case ParseNodeKind::ExportFromStmt:
+     case ParseNodeKind::ExportDefaultStmt:
+       MOZ_ASSERT(pn->is<BinaryNode>());
+@@ -1144,6 +1145,7 @@ restart:
+ 
+     case ParseNodeKind::CallImportExpr:
+     case ParseNodeKind::CallImportSourceExpr:
++    case ParseNodeKind::CallImportDeferExpr:
+     case ParseNodeKind::CallImportSpec:
+       MOZ_ASSERT(pn->is<BinaryNode>());
+       *answer = true;
+@@ -9066,7 +9068,8 @@ bool BytecodeEmitter::emitOptionalTree(
+ 
+       bool isCallExpression = kind == ParseNodeKind::SetThis ||
+                               kind == ParseNodeKind::CallImportExpr ||
+-                              kind == ParseNodeKind::CallImportSourceExpr;
++                              kind == ParseNodeKind::CallImportSourceExpr ||
++                              kind == ParseNodeKind::CallImportDeferExpr;
+ 
+       MOZ_ASSERT(isMemberExpression || isCallExpression,
+                  "Unknown ParseNodeKind for OptionalChain");
+@@ -12980,6 +12983,7 @@ bool BytecodeEmitter::emitTree(
+       break;
+ 
+     case ParseNodeKind::ImportSourceDecl:
++    case ParseNodeKind::ImportDeferDecl:
+       MOZ_ASSERT(sc->isModuleContext());
+       break;
+ 
+@@ -13130,6 +13134,7 @@ bool BytecodeEmitter::emitTree(
+       }
+       break;
+ 
++    case ParseNodeKind::CallImportDeferExpr:
+     case ParseNodeKind::CallImportExpr: {
+       BinaryNode* spec = &pn->as<BinaryNode>().right()->as<BinaryNode>();
+ 
+@@ -13150,7 +13155,10 @@ bool BytecodeEmitter::emitTree(
+         }
+       }
+ 
+-      if (!emit2(JSOp::DynamicImport, uint8_t(ImportPhase::Evaluation))) {
++      ImportPhase phase = pn->isKind(ParseNodeKind::CallImportDeferExpr)
++                              ? ImportPhase::Deferred
++                              : ImportPhase::Evaluation;
++      if (!emit2(JSOp::DynamicImport, uint8_t(phase))) {
+         return false;
+       }
+ 
+diff --git a/mozjs-sys/mozjs/js/src/frontend/FoldConstants.cpp b/mozjs-sys/mozjs/js/src/frontend/FoldConstants.cpp
+index 5ce9bd755c109c80212819fc46cf0a12c4372b4a..128c256486b9cca24eb7b3f854d0f4aef30964b6 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/FoldConstants.cpp
++++ b/mozjs-sys/mozjs/js/src/frontend/FoldConstants.cpp
+@@ -163,6 +163,7 @@ restart:
+     case ParseNodeKind::ContinueStmt:
+     case ParseNodeKind::ImportDecl:
+     case ParseNodeKind::ImportSourceDecl:
++    case ParseNodeKind::ImportDeferDecl:
+     case ParseNodeKind::ImportSpecList:
+     case ParseNodeKind::ImportSpec:
+     case ParseNodeKind::ImportNamespaceSpec:
+@@ -175,6 +176,7 @@ restart:
+     case ParseNodeKind::ExportBatchSpecStmt:
+     case ParseNodeKind::CallImportExpr:
+     case ParseNodeKind::CallImportSourceExpr:
++    case ParseNodeKind::CallImportDeferExpr:
+     case ParseNodeKind::CallImportSpec:
+     case ParseNodeKind::ImportAttributeList:
+     case ParseNodeKind::ImportAttribute:
+diff --git a/mozjs-sys/mozjs/js/src/frontend/FullParseHandler.h b/mozjs-sys/mozjs/js/src/frontend/FullParseHandler.h
+index 2a7b9d6a2d2b355fed82670123afc684aa2ba660..3dfe33ae82e7f45062ebf699bda4ab698783146d 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/FullParseHandler.h
++++ b/mozjs-sys/mozjs/js/src/frontend/FullParseHandler.h
+@@ -697,6 +697,13 @@ class FullParseHandler {
+                                  moduleRequest);
+   }
+ 
++  BinaryNodeResult newImportDeferDeclaration(Node importSpecSet,
++                                             Node moduleRequest,
++                                             const TokenPos& pos) {
++    return newResult<BinaryNode>(ParseNodeKind::ImportDeferDecl, pos,
++                                 importSpecSet, moduleRequest);
++  }
++
+   BinaryNodeResult newImportSourceDeclaration(Node importedBinding,
+                                               Node moduleRequest,
+                                               const TokenPos& pos) {
+diff --git a/mozjs-sys/mozjs/js/src/frontend/ParseNode.h b/mozjs-sys/mozjs/js/src/frontend/ParseNode.h
+index 480c4199f4d7835dd84a8af9474cc01c53ebf807..4ef82b3277d57a13416ce10fc06d766f79617294 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/ParseNode.h
++++ b/mozjs-sys/mozjs/js/src/frontend/ParseNode.h
+@@ -141,6 +141,7 @@ class FunctionBox;
+   F(LetDecl, DeclarationListNode)                                         \
+   F(ImportDecl, BinaryNode)                                               \
+   F(ImportSourceDecl, BinaryNode)                                         \
++  F(ImportDeferDecl, BinaryNode)                                          \
+   F(ImportSpecList, ListNode)                                             \
+   F(ImportSpec, BinaryNode)                                               \
+   F(ImportNamespaceSpec, UnaryNode)                                       \
+@@ -176,6 +177,7 @@ class FunctionBox;
+   F(ImportMetaExpr, BinaryNode)                                           \
+   F(CallImportExpr, BinaryNode)                                           \
+   F(CallImportSourceExpr, BinaryNode)                                     \
++  F(CallImportDeferExpr, BinaryNode)                                      \
+   F(CallImportSpec, BinaryNode)                                           \
+   F(InitExpr, BinaryNode)                                                 \
+                                                                           \
+@@ -412,6 +414,9 @@ inline bool IsTypeofKind(ParseNodeKind kind) {
+  * ImportSourceDecl (BinaryNode)
+  *   left: String imported binding
+  *   right: ImportModuleRequest module request
++ * ImportDeferDecl (BinaryNode)
++ *   left: ImportSpecList holding a single ImportNamespaceSpec
++ *   right: ImportModuleRequest module request
+  * ImportSpecList (ListNode)
+  *   head: list of N ImportSpec nodes
+  *   count: N >= 0 (N = 0 for `import {} from ...`)
+diff --git a/mozjs-sys/mozjs/js/src/frontend/Parser.cpp b/mozjs-sys/mozjs/js/src/frontend/Parser.cpp
+index 8fda9c61971db9ac100d1411eddcac7cfe5e9c70..a58da3beca07dacd3c78315dc043172f850f2fbf 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/Parser.cpp
++++ b/mozjs-sys/mozjs/js/src/frontend/Parser.cpp
+@@ -2000,18 +2000,17 @@ FullParseHandler::ModuleNodeResult Parser<FullParseHandler, Unit>::moduleBody(
+     p->value()->setClosedOver();
+   }
+ 
+-  // Reserve an environment slot for a "*namespace*" psuedo-binding and mark as
+-  // closed-over. We do not know until module linking if this will be used.
+-  if (!noteDeclaredName(
+-          TaggedParserAtomIndex::WellKnown::star_namespace_star_(),
+-          DeclarationKind::Const, pos())) {
+-    return errorResult();
++  // Reserve environment slots for the "*namespace*" and "*deferred-namespace*"
++  // pseudo-bindings and mark them as closed-over. We do not know until module
++  // linking if these will be used.
++  for (auto name :
++       {TaggedParserAtomIndex::WellKnown::star_namespace_star_(),
++        TaggedParserAtomIndex::WellKnown::star_deferredNamespace_star_()}) {
++    if (!noteDeclaredName(name, DeclarationKind::Const, pos())) {
++      return errorResult();
++    }
++    modulepc.varScope().lookupDeclaredName(name)->value()->setClosedOver();
+   }
+-  modulepc.varScope()
+-      .lookupDeclaredName(
+-          TaggedParserAtomIndex::WellKnown::star_namespace_star_())
+-      ->value()
+-      ->setClosedOver();
+ 
+   if (!CheckParseTree(this->fc_, alloc_, stmtList)) {
+     return errorResult();
+@@ -5247,6 +5246,21 @@ GeneralParser<ParseHandler, Unit>::importDeclaration() {
+   ListNodeType importSpecSet =
+       MOZ_TRY(handler_.newList(ParseNodeKind::ImportSpecList, pos()));
+ 
++  bool isDeferPhaseImport = false;
++  if (options().deferImportEval() && tt == TokenKind::Defer) {
++    // |import defer * as ns from 'b'| is a deferred import. In any other form
++    // |defer| is the binding name of the default import.
++    TokenKind next;
++    if (!tokenStream.peekToken(&next)) {
++      return errorResult();
++    }
++    if (next == TokenKind::Mul) {
++      isDeferPhaseImport = true;
++      tokenStream.consumeKnownToken(next);
++      tt = next;
++    }
++  }
++
+   bool isSourcePhaseImport = false;
+   NameNodeType importSourceBinding;
+   if (tt == TokenKind::String) {
+@@ -5420,8 +5434,12 @@ GeneralParser<ParseHandler, Unit>::importDeclaration() {
+     return node;
+   }
+ 
+-  BinaryNodeType node = MOZ_TRY(handler_.newImportDeclaration(
+-      importSpecSet, moduleRequest, TokenPos(begin, pos().end)));
++  BinaryNodeType node = MOZ_TRY(
++      isDeferPhaseImport
++          ? handler_.newImportDeferDeclaration(importSpecSet, moduleRequest,
++                                               TokenPos(begin, pos().end))
++          : handler_.newImportDeclaration(importSpecSet, moduleRequest,
++                                          TokenPos(begin, pos().end)));
+   if (!processImport(node)) {
+     return errorResult();
+   }
+@@ -12537,6 +12555,7 @@ GeneralParser<ParseHandler, Unit>::importExpr(YieldHandling yieldHandling,
+   }
+ 
+   bool isSourcePhaseImport = false;
++  bool isDeferPhaseImport = false;
+ 
+   if (next == TokenKind::Dot) {
+     if (!tokenStream.getToken(&next)) {
+@@ -12553,17 +12572,18 @@ GeneralParser<ParseHandler, Unit>::importExpr(YieldHandling yieldHandling,
+       return handler_.newImportMeta(importHolder, metaHolder);
+     }
+ 
+-    if (options().sourcePhaseImports()) {
+-      if (next != TokenKind::Source) {
+-        error(JSMSG_UNEXPECTED_TOKEN, "meta or source", TokenKindToDesc(next));
+-        return errorResult();
+-      }
++    if (options().sourcePhaseImports() && next == TokenKind::Source) {
+       isSourcePhaseImport = true;
+-      if (!tokenStream.getToken(&next)) {
+-        return errorResult();
+-      }
++    } else if (options().deferImportEval() && next == TokenKind::Defer) {
++      isDeferPhaseImport = true;
+     } else {
+-      error(JSMSG_UNEXPECTED_TOKEN, "meta", TokenKindToDesc(next));
++      error(JSMSG_UNEXPECTED_TOKEN,
++            options().sourcePhaseImports() ? "meta or source" : "meta",
++            TokenKindToDesc(next));
++      return errorResult();
++    }
++
++    if (!tokenStream.getToken(&next)) {
+       return errorResult();
+     }
+   }
+@@ -12617,6 +12637,8 @@ GeneralParser<ParseHandler, Unit>::importExpr(YieldHandling yieldHandling,
+     ParseNodeKind kind = ParseNodeKind::CallImportExpr;
+     if (isSourcePhaseImport) {
+       kind = ParseNodeKind::CallImportSourceExpr;
++    } else if (isDeferPhaseImport) {
++      kind = ParseNodeKind::CallImportDeferExpr;
+     }
+     return handler_.newCallImport(importHolder, spec, kind);
+   }
+diff --git a/mozjs-sys/mozjs/js/src/frontend/ReservedWords.h b/mozjs-sys/mozjs/js/src/frontend/ReservedWords.h
+index 0220d9d76dd40a8cdb40f88ba6ca0aa61b06b85f..fe8416f5f7c2e17b308053089db209be2476ecdc 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/ReservedWords.h
++++ b/mozjs-sys/mozjs/js/src/frontend/ReservedWords.h
+@@ -63,6 +63,7 @@
+   MACRO(as, as, TokenKind::As)                                            \
+   MACRO(async, async, TokenKind::Async)                                   \
+   MACRO(await, await, TokenKind::Await)                                   \
++  MACRO(defer, defer, TokenKind::Defer)                                   \
+   MACRO(from, from, TokenKind::From)                                      \
+   MACRO(get, get, TokenKind::Get)                                         \
+   MACRO(let, let, TokenKind::Let)                                         \
+diff --git a/mozjs-sys/mozjs/js/src/frontend/SyntaxParseHandler.h b/mozjs-sys/mozjs/js/src/frontend/SyntaxParseHandler.h
+index 892c02702521a4a12c039f893c245dab5f2dc289..828dd2d046aa7f3b39472e42396657be46a210cf 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/SyntaxParseHandler.h
++++ b/mozjs-sys/mozjs/js/src/frontend/SyntaxParseHandler.h
+@@ -476,6 +476,11 @@ class SyntaxParseHandler {
+                                         const TokenPos& pos) {
+     return NodeGeneric;
+   }
++  BinaryNodeResult newImportDeferDeclaration(Node importSpecSet,
++                                             Node moduleRequest,
++                                             const TokenPos& pos) {
++    return NodeGeneric;
++  }
+   BinaryNodeResult newImportSourceDeclaration(Node importedBinding,
+                                               Node moduleRequest,
+                                               const TokenPos& pos) {
+diff --git a/mozjs-sys/mozjs/js/src/frontend/TokenKind.h b/mozjs-sys/mozjs/js/src/frontend/TokenKind.h
+index b2033ab484c073c56651e1336a9f01a3e24a9198..8dc8221bf89d7659b614bc56f7d57061ba9eab54 100644
+--- a/mozjs-sys/mozjs/js/src/frontend/TokenKind.h
++++ b/mozjs-sys/mozjs/js/src/frontend/TokenKind.h
+@@ -129,6 +129,7 @@
+   IF_DECORATORS(MACRO(Accessor, "'accessor'"))                         \
+   MACRO(Async, "'async'")                                              \
+   MACRO(Await, "'await'")                                              \
++  MACRO(Defer, "'defer'")                                              \
+   MACRO(Each, "'each'")                                                \
+   MACRO(From, "'from'")                                                \
+   MACRO(Get, "'get'")                                                  \
+diff --git a/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp b/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
+index 061554ba830aa74f9a86447d6fe44511e65d6406..4b31625acbeb18dac9d9493ee1ae5a9a3a122827 100644
+--- a/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
++++ b/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
+@@ -2574,6 +2574,13 @@ AttachDecision GetPropIRGenerator::tryAttachModuleNamespace(HandleObject obj,
+   }
+ 
+   auto* ns = &obj->as<ModuleNamespaceObject>();
++
++  // Reading from a deferred namespace evaluates its module, or throws the error
++  // the module threw, so the stub is only usable after a successful evaluation.
++  if (ns->isDeferred() && !ns->module().isSuccessfullyEvaluated()) {
++    return AttachDecision::NoAction;
++  }
++
+   ModuleEnvironmentObject* env = nullptr;
+   Maybe<PropertyInfo> prop;
+   if (!ns->bindings().lookup(id, &env, &prop)) {
+diff --git a/mozjs-sys/mozjs/js/src/jsast.tbl b/mozjs-sys/mozjs/js/src/jsast.tbl
+index fd83f92abc507436778e032137afb70bf1c5e144..e500f0e9b80d0de9d76e75bf62e9c54b464d6b12 100644
+--- a/mozjs-sys/mozjs/js/src/jsast.tbl
++++ b/mozjs-sys/mozjs/js/src/jsast.tbl
+@@ -43,6 +43,7 @@ ASTDEF(AST_METAPROPERTY,          "MetaProperty")
+ ASTDEF(AST_SUPER,                 "Super")
+ ASTDEF(AST_CALL_IMPORT,           "CallImport")
+ ASTDEF(AST_CALL_IMPORT_SOURCE,    "CallImportSource")
++ASTDEF(AST_CALL_IMPORT_DEFER,     "CallImportDefer")
+ ASTDEF(AST_EMPTY_STMT,            "EmptyStatement")
+ ASTDEF(AST_BLOCK_STMT,            "BlockStatement")
+ ASTDEF(AST_EXPR_STMT,             "ExpressionStatement")
+@@ -66,6 +67,7 @@ ASTDEF(AST_MODULE_REQUEST,        "ModuleRequest")
+ ASTDEF(AST_IMPORT_ATTRIBUTE,      "ImportAttribute")
+ ASTDEF(AST_IMPORT_DECL,           "ImportDeclaration")
+ ASTDEF(AST_IMPORT_SOURCE_DECL,    "ImportSourceDeclaration")
++ASTDEF(AST_IMPORT_DEFER_DECL,     "ImportDeferDeclaration")
+ ASTDEF(AST_IMPORT_SPEC,           "ImportSpecifier")
+ ASTDEF(AST_IMPORT_NAMESPACE_SPEC, "ImportNamespaceSpecifier")
+ ASTDEF(AST_EXPORT_DECL,           "ExportDeclaration")
+diff --git a/mozjs-sys/mozjs/js/src/shell/js.cpp b/mozjs-sys/mozjs/js/src/shell/js.cpp
+index 2325e6eb4aba7d3f6aed29e0b9630a28fe4de1eb..d0f7071d47002f4f8ec0f7f33318ed7178fb620e 100644
+--- a/mozjs-sys/mozjs/js/src/shell/js.cpp
++++ b/mozjs-sys/mozjs/js/src/shell/js.cpp
+@@ -6198,6 +6198,7 @@ static bool GetModuleEnvironmentNames(JSContext* cx, unsigned argc, Value* vp) {
+   // The "*namespace*" binding is a detail of current implementation so hide
+   // it to give stable results in tests.
+   ids.eraseIfEqual(NameToId(cx->names().star_namespace_star_));
++  ids.eraseIfEqual(NameToId(cx->names().star_deferredNamespace_star_));
+ 
+   uint32_t length = ids.length();
+   Rooted<ArrayObject*> array(cx, NewDenseFullyAllocatedArray(cx, length));
+diff --git a/mozjs-sys/mozjs/js/src/vm/BytecodeUtil.cpp b/mozjs-sys/mozjs/js/src/vm/BytecodeUtil.cpp
+index 70ca3133b575caf62e827bd00cb03f6a136c3d6a..dda3ceb0faf3f18b29e4814417a1ad65cd896d27 100644
+--- a/mozjs-sys/mozjs/js/src/vm/BytecodeUtil.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/BytecodeUtil.cpp
+@@ -1893,9 +1893,14 @@ bool ExpressionDecompiler::decompilePC(jsbytecode* pc, uint8_t defIndex) {
+              write("(...))");
+ 
+     case JSOp::DynamicImport:
+-      return write(GET_UINT8(pc) == uint8_t(ImportPhase::Source)
+-                       ? "import.source(...)"
+-                       : "import(...)");
++      switch (ImportPhase(GET_UINT8(pc))) {
++        case ImportPhase::Source:
++          return write("import.source(...)");
++        case ImportPhase::Deferred:
++          return write("import.defer(...)");
++        default:
++          return write("import(...)");
++      }
+ 
+     case JSOp::Typeof:
+     case JSOp::TypeofExpr:
+diff --git a/mozjs-sys/mozjs/js/src/vm/CommonPropertyNames.h b/mozjs-sys/mozjs/js/src/vm/CommonPropertyNames.h
+index aa9bdcc5c925e9a77cc7766e45623f6fce9277f9..608463f52eb0ee31231051b94ac8a136557fa771 100644
+--- a/mozjs-sys/mozjs/js/src/vm/CommonPropertyNames.h
++++ b/mozjs-sys/mozjs/js/src/vm/CommonPropertyNames.h
+@@ -103,6 +103,8 @@
+   MACRO_(days, "days")                                                         \
+   MACRO_(daysDisplay, "daysDisplay")                                           \
+   MACRO_(debugger, "debugger")                                                 \
++  MACRO_(DeferredModule, "Deferred Module")                                    \
++  MACRO_(defer, "defer")                                                       \
+   MACRO_(decimal, "decimal")                                                   \
+   MACRO_(decodeURI, "decodeURI")                                               \
+   MACRO_(decodeURIComponent, "decodeURIComponent")                             \
+@@ -464,6 +466,7 @@
+   MACRO_(source, "source")                                                     \
+   MACRO_(stack, "stack")                                                       \
+   MACRO_(stackTraceLimit, "stackTraceLimit")                                   \
++  MACRO_(star_deferredNamespace_star_, "*deferred-namespace*")                 \
+   MACRO_(star_namespace_star_, "*namespace*")                                  \
+   MACRO_(start, "start")                                                       \
+   MACRO_(startRange, "startRange")                                             \
+diff --git a/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.cpp b/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.cpp
+index adad1aa5e5481fc16960db7157aa1670975f8b58..bc34c62b060c63b79cba9e0fa6a41459db1cf4c8 100644
+--- a/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.cpp
+@@ -803,7 +803,8 @@ static bool IsInternalDotName(JSContext* cx, HandleId id) {
+          id.isAtom(cx->names().dot_staticFieldKeys_) ||
+          id.isAtom(cx->names().dot_args_) ||
+          id.isAtom(cx->names().dot_newTarget_) ||
+-         id.isAtom(cx->names().star_namespace_star_);
++         id.isAtom(cx->names().star_namespace_star_) ||
++         id.isAtom(cx->names().star_deferredNamespace_star_);
+ }
+ #endif
+ 
+diff --git a/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.h b/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.h
+index 7b8627ac0223030d4a5f1d7aecacf4fd2d084227..dce2795b1616254ad5b93671ccfdcf0d92052d29 100644
+--- a/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.h
++++ b/mozjs-sys/mozjs/js/src/vm/EnvironmentObject.h
+@@ -777,7 +777,7 @@ class ModuleEnvironmentObject : public EnvironmentObject {
+   // `env` may be a DebugEnvironmentProxy, but not a hollow environment.
+   static ModuleEnvironmentObject* find(JSObject* env);
+ 
+-  uint32_t firstSyntheticValueSlot() { return RESERVED_SLOTS + 1; }
++  uint32_t firstSyntheticValueSlot() { return RESERVED_SLOTS + 2; }
+ 
+  private:
+   static bool lookupProperty(JSContext* cx, HandleObject obj, HandleId id,
+diff --git a/mozjs-sys/mozjs/js/src/vm/Modules.cpp b/mozjs-sys/mozjs/js/src/vm/Modules.cpp
+index dcaa7b1e78699e8e2ea47cb4d0fe2ee39f2ea2ec..933a71fdc6276c02f26290aeac75ad9ef16bfdb3 100644
+--- a/mozjs-sys/mozjs/js/src/vm/Modules.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/Modules.cpp
+@@ -45,10 +45,16 @@
+ 
+ using namespace js;
+ 
++using mozilla::Maybe;
++using mozilla::Nothing;
++using mozilla::Some;
+ using mozilla::Utf8Unit;
+ 
+ class DynamicImportContextObject;
+ 
++using ModuleSet =
++    GCHashSet<JSObject*, StableCellHasher<JSObject*>, SystemAllocPolicy>;
++
+ static bool ModuleLink(JSContext* cx, Handle<ModuleObject*> module);
+ static bool ModuleEvaluate(JSContext* cx, Handle<ModuleObject*> module,
+                            MutableHandle<Value> rval);
+@@ -71,6 +77,13 @@ static bool LinkAndEvaluateDynamicImport(JSContext* cx, unsigned argc,
+                                          Value* vp);
+ static bool LinkAndEvaluateDynamicImport(
+     JSContext* cx, Handle<DynamicImportContextObject*> context);
++static bool IsModuleSCCEvaluated(ModuleObject* module);
++static bool GatherAsynchronousTransitiveDependencies(
++    JSContext* cx, Handle<ModuleObject*> module, MutableHandle<ModuleSet> seen,
++    MutableHandle<ModuleVector> result);
++static bool ResolveDynamicImport(JSContext* cx,
++                                 Handle<DynamicImportContextObject*> context,
++                                 Handle<PromiseObject*> promise);
+ static bool DynamicImportResolved(JSContext* cx, unsigned argc, Value* vp);
+ static bool DynamicImportRejected(JSContext* cx, unsigned argc, Value* vp);
+ 
+@@ -119,8 +132,7 @@ JS_PUBLIC_API bool JS::FinishLoadingImportedModule(
+   // subsequently as evaluation phase. The module will be retrieved from the
+   // module map, and then we'll attempt to link it, which isn't currently
+   // supported. See Bug 2030454.
+-  if (moduleRequest->as<ModuleRequestObject>().phase() ==
+-          ImportPhase::Evaluation &&
++  if (moduleRequest->as<ModuleRequestObject>().phase() != ImportPhase::Source &&
+       module->moduleSource()) {
+     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_ESM_EVAL_NOT_SUPPORTED);
+@@ -185,8 +197,7 @@ JS_PUBLIC_API bool JS::FinishLoadingDynamicImportedModule(
+   // subsequently as evaluation phase. The module will be retrieved from the
+   // module map, and then we'll attempt to link it, which isn't currently
+   // supported. See Bug 2030454.
+-  if (moduleRequest->as<ModuleRequestObject>().phase() ==
+-          ImportPhase::Evaluation &&
++  if (moduleRequest->as<ModuleRequestObject>().phase() != ImportPhase::Source &&
+       module->moduleSource()) {
+     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_ESM_EVAL_NOT_SUPPORTED);
+@@ -657,9 +668,6 @@ class ResolveSetEntry {
+ 
+ using ResolveSet = GCVector<ResolveSetEntry, 0, SystemAllocPolicy>;
+ 
+-using ModuleSet =
+-    GCHashSet<ModuleObject*, DefaultHasher<ModuleObject*>, SystemAllocPolicy>;
+-
+ static bool CyclicModuleResolveExport(JSContext* cx,
+                                       Handle<ModuleObject*> module,
+                                       Handle<JSAtom*> exportName,
+@@ -673,7 +681,7 @@ static bool SyntheticModuleResolveExport(JSContext* cx,
+                                          ModuleErrorInfo* errorInfoOut);
+ static ModuleNamespaceObject* ModuleNamespaceCreate(
+     JSContext* cx, Handle<ModuleObject*> module,
+-    MutableHandle<UniquePtr<ExportNameVector>> exports);
++    MutableHandle<UniquePtr<ExportNameVector>> exports, ImportPhase phase);
+ static bool InnerModuleLinking(JSContext* cx, Handle<ModuleObject*> module,
+                                MutableHandle<ModuleVector> stack, size_t index,
+                                size_t* indexOut);
+@@ -726,6 +734,38 @@ static bool ContainsElement(Handle<ModuleVector> stack, ModuleObject* module) {
+   return false;
+ }
+ 
++// Append |module| to |list| if it's not already present, using |set| to track
++// which modules the list holds.
++static bool AppendUniqueModule(JSContext* cx, MutableHandle<ModuleVector> list,
++                               MutableHandle<ModuleSet> set,
++                               ModuleObject* module) {
++  auto ptr = set.lookupForAdd(module);
++  if (ptr) {
++    return true;
++  }
++
++  if (!set.add(ptr, module) || !list.append(module)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++
++  return true;
++}
++
++// Namespace bindings are represented by a binding of the target module's
++// environment with a special name. Return which namespace the name stands for,
++// if any.
++static Maybe<ImportPhase> NamespaceBindingPhase(JSContext* cx,
++                                                         JSAtom* bindingName) {
++  if (bindingName == cx->names().star_namespace_star_) {
++    return Some(ImportPhase::Evaluation);
++  }
++  if (bindingName == cx->names().star_deferredNamespace_star_) {
++    return Some(ImportPhase::Deferred);
++  }
++  return Nothing();
++}
++
+ #ifdef DEBUG
+ static size_t CountElements(Handle<ModuleVector> stack, ModuleObject* module) {
+   size_t count = 0;
+@@ -1052,8 +1092,11 @@ static bool CyclicModuleResolveExport(JSContext* cx,
+         // Step 6.a.iii.1. Assert: module does not provide the direct binding
+         //                 for this export.
+         // Step 6.a.iii.2. Return ResolvedBinding Record { [[Module]]:
+-        //                 importedModule, [[BindingName]]: NAMESPACE }.
+-        name = cx->names().star_namespace_star_;
++        //                 importedModule, [[BindingName]]: NAMESPACE }, or
++        //                 DEFERRED-NAMESPACE for a deferred import.
++        name = moduleRequest->phase() == ImportPhase::Deferred
++                   ? cx->names().star_deferredNamespace_star_
++                   : cx->names().star_namespace_star_;
+         return CreateResolvedBindingObject(cx, importedModule, name, result);
+       } else {
+         // Step 6.a.iv.1. Assert: module imports a specific binding for this
+@@ -1204,16 +1247,17 @@ static bool SyntheticModuleResolveExport(JSContext* cx,
+ }
+ 
+ // https://tc39.es/ecma262/#sec-getmodulenamespace
+-// ES2023 16.2.1.10 GetModuleNamespace
++// https://tc39.es/proposal-defer-import-eval/#sec-getmodulenamespace
+ ModuleNamespaceObject* js::GetOrCreateModuleNamespace(
+-    JSContext* cx, Handle<ModuleObject*> module) {
++    JSContext* cx, Handle<ModuleObject*> module, ImportPhase phase) {
+   // Step 1. Assert: If module is a Cyclic Module Record, then module.[[Status]]
+   //         is not new or unlinked.
+   MOZ_ASSERT(module->status() != ModuleStatus::New &&
+              module->status() != ModuleStatus::Unlinked);
+ 
+-  // Step 2. Let namespace be module.[[Namespace]].
+-  Rooted<ModuleNamespaceObject*> ns(cx, module->namespace_());
++  // Step 2. Let namespace be module.[[Namespace]], or
++  //         module.[[DeferredNamespace]] if phase is defer.
++  Rooted<ModuleNamespaceObject*> ns(cx, module->namespace_(phase));
+ 
+   // Step 3. If namespace is empty, then:
+   if (!ns) {
+@@ -1237,6 +1281,11 @@ ModuleNamespaceObject* js::GetOrCreateModuleNamespace(
+     for (JSAtom* atom : exportedNames) {
+       name = atom;
+ 
++      // Deferred namespaces don't expose an export named "then".
++      if (phase == ImportPhase::Deferred && name == cx->names().then) {
++        continue;
++      }
++
+       // Step 3.c.i. Let resolution be ? module.ResolveExport(name).
+       if (!ModuleResolveExport(cx, module, name, &resolution)) {
+         return nullptr;
+@@ -1251,8 +1300,8 @@ ModuleNamespaceObject* js::GetOrCreateModuleNamespace(
+     }
+ 
+     // Step 3.d. Set namespace to ModuleNamespaceCreate(module,
+-    //           unambiguousNames).
+-    ns = ModuleNamespaceCreate(cx, module, &unambiguousNames);
++    //           unambiguousNames, phase).
++    ns = ModuleNamespaceCreate(cx, module, &unambiguousNames, phase);
+   }
+ 
+   // Step 4. Return namespace.
+@@ -1311,12 +1360,12 @@ struct AtomComparator {
+ };
+ 
+ // https://tc39.es/ecma262/#sec-modulenamespacecreate
+-// ES2023 10.4.6.12 ModuleNamespaceCreate
++// https://tc39.es/proposal-defer-import-eval/#sec-modulenamespacecreate
+ static ModuleNamespaceObject* ModuleNamespaceCreate(
+     JSContext* cx, Handle<ModuleObject*> module,
+-    MutableHandle<UniquePtr<ExportNameVector>> exports) {
++    MutableHandle<UniquePtr<ExportNameVector>> exports, ImportPhase phase) {
+   // Step 1. Assert: module.[[Namespace]] is empty.
+-  MOZ_ASSERT(!module->namespace_());
++  MOZ_ASSERT(!module->namespace_(phase));
+ 
+   // Step 6. Let sortedExports be a List whose elements are the elements of
+   //         exports ordered as if an Array of the same values had been sorted
+@@ -1331,14 +1380,14 @@ static ModuleNamespaceObject* ModuleNamespaceCreate(
+ 
+   // Steps 2 - 5.
+   Rooted<ModuleNamespaceObject*> ns(
+-      cx, ModuleObject::createNamespace(cx, module, exports));
++      cx, ModuleObject::createNamespace(cx, module, exports, phase));
+   if (!ns) {
+     return nullptr;
+   }
+ 
+   // Pre-compute all binding mappings now instead of on each access.
+   if (!ComputeNamespaceBindings(cx, module, ns)) {
+-    module->clearNamespaceOnFailure();
++    module->clearNamespaceOnFailure(phase);
+     return nullptr;
+   }
+ 
+@@ -1474,9 +1523,9 @@ static bool ModuleInitializeEnvironment(JSContext* cx,
+ 
+     // https://tc39.es/ecma262/#sec-module-namespace-exotic-objects-get-p-receiver
+     // ES2023 10.4.6.8 Module Namespace Exotic Object [[Get]]
+-    if (bindingName == cx->names().star_namespace_star_) {
++    if (Maybe<ImportPhase> phase = NamespaceBindingPhase(cx, bindingName)) {
+       bindingModule = binding->module();
+-      bindingNs = GetOrCreateModuleNamespace(cx, bindingModule);
++      bindingNs = GetOrCreateModuleNamespace(cx, bindingModule, *phase);
+       if (!bindingNs) {
+         return false;
+       }
+@@ -1517,10 +1566,11 @@ static bool ModuleInitializeEnvironment(JSContext* cx,
+     importName = in.importName();
+ 
+     // Step 7.b. If in.[[ImportName]] is namespace-object, then:
+-    if (!importName && moduleRequest->phase() == ImportPhase::Evaluation) {
+-      // Step 7.b.i. Let namespace be ? GetModuleNamespace(importedModule).
+-      ModuleNamespaceObject* ns =
+-          GetOrCreateModuleNamespace(cx, importedModule);
++    if (!importName && moduleRequest->phase() != ImportPhase::Source) {
++      // Step 7.b.i. Let namespace be ? GetModuleNamespace(importedModule,
++      //             in.[[ModuleRequest]].[[Phase]]).
++      ModuleNamespaceObject* ns = GetOrCreateModuleNamespace(
++          cx, importedModule, moduleRequest->phase());
+       if (!ns) {
+         return false;
+       }
+@@ -1574,11 +1624,11 @@ static bool ModuleInitializeEnvironment(JSContext* cx,
+       bindingName = binding->bindingName();
+ 
+       // Step 7.d.iii. If resolution.[[BindingName]] is namespace, then:
+-      if (bindingName == cx->names().star_namespace_star_) {
++      if (Maybe<ImportPhase> phase = NamespaceBindingPhase(cx, bindingName)) {
+         // Step 7.d.iii.1. Let namespace be ?
+         //                 GetModuleNamespace(resolution.[[Module]]).
+         Rooted<ModuleNamespaceObject*> ns(
+-            cx, GetOrCreateModuleNamespace(cx, sourceModule));
++            cx, GetOrCreateModuleNamespace(cx, sourceModule, *phase));
+         if (!ns) {
+           return false;
+         }
+@@ -2004,13 +2054,12 @@ static bool InnerModuleLinking(JSContext* cx, Handle<ModuleObject*> module,
+   Rooted<ModuleObject*> requiredModule(cx);
+   for (const RequestedModule& request : module->requestedModules()) {
+     required = request.moduleRequest();
+-    // Step 9.a. If required.[[Phase]] is evaluation, then
+-    if (required->phase() != ImportPhase::Evaluation) {
++    // Step 9.a. If required.[[Phase]] is not source, then
++    if (required->phase() == ImportPhase::Source) {
+       continue;
+     }
+     // Step 9.a.i. Let requiredModule be ? GetImportedModule(module,
+     //             required).
+-    MOZ_ASSERT(required->phase() == ImportPhase::Evaluation);
+     requiredModule = GetImportedModule(cx, module, required);
+     if (!requiredModule) {
+       return false;
+@@ -2295,22 +2344,47 @@ static bool InnerModuleEvaluation(JSContext* cx, Handle<ModuleObject*> module,
+   // Step 9. Set index to index + 1.
+   index++;
+ 
+-  // Step 11. For each ModuleRequest Record required of
+-  //          module.[[RequestedModules]], do:
++  // https://tc39.es/proposal-defer-import-eval/#sec-innermoduleevaluation
++  // Collect the modules to evaluate before this one. A deferred import only
++  // contributes the asynchronous modules that its module depends on, because
++  // those can't be evaluated when the namespace is first used.
++  Rooted<ModuleVector> evaluationList(cx);
++  Rooted<ModuleSet> evaluationSet(cx);
+   Rooted<ModuleRequestObject*> required(cx);
+   Rooted<ModuleObject*> requiredModule(cx);
+   for (const RequestedModule& request : module->requestedModules()) {
+-    // Step 11.a. Let requiredModule be GetImportedModule(module,
+-    //            required).
+     required = request.moduleRequest();
+-    // Step 11.b. If requiredModule.[[Phase]] is evaluation, then
+-    if (required->phase() != ImportPhase::Evaluation) {
++    if (required->phase() == ImportPhase::Source) {
+       continue;
+     }
++
+     requiredModule = GetImportedModule(cx, module, required);
+     if (!requiredModule) {
+       return false;
+     }
++
++    if (required->phase() == ImportPhase::Deferred) {
++      Rooted<ModuleSet> seen(cx);
++      Rooted<ModuleVector> additionalModules(cx);
++      if (!GatherAsynchronousTransitiveDependencies(cx, requiredModule, &seen,
++                                                    &additionalModules)) {
++        return false;
++      }
++      for (ModuleObject* additional : additionalModules) {
++        if (!AppendUniqueModule(cx, &evaluationList, &evaluationSet,
++                                additional)) {
++          return false;
++        }
++      }
++    } else if (!AppendUniqueModule(cx, &evaluationList, &evaluationSet,
++                                   requiredModule)) {
++      return false;
++    }
++  }
++
++  // Step 11. For each Module Record requiredModule of evaluationList, do:
++  for (ModuleObject* listed : evaluationList) {
++    requiredModule = listed;
+     MOZ_ASSERT(requiredModule->status() >= ModuleStatus::Linked);
+ 
+     // Step 11.b.i Set index to ? InnerModuleEvaluation(requiredModule, stack,
+@@ -2948,7 +3022,8 @@ static bool TryStartDynamicModuleImport(JSContext* cx, HandleScript script,
+     moduleRequest = ModuleRequestObject::create(
+         cx, specifierAtom, JS::ModuleType::JavaScriptOrWasm, phase);
+   } else {
+-    MOZ_ASSERT(phase == ImportPhase::Evaluation);
++    MOZ_ASSERT(phase == ImportPhase::Evaluation ||
++               phase == ImportPhase::Deferred);
+     Rooted<ImportAttributeVector> attributes(cx);
+     if (!EvaluateDynamicImportOptions(cx, optionsArg, &attributes)) {
+       return false;
+@@ -3182,6 +3257,72 @@ bool ContinueDynamicImport(JSContext* cx, Handle<JSScript*> referrer,
+   return AsyncFunctionReturned(cx, loadPromise, UndefinedHandleValue);
+ }
+ 
++// https://tc39.es/proposal-defer-import-eval/#sec-GatherAsynchronousTransitiveDependencies
++static bool GatherAsynchronousTransitiveDependencies(
++    JSContext* cx, Handle<ModuleObject*> module, MutableHandle<ModuleSet> seen,
++    MutableHandle<ModuleVector> result) {
++  AutoCheckRecursionLimit recursion(cx);
++  if (!recursion.check(cx)) {
++    return false;
++  }
++
++  // Step 3. If seen contains module, return result.
++  auto ptr = seen.lookupForAdd(module);
++  if (ptr) {
++    return true;
++  }
++
++  // Step 4. Append module to seen.
++  if (!seen.add(ptr, module)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++
++  // Step 5. If module is not a Cyclic Module Record, return result.
++  if (!module->hasCyclicModuleFields()) {
++    return true;
++  }
++
++  // Step 6. If module.[[Status]] is evaluating, or IsModuleSCCEvaluated(module)
++  // is true, return result.
++  if (module->status() == ModuleStatus::Evaluating ||
++      IsModuleSCCEvaluated(module)) {
++    return true;
++  }
++
++  // Step 7. If module.[[HasTLA]] is true, then:
++  if (module->hasTopLevelAwait()) {
++    if (!result.append(module)) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++    return true;
++  }
++
++  // Step 8. For each ModuleRequest Record request of
++  // module.[[RequestedModules]]:
++  Rooted<ModuleRequestObject*> request(cx);
++  Rooted<ModuleObject*> requiredModule(cx);
++  for (const RequestedModule& req : module->requestedModules()) {
++    request = req.moduleRequest();
++    if (request->phase() == ImportPhase::Source) {
++      continue;
++    }
++
++    requiredModule = GetImportedModule(cx, module, request);
++    if (!requiredModule) {
++      return false;
++    }
++
++    if (!GatherAsynchronousTransitiveDependencies(cx, requiredModule, seen,
++                                                  result)) {
++      return false;
++    }
++  }
++
++  return true;
++}
++
+ // static
+ bool LinkAndEvaluateDynamicImport(JSContext* cx, unsigned argc, Value* vp) {
+   CallArgs args = CallArgsFromVp(argc, vp);
+@@ -3191,6 +3332,154 @@ bool LinkAndEvaluateDynamicImport(JSContext* cx, unsigned argc, Value* vp) {
+   return LinkAndEvaluateDynamicImport(cx, context);
+ }
+ 
++// https://tc39.es/proposal-defer-import-eval/#sec-IsModuleSCCEvaluated
++static bool IsModuleSCCEvaluated(ModuleObject* module) {
++  MOZ_ASSERT(module->hasCyclicModuleFields());
++
++  // Step 1. If module.[[CycleRoot]] is not empty, then
++  if (module->hasCycleRoot()) {
++    // Step 1.a. If module.[[CycleRoot]].[[Status]] is evaluated, return true.
++    // Step 1.b. Return false.
++    return module->getCycleRoot()->status() == ModuleStatus::Evaluated;
++  }
++
++  // Step 2. If module.[[Status]] is evaluated, return true.
++  // Step 3. Return false.
++  return module->status() == ModuleStatus::Evaluated;
++}
++
++// https://tc39.es/proposal-defer-import-eval/#sec-ReadyForSyncExecution
++//
++// Returns false on failure, with an exception pending. On success, *ready
++// holds the result of this operation.
++static bool ReadyForSyncExecution(JSContext* cx, Handle<ModuleObject*> module,
++                                  MutableHandle<ModuleSet> seen, bool* ready) {
++  AutoCheckRecursionLimit recursion(cx);
++  if (!recursion.check(cx)) {
++    return false;
++  }
++
++  // Step 1. If module is not a Cyclic Module Record, return true.
++  if (!module->hasCyclicModuleFields()) {
++    *ready = true;
++    return true;
++  }
++
++  // Step 2. If seen is not present, set seen to a new empty List. The caller
++  //         allocates seen.
++  // Step 3. If seen contains module, return true.
++  auto ptr = seen.lookupForAdd(module);
++  if (ptr) {
++    *ready = true;
++    return true;
++  }
++
++  // Step 4. Append module to seen.
++  if (!seen.add(ptr, module)) {
++    ReportOutOfMemory(cx);
++    return false;
++  }
++
++  // Step 5. If IsModuleSCCEvaluated(module) is true, return true.
++  if (IsModuleSCCEvaluated(module)) {
++    *ready = true;
++    return true;
++  }
++
++  // Step 6. If module.[[Status]] is evaluating or evaluating-async, return
++  //         false.
++  ModuleStatus status = module->status();
++  if (status == ModuleStatus::Evaluating ||
++      status == ModuleStatus::EvaluatingAsync) {
++    *ready = false;
++    return true;
++  }
++
++  // Step 7. Assert: module.[[Status]] is linked or evaluated.
++  MOZ_ASSERT(status == ModuleStatus::Linked ||
++             status == ModuleStatus::Evaluated);
++
++  // Step 8. If module.[[HasTLA]] is true, return false.
++  if (module->hasTopLevelAwait()) {
++    *ready = false;
++    return true;
++  }
++
++  // Step 9. For each ModuleRequest Record request of
++  //         module.[[RequestedModules]].
++  Rooted<ModuleObject*> requiredModule(cx);
++  Rooted<ModuleRequestObject*> moduleRequest(cx);
++  for (const RequestedModule& request : module->requestedModules()) {
++    // Step 9.a. Let requiredModule be the result of calling
++    //           GetImportedModule(module, request).
++    moduleRequest = request.moduleRequest();
++    if (moduleRequest->phase() == ImportPhase::Source) {
++      continue;
++    }
++    requiredModule = GetImportedModule(cx, module, moduleRequest);
++    MOZ_ASSERT(requiredModule);
++
++    // Step 9.b. If ReadyForSyncExecution(requiredModule, seen) is false, then
++    //           return false.
++    if (!ReadyForSyncExecution(cx, requiredModule, seen, ready)) {
++      return false;
++    }
++    if (!*ready) {
++      return true;
++    }
++  }
++
++  // Step 10. Return true.
++  *ready = true;
++  return true;
++}
++
++// https://tc39.es/proposal-defer-import-eval/#sec-EvaluateModuleSync
++bool js::EvaluateModuleSync(JSContext* cx, Handle<ModuleObject*> module) {
++  // Step 1. If ReadyForSyncExecution(module) is false, throw a TypeError
++  //         exception.
++  Rooted<ModuleSet> seen(cx);
++  bool ready = false;
++  if (!ReadyForSyncExecution(cx, module, &seen, &ready)) {
++    return false;
++  }
++  if (!ready) {
++    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
++                              JSMSG_MODULE_SYNC_EVALUATION_NOT_READY);
++    return false;
++  }
++
++  // Step 2. Let promise be module.Evaluate().
++  Rooted<Value> rval(cx);
++  if (!JS::ModuleEvaluate(cx, module, &rval)) {
++    return false;
++  }
++
++  // Step 3. Assert: promise.[[PromiseState]] is either fulfilled or rejected.
++  MOZ_ASSERT(rval.isObject());
++  Rooted<PromiseObject*> promise(cx, &rval.toObject().as<PromiseObject>());
++  MOZ_ASSERT(promise->state() != JS::PromiseState::Pending);
++
++  // Step 4. If promise.[[PromiseState]] is rejected, then
++  if (promise->state() == JS::PromiseState::Rejected) {
++    // Step 4.a. If promise.[[PromiseIsHandled]] is false, perform
++    //           HostPromiseRejectionTracker(promise, "handle").
++    // Step 4.b. Set promise.[[PromiseIsHandled]] to true.
++    RootedObject promiseObj(cx, promise);
++    if (!JS::SetSettledPromiseIsHandled(cx, promiseObj)) {
++      return false;
++    }
++
++    // Step 4.c. Return ThrowCompletion(promise.[[PromiseResult]]).
++    Rooted<Value> reason(cx, promise->reason());
++    cx->setPendingException(reason, ShouldCaptureStack::Maybe);
++    return false;
++  }
++
++  // Step 5. Return unused.
++  return true;
++}
++
+ // https://tc39.es/ecma262/#sec-ContinueDynamicImport
+ static bool LinkAndEvaluateDynamicImport(
+     JSContext* cx, Handle<DynamicImportContextObject*> context) {
+@@ -3208,21 +3497,51 @@ static bool LinkAndEvaluateDynamicImport(
+   }
+   MOZ_ASSERT(!JS_IsExceptionPending(cx));
+ 
+-  // TODO: Bug 1952263: Implement Defer Imports Evaluation.
+-  MOZ_ASSERT(context->phase() == ImportPhase::Evaluation);
+-
+-  // Step 6.c. Let evaluatePromise be module.Evaluate().
++  JS::Rooted<JSObject*> evaluatePromise(cx);
+   JS::Rooted<JS::Value> rval(cx);
+-  mozilla::DebugOnly<bool> ok = JS::ModuleEvaluate(cx, module, &rval);
+-  MOZ_ASSERT_IF(ok, !JS_IsExceptionPending(cx));
+-  if (!rval.isObject()) {
+-    // If we do not have an evaluation promise or a module request for the
+-    // module, we can assume that evaluation has failed or been interrupted and
+-    // can reject the dynamic module.
+-    return RejectPromiseWithPendingError(cx, promise);
+-  }
++  if (context->phase() == ImportPhase::Deferred) {
++    // https://tc39.es/proposal-defer-import-eval/#sec-ContinueDynamicImport
++    // Only the asynchronous modules that this one depends on are evaluated now.
++    Rooted<ModuleSet> seen(cx);
++    Rooted<ModuleVector> evaluationList(cx);
++    if (!GatherAsynchronousTransitiveDependencies(cx, module, &seen,
++                                                  &evaluationList)) {
++      return RejectPromiseWithPendingError(cx, promise);
++    }
++
++    if (evaluationList.empty()) {
++      return ResolveDynamicImport(cx, context, promise);
++    }
++
++    JS::RootedVector<JSObject*> evaluationPromises(cx);
++    Rooted<ModuleObject*> dependency(cx);
++    for (ModuleObject* listed : evaluationList) {
++      dependency = listed;
++      (void)JS::ModuleEvaluate(cx, dependency, &rval);
++      if (!rval.isObject() || !evaluationPromises.append(&rval.toObject())) {
++        return RejectPromiseWithPendingError(cx, promise);
++      }
++    }
+ 
+-  JS::Rooted<JSObject*> evaluatePromise(cx, &rval.toObject());
++    evaluatePromise = JS::GetWaitForAllPromise(cx, evaluationPromises);
++    if (!evaluatePromise) {
++      return RejectPromiseWithPendingError(cx, promise);
++    }
++  } else {
++    MOZ_ASSERT(context->phase() == ImportPhase::Evaluation);
++
++    // Step 6.c. Let evaluatePromise be module.Evaluate().
++    mozilla::DebugOnly<bool> ok = JS::ModuleEvaluate(cx, module, &rval);
++    MOZ_ASSERT_IF(ok, !JS_IsExceptionPending(cx));
++    if (!rval.isObject()) {
++      // If we do not have an evaluation promise or a module request for the
++      // module, we can assume that evaluation has failed or been interrupted
++      // and can reject the dynamic module.
++      return RejectPromiseWithPendingError(cx, promise);
++    }
++
++    evaluatePromise = &rval.toObject();
++  }
+   MOZ_ASSERT(evaluatePromise->is<PromiseObject>());
+ 
+   // Step 6.e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "",
+@@ -3258,15 +3577,19 @@ static bool LinkAndEvaluateDynamicImport(
+ // https://GitHub.com/tc39/proposal-dynamic-import/pull/71/files
+ static bool DynamicImportResolved(JSContext* cx, unsigned argc, Value* vp) {
+   CallArgs args = CallArgsFromVp(argc, vp);
+-  MOZ_ASSERT(args.get(0).isUndefined());
+ 
+   Rooted<DynamicImportContextObject*> context(
+       cx, ExtraFromHandler<DynamicImportContextObject>(args));
+ 
+   Rooted<PromiseObject*> promise(cx, TargetFromHandler<PromiseObject>(args));
+ 
++  // A deferred import waits for a list of promises instead.
++  MOZ_ASSERT_IF(context->phase() == ImportPhase::Evaluation,
++                args.get(0).isUndefined());
++
+   Rooted<ModuleObject*> module(cx, context->module());
+-  if (module->status() != ModuleStatus::EvaluatingAsync &&
++  if (context->phase() == ImportPhase::Evaluation &&
++      module->status() != ModuleStatus::EvaluatingAsync &&
+       module->status() != ModuleStatus::Evaluated) {
+     JS_ReportErrorASCII(
+         cx, "Unevaluated or errored module returned by module resolve hook");
+@@ -3274,14 +3597,29 @@ static bool DynamicImportResolved(JSContext* cx, unsigned argc, Value* vp) {
+   }
+ 
+   // This is called when |evaluationPromise| is resolved, step 6.f.
+-  MOZ_ASSERT_IF(module->hasCyclicModuleFields(),
++  MOZ_ASSERT_IF(context->phase() == ImportPhase::Evaluation &&
++                    module->hasCyclicModuleFields(),
+                 module->getCycleRoot()
+                         ->topLevelCapability()
+                         ->as<PromiseObject>()
+                         .state() == JS::PromiseState::Fulfilled);
+ 
+-  // Step 6.d.i. Let namespace be GetModuleNamespace(module).
+-  RootedObject ns(cx, GetOrCreateModuleNamespace(cx, module));
++  if (!ResolveDynamicImport(cx, context, promise)) {
++    return false;
++  }
++
++  // Step 6.d.iii. Return NormalCompletion(undefined).
++  args.rval().setUndefined();
++  return true;
++}
++
++// Resolve the promise of a dynamic import with the module's namespace.
++static bool ResolveDynamicImport(JSContext* cx,
++                                 Handle<DynamicImportContextObject*> context,
++                                 Handle<PromiseObject*> promise) {
++  // Step 6.d.i. Let namespace be GetModuleNamespace(module, phase).
++  Rooted<ModuleObject*> module(cx, context->module());
++  RootedObject ns(cx, GetOrCreateModuleNamespace(cx, module, context->phase()));
+   if (!ns) {
+     return RejectPromiseWithPendingError(cx, promise);
+   }
+@@ -3289,14 +3627,8 @@ static bool DynamicImportResolved(JSContext* cx, unsigned argc, Value* vp) {
+   // Step 6.d.ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, [
+   //              namespace ]).
+   RootedValue value(cx, ObjectValue(*ns));
+-  if (!PromiseObject::resolve(cx, promise, value)) {
+-    return false;
+-  }
+-
+-  // Step 6.d.iii. Return NormalCompletion(undefined).
+-  args.rval().setUndefined();
+-  return true;
+-};
++  return PromiseObject::resolve(cx, promise, value);
++}
+ 
+ // This performs the steps for |rejectedClosure| from
+ // https://tc39.es/ecma262/#sec-ContinueDynamicImport step 4.
+diff --git a/mozjs-sys/mozjs/js/src/vm/Modules.h b/mozjs-sys/mozjs/js/src/vm/Modules.h
+index d4824f1e6d79facb1cbefd541e41ada7554bb4d3..6a38a27ed8a2a5aee54cc797a049bb3a1d7c2051 100644
+--- a/mozjs-sys/mozjs/js/src/vm/Modules.h
++++ b/mozjs-sys/mozjs/js/src/vm/Modules.h
+@@ -42,8 +42,13 @@ struct ModuleErrorInfo {
+   bool isCircular = false;
+ };
+ 
+-ModuleNamespaceObject* GetOrCreateModuleNamespace(JSContext* cx,
+-                                                  Handle<ModuleObject*> module);
++ModuleNamespaceObject* GetOrCreateModuleNamespace(
++    JSContext* cx, Handle<ModuleObject*> module,
++    ImportPhase phase = ImportPhase::Evaluation);
++
++// Evaluate |module| synchronously for the first use of its deferred namespace.
++// Throws if that isn't possible yet, or if the module throws.
++bool EvaluateModuleSync(JSContext* cx, Handle<ModuleObject*> module);
+ 
+ void AsyncModuleExecutionFulfilled(JSContext* cx, Handle<ModuleObject*> module);
+ 
+diff --git a/mozjs-sys/mozjs/js/src/vm/Scope.cpp b/mozjs-sys/mozjs/js/src/vm/Scope.cpp
+index f1bc99352dea78390ae26d97e1028617de5209a4..c877a98afb3591ebc5153a6ab7ea1b821271d116 100644
+--- a/mozjs-sys/mozjs/js/src/vm/Scope.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/Scope.cpp
+@@ -167,11 +167,15 @@ SharedShape* js::CreateEnvironmentShapeForSyntheticModule(
+         cx, cls, &map, &mapLength, id, propFlags, slotIndex, &objectFlags);
+   };
+ 
+-  // Add internal *namespace* property.
++  // Add internal *namespace* and *deferred-namespace* properties.
+   if (!addProperty(cx->names().star_namespace_star_)) {
+     return nullptr;
+   }
+   slotIndex++;
++  if (!addProperty(cx->names().star_deferredNamespace_star_)) {
++    return nullptr;
++  }
++  slotIndex++;
+ 
+   // Add synthetic exports.
+   for (JSAtom* exportName : module->syntheticExportNames()) {
+diff --git a/mozjs-sys/mozjs/modules/libpref/init/StaticPrefList.yaml b/mozjs-sys/mozjs/modules/libpref/init/StaticPrefList.yaml
+index b38d78db7e2a2198a370ce9ac3fb85c3a6edc9fb..a550e5d4318c5438fc17eef7d841787b9e6cd04b 100644
+--- a/mozjs-sys/mozjs/modules/libpref/init/StaticPrefList.yaml
++++ b/mozjs-sys/mozjs/modules/libpref/init/StaticPrefList.yaml
+@@ -9637,6 +9637,13 @@
+   mirror: always
+   set_spidermonkey_pref: always
+ 
++  # Support for deferred import evaluation in JavaScript.
++- name: javascript.options.experimental.defer_import_eval
++  type: RelaxedAtomicBool
++  value: true
++  mirror: always
++  set_spidermonkey_pref: always
++
+   # Enable support for <module source> module used in test262
+ - name: javascript.options.experimental.source_phase_imports.test262_module_source
+   type: bool

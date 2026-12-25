@@ -38,8 +38,7 @@ Another 39 script changes gave the same screenshot as a page that started in the
 
 ## What remains
 
-- `highlightsFromPoint()`.
-- Highlights over images, and `opacity` and animations on highlights.
-- Color, decorations and shadows for `::selection`, and `::target-text`, `::spelling-error` and `::grammar-error`. Most of the `css-pseudo` highlight pages that still fail need one of these.
-- Container queries, which are off by default. If only a highlight uses the size of a container, the first paint can use the viewport instead. `custom-highlight-container-metrics-002` to `006` and `pseudo-elements-010` and `011` fail with the preference on.
-- Deleting an entry during iteration skips the next one. Servo's setlike and maplike iterators keep an index.
+- `opacity` and animations on highlights.
+- `::spelling-error` and `::grammar-error` have computed styles, but Servo has no checker that would show them.
+
+These pending entries fix the rest of the earlier list: `highlightsfrompoint`, `highlightimage`, `selectionhighlight`, `targettext`, `highlightcontainerqueries` and `highlightiteration`.

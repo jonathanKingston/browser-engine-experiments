@@ -1,0 +1,1 @@
+**Fire `unload` before the next document takes over.** `pagehide` already ran while the old document was the active one, but `unload` ran after the change, so `window` in the handler was the new page. Both now run at that time, for child frames too. Drop when upstream unloads a document before it is replaced.

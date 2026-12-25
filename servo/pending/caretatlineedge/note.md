@@ -1,0 +1,1 @@
+**Put the caret at the edge of the line in opposite text.** At the start or end of a right-to-left field with left-to-right text, the caret was on the wrong side of the text. The caret is now at the edge of the line, where typing goes on. Drop when upstream does this.

@@ -1,0 +1,1 @@
+**Resolve percentage heights in table cells like other browsers.** Replaced children use the specified height of the cell while rows are sized, and scroll containers count as auto then. Drop when upstream Servo has both passes.

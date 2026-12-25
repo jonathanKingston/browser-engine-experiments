@@ -1,0 +1,1 @@
+**Support `ruby-overhang`.** An annotation that is longer than its base pushed the text beside it away. It can now extend over plain text on either side by up to half of one of its characters, which is the initial `auto`. With `spaces` it doesn’t extend over text. Drop when upstream does this.

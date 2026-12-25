@@ -1,0 +1,1 @@
+**Apply an environment change of an image at once if it is loaded.** When only the density changes, or the new image is cached, `currentSrc` and the size change before media query listeners run. The specification waits for a task. `compat_image_environment_changes_enabled` controls it. Drop when the specification or the other browsers change.
