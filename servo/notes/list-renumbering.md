@@ -60,6 +60,6 @@ The WPT runs used the builds with Servo's own release settings, the same ones as
 ## What is left
 
 - The pass still walks the whole document when it runs. Starting at the nearest element that resets the counter needs the counter state at that point, which the pass does not keep. On these pages the list is nearly the whole document, so that would save little of the 4 ms.
-- Removing a box always starts the pass, because the element is gone before layout can ask whether it took part.
+- Removing an element starts the pass when its styles made it a list item or changed a counter or the quote depth. The series already did that before these entries, and they leave it alone.
 - Layout and the stacking context tree are now two thirds of the insert. Each renumbered item is laid out again because its marker has new text, although only the marker's own fragment changes. The stacking context tree is built again for any change, see [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139).
 - A list item with an inside marker, or whose `::before` or `::after` shows the number, is rebuilt whole.
