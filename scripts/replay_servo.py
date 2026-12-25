@@ -80,6 +80,10 @@ CRATES = {
                        "webrender"),
     "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
                   "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
+    "tiny-skia": Crate("https://github.com/linebender/tiny-skia.git", "tiny-skia", "0.12.0",
+                       "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"),
+    "tiny-skia-path": Crate("https://github.com/linebender/tiny-skia.git", "tiny-skia-path", "0.12.0",
+                            "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9", "path"),
 }
 
 
