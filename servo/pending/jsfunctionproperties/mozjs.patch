@@ -1,0 +1,181 @@
+Subject: [PATCH] mozjs: Order the own properties of functions
+
+diff --git a/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp b/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
+index 2e36b9a075b21eebf563cca6894f9b8d01749ff7..061554ba830aa74f9a86447d6fe44511e65d6406 100644
+--- a/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
++++ b/mozjs-sys/mozjs/js/src/jit/CacheIR.cpp
+@@ -5580,18 +5580,21 @@ AttachDecision SetPropIRGenerator::tryAttachAddSlotStub(
+   // The property must be the last added property of the object.
+   SharedShape* newShape = holder->sharedShape();
+   MOZ_RELEASE_ASSERT(oldShape != newShape);
+-  MOZ_RELEASE_ASSERT(newShape->lastProperty() == propInfo);
++  if (newShape->lastProperty() != propInfo) {
++    // Resolving a function's lazy property can move its other properties.
++    MOZ_RELEASE_ASSERT(obj->is<JSFunction>());
++    return AttachDecision::NoAction;
++  }
+ 
+-#ifdef DEBUG
+   // Verify exactly one property was added by comparing the property map
+-  // lengths.
+-  if (oldSharedShape->propMapLength() == PropMap::Capacity) {
+-    MOZ_ASSERT(newShape->propMapLength() == 1);
+-  } else {
+-    MOZ_ASSERT(newShape->propMapLength() ==
+-               oldSharedShape->propMapLength() + 1);
++  // lengths. Resolving a function's lazy property while adding another one can
++  // add more.
++  uint32_t oldLength = oldSharedShape->propMapLength();
++  if (newShape->propMapLength() !=
++      (oldLength == PropMap::Capacity ? 1 : oldLength + 1)) {
++    MOZ_ASSERT(obj->is<JSFunction>());
++    return AttachDecision::NoAction;
+   }
+-#endif
+ 
+   bool isFunctionPrototype = IsFunctionPrototype(cx_->names(), nobj, id);
+ 
+diff --git a/mozjs-sys/mozjs/js/src/vm/JSFunction.cpp b/mozjs-sys/mozjs/js/src/vm/JSFunction.cpp
+index f6b68f7b9ac220a548213cdf5eacd7bda67951b4..25d90f9f7d32288267d3b71bf5246e94135841d7 100644
+--- a/mozjs-sys/mozjs/js/src/vm/JSFunction.cpp
++++ b/mozjs-sys/mozjs/js/src/vm/JSFunction.cpp
+@@ -73,22 +73,22 @@ static bool fun_enumerate(JSContext* cx, HandleObject obj) {
+   RootedId id(cx);
+   bool found;
+ 
+-  if (obj->as<JSFunction>().needsPrototypeProperty()) {
+-    id = NameToId(cx->names().prototype);
++  if (!obj->as<JSFunction>().hasResolvedLength()) {
++    id = NameToId(cx->names().length);
+     if (!HasOwnProperty(cx, obj, id, &found)) {
+       return false;
+     }
+   }
+ 
+-  if (!obj->as<JSFunction>().hasResolvedLength()) {
+-    id = NameToId(cx->names().length);
++  if (!obj->as<JSFunction>().hasResolvedName()) {
++    id = NameToId(cx->names().name);
+     if (!HasOwnProperty(cx, obj, id, &found)) {
+       return false;
+     }
+   }
+ 
+-  if (!obj->as<JSFunction>().hasResolvedName()) {
+-    id = NameToId(cx->names().name);
++  if (obj->as<JSFunction>().needsPrototypeProperty()) {
++    id = NameToId(cx->names().prototype);
+     if (!HasOwnProperty(cx, obj, id, &found)) {
+       return false;
+     }
+@@ -605,6 +605,90 @@ JSAtom* JSFunction::getAccessorNameForLazy(JSContext* cx) {
+   return name;
+ }
+ 
++// Every function has its "length", "name" and "prototype" properties, in this
++// order, before any other property is defined on it. The properties are created
++// when they are first needed, so |fun| can already have properties that have to
++// come after |id|, the property that was just created. Move those behind it.
++static bool MoveResolvedPropertyToFront(JSContext* cx, HandleFunction fun,
++                                        HandleId id) {
++  // Only do this for functions with a script. The order of a native
++  // constructor's properties depends on how it's initialized, and moving the
++  // properties of a builtin constructor would invalidate fuses.
++  if (!fun->hasBaseScript() || !fun->isExtensible()) {
++    return true;
++  }
++
++  // A property can only follow the ones that come before it in this list.
++  JS::PropertyKey order[] = {NameToId(cx->names().length),
++                             NameToId(cx->names().name),
++                             NameToId(cx->names().prototype)};
++  auto isBefore = [&](JS::PropertyKey key) {
++    for (JS::PropertyKey other : order) {
++      if (other == id.get()) {
++        return false;
++      }
++      if (other == key) {
++        return true;
++      }
++    }
++    return false;
++  };
++
++  // Properties are visited from the last one to the first one.
++  Rooted<PropertyInfoWithKeyVector> props(cx, PropertyInfoWithKeyVector(cx));
++  size_t toMove = 0;
++  for (ShapePropertyIter<NoGC> iter(fun->shape()); !iter.done(); iter++) {
++    if (!props.append(*iter)) {
++      ReportOutOfMemory(cx);
++      return false;
++    }
++    if (!isBefore(iter->key())) {
++      toMove = props.length();
++    }
++  }
++  if (toMove <= 1) {
++    return true;
++  }
++  MOZ_ASSERT(props[0].key() == id);
++  props.get().shrinkTo(toMove);
++
++  RootedValueVector values(cx);
++  if (!values.reserve(toMove)) {
++    return false;
++  }
++  for (const auto& prop : props.get()) {
++    values.infallibleAppend(fun->getSlot(prop.slot()));
++  }
++
++  // Removing the last property is cheap and doesn't convert to dictionary mode.
++  RootedId key(cx);
++  for (size_t i = 0; i < toMove; i++) {
++    key = props[i].key();
++    if (!NativeObject::removeProperty(cx, fun, key)) {
++      return false;
++    }
++  }
++
++  auto add = [&](size_t i) {
++    key = props[i].key();
++    uint32_t slot;
++    if (!NativeObject::addProperty(cx, fun, key, props[i].flags(), &slot)) {
++      return false;
++    }
++    fun->initSlot(slot, values[i]);
++    return true;
++  };
++  if (!add(0)) {
++    return false;
++  }
++  for (size_t i = toMove - 1; i > 0; i--) {
++    if (!add(i)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ static bool fun_resolve(JSContext* cx, HandleObject obj, HandleId id,
+                         bool* resolvedp) {
+   if (!id.isAtom()) {
+@@ -618,7 +702,8 @@ static bool fun_resolve(JSContext* cx, HandleObject obj, HandleId id,
+       return true;
+     }
+ 
+-    if (!ResolveInterpretedFunctionPrototype(cx, fun, id)) {
++    if (!ResolveInterpretedFunctionPrototype(cx, fun, id) ||
++        !MoveResolvedPropertyToFront(cx, fun, id)) {
+       return false;
+     }
+ 
+@@ -678,6 +763,9 @@ static bool fun_resolve(JSContext* cx, HandleObject obj, HandleId id,
+     } else {
+       fun->setResolvedName();
+     }
++    if (!MoveResolvedPropertyToFront(cx, fun, id)) {
++      return false;
++    }
+ 
+     *resolvedp = true;
+     return true;
