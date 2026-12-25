@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_peers import COMBINATIONS, OUT, firefox_safari, missing_urls, only, peer_sets, render
-from servo_score import local_runs, reference
+from servo_score import local_runs, reference, run_name
 
 
 class ServoPeerTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class ServoPeerTests(unittest.TestCase):
         # The four disjoint combinations cover every URL two peers pass.
         self.assertEqual(sum(len(only(browsers, peers, set(servo))) for peers in COMBINATIONS), len(agreed))
 
-        runs = [(entry["stage"], {test: row[0] for test, row in rows.items()})
+        runs = [(run_name(entry), {test: row[0] for test, row in rows.items()})
                 for entry, _, rows in local_runs()]
         files = render(servo, browsers, runs)
         for name, data in files.items():

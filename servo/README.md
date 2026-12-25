@@ -3274,6 +3274,26 @@ The other four are not repeatable losses. `align-content-multicol` passed all tw
 
 Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
 
+## Stage 2008 on real media
+
+The runs before this one used dummy media, which plays nothing, and `rtc`, which connects peers but sends no audio or video. Most media and WebRTC pages could not pass on them. Two more full runs of stage 2008 change only that, on the same Mac and with the same patches. The [first](results/full/hyphensproperty-libwebrtc.json.xz) uses libwebrtc, and the [second](results/full/hyphensproperty-gstreamer.json.xz) GStreamer 1.22.3 as well. Later full runs use both.
+
+These counts leave out tentative tests, as the dashboard does:
+
+| Pages | URLs | `rtc`, dummy media | libwebrtc, dummy media | libwebrtc, GStreamer |
+|---|---:|---:|---:|---:|
+| All | 123,550 | 107,554 | 107,683 | 107,906 |
+| Those that Chrome and Safari both pass | 94,145 | 91,093 | 91,198 | 91,318 |
+| `webrtc*` | 330 | 70 | 179 | 179 |
+| `webrtc*` that Chrome and Safari both pass | 194 | 51 | 137 | 137 |
+| Media elements that both pass | 258 | 177 | 177 | 254 |
+| `webcodecs` that both pass | 123 | 49 | 49 | 79 |
+| `mediacapture*` that both pass | 107 | 79 | 101 | 99 |
+
+* **libwebrtc:** 133 pages gained and 4 lost.
+* **GStreamer:** 243 gained and 20 lost. Eleven of the lost pages are in `mediacapture-streams`, where the fake camera and microphone of a GStreamer build ignored the settings that a page asks for. Timeouts went from 843 to 536. One page newly crashed, `seeking/seek-to-negative-time.htm`.
+* **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
