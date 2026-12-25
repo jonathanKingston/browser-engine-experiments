@@ -91,7 +91,7 @@ Chromium’s negotiation is libwebrtc’s, and Chromium passes 124 of the 180 pa
 
 * It has no DTMF, contributing sources, DTLS or ICE transport objects, or certificates. Those need our own C++ bindings.
 * The build downloads a prebuilt library for each target. The one for Linux x86_64 is a 156 MB archive with an 86 MB static library. Building libwebrtc ourselves needs Chromium’s tools.
-* The Linux library is built with FFmpeg’s `Chrome` branding, H.264 and H.265. Check the patent and licence position before shipping it.
+* The Linux library is built with FFmpeg’s `Chrome` branding, H.264 and H.265. See [what each build has](webrtc-libwebrtc-platforms.md#h264).
 * The [earlier comparison](webrtc-data-channels.md#libwebrtc) measured 25 MB of growth against 5 MB, and a data channel label that is not UTF-8 aborted the process.
 * `rtclocaladdress` hides local addresses through `rtc`. It would have to be done again for libwebrtc, and checked before use.
 
@@ -166,7 +166,7 @@ What to know:
 
 * **Who does what.** Script owns the objects and decides when negotiation is needed. libwebrtc matches transceivers with media sections and reports the state of all of them with each description. Script changes the objects in the same task as the descriptions, so a page never sees one without the other.
 * **The preference needs libwebrtc.** With `rtc`, `addTransceiver()` returns an object that is never negotiated, and `negotiationneeded` fires again after each answer.
-* **Codecs.** Descriptions offer Opus, G.722, PCMU, PCMA, VP8, VP9 and AV1, although nothing is encoded. H.264 is left out until its licence is settled, and `protocol/codecs-subsequent-offer.https.html` needs it. The binary of the measured build grows from 253.4 MB to 263.1 MB. The default build has no codecs.
+* **Codecs.** Descriptions offer Opus, G.722, PCMU, PCMA, VP8, VP9 and AV1, although nothing is encoded. [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds H.264 later, which `protocol/codecs-subsequent-offer.https.html` needs. The binary of the measured build grows from 253.4 MB to 263.1 MB. The default build has no codecs.
 * **Tracks.** Remote tracks stay muted. `addTransceiver()` accepts a local track and `sender.track` returns it, but it is not sent.
 * **Stopping before an offer.** A transceiver that is stopped before it was in any description stays in the list, and `negotiationneeded` fires after every answer. The specification says so. A page that always answers the event with an offer would not stop.
 
@@ -236,7 +236,7 @@ The default build, with `rtc` and the preference off, passed 103 pages and 1,584
 What to know:
 
 * **The encoder has nothing to follow yet.** libwebrtc has the parameters, and uses them once step 5 sends tracks.
-* **There is no H.264.** The libwebrtc build has VP8, VP9 and AV1 for video. Pages that want H.264 fail, and some say that `clockRate` is missing.
+* **There was no H.264** when this was measured, only VP8, VP9 and AV1 for video. Pages that want it failed, and some said that `clockRate` is missing. [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds it.
 * **Simulcast has libwebrtc's limits.** There are at most three encodings, and a `rid` has at most 16 letters and digits. A remote offer never adds simulcast to an existing transceiver. An offer with fewer encodings removes the others at once, instead of with the answer, and a rollback does not bring them back. The parameters show what libwebrtc really has.
 * **`rtcp.cname` is empty** until a description is set for a sender with a track, because libwebrtc does not choose it earlier.
 * **A `maxFramerate` of 0** is a `RangeError` in `addTransceiver()`, as in the specification. One assertion of `RTCRtpParameters-maxFramerate.html` wants it to work. `setParameters()` accepts it.
@@ -248,9 +248,9 @@ Seven step 3 pages still fail:
 | `RTCPeerConnection-addTransceiver.https.html?rest`, `RTCPeerConnection-transceivers.https.html` | `RTCRtpTransceiver.stopped`, which is no longer in the specification. |
 | `RTCRtpParameters-codecs.html?rest` | Three things. It wants another error for parameters without `codecs`, and codecs for a receiver whose transceiver only sends, both against the specification. libwebrtc also sorts and completes the parameters of a remote codec. |
 | `RTCRtpParameters-maxFramerate.html` | The 0 above. |
-| `RTCRtpTransceiver-setCodecPreferences.html?interop-2026` | H.264. |
+| `RTCRtpTransceiver-setCodecPreferences.html?interop-2026` | H.264. It passes with `rtch264`. |
 | `protocol/simulcast-answer.html` | The `~rid` above. |
-| `protocol/video-codecs.https.html` | H.264. |
+| `protocol/video-codecs.https.html` | H.264. It passes with `rtch264`. |
 
 `components/webrtc` has seven new tests. Six are for libwebrtc only: capabilities, preferences, negotiated parameters, changed encodings, and simulcast in an offer and in an answer. Outside WPT, a page tried 1,000 encodings, 10,000 preferred codecs, limits from 5e-324 to 1e308, every kind of invalid `rid`, changed read-only parameters, and closing, stopping or negotiating during `setParameters()`.
 
@@ -314,7 +314,7 @@ These step 4 pages still fail:
 | `RTCPeerConnection-restartIce.https.html` | The page gives two bundled sections different credentials. libwebrtc uses those of the first. |
 | `RTCRtpReceiver-getContributingSources.https.html` | The method above. |
 | `RTCRtpParameters-codec.html?interop-2026`, `outbound-rtp-encoding-index.https.html` | Statistics of RTP streams, which need media. |
-| `protocol/additional-codecs.html` | H.264. |
+| `protocol/additional-codecs.html` | H.264, which `rtch264` adds, and statistics of RTP streams, which need media. |
 | `protocol/unknown-media-types-negotiation.html` | Sections with an unknown media type, which libwebrtc does not check or reuse as the page wants. |
 
 `components/webrtc` has four new tests, for libwebrtc only: bundled sections that move to one transport, a rollback that forgets new transports, the bundle policies, and statistics with several transports. All 57 tests pass with `rtc`. With libwebrtc 78 of 84 pass after the rebase, and the six that fail are [the known ones](webrtc-libwebrtc.md). Outside WPT, pages tried transports through bundling, rollback, stopping and closing, a restart of only one of two transports, strange tones and durations, jitter targets from 5e-324 to 1e308, and all of it on closed connections.
