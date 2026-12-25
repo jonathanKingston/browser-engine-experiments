@@ -1,0 +1,1 @@
+**Flatten transforms in `getBoundingClientRect()`.** Script got the box as if every ancestor shared one 3D space. An element without `preserve-3d` draws its children into its own plane, and the queries now drop the depth there too, as painting does. Drop when upstream flattens transforms in its queries.
