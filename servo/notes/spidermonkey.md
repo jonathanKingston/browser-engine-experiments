@@ -4,7 +4,7 @@ The entries whose names start with `js` and `wasm` patch [SpiderMonkey 153.8.0](
 
 ## Building
 
-Compiling SpiderMonkey takes about seven minutes on four cores. `scripts/replay_servo.py` downloads a finished library instead, if `servo/mozjs-library.json` exists and has one for exactly these patches and this system. It checks the SHA-256 hash, and the tree of the patched source has to match. There is only a library for Linux on x86_64. Everywhere else, and after any change to a patch, the build compiles SpiderMonkey. That needs Clang and Python.
+Compiling SpiderMonkey takes about seven minutes on four cores. `scripts/replay_servo.py` downloads a finished library instead, if `servo/mozjs-library.json` exists and has one for exactly these patches and this system. It checks the SHA-256 hash, and the tree of the patched source has to match. There is only a library for Linux on x86_64. Everywhere else, and after any change to a patch, the build compiles SpiderMonkey. That needs Clang 19 or newer and Python.
 
 The library holds object code, and the headers and bindings that `mozjs_sys` makes. The workflow [`mozjs-library.yml`](../../.github/workflows/mozjs-library.yml) builds it whenever a patch to SpiderMonkey changes on `main`, and publishes it as a release named after the tree of the patched source. A release is never replaced. Then
 
