@@ -85,16 +85,21 @@ def check_series(repo, revision, patches, servo=False):
     """Use a private Git index. Check the post-image before applying the next patch."""
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        # Git loads the index, with its 200,000 files, even for commands that only read objects.
+        unindexed = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "missing"))
 
-        def git(*options):
-            return subprocess.check_output(["git", *options], cwd=repo, env=env, text=True)
+        def git(*options, env=unindexed):
+            # Each patch writes the index twice. Its checksum takes longer than the patch.
+            return subprocess.check_output(["git", "-c", "index.skipHash=true", *options],
+                                           cwd=repo, env=env, text=True)
 
         manifests = {}
 
         def manifest(path):
             if path not in manifests:
-                found = subprocess.run(["git", "show", ":" + path], cwd=repo, env=env, text=True,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                found = subprocess.run(["git", "show", f"{tree}:{path}"], cwd=repo, env=unindexed,
+                                       text=True, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
                 manifests[path] = found.stdout if found.returncode == 0 else None
             return manifests[path]
 
@@ -108,16 +113,16 @@ def check_series(repo, revision, patches, servo=False):
                 raise ValueError(f"rustfmt failed on {path} at {patch.name}") from error
 
         (Path(tmp) / "rustfmt.toml").write_text(git("show", revision + ":rustfmt.toml"))
-        git("read-tree", revision)
+        git("read-tree", revision, env=env)
         tree = revision
         failures = 0
         checked = 0
         for patch, expected in patches:
-            git("apply", "--cached", "--whitespace=error-all", patch)
+            git("apply", "--cached", "--whitespace=error-all", patch, env=env)
             manifests.clear()  # A patch can add a crate or change its edition.
-            changes = git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
-                          "--diff-filter=AM", "-z", tree, "--", "*.rs").split("\0")
-            tree = git("write-tree").strip()
+            parent, tree = tree, git("write-tree", env=env).strip()
+            changes = git("diff", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=AM", "-z",
+                          parent, tree, "--", "*.rs").split("\0")
             if expected and tree != expected:
                 raise ValueError(f"Unexpected tree after {patch.name}")
             for meta, path in zip(changes[::2], changes[1::2]):
