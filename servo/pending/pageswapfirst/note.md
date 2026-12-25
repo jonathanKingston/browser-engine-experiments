@@ -1,1 +1,1 @@
-**Fire `pageswap` in the initial `about:blank`.** The first navigation of a frame or window replaced the document without the event.
+**Fire `pageswap` and `pagehide` in the initial `about:blank` before its first navigation.** The document was replaced without `pageswap`, and `pagehide` came after its listeners were gone.

@@ -54,10 +54,10 @@ index 35e0073c000d36a0dfaeda15054e25ca9bd0ef81..3ba96134ffcdaf1b1b9fa984fc4566a8
  pub mod request_interceptor;
 diff --git a/components/net/navigational_prefetch.rs b/components/net/navigational_prefetch.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889cbcb689f
+index 0000000000000000000000000000000000000000..ec4ea411ac7701bffc60d817bef705580c1576c2
 --- /dev/null
 +++ b/components/net/navigational_prefetch.rs
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,632 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -182,6 +182,32 @@ index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889
 +        .is_some_and(|cookies| !cookies.is_empty())
 +}
 +
++/// How a service worker takes part in a top-level navigation.
++#[derive(PartialEq)]
++enum Control {
++    None,
++    /// It controls the document, but does not respond to the request.
++    DocumentOnly,
++    Full,
++}
++
++fn control_of_navigation(http_state: &HttpState, url: &ServoUrl) -> Control {
++    let Some(storage_key) = StorageKey::with_ancestors(url.origin(), None) else {
++        return Control::None;
++    };
++    let service_workers = http_state.service_workers.read();
++    let Some(registration) = service_workers.match_registration(&storage_key, url) else {
++        return Control::None;
++    };
++    match &registration.active_worker {
++        None => Control::None,
++        Some(worker) if worker.handles_fetch || !registration.router_rules.is_empty() => {
++            Control::Full
++        },
++        Some(_) => Control::DocumentOnly,
++    }
++}
++
 +/// The responses that a navigation uses, in the order of its requests.
 +struct ActivatedPrefetch {
 +    navigation_start: CrossProcessInstant,
@@ -234,13 +260,7 @@ index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889
 +        let navigation_start = CrossProcessInstant::now();
 +        // A navigation that a service worker controls has to go through the service worker.
 +        // <https://wicg.github.io/nav-speculation/prefetch.html#issue-1ea0021d>
-+        if StorageKey::with_ancestors(url.origin(), None).is_some_and(|storage_key| {
-+            http_state
-+                .service_workers
-+                .read()
-+                .match_registration(&storage_key, url)
-+                .is_some_and(|registration| registration.active_worker.is_some())
-+        }) {
++        if control_of_navigation(http_state, url) == Control::Full {
 +            return None;
 +        }
 +        let records: Vec<_> = self
@@ -555,6 +575,14 @@ index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889
 +            request.credentials_mode = CredentialsMode::Include;
 +        }
 +
++        // Note: the specification does not say yet what happens with service workers. Like in
++        // Chrome, one of another site must not see the prefetch, and no redirect can involve any.
++        // <https://wicg.github.io/nav-speculation/prefetch.html#issue-1ea0021d>
++        let is_controlled = control_of_navigation(http_state, &url) != Control::None;
++        if is_controlled && (is_cross_site || !record.redirect_chain.lock().is_empty()) {
++            return None;
++        }
++
 +        let (sender, mut receiver) = mpsc::unbounded_channel();
 +        let callback = GenericCallback::new(move |message| {
 +            if let Ok(message) = message {
@@ -594,6 +622,9 @@ index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889
 +            },
 +            _ => None,
 +        };
++        if is_controlled && redirect_url.is_some() {
++            return None;
++        }
 +        let is_usable = redirect_url.is_some() || supports_prefetch(&metadata);
 +        if redirect_url.is_some() {
 +            prepare_redirected_request(&mut request, &metadata);
@@ -781,7 +812,7 @@ index f3ea815a35726938296ece85e724b0c126c0912b..0e81c3aa98d9844d5218c8f24d2669ae
          request_builder: RequestBuilder,
          res_init_: Option<ResponseInit>,
 diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
-index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..da53d366e86016c9512496bcf8de1cbfd77edaf3 100644
+index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..dea280244d9dcb621b4617cd1c6f0164bd5a35a3 100644
 --- a/components/net/service_workers.rs
 +++ b/components/net/service_workers.rs
 @@ -1119,7 +1119,7 @@ pub(crate) fn soft_update_after_navigation(
@@ -793,7 +824,7 @@ index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..da53d366e86016c9512496bcf8de1cbf
  /// TODO: clear everything else that the header names too.
  pub(crate) async fn clear_site_data(
      request: &Request,
-@@ -1127,15 +1127,24 @@ pub(crate) async fn clear_site_data(
+@@ -1127,15 +1127,19 @@ pub(crate) async fn clear_site_data(
      context: &FetchContext,
  ) {
      // Let types be the result of parsing response’s Clear-Site-Data header.
@@ -814,17 +845,41 @@ index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..da53d366e86016c9512496bcf8de1cbf
 +        return;
 +    }
 +
++    let clears_prefetches = has_type(&["\"cache\"", "\"prefetchCache\"", "\"*\""]);
++    let clears_storage = has_type(&["\"storage\"", "\"*\""]);
++    if !clears_prefetches && !clears_storage {
+         return;
+     }
+ 
+@@ -1157,9 +1161,25 @@ pub(crate) async fn clear_site_data(
+             });
+         client_ancestor_sites.as_ref()
+     };
+-    let Some(manager) = StorageKey::with_ancestors(url.origin(), ancestor_sites)
+-        .and_then(|storage_key| context.state.service_workers.read().manager(&storage_key))
+-    else {
++    let Some(storage_key) = StorageKey::with_ancestors(url.origin(), ancestor_sites) else {
++        return;
++    };
++
 +    // <https://wicg.github.io/nav-speculation/prefetch.html#clear-site-data-patches>
-+    if has_type(&["\"cache\"", "\"prefetchCache\"", "\"*\""]) {
++    // Note: prefetches are for top-level navigations.
++    if clears_prefetches &&
++        StorageKey::new(url.origin()).is_some_and(|top_level_key| top_level_key == storage_key)
++    {
 +        context
 +            .state
 +            .navigational_prefetches
 +            .clear_for_origin(&url.origin());
 +    }
-+    if !has_type(&["\"storage\"", "\"*\""]) {
++    if !clears_storage {
++        return;
++    }
++
++    let Some(manager) = context.state.service_workers.read().manager(&storage_key) else {
          return;
-     }
- 
+     };
+     let (sender, receiver) = oneshot::channel();
 diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
 index 79b1c42bafe6bc2f62cef7fc41f07b6d22192409..aa17369a93ea6fb162416b7c00464cf4e3848a4e 100644
 --- a/components/net/tests/main.rs
