@@ -1,0 +1,199 @@
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index df87b0775a6289533fd7e6c29739361f7912f1da..cadd1c04a23b772162c353ba60beef6f119e55ec 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1546,7 +1546,7 @@ impl ParserContext {
+         // Step 21.11. Set responseOrigin to the result of determining the origin
+         // given response's URL, finalSandboxFlags, and entry's document state's
+         // initiator origin.
+-        let origin = determine_the_origin(
++        let mut origin = determine_the_origin(
+             metadata.as_ref().map(|metadata| &metadata.final_url),
+             final_sandboxing_flag_set,
+             self.source_origin.clone(),
+@@ -1557,7 +1557,17 @@ impl ParserContext {
+         if error.is_none() &&
+             let Some(metadata) = metadata.as_ref()
+         {
+-            script_thread.enforce_opener_policy(self.pipeline_id, metadata, origin.immutable());
++            error = script_thread
++                .enforce_opener_policy(
++                    self.pipeline_id,
++                    metadata,
++                    origin.immutable(),
++                    final_sandboxing_flag_set,
++                )
++                .err();
++            if error.is_some() {
++                origin = MutableOrigin::new(ImmutableOrigin::new_opaque());
++            }
+         }
+         if error.is_some() {
+             script_thread.set_opener_policy_for_network_error(self.pipeline_id);
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index da67e297ca31ef941696231a1461799df2002b9f..f03aab089f89f68448aacee72c722d24aabb91cb 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3932,16 +3932,17 @@ impl ScriptThread {
+         pipeline_id: PipelineId,
+         metadata: &Metadata,
+         response_origin: &ImmutableOrigin,
+-    ) {
+-        if let Some(load) = self
+-            .incomplete_loads
+-            .borrow_mut()
++        final_sandboxing_flag_set: SandboxingFlagSet,
++    ) -> Result<(), NetworkError> {
++        let mut incomplete_loads = self.incomplete_loads.borrow_mut();
++        let Some(load) = incomplete_loads
+             .iter_mut()
+             .find(|load| load.pipeline_id == pipeline_id)
+-        {
+-            let chan = self.script_to_constellation_chan(load.webview_id(), pipeline_id);
+-            load.enforce_opener_policy(&chan, metadata, response_origin);
+-        }
++        else {
++            return Ok(());
++        };
++        let chan = self.script_to_constellation_chan(load.webview_id(), pipeline_id);
++        load.enforce_opener_policy(&chan, metadata, response_origin, final_sandboxing_flag_set)
+     }
+ 
+     /// Set the opener policy of the document for a network error in the navigation of `pipeline_id`.
+@@ -5122,7 +5123,7 @@ impl ScriptThread {
+         message: FetchResponseMsg,
+     ) {
+         if let Some(metadata) = NavigationListener::http_redirect_metadata(&message) {
+-            self.handle_navigation_redirect(pipeline_id, metadata);
++            self.handle_navigation_redirect(cx, pipeline_id, metadata);
+             return;
+         };
+ 
+@@ -5268,7 +5269,7 @@ impl ScriptThread {
+         }
+     }
+ 
+-    fn handle_navigation_redirect(&self, id: PipelineId, metadata: &Metadata) {
++    fn handle_navigation_redirect(&self, cx: &mut JSContext, id: PipelineId, metadata: &Metadata) {
+         // TODO(mrobinson): This tries to accomplish some steps from
+         // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>, but it's
+         // very out of sync with the specification.
+@@ -5297,7 +5298,22 @@ impl ScriptThread {
+         let response_origin =
+             determine_the_origin(Some(&metadata.final_url), sandboxing_flag_set, None);
+         let chan = self.script_to_constellation_chan(incomplete_load.webview_id(), id);
+-        incomplete_load.enforce_opener_policy(&chan, metadata, response_origin.immutable());
++        if let Err(error) = incomplete_load.enforce_opener_policy(
++            &chan,
++            metadata,
++            response_origin.immutable(),
++            sandboxing_flag_set,
++        ) {
++            drop(incomplete_loads);
++            self.handle_fetch_metadata(cx, id, Err(error.clone()));
++            self.handle_fetch_eof(
++                cx,
++                id,
++                Err(error),
++                ResourceFetchTiming::new(ResourceTimingType::Navigation),
++            );
++            return;
++        }
+ 
+         // A cross-origin redirect discards the reserved client.
+         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 23495b334377853162dc033623f33a4300bad5ba..15c38a1aa3c390e9b6f8dc23511673e92c8436fd 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -19,7 +19,7 @@ use js::context::JSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::fetch_controller::FetchController;
+ use net_traits::fetch::headers::get_attachment;
+-use net_traits::opener_policy::OpenerPolicy;
++use net_traits::opener_policy::{OpenerPolicy, OpenerPolicyValue};
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::pub_domains::is_same_site;
+ use net_traits::request::{
+@@ -31,7 +31,7 @@ use net_traits::response::ResponseInit;
+ use net_traits::storage_key::AncestorSites;
+ use net_traits::{
+     BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
+-    Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
++    Metadata, NetworkError, ReferrerPolicy, fetch_async, set_default_accept_language,
+ };
+ use script_bindings::inheritance::Castable;
+ use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
+@@ -547,16 +547,17 @@ pub(crate) fn inherited_opener_policy(
+ impl InProgressLoad {
+     /// The part of the steps for each response of
+     /// <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching> that is about
+-    /// the opener policy.
++    /// the opener policy. Returns an error if the response becomes a network error.
+     pub(crate) fn enforce_opener_policy(
+         &mut self,
+         script_to_constellation_chan: &ScriptToConstellationChan,
+         metadata: &Metadata,
+         response_origin: &ImmutableOrigin,
+-    ) {
++        final_sandboxing_flag_set: SandboxingFlagSet,
++    ) -> Result<(), NetworkError> {
+         // If navigable is a top-level traversable, then:
+         if self.parent_info.is_some() {
+-            return;
++            return Ok(());
+         }
+         // Set responseCOOP to the result of obtaining an opener policy given response and request's
+         // reserved client.
+@@ -569,14 +570,30 @@ impl InProgressLoad {
+         // Set coopEnforcementResult to the result of enforcing the response's opener policy given
+         // navigable's active browsing context, response's URL, responseOrigin, responseCOOP,
+         // coopEnforcementResult and request's referrer.
+-        self.opener_policy_enforcement
+-            .get_or_insert_with(|| {
+-                OpenerPolicyEnforcementResult::new(top_level_opener_policy(
+-                    script_to_constellation_chan,
+-                    self.pipeline_id,
+-                ))
+-            })
+-            .enforce(response_policy, response_origin);
++        let result = self.opener_policy_enforcement.get_or_insert_with(|| {
++            OpenerPolicyEnforcementResult::new(top_level_opener_policy(
++                script_to_constellation_chan,
++                self.pipeline_id,
++            ))
++        });
++        let is_unsafe_none = response_policy.value == OpenerPolicyValue::UnsafeNone;
++        result.enforce(response_policy, response_origin);
++        // If finalSandboxFlags is not empty and responseCOOP's value is not "unsafe-none", then set
++        // response to an appropriate network error and break.
++        // Note: This results in a network error as one cannot simultaneously provide a clean slate
++        // to a response using opener policy and sandbox the result of navigating to that response.
++        // WPT expects to load a response that only its own Content Security Policy sandboxes.
++        let sandboxing_flags = if compat!(compat_opener_policy_enabled) {
++            self.target_snapshot_params.sandboxing_flags
++        } else {
++            final_sandboxing_flag_set
++        };
++        if !sandboxing_flags.is_empty() && !is_unsafe_none {
++            return Err(NetworkError::ResourceLoadError(
++                "Cross-Origin-Opener-Policy in a sandboxed browsing context".into(),
++            ));
++        }
++        Ok(())
+     }
+ 
+     /// Set the opener policy of the document for a network error.
+@@ -593,10 +610,11 @@ impl InProgressLoad {
+         // window. WPT expects that the opener policy of a document or response before the error
+         // cuts it off.
+         if compat!(compat_opener_policy_enabled) {
+-            self.enforce_opener_policy(
++            let _ = self.enforce_opener_policy(
+                 script_to_constellation_chan,
+                 &Metadata::default(self.load_data.url.clone()),
+                 &ImmutableOrigin::new_opaque(),
++                SandboxingFlagSet::empty(),
+             );
+         } else if self.parent_info.is_none() {
+             self.opener_policy_enforcement = Some(OpenerPolicyEnforcementResult::new(None));

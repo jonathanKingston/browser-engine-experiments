@@ -1,0 +1,113 @@
+Subject: [PATCH] servo: Draw a use element again when its target changes
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d885d9e57aaf371a025fdfaa5b52353839840cc0..db633ed0a5f50eab5a08bcab728d6a83bb6c5111 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -152,7 +152,7 @@ use crate::dom::bindings::root::{
+ };
+ use crate::dom::bindings::str::{BorrowedDOMString, DOMString, USVString};
+ use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
+-use crate::dom::bindings::weakref::DOMTracker;
++use crate::dom::bindings::weakref::{DOMTracker, WeakRef};
+ use crate::dom::bindings::xmlname::matches_name_production;
+ use crate::dom::cdatasection::CDATASection;
+ use crate::dom::comment::Comment;
+@@ -688,6 +688,10 @@ pub(crate) struct Document {
+     /// It is safe to use FxBuildHasher here as Atoms are in the string_cache
+     form_id_listener_map:
+         DomRefCell<HashMapTracedValues<Atom, HashSet<Dom<Element>>, FxBuildHasher>>,
++    /// The SVG fragments that drew the element with an ID for a `use` element, or
++    /// found none. They draw again when the element or the owner of the ID changes.
++    #[no_trace]
++    svg_reference_map: DomRefCell<FxHashMap<Atom, IndexSet<WeakRef<SVGSVGElement>>>>,
+     #[no_trace]
+     interactive_time: DomRefCell<ProgressiveWebMetrics>,
+     #[no_trace]
+@@ -1870,12 +1874,43 @@ impl Document {
+     pub(crate) fn unregister_element_id(&self, cx: &mut JSContext, id: &Atom) {
+         self.id_map.remove(id);
+         self.reset_form_owner_for_listeners(cx, id);
++        self.svg_reference_changed(cx.no_gc(), id);
+     }
+ 
+     /// Associate an element present in this document with the provided id.
+     pub(crate) fn register_element_id(&self, cx: &mut JSContext, element: &Element, id: &Atom) {
+         self.id_map.add(id, element);
+         self.reset_form_owner_for_listeners(cx, id);
++        self.svg_reference_changed(cx.no_gc(), id);
++    }
++
++    /// Remember that the image of an SVG fragment depends on the element with this ID,
++    /// which can be in another fragment or missing.
++    pub(crate) fn register_svg_reference(&self, no_gc: &NoGC, id: Atom, root: &SVGSVGElement) {
++        let mut map = self.svg_reference_map.safe_borrow_mut(no_gc);
++        // Forget the fragments that are gone, each time a size doubles. A page can
++        // refer to one element many times, so this does not look at all of them.
++        if !map.contains_key(&id) && map.len().is_power_of_two() {
++            map.retain(|_, roots| roots.iter().any(WeakRef::is_alive));
++        }
++        let roots = map.entry(id).or_default();
++        if roots.len().is_power_of_two() {
++            roots.retain(WeakRef::is_alive);
++        }
++        roots.insert(WeakRef::new(root));
++    }
++
++    pub(crate) fn has_svg_references(&self) -> bool {
++        !self.svg_reference_map.borrow().is_empty()
++    }
++
++    /// Draw the SVG fragments again that looked up this ID. Each one registers again
++    /// when it does.
++    pub(crate) fn svg_reference_changed(&self, no_gc: &NoGC, id: &Atom) {
++        let roots = self.svg_reference_map.safe_borrow_mut(no_gc).remove(id);
++        for root in roots.iter().flatten().filter_map(WeakRef::root) {
++            root.invalidate_serialized_subtree(no_gc);
++        }
+     }
+ 
+     /// Remove any existing association between the provided name and any elements in this document.
+@@ -6114,6 +6149,7 @@ impl Document {
+             ignore_opens_during_unload_counter: Default::default(),
+             spurious_animation_frames: Cell::new(0),
+             form_id_listener_map: Default::default(),
++            svg_reference_map: Default::default(),
+             interactive_time: DomRefCell::new(interactive_time),
+             tti_window: DomRefCell::new(InteractiveWindow::default()),
+             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 2fa1efd4b4fc70f157bf6dc45195e839cd3f3bde..0ee1bbc0178a8a4beec5a3071bdf047a0f37b31e 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -1058,10 +1058,17 @@ impl Node {
+     /// without adding ancestor checks to layout-only dirtiness.
+     pub(crate) fn rev_version_after_mutation(&self, no_gc: &NoGC) {
+         if self.is_connected() && (self.is::<SVGElement>() || self.is::<Text>()) {
++            // A `use` element in another fragment can draw any ancestor with an ID.
++            let document = self.owner_doc_unrooted(no_gc);
++            let referenced = document.has_svg_references();
+             self.rev_version_with(no_gc, |node| {
+                 if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                     svg.invalidate_serialized_subtree(no_gc);
+                 }
++                if referenced && let Some(id) = node.downcast::<Element>().and_then(Element::get_id)
++                {
++                    document.svg_reference_changed(no_gc, &id);
++                }
+             });
+         } else {
+             self.rev_version(no_gc);
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index b1cb27f450c8c179257710b5a9f62035e5616b7a..f970919d15c9b8cb75a1a93cc20fb154abc1f6d9 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -558,6 +558,8 @@ impl SVGSVGElement {
+         let id_string = href.str().strip_prefix("#").map(DOMString::from)?;
+ 
+         let document = self.upcast::<Node>().owner_doc();
++        // The element can be in another fragment, where a change does not reach this one.
++        document.register_svg_reference(cx.no_gc(), Atom::from(&*id_string.str()), self);
+         let referenced_element = document.GetElementById(cx, id_string)?;
+         let referenced_node = referenced_element.upcast::<Node>();
+ 

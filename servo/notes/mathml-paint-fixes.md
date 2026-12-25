@@ -2,7 +2,7 @@
 
 Five entries fix the items of [issue 206](https://github.com/jonathanKingston/browser-engine-experiments/issues/206), and `mathlinegap` fixes the third item of [issue 117](https://github.com/jonathanKingston/browser-engine-experiments/issues/117). Both issues were traced through the source without a build. This note has what the builds show.
 
-The entries are built on the series through `quirksbodyscroll`, on Linux x86-64. The pin without patches has no MathML layout, so none of the faults exists there: the page below stops at its first MathML element.
+The entries were first built on the series through `quirksbodyscroll`, on Linux x86-64. `mathlinegap` was then [corrected on macOS](#the-correction-on-macos), and the saved comparison is from that build, on the series through `timerclear`. The patches also apply at stage 1756, with a new flag bit for `mathunfloated`, but haven't been built there. The pin without patches has no MathML layout, so none of the faults exists there: the page below stops at its first MathML element.
 
 ## What was wrong
 
@@ -25,15 +25,30 @@ The entries are built on the series through `quirksbodyscroll`, on Linux x86-64.
 
 One case is left. If author CSS overrides the hinted `height` and the attribute uses container units, a change of the container changes no style, nothing is repaired and the old ascent stays. `<mspace height="10cqh" style="height: 60px">` shows it.
 
-The same function resolves the lengths of `<mpadded>`, `linethickness` and the operator attributes. Those are stored when the box is built and nothing computes them again, so `<mpadded height="50cqh">` still uses the viewport after its first layout. This entry doesn't change that. It needs the same repair for math boxes and belongs in its own entry.
+The same function resolves the lengths of `<mpadded>`, `linethickness` and the operator attributes. Those are stored when the box is built and nothing computes them again, so `<mpadded height="50cqh">` still uses the viewport after its first layout. This entry doesn't change that. It needs the same repair for math boxes and belongs in its own entry. That entry is `mathcontainerlengths`, which also covers the `<mspace>` case above ([notes](math-container-lengths.md)).
 
 **`mathwidefraction`.** A fraction or a limit centers its content even when the content is wider than the box, so the content starts before the box. The line that holds the content was made as wide as the content and started at the box's edge. It reached past the content by as much as the content started early. The line now ends where the content ends.
 
 **`mathradicalalign`.** `align-content` moves the content of a block by an offset. The offset was added to a fraction's bar and not to the two rectangles that place a radical's surd and overbar.
 
-**`mathlinegap`.** Stage 492, `mathmlleading`, left the font's optional line gap out of `line-height: normal` when the computed family list was exactly the one generic `math`. That is the default inside `<math>`, but it is a property of the spelling. The rule now belongs to the box: the root inline box of a math box sets a flag, inline boxes inside it inherit the flag, and `line-height: normal` leaves the gap out where the flag is set. A `<span>` inside `<mtext>` is covered. An `inline-block` inside `<mtext>` starts its own lines and is not.
+**`mathlinegap`.** Stage 492, `mathmlleading`, left the font's optional line gap out of `line-height: normal` when the computed family list was exactly the one generic `math`. That is the default inside `<math>`, but it is a property of the spelling. The rule now goes by the element. An inline formatting context or an inline box that belongs to a MathML element sets a flag, the inline boxes inside it inherit the flag, and `line-height: normal` leaves the gap out where the flag is set. The `display` of the element makes no difference. A `<span>` inside `<mtext>` is covered. An HTML `inline-block` inside `<mtext>` starts its own lines and is not, so it keeps the gap as it does outside a formula.
 
 The rule itself is unchanged, so there is no new difference from a specification and no new preference. css-inline lets `normal` choose a height from the font's metrics and doesn't require the gap.
+
+## The correction on macOS
+
+The first `mathlinegap` tested for `display: math` in place of the element. It passed on Linux, and in the overnight run on macOS arm64 it lost `mathml/presentation-markup/mrow/legacy-mrow-like-elements-002.html`. That page has an `<annotation-xml>` with `display: inline-block`. It isn't a math box, so its line got the gap back and grew from 53.8 to 55.8 px. The reference has no such line, because the HTML parser moves its `<span>` out of `<mrow>` into the paragraph. Why Linux passes wasn't traced.
+
+The same happened to `<math>` with `display: block`, `flow-root` or `inline`, to `<mtext>` with `inline-block` or `inline-flex`, and to text directly in `<mtd>`. All of them had left the gap out before the entry.
+
+Each build ran the page six times, on the series through `timerclear`:
+
+| Build | Passes |
+|---|---:|
+| `timerclear` | 6 |
+| The five entries through `mathspacecontainer` | 6 |
+| With the first `mathlinegap` | 0 |
+| With the corrected `mathlinegap` | 6 |
 
 ## The page
 
@@ -49,9 +64,22 @@ The rule itself is unchanged, so there is no new difference from a specification
 | `mathspacecontainer` | 9 |
 | `mathlinegap` | 0 |
 
+These counts are from Linux, with the page as it was then. It has since gained checks for MathML elements with another `display`, set in the page and from script, and for HTML inside a formula. On macOS arm64:
+
+| Build | Checks that differ, of 118 |
+|---|---:|
+| `timerclear` | 55 |
+| `mathspacecontainer` | 24 |
+| The first `mathlinegap` | 43 |
+| The corrected `mathlinegap` | 0 |
+
 `maththinrule` and `mathradicalalign` change only what is painted. In a screenshot of the page, the row of ten fractions has three bars before and ten after, and the surds of the tall `<msqrt>` and `<mroot>` sit at the top before and beside their bases after.
 
 ## WPT
+
+The saved comparison has the 2,493 pages below on macOS arm64, `timerclear` against the six entries. 2,185 pages pass before and 2,187 after, and nothing is lost. The two pages gained are the two described below, which change from run to run, so neither counts as a gain.
+
+The first measurement, on Linux with the first `mathlinegap`:
 
 | Pages | `quirksbodyscroll` | `mathlinegap`, with all six entries | Assertions that changed |
 |---|---:|---:|---:|
@@ -59,12 +87,12 @@ The rule itself is unchanged, so there is no new difference from a specification
 | `css/css-inline`, `css/CSS2/floats`, `floats-clear`, `linebox` and `css/css-contain/container-queries`, 1,048 pages | 870 | 870 | 0 of 2,750 |
 | The 810 table pages | 775 | 775 | 1 of 2,170 |
 
-The one row is in `css/css-tables/caption-orthogonal-margin-in-table-block-axis.html`, which goes from pass to fail, and the saved comparison records it. It isn't a loss. The page measures two tables one after the other while Ahem is still loading, and expects widths that differ by 80 px. With the font in neither or in both the difference is 80 px on every build. The failing run reports 76 px: 136 px for the first table in the fallback font, and 60 px for the second in Ahem, 4 px wider than the 56 px it has in the fallback. So the font arrived between the two measurements. Which builds see that is fixed for each binary and doesn't follow the patches: in seven or more runs each, `quirksbodyscroll` passes all, `mathwidefraction` fails all, `mathspacecontainer`, which contains it, passes all, and `mathlinegap` fails all. None of the entries touches tables or font loading.
+The one row is in `css/css-tables/caption-orthogonal-margin-in-table-block-axis.html`, which went from pass to fail. It isn't a loss. The page measures two tables one after the other while Ahem is still loading, and expects widths that differ by 80 px. With the font in neither or in both the difference is 80 px on every build. The failing run reports 76 px: 136 px for the first table in the fallback font, and 60 px for the second in Ahem, 4 px wider than the 56 px it has in the fallback. So the font arrived between the two measurements. Which builds see that is fixed for each binary and doesn't follow the patches: in seven or more runs each, `quirksbodyscroll` passes all, `mathwidefraction` fails all, `mathspacecontainer`, which contains it, passes all, and `mathlinegap` fails all. None of the entries touches tables or font loading.
 
-The saved comparison also has one assertion of `mathml/presentation-markup/operators/mo-lspace-rspace-with-positive-scriptlevel.html` going from fail to pass. It isn't a gain. The page passes now and then on both builds: alone, once in four runs on `quirksbodyscroll` and never in four on `mathlinegap`, and among the 635 pages it failed on the first build with all six and passed twice on the reformatted one, which differs only in line breaks.
+That comparison also had one assertion of `mathml/presentation-markup/operators/mo-lspace-rspace-with-positive-scriptlevel.html` going from fail to pass. It isn't a gain. The page passes now and then on both builds: alone, once in four runs on `quirksbodyscroll` and never in four on `mathlinegap`, and among the 635 pages it failed on the first build with all six and passed twice on the reformatted one, which differs only in line breaks.
 
-The patches were reformatted after the first measurement, with no other change, and the build with all six was measured again. The table and the saved comparison are from that second build.
+The patches were reformatted after the first measurement, with no other change, and the build with all six was measured again. The table is from that second build.
 
 ## Changes from script
 
-`scripts/servo_fuzz.py --relayout --kinds mathml layout mixed --count 150` compares each page after its script changes with a layout from scratch. All 450 pages agree on both builds.
+`scripts/servo_fuzz.py --relayout --kinds mathml layout mixed --count 150` compares each page after its script changes with a layout from scratch. All 450 pages agree on both builds, which had the first `mathlinegap`. The corrected one was fuzzed on macOS together with [`movechildren`](move-invalidation.md#changes-from-script).

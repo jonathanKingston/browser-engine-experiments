@@ -1,1 +1,0 @@
-**Download links with a `download` attribute.** They navigated to the file. Fetch it as a download instead, with the attribute as its suggested name if the origin allows that. A sandboxed frame without `allow-downloads` cannot download. [Measurements](notes/downloads.md).

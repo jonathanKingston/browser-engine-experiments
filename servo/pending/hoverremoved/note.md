@@ -1,1 +1,0 @@
-**Send `over` events to an ancestor when the hovered element is removed.** The pointer is already in that ancestor, so it gets no `enter` event. Previously the next event sent `leave` or nothing at all. Mouse buttons also check for a new target now, and removing the only element of a shadow tree keeps its host hovered. Drop when upstream tracks removed targets.

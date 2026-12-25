@@ -1,1 +1,0 @@
-**Find the shape under a point in an SVG.** `elementFromPoint()`, clicks, `:hover` and the cursor only found the outer `<svg>`. They now find the shape by its fill and stroke, `pointer-events`, `visibility`, transforms, viewports, `<use>` and `<switch>`. Script works this out only when a point is on the SVG. Text is not found yet.

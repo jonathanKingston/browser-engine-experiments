@@ -1,9 +1,11 @@
 from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -252,6 +254,18 @@ class ResolveTests(Fixture):
             mach.chmod(0o755)
             self.assertEqual(servo_resolve.type_check(self.checkout), output)
         mach.unlink()
+
+
+class NoRebase(unittest.TestCase):
+    def test_a_run_with_no_rebase_in_progress_says_so_and_does_nothing(self):
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(
+                servo_resolve, "REBASE", Path(work) / "rebase"), mock.patch.object(
+                sys, "argv", ["servo_resolve.py", "--out", str(Path(work) / "out")]):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                servo_resolve.main()
+            self.assertEqual(output.getvalue(), "No rebase is in progress.\n")
+            self.assertFalse((Path(work) / "out").exists())
 
 
 if __name__ == "__main__":

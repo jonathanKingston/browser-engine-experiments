@@ -1,0 +1,1 @@
+**Send each mouse move that WebDriver asks for.** Moving the mouse to where it already is sent no `pointermove` or `mousemove`, because a system can repeat a move and Servo drops those. The WebDriver specification says that a move always sends events. Repeated moves from the system are still dropped. Drop when upstream does this.

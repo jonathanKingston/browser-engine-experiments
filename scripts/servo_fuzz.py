@@ -110,6 +110,11 @@ PROPS = {
     "line-break": "auto anywhere strict loose".split(),
     "hyphens": "none manual auto".split(),
     "hyphenate-character": "auto 'xy' '' '\\5d0'".split(),
+    "text-decoration-line": "none underline overline underline_overline line-through".split(),
+    "text-decoration-style": "solid double dotted dashed wavy".split(),
+    "text-decoration-skip-ink": "auto none all".split(),
+    "text-decoration-thickness": "auto from-font 0 0.01px 1px 30% 1e5px".split(),
+    "text-underline-offset": "auto 0 2px -3px 50% 1e5px -1e5px".split(),
     "wrap-inside": "auto avoid".split(),
     "text-align": "start end center justify left match-parent".split(),
     "text-transform": "uppercase lowercase capitalize full-width math-auto none".split(),
@@ -429,11 +434,14 @@ RELAYOUT = """
   const all=[...document.querySelectorAll('*')].filter(e=>!e.closest('head'));
   const snap=()=>all.map(e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]});
   const reset=()=>all.forEach(e=>{if(e.scrollTop)e.scrollTop=0;if(e.scrollLeft)e.scrollLeft=0});
-  scrollTo(0,0);reset();await F();reset();L();
-  const before=snap(),root=document.documentElement;
   // A frame decides which content-visibility: auto contents are skipped. One without boxes
   // forgets that, and the layout from scratch would then skip other contents.
   const auto=all.some(e=>getComputedStyle(e).contentVisibility=='auto');
+  scrollTo(0,0);reset();await F();reset();
+  // Showing or skipping contents moves others, which can take some more frames to settle.
+  if(auto)for(let n=0;n<5;n++){await F();reset()}
+  L();
+  const before=snap(),root=document.documentElement;
   root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
   const after=snap(),near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
   const i=before.findIndex((b,n)=>!b.every((v,k)=>near(v,after[n][k])));

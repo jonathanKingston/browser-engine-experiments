@@ -1,6 +1,6 @@
 # SVG images in 2D canvases
 
-Servo ignored an SVG `<img>` passed to `drawImage()`. `createPattern()` threw an error and `createImageBitmap()` rejected its promise. The pending patch `svgcanvas` draws the image in all three. It builds on `svgtexture`, which did the same for [WebGL textures](svg-textures.md).
+Servo ignored an SVG `<img>` passed to `drawImage()`. `createPattern()` threw an error and `createImageBitmap()` rejected its promise. The patch `svgcanvas` draws the image in all three. It builds on `svgtexture`, which did the same for [WebGL textures](svg-textures.md).
 
 ## Results
 

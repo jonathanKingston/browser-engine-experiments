@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -153,6 +154,29 @@ class LandTests(unittest.TestCase):
                       (self.data / "README.md").read_text())
         with self.assertRaisesRegex(ValueError, "already landed"):
             park("left")
+
+    def test_entry_keeps_its_comparison_when_its_base_is_dropped(self):
+        self.append("first", "servo", "one", "first")
+        self.append("second", "servo", "two", "second")
+        park("first")
+        self.restart()
+        first, second = (self.data / "pending" / name for name in ("first", "second"))
+        shutil.rmtree(first)
+        path = second / "stage.json"
+        entry = json.loads(path.read_bytes())
+        patch = second / "servo.patch"
+        patch.write_text(patch.read_text().replace(" first\n", " one\n"))
+        entry["after"] = "start"
+        path.write_text(json.dumps(entry))
+        with self.assertRaisesRegex(ValueError, "stage order"):
+            land(self.out(), ["second"], self.sources)
+        record = {"sha256": entry["focused_sha256"], "stages": ["first", "second"],
+                  "before": entry["before"], "after": entry["trees"]}
+        path.write_text(json.dumps({**entry, "recorded_sources": record}))
+        self.assertEqual(list(entries({"case": "FAIL"})), [("second", set(), set(), True)])
+        with redirect_stderr(io.StringIO()):
+            land(self.out(), ["second"], self.sources)
+        self.assertEqual(self.pins["patches"][-1]["recorded_sources"], record)
 
     def test_legacy_entry_can_land_when_the_base_name_matches_but_trees_differ(self):
         self.append("first", "servo", "one", "first")

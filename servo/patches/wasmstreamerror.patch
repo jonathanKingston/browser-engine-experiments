@@ -1,0 +1,155 @@
+Subject: [PATCH] servo: Reject WebAssembly streaming with the error of the body
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 17bcc0277f657d523792a5d3bdbe372b00fea817..fdea83325a9968aff4134b700226af5481d2143c 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -27,7 +27,7 @@ use embedder_traits::{
+ use fonts::{FontContext, WebFontDocumentContext};
+ use js::context::{JSContext, NoGC};
+ use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
+-use js::jsval::UndefinedValue;
++use js::jsval::{JSVal, UndefinedValue};
+ use js::panic::maybe_resume_unwind;
+ use js::realm::CurrentRealm;
+ use js::rust::wrappers2::{Compile1, CurrentGlobalOrNull, JS_ExecuteScript};
+@@ -356,6 +356,14 @@ pub(crate) struct GlobalScope {
+     #[allow(clippy::vec_box)]
+     consumed_rejections: DomRefCell<Vec<Box<Heap<*mut JSObject>>>>,
+ 
++    /// Errors of response bodies that WebAssembly was reading, by the error code given to
++    /// SpiderMonkey, until it rejects the promise with them.
++    #[ignore_malloc_size_of = "mozjs"]
++    wasm_stream_errors: DomRefCell<HashMapTracedValues<usize, Box<Heap<JSVal>>, FxBuildHasher>>,
++
++    /// The last error code that is a key of `wasm_stream_errors`.
++    last_wasm_stream_error: Cell<usize>,
++
+     /// Identity Manager for WebGPU resources
+     #[ignore_malloc_size_of = "defined in wgpu"]
+     #[no_trace]
+@@ -556,6 +564,8 @@ impl GlobalScope {
+             abort_signal_dependents: Default::default(),
+             uncaught_rejections: Default::default(),
+             consumed_rejections: Default::default(),
++            wasm_stream_errors: Default::default(),
++            last_wasm_stream_error: Default::default(),
+             #[cfg(feature = "webgpu")]
+             gpu_id_hub,
+             #[cfg(feature = "webgpu")]
+@@ -2401,6 +2411,23 @@ impl GlobalScope {
+         }
+     }
+ 
++    /// Keep the error of a response body, and return the error code to give to SpiderMonkey.
++    pub(crate) fn add_wasm_stream_error(&self, error: HandleValue) -> usize {
++        let error_code = self.last_wasm_stream_error.get().wrapping_add(1);
++        self.last_wasm_stream_error.set(error_code);
++        self.wasm_stream_errors
++            .borrow_mut()
++            .insert(error_code, Heap::boxed(error.get()));
++        error_code
++    }
++
++    pub(crate) fn take_wasm_stream_error(&self, error_code: usize, mut error: MutableHandleValue) {
++        if let Some(value) = self.wasm_stream_errors.borrow().get(&error_code) {
++            error.set(value.get());
++        }
++        self.wasm_stream_errors.borrow_mut().remove(&error_code);
++    }
++
+     // `Heap` values must stay boxed, as they need semantics like `Pin`
+     // (that is, they cannot be moved).
+     #[allow(clippy::vec_box)]
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 1369d2a06b7d358a20970ed34c9eb6ab85bc2356..6a20ee27f9b95e8ab4018cf56b29ad9c9de8b49c 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -22,17 +22,17 @@ use background_hang_monitor_api::ScriptHangAnnotation;
+ use js::context::JSContext;
+ use js::gc::StackGCVector;
+ use js::glue::{
+-    DispatchToEventLoop, DispatchablePointer, EventLoopCallbackData, RUST_js_GetErrorMessage,
++    DispatchToEventLoop, DispatchablePointer, EventLoopCallbackData,
+     RegisterScriptEnvironmentPreparer, RunScriptEnvironmentPreparerClosure, SetBuildId,
+     StreamConsumerConsumeChunk, StreamConsumerNoteResponseURLs, StreamConsumerStreamEnd,
+     StreamConsumerStreamError,
+ };
+ use js::jsapi::{
+-    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown, GCDescription,
+-    GCOptions, GCProgress, GCReason, Handle as RawHandle, HandleObject, HandleString,
+-    HandleValue as RawHandleValue, Heap, JSContext as RawJSContext, JSErrNum, JSGCParamKey,
+-    JSGCStatus, JSJitCompilerOption, JSObject, JSSecurityCallbacks, JSString, JSTracer, MimeType,
+-    MutableHandleString, PromiseRejectionHandlingState, RuntimeCode,
++    AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown,
++    ExceptionStackBehavior, GCDescription, GCOptions, GCProgress, GCReason, Handle as RawHandle,
++    HandleObject, HandleString, HandleValue as RawHandleValue, Heap, JSContext as RawJSContext,
++    JSGCParamKey, JSGCStatus, JSJitCompilerOption, JSObject, JSSecurityCallbacks, JSString,
++    JSTracer, MimeType, MutableHandleString, PromiseRejectionHandlingState, RuntimeCode,
+     ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp, StreamConsumer as JSStreamConsumer,
+ };
+ use js::jsval::{JSVal, UndefinedValue};
+@@ -57,6 +57,7 @@ use profile_traits::mem::{Report, ReportKind};
+ use profile_traits::path;
+ use profile_traits::time::ProfilerCategory;
+ use script_bindings::cell::DomRefCell;
++use script_bindings::js::JS_SetPendingException;
+ use script_bindings::reflector::DomObject;
+ use script_bindings::script_runtime::{mark_runtime_dead, runtime_is_alive, temp_cx};
+ use script_bindings::settings_stack::run_a_script;
+@@ -1240,9 +1241,12 @@ impl StreamConsumer {
+         }
+     }
+ 
+-    pub(crate) fn stream_error(&self, error_code: JSErrNum) {
++    /// The promise of the consumer is rejected later, by [`report_stream_error`]. It only gets an
++    /// error code, so keep `error` in the global.
++    pub(crate) fn stream_error(&self, global: &GlobalScope, error: HandleValue) {
++        let error_code = global.add_wasm_stream_error(error);
+         unsafe {
+-            StreamConsumerStreamError(self.0, error_code as usize);
++            StreamConsumerStreamError(self.0, error_code);
+         }
+     }
+ 
+@@ -1354,6 +1358,7 @@ unsafe extern "C" fn consume_stream(
+         let consumer2 = StreamConsumer(consumer);
+         let aborted = Rc::new(Cell::new(false));
+         let aborted2 = aborted.clone();
++        let trusted_global = Trusted::new(&*global);
+         let reader = match body_stream.acquire_default_reader(cx) {
+             Ok(reader) => reader,
+             Err(error) => {
+@@ -1371,11 +1376,11 @@ unsafe extern "C" fn consume_stream(
+                     consumer1.stream_end();
+                 }
+             }),
+-            Rc::new(move |_cx, _v| {
++            Rc::new(move |_cx, error| {
+                 if aborted2.get() {
+                     return;
+                 }
+-                consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
++                consumer2.stream_error(&trusted_global.root(), error);
+             }),
+         );
+     } else {
+@@ -1401,15 +1406,9 @@ unsafe extern "C" fn report_stream_error(cx: *mut RawJSContext, error_code: usiz
+     let mut realm = CurrentRealm::assert(cx);
+     let global = GlobalScope::from_current_realm(&mut realm);
+ 
+-    warn!("Error streaming to StreamConsumer: {:?}", unsafe {
+-        RUST_js_GetErrorMessage(ptr::null_mut(), error_code as u32)
+-    });
+-
+-    throw_dom_exception(
+-        cx,
+-        &global,
+-        Error::Abort(Some("The operation was aborted.".to_owned())),
+-    );
++    rooted!(&in(cx) let mut error = UndefinedValue());
++    global.take_wasm_stream_error(error_code, error.handle_mut());
++    JS_SetPendingException(cx, error.handle(), ExceptionStackBehavior::Capture);
+ }
+ 
+ #[expect(unsafe_code)]

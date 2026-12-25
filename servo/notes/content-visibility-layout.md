@@ -93,6 +93,7 @@ An element with `content-visibility: auto` skips its contents while they are not
 - The fragments copy the flag, so fragmentation treats the box as monolithic and never asks about contents that are not there.
 - A box whose contents are not relevant does not record a last remembered size. It keeps the one from when they were laid out.
 - The relevance update moved from after the last layout of a rendering update to before the resize observers. An element is then checked in the frame in which it gets its box, and that frame paints its contents if they are close to the viewport.
+- Close to the viewport is measured from the overflow clip edge, not the border box. `overflow-clip-margin-007` and `-012` in WPT show contents far outside their box, and [`auto-clip-margin.html`](../bench/auto-clip-margin.html) changes the margin from script.
 - Every scroll into view (`scrollIntoView`, focus, fragment navigation) first makes the `auto` ancestors of its target relevant, checked or not, so that the scroll goes to the position that the target has with its contents laid out.
 
 ### Where it differs from the specification

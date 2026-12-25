@@ -1,1 +1,0 @@
-**Clamp the lines of nested blocks with `line-clamp`.** Only lines directly in the clamped box counted. A first pass now counts the lines of all block descendants and a second one leaves out what follows the last. Drop when upstream clamps nested blocks.

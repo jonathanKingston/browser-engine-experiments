@@ -1,1 +1,0 @@
-**Tell WebRTC pages when a transport has no more candidates:** an `icecandidate` event with an empty candidate comes once for each transport and generation of candidates, before the gathering state is `complete`. This changes the default build too. See [the results](notes/webrtc-gap-tracks.md#step-4-transports-dtmf-and-statistics).

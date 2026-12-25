@@ -1,1 +1,0 @@
-**Count preserved spaces as the first character for `text-overflow`.** Text after leading spaces was clipped instead of replaced. The glyphs of one character are now replaced together too. Drop with `textoverflow`.
