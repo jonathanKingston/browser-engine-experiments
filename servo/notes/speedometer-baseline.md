@@ -1,7 +1,7 @@
 # Speedometer 3 baseline
 
 Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. 
-[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes 5 to 6% less time than stage 1522, but two suites take 12 to 14% longer. Both are traced to one stage each, and [two later stages](#svgclipinline-and-capsgroupcheck) fix them. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
+[Later timings](#which-patches-cause-it) of stage 1299 trace most of the four largest slowdowns to five patches. [Later timings still](#siblinginvalidation) compare stage 1504 with a fix for the largest. [The latest](#four-fixes-together) time four fixes together on stage 1562, where the 32 suites take about 11% longer than unpatched Servo. [Stage 1605](#stage-1605-against-stage-1522) takes 5 to 6% less time than stage 1522, but two suites take 12 to 14% longer. Both are traced to one stage each, and [two later stages](#svgclipinline-and-capsgroupcheck) undo the causes. [Three more suites](#three-more-suites) were then traced. `Editor-CodeMirror` can't be compared, and without it the figure is about 10%.
 
 | Build | Median time per suite, geometric mean of 31 |
 |---|---:|
