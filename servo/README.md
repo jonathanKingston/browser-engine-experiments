@@ -2421,7 +2421,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. The Acid2 picture passes from stage 1741 on. Acid3 fails for [a cause outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
@@ -2489,7 +2489,7 @@ python3 scripts/land_servo.py --lint --out "$out" STAGE...
 
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs the same check as a separate job when a pull request gets the `servo-build` label, or when started by hand. It covers the end of the series and the entries that the pull request changes, and fails if the lint finds an error. That does not block a merge.
 
-`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them. At stage 1605, `timerclear`, on Servo `875075355c13`, it has none, and the same four warnings as at stage 1522.
 
 Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
 
@@ -2695,15 +2695,57 @@ The command's work is judged afterwards, whatever it reports:
 
 A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
 
-`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge.
 
+### Run it each night
+
+[`scripts/servo_rebase_nightly.sh`](../scripts/servo_rebase_nightly.sh) is one night's run on a machine with a local model. It pulls `main` and starts `muse-inference`, unless a server already answers on its port. It then runs the runner with `--chat` and `--pull-request` at low priority, and stops the server if it started it. A stop that the model resolves becomes a draft pull request. A stop it cannot resolve leaves a line in `.runs/servo-resolve/trials.jsonl` and nothing else. While no rebase is in progress it prints that and stops before starting the model. Committing a `rebase/target.json` to `main` is what starts the next one.
+
+Give it a clone that nothing else uses, because the runner switches branches there. On a Mac:
+
+* Keep the clone on the internal disk. A launchd job cannot read an external disk until the user allows it in Privacy settings.
+* Two files in this repository have names that differ only by case. On a disk that ignores case, leave them out, or the tree is never clean:
+
+```sh
+git clone --no-checkout https://github.com/jonathanKingston/browser-engine-experiments.git ~/servo-rebase-nightly/repo
+cd ~/servo-rebase-nightly/repo
+git sparse-checkout init --no-cone
+printf '/*\n!/servo/libraries/react/src/stream.jsx\n' > .git/info/sparse-checkout
+git checkout main
 ```
-17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+
+A launchd agent in `~/Library/LaunchAgents` then runs the script from that clone. This one runs at 04:30, after the hosted drift check:
+
+```xml
+<key>Label</key>
+<string>local.servo-rebase-nightly</string>
+<key>ProgramArguments</key>
+<array>
+    <string>/bin/sh</string>
+    <string>/Users/NAME/servo-rebase-nightly/repo/scripts/servo_rebase_nightly.sh</string>
+</array>
+<key>StartCalendarInterval</key>
+<dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+</dict>
+<key>StandardOutPath</key>
+<string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
+<key>StandardErrorPath</key>
+<string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
 ```
+
+`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once now. Run it once that way before trusting the schedule: a launchd job starts with a bare path and none of a terminal's settings.
+
+The job does one stop a night and then waits. While a stage's `rebase/STAGE` branch exists and `main` lacks its patch, later nights skip it. Merge the draft to move on. To have a stage tried again, close its draft and delete the branch.
 
 The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
 
-Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
+
+The runner is not the machine that saved the comparisons, and it differs from them on a few pages whatever the series. Before blaming a resolution for a page, build the same stage without rebase mode and see whether the runner differs there too. Each build keeps its raw logs, which hold the screenshots of the reftests that failed. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
 ### Finish a rebase
 
@@ -3083,7 +3125,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | `linestartspace` | `block-in-inline-nested-001`\*, `block-in-inline-remove-005`\* and its two references\*, `remove-from-split-inline-5-ref`\*, `split-inner-inline-1`\* | An older bug that now shows, see below. |
 | `navigationcorp` | Five variants of `anonymous-iframe/embedding.tentative`, two of them\* | [They expect `<iframe credentialless>`](notes/pending-assertion-losses.md), which Servo ignores. |
 | `floatnegativemargin`, `firstline` | `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` | [Known losses](notes/css2-focus.md) |
-| `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
+| `firstline` | `first-line-first-letter-pseudo-elements-003` | The line around inline MathML gets the `::first-line` style of its block, which [MathML Core](https://w3c.github.io/mathml-core/#css-styling) rules out. The pending entry [`mathfirstline`](pending/mathfirstline/note.md) fixes it. |
 | `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
 | `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
 | `frameunload` and `blankpagehide` together | `adoption-agency-pagehide-reentrant-write`\* | See above. `parserunload`, pending, [fixes it](notes/removed-frame-unload.md#writing-to-a-page-that-is-still-being-parsed). |
@@ -3094,7 +3136,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | Probably `inlineblockarea` | `perform_actions/pointer_origin` | It points at an inline link around a block. That stage changed the area of such a link. |
 | Not isolated | `multicol-span-all-016`\*, `colr-glyph-composition` | |
 
-Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests put the space inside nested inline boxes and render the same as before.
+Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests have a block inside an inline box and render the same as before, because the space before the block still kerned with the text after it. The pending entry [`blocklineshaping`](pending/blocklineshaping/note.md) fixes that.
 
 The other six pages are not repeatable losses. `zh-Big5-late` passed all 24 runs. The other five, `mousemove-between`, `text-transform-upperlower-103`, `redirect-keepalive.https.any`, `the-history-interface/001` and `image-animation-paused-exact-frame`, passed and failed on builds of the same stage.
 
@@ -3125,6 +3167,65 @@ We ran the 19 pages with a lost page, a lost assertion or a new severe status si
 * `getBoundingClientRect-shy.html` loses the assertion that a range from 1 to 7 includes the hyphen, and gains five others. Before `rangetextrects`, a range returned the boxes of the elements after it.
 
 The other five lost pages passed again on both stages, except `send-redirect.htm`, which is unstable on both.
+
+## Full run through stage 1756
+
+The [topanchormode report](results/full/topanchormode.json.xz) records 108,120 passes out of 128,648 URLs (84.04%), a net gain of 731 over stage 1605. The Chrome and Safari priority group rose from 90,712 to 91,275 of 95,184 (95.89%). It is the first saved full run on Servo `158dd1a988`. The run at stage 1605 used `875075355c`, so the difference includes two days of upstream changes. The rest of the setup is the same. No shard was interrupted.
+
+The build came from the series at `9721a975`. Its Servo tree, `4cb42e5936`, differs from the pinned one by one line wrap in `element.rs`, and its `usvg` tree by one argument in a test. The report names the pinned trees.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 108,120 | 753 | 22 | 20,528 |
+| Both Firefox and Safari | 94,029 | 90,745 | 519 | 11 | 3,284 |
+| Either Firefox or Safari | 112,894 | 105,282 | 663 | 21 | 7,612 |
+| Firefox | 109,281 | 102,995 | 582 | 14 | 6,286 |
+| Safari | 97,642 | 93,032 | 600 | 18 | 4,610 |
+| Both Chrome and Safari | 95,184 | 91,275 | 574 | 11 | 3,909 |
+
+The comparison spans 151 stages. The largest gain is 386 pages in `css/css-view-transitions`. Next are 52 in `css/css-box`, 40 in `service-workers/service-worker` and 37 in `connection-allowlist/tentative`. Across all URLs, 3,805 assertions gained a pass and 58 lost one. Timeouts went from 1,203 to 1,075. No URL has a new crash.
+
+We ran the 39 pages with a lost page, a lost assertion or a new severe status six times on stages 1605 and 1756. 12 of the 22 lost pages passed every round at stage 1605 and failed every round at stage 1756. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| `clip-path-shape-circle-001.svg`\*, `-002.svg`\* and `-005.svg`\*, `preconnect-in-early-hints.h2`\* | [The move to the new Servo](notes/rebase-158dd1a988.md) |
+| `websockets/unload-a-document/002.html` in three variants and `004.html?default`; `traverse-after-crossorigin-redirect`, `traverse-keeps-own-activation` and `traverse-to-entry-initiated-by-crossorigin` with `?store` | They want the old document back from the history. [`reloadedframes` loads it again](notes/history-timeouts.md#pages-that-need-the-old-document). That note names three of them, and the others fail in the same way. |
+| `frame-ancestors-from-serviceworker-cross-site.https.sub` | [Partitioned service workers](notes/storage-partitioning.md) |
+
+The other ten are not repeatable losses. `bidi-box-model-005`, `position-absolute-in-inline-002` and `paste.https.html?white-space=pre` passed all twelve runs. The rest pass and fail on builds of stage 1605 or 1756.
+
+Ten of the 14 new timeouts and errors repeated in every round. Of those pages, only `frame-ancestors-from-serviceworker-cross-site` passed before. `table-attribute.html` loses 24 assertions every time, also from the move to the new Servo.
+
+## Full run through stage 2008
+
+The [hyphensproperty report](results/full/hyphensproperty.json.xz) records 109,128 passes out of 128,648 URLs (84.83%), a net gain of 1,008 over stage 1756. The Chrome and Safari priority group rose from 91,275 to 91,962 of 95,184 (96.61%). Both runs used Servo `158dd1a988`, WPT `c154e12b61`, macOS arm64, experimental features, dummy media and the `rtc` build. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 109,128 | 1,036 | 28 | 19,520 |
+| Both Firefox and Safari | 94,029 | 91,386 | 649 | 8 | 2,643 |
+| Either Firefox or Safari | 112,894 | 106,245 | 981 | 18 | 6,649 |
+| Firefox | 109,281 | 103,871 | 894 | 18 | 5,410 |
+| Safari | 97,642 | 93,760 | 736 | 8 | 3,882 |
+| Both Chrome and Safari | 95,184 | 91,962 | 695 | 8 | 3,222 |
+
+The comparison spans 252 stages. The largest gains are 102 pages in `html/cross-origin-opener-policy`, 80 in `html-ruby-extensions`, 62 in `css/css-sizing` and 48 in `css/css-ruby`. Across all URLs, 3,235 assertions gained a pass and 46 lost one. Timeouts went from 1,075 to 1,027. No URL has a new crash.
+
+We ran the 42 pages with a lost page, a lost assertion or a new severe status six times on stages 1756 and 2008. 24 of the 28 lost pages passed every round at stage 1756 and failed every round at stage 2008. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| Twelve in `html/canvas/*/layers/` | They passed by accident. Servo has no `beginLayer()`, and could not draw the SVG image in the reference either. `svgcanvas` draws it. |
+| `ruby-intrinsic-isize-002`\*, `ruby-justification-001`\*, `pseudo-first-line`, `line-clamp-026` | [Ruby layout](notes/ruby.md) |
+| `__secure.header.https`, `cross-origin-cookie-set`, `stateful-client-bounce.sub.https`, `stateless-client-bounce.sub.https` | [Third-party cookies are withheld](notes/third-party-cookies.md). |
+| `position-sticky-table-thead-top`\* | `positionedoffsetparent` |
+| `href-use-element`\*, `xml-lang-attribute.svg`\* | [They passed because nothing was drawn](notes/oldest-platform.md). The pending `svgusexlink` fixes the first. |
+| `grouping-pre-reftest-001`\* | Servo looks for a font with a glyph for the invisible U+202E, which makes the line taller. The pending `bidicontrolfont` is meant to fix it, but has not been tried on macOS. |
+
+The other four are not repeatable losses. `align-content-multicol` passed all twelve runs. `embedded-svg-document-fragment-does-not-scroll-parent.tentative`, `for-await-resolution-and-error.test262` and `mousemove-between` pass and fail on both stages.
+
+Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
 
 ## Pending patches together
 
