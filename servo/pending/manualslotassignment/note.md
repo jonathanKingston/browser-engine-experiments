@@ -1,0 +1,1 @@
+**Keep a manual slot assignment when nodes move.** Elements in a `<details>` keep the slot that a script gave them in their own shadow tree. Turn off `compat_manual_slot_updates_enabled` for the specified behaviour when a node changes trees.

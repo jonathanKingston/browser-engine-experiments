@@ -1,6 +1,7 @@
 """Apply a prefix of the pinned Servo experiment to dedicated clean checkouts."""
 import argparse
 from contextlib import contextmanager
+import functools
 import hashlib
 import json
 import mmap
@@ -274,6 +275,17 @@ def built_webrtc(binary):
     """Read the backend from a build. Only libwebrtc has the names of its field trials."""
     with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
+
+
+@functools.cache
+def process_flags(binary, multiprocess=False):
+    """Choose the process mode by name, because its default changes within the series.
+
+    Builds from before the change have no --single-process, and panic on an option they don't know."""
+    if multiprocess:
+        return ["--multiprocess"]
+    usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    return ["--single-process"] if b"--single-process" in usage else []
 
 
 def webrtc_features(webrtc):

@@ -1,0 +1,382 @@
+Subject: [PATCH] servo: Find a <meta charset> after the first 1024 bytes
+
+diff --git a/components/config/compat/compat_meta_charset_in_long_head_enabled.md b/components/config/compat/compat_meta_charset_in_long_head_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4267355e0dd2fc1dfafacfcc850305e15e1303e
+--- /dev/null
++++ b/components/config/compat/compat_meta_charset_in_long_head_enabled.md
+@@ -0,0 +1,2 @@
++Look for the encoding of an HTML page in every `<meta>` element of its `<head>`, as Chrome and
++Safari do. The specification only looks at the first 1024 bytes, also inside scripts and titles.
+diff --git a/components/script/dom/servoparser/encoding.rs b/components/script/dom/servoparser/encoding.rs
+index ad95343d491d4de84ae9a8d0731b08abbc521d7d..e9229ef93606b71a64ef7ba9d6cf8ff1d58a5a84 100644
+--- a/components/script/dom/servoparser/encoding.rs
++++ b/components/script/dom/servoparser/encoding.rs
+@@ -3,11 +3,17 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::borrow::Cow;
++use std::cell::Cell;
+ use std::mem;
+ use std::time::{Duration, Instant};
+ 
+ use chardetng::{Iso2022JpDetection, Utf8Detection};
+ use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
++use html5ever::buffer_queue::BufferQueue;
++use html5ever::local_name;
++use html5ever::tokenizer::states::RawKind;
++use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
++use servo_config::compat;
+ use tendril::fmt::UTF8;
+ use tendril::stream::LossyDecoder;
+ use tendril::{ByteTendril, StrTendril, TendrilSink};
+@@ -26,6 +32,9 @@ pub(super) struct DetectingState {
+     start_timestamp: Instant,
+     attempted_bom_sniffing: bool,
+     buffered_bytes: Vec<u8>,
++    #[ignore_malloc_size_of = "Defined in html5ever"]
++    #[no_trace]
++    meta_charset_scanner: MetaCharsetScanner,
+ }
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -121,12 +130,26 @@ impl DetectingState {
+         // to prescan the byte stream
+         let bytes_to_prescan =
+             &self.buffered_bytes[..Self::BUFFER_THRESHOLD.min(self.buffered_bytes.len())];
+-        let sniffed_encoding = if document.is_html_document() {
+-            prescan_the_byte_stream_to_determine_the_encoding(bytes_to_prescan)
+-                .or_else(|| get_xml_encoding(bytes_to_prescan))
+-        } else {
+-            get_xml_encoding(bytes_to_prescan)
+-        };
++        let sniffed_encoding =
++            if document.is_html_document() && compat!(compat_meta_charset_in_long_head_enabled) {
++                // The declaration can continue after the bytes that are always scanned.
++                let is_incomplete_xml_declaration = self.buffered_bytes.starts_with(b"<?xml") &&
++                    !self.buffered_bytes.contains(&b'>');
++                let scan = self.meta_charset_scanner.scan(&self.buffered_bytes);
++                if potentially_wait_for_more_data &&
++                    (scan == MetaCharsetScan::Incomplete || is_incomplete_xml_declaration)
++                {
++                    return None;
++                }
++                utf_16_xml_declaration_encoding(&self.buffered_bytes)
++                    .or(scan.encoding())
++                    .or_else(|| get_xml_encoding(&self.buffered_bytes))
++            } else if document.is_html_document() {
++                prescan_the_byte_stream_to_determine_the_encoding(bytes_to_prescan)
++                    .or_else(|| get_xml_encoding(bytes_to_prescan))
++            } else {
++                get_xml_encoding(bytes_to_prescan)
++            };
+         if let Some(encoding) = sniffed_encoding {
+             log::debug!(
+                 "Prescanning the byte stream determined that the encoding is {}",
+@@ -202,6 +225,7 @@ impl NetworkDecoderState {
+             start_timestamp: Instant::now(),
+             attempted_bom_sniffing: false,
+             buffered_bytes: vec![],
++            meta_charset_scanner: MetaCharsetScanner::default(),
+         })
+     }
+ 
+@@ -349,6 +373,225 @@ impl TendrilSink<UTF8> for NetworkSink {
+     }
+ }
+ 
++/// Step 2 of <https://html.spec.whatwg.org/multipage/#prescan-a-byte-stream-to-determine-its-encoding>
++fn utf_16_xml_declaration_encoding(byte_stream: &[u8]) -> Option<&'static Encoding> {
++    // If position points to:
++    match byte_stream {
++        // A sequence of bytes starting with: 0x3C, 0x0, 0x3F, 0x0, 0x78, 0x0
++        // (case-sensitive UTF-16 little-endian '<?x')
++        // Return UTF-16LE.
++        [0x3C, 0x0, 0x3F, 0x0, 0x78, 0x0, ..] => Some(UTF_16LE),
++        // A sequence of bytes starting with: 0x0, 0x3C, 0x0, 0x3F, 0x0, 0x78
++        // (case-sensitive UTF-16 big-endian '<?x')
++        // Return UTF-16BE.
++        [0x0, 0x3C, 0x0, 0x3F, 0x0, 0x78, ..] => Some(UTF_16BE),
++        _ => None,
++    }
++}
++
++/// How far a [`MetaCharsetScanner`] got.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum MetaCharsetScan {
++    /// The `<head>` may continue in the bytes that follow.
++    Incomplete,
++    /// The bytes that count hold no declaration.
++    NotFound,
++    Found(&'static Encoding),
++}
++
++impl MetaCharsetScan {
++    fn encoding(self) -> Option<&'static Encoding> {
++        match self {
++            Self::Found(encoding) => Some(encoding),
++            Self::Incomplete | Self::NotFound => None,
++        }
++    }
++}
++
++/// Finds the encoding that a `<meta>` element declares, as WebKit and Blink do.
++///
++/// The algorithm of the specification only looks at the first 1024 bytes, and takes tags in
++/// scripts, styles and titles for elements. This one tokenizes the input. It goes on after 1024
++/// bytes until a tag that can't be in the `<head>`. Firefox agrees on what the pages in
++/// `html/syntax/charset` test. See <https://github.com/whatwg/html/issues/6962>.
++struct MetaCharsetScanner {
++    tokenizer: Tokenizer<MetaCharsetSink>,
++    /// How many bytes went into the tokenizer.
++    scanned: usize,
++    is_done: bool,
++}
++
++impl Default for MetaCharsetScanner {
++    fn default() -> Self {
++        Self {
++            tokenizer: Tokenizer::new(MetaCharsetSink::default(), Default::default()),
++            scanned: 0,
++            is_done: false,
++        }
++    }
++}
++
++impl MetaCharsetScanner {
++    /// Scan the bytes that are new since the last call. `bytes` holds all of them.
++    fn scan(&mut self, bytes: &[u8]) -> MetaCharsetScan {
++        const ALWAYS_SCANNED: usize = DetectingState::BUFFER_THRESHOLD;
++
++        if !self.is_done && self.scanned < ALWAYS_SCANNED {
++            let head = &bytes[..ALWAYS_SCANNED.min(bytes.len())];
++            // Stop before the last tag, to know if it continues after these bytes.
++            let last_tag = head
++                .iter()
++                .rposition(|byte| *byte == b'<')
++                .unwrap_or_default()
++                .max(self.scanned);
++            self.feed(&head[self.scanned..last_tag]);
++            self.tokenizer.sink.has_new_token.set(false);
++            self.feed(&head[last_tag..]);
++            self.scanned = head.len();
++        }
++        while !self.is_done &&
++            self.scanned >= ALWAYS_SCANNED &&
++            self.scanned < bytes.len() &&
++            self.tokenizer.sink.encoding.get().is_none()
++        {
++            if !self.tokenizer.sink.is_in_head.get() && self.tokenizer.sink.has_new_token.get() {
++                self.is_done = true;
++                break;
++            }
++            // Only look at one tag at a time.
++            let rest = &bytes[self.scanned..];
++            let length = rest
++                .iter()
++                .position(|byte| *byte == b'>')
++                .map_or(rest.len(), |index| index + 1);
++            self.feed(&rest[..length]);
++            self.scanned += length;
++        }
++
++        match self.tokenizer.sink.encoding.get() {
++            Some(encoding) => MetaCharsetScan::Found(encoding),
++            None if self.is_done => MetaCharsetScan::NotFound,
++            None => MetaCharsetScan::Incomplete,
++        }
++    }
++
++    fn feed(&self, bytes: &[u8]) {
++        if bytes.is_empty() || self.tokenizer.sink.encoding.get().is_some() {
++            return;
++        }
++        let input = BufferQueue::default();
++        input.push_back(StrTendril::from(&*encoding_rs::mem::decode_latin1(bytes)));
++        // The sink never asks to run a script or to change the encoding.
++        let _ = self.tokenizer.feed(&input);
++    }
++}
++
++struct MetaCharsetSink {
++    encoding: Cell<Option<&'static Encoding>>,
++    /// Whether all tags so far can be in the `<head>`.
++    is_in_head: Cell<bool>,
++    has_new_token: Cell<bool>,
++}
++
++impl Default for MetaCharsetSink {
++    fn default() -> Self {
++        Self {
++            encoding: Cell::new(None),
++            is_in_head: Cell::new(true),
++            has_new_token: Cell::new(false),
++        }
++    }
++}
++
++impl TokenSink for MetaCharsetSink {
++    type Handle = ();
++
++    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
++        // The tokenizer reports errors in the middle of a tag.
++        if matches!(token, Token::ParseError(_)) {
++            return TokenSinkResult::Continue;
++        }
++        self.has_new_token.set(true);
++        let Token::TagToken(tag) = token else {
++            return TokenSinkResult::Continue;
++        };
++        let is_start_tag = tag.kind == TagKind::StartTag;
++        if is_start_tag && tag.name == local_name!("meta") && self.encoding.get().is_none() {
++            self.encoding.set(encoding_from_meta_tag(&tag));
++        }
++        let can_be_in_head = match tag.name {
++            local_name!("script") |
++            local_name!("noscript") |
++            local_name!("style") |
++            local_name!("link") |
++            local_name!("meta") |
++            local_name!("object") |
++            local_name!("title") |
++            local_name!("base") => true,
++            local_name!("html") | local_name!("head") => is_start_tag,
++            _ => false,
++        };
++        if !can_be_in_head {
++            self.is_in_head.set(false);
++        }
++        if !is_start_tag {
++            return TokenSinkResult::Continue;
++        }
++        match tag.name {
++            local_name!("title") | local_name!("textarea") => {
++                TokenSinkResult::RawData(RawKind::Rcdata)
++            },
++            local_name!("script") => TokenSinkResult::RawData(RawKind::ScriptData),
++            local_name!("style") |
++            local_name!("xmp") |
++            local_name!("iframe") |
++            local_name!("noembed") |
++            local_name!("noframes") => TokenSinkResult::RawData(RawKind::Rawtext),
++            local_name!("plaintext") => TokenSinkResult::Plaintext,
++            _ => TokenSinkResult::Continue,
++        }
++    }
++}
++
++fn encoding_from_meta_tag(tag: &Tag) -> Option<&'static Encoding> {
++    let attribute = |name: &str| {
++        tag.attrs
++            .iter()
++            .find(|attribute| &*attribute.name.local == name)
++            .map(|attribute| attribute.value.to_ascii_lowercase())
++    };
++    let encoding = match attribute("charset") {
++        Some(charset) => Encoding::for_label(charset.as_bytes()),
++        None if attribute("http-equiv").is_some_and(|value| value == "content-type") => {
++            extract_a_character_encoding_from_a_meta_element(attribute("content")?.as_bytes())
++        },
++        None => None,
++    }?;
++    // The bytes of this tag can't be UTF-16.
++    Some(if encoding == UTF_16BE || encoding == UTF_16LE {
++        UTF_8
++    } else if encoding == X_USER_DEFINED {
++        WINDOWS_1252
++    } else {
++        encoding
++    })
++}
++
++/// The encoding that the bytes of an HTML document without other encoding information declare.
++///
++/// This is for a document whose bytes are all there. A parser that gets them one part at a time
++/// uses [`NetworkDecoderState`].
++pub(crate) fn encoding_declared_by_html(bytes: &[u8]) -> Option<&'static Encoding> {
++    if !compat!(compat_meta_charset_in_long_head_enabled) {
++        let bytes = &bytes[..DetectingState::BUFFER_THRESHOLD.min(bytes.len())];
++        return prescan_the_byte_stream_to_determine_the_encoding(bytes)
++            .or_else(|| get_xml_encoding(bytes));
++    }
++    utf_16_xml_declaration_encoding(bytes)
++        .or_else(|| MetaCharsetScanner::default().scan(bytes).encoding())
++        .or_else(|| get_xml_encoding(bytes))
++}
++
+ #[derive(Default)]
+ struct Attribute {
+     name: Vec<u8>,
+@@ -363,22 +606,9 @@ pub fn prescan_the_byte_stream_to_determine_the_encoding(
+     // initially pointing at the first byte.
+     let mut position = 0;
+ 
+-    // Step 2. Prescan for UTF-16 XML declarations: If position points to:
+-    match byte_stream {
+-        // A sequence of bytes starting with: 0x3C, 0x0, 0x3F, 0x0, 0x78, 0x0
+-        // (case-sensitive UTF-16 little-endian '<?x')
+-        [0x3C, 0x0, 0x3F, 0x0, 0x78, 0x0, ..] => {
+-            // Return UTF-16LE.
+-            return Some(UTF_16LE);
+-        },
+-
+-        // A sequence of bytes starting with: 0x0, 0x3C, 0x0, 0x3F, 0x0, 0x78
+-        // (case-sensitive UTF-16 big-endian '<?x')
+-        [0x0, 0x3C, 0x0, 0x3F, 0x0, 0x78, ..] => {
+-            // Return UTF-16BE.
+-            return Some(UTF_16BE);
+-        },
+-        _ => {},
++    // Step 2. Prescan for UTF-16 XML declarations.
++    if let Some(encoding) = utf_16_xml_declaration_encoding(byte_stream) {
++        return Some(encoding);
+     }
+ 
+     loop {
+diff --git a/components/script/dom/xmlhttprequest/xmlhttprequest.rs b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+index 777fa4de8f1d8d532cc2e98e628b2b3443d7ea3b..e4ee8191f8c104eaa05cbace2a38a950aa5b7d8a 100644
+--- a/components/script/dom/xmlhttprequest/xmlhttprequest.rs
++++ b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+@@ -73,6 +73,7 @@ use crate::dom::node::Node;
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::progressevent::ProgressEvent;
+ use crate::dom::servoparser::ServoParser;
++use crate::dom::servoparser::encoding::encoding_declared_by_html;
+ use crate::dom::servoparser::html::HtmlSerialize;
+ use crate::dom::stream::readablestream::ReadableStream;
+ use crate::dom::window::Window;
+@@ -1465,14 +1466,17 @@ impl XMLHttpRequest {
+             // Step 5.1: Let charset be the result of get a final encoding for xhr.
+             // Step 5.2: If charset is null, prescan the first 1024 bytes of xhr’s received bytes
+             // and if that does not terminate unsuccessfully then let charset be the return value.
+-            // TODO: This isn't happening right now.
+             // Step 5.3. If charset is null, then set charset to UTF-8.
+-            charset = Some(self.final_charset().unwrap_or(UTF_8));
++            let html_charset = self
++                .final_charset()
++                .or_else(|| encoding_declared_by_html(&self.response.borrow()))
++                .unwrap_or(UTF_8);
++            charset = Some(html_charset);
+ 
+             // Step 5.4: Let document be a document that represents the result parsing xhr’s
+             // received bytes following the rules set forth in the HTML Standard for an HTML parser
+             // with scripting disabled and a known definite encoding charset. [HTML]
+-            temp_doc = self.document_text_html(cx);
++            temp_doc = self.document_text_html(cx, html_charset);
+         } else {
+             assert!(is_xml_mime_type);
+ 
+@@ -1548,8 +1552,11 @@ impl XMLHttpRequest {
+         self.response_json.set(rval.get());
+     }
+ 
+-    fn document_text_html(&self, cx: &mut JSContext) -> DomRoot<Document> {
+-        let charset = self.final_charset().unwrap_or(UTF_8);
++    fn document_text_html(
++        &self,
++        cx: &mut JSContext,
++        charset: &'static Encoding,
++    ) -> DomRoot<Document> {
+         let wr = self.global();
+         let response = self.response.borrow();
+         let (decoded, _, _) = charset.decode(&response);

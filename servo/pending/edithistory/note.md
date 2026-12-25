@@ -1,0 +1,1 @@
+**Undo and redo edits in editable content.** The `undo` and `redo` commands and their keys reverse the changes to the DOM and restore the selection. Typing, deleting forwards and deleting backwards each undo as one edit. The history keeps the last 1,000 edits. Send upstream.

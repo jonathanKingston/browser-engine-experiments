@@ -90,8 +90,9 @@ Ten other pages changed. None is credited to the patch:
 
 At `hyphensproperty` and at `parserunload`, `abort.sub.window.html` and `unload/006.html` pass. They used to be listed here. The rest give the same result on both builds, and also with both preferences off. So none of them shares the cause of the lost crash test.
 
+`ignore-opens-during-unload.window.html` and three `bailout-*` pages were also listed. They pass with the pending stages `iframebeforeunload` and `unloadbeforereplace`: a frame had no `beforeunload` step when its parent navigated it, and its old document unloaded too late.
+
 | Page | Cause |
 |---|---|
-| `ignore-opens-during-unload.window.html`, `bailout-side-effects-ignore-opens-during-unload.window.html`, `bailout-exception-vs-return-origin.sub.window.html`, `bailout-exception-vs-return-xml.window.html` | The `beforeunload` cases never finish when the parent navigates the frame. The `unload` cases fail as well. |
 | `prompt/004.html` | It goes back in history inside a frame and waits for the first document. No frame is removed. The exact cause was not traced. |
 | `multiple-append-mutated-in-unload.https.html` in `dom/nodes/crashtests`, recorded as `CRASH` | It removes and inserts a frame each time the frame loads, so it never stops loading. |
