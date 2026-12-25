@@ -1,0 +1,2101 @@
+Subject: [PATCH] servo: Show HTML in SVG images
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 4c183456cbda434885c543bc9f5a30b3043d7ae7..71d7b415bd6c0d5d986cc37ad35a694855b07e54 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -56,6 +56,7 @@ use webrender_api::{
+     FontVariation, SyntheticItalics,
+ };
+ 
++use crate::color_glyph_painter::glyph_outline;
+ use crate::color_glyphs::{ColorGlyphs, default_palette_colors};
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
+@@ -1380,6 +1381,34 @@ impl Font {
+             })
+     }
+ 
++    /// The outline of a glyph as SVG path data, relative to its origin.
++    pub(crate) fn outline_as_svg(&self, glyph_id: GlyphId) -> Option<String> {
++        let scale =
++            self.descriptor.pt_size.to_f64_px() / f64::from(self.skrifa_font.units_per_em());
++        let slant: f64 = if self.synthetic_oblique {
++            self.webrender_font_instance_options(FontInstanceFlags::empty())
++                .synthetic_italics
++                .to_skew()
++                .into()
++        } else {
++            0.
++        };
++        let transform = Affine::new([scale, 0., slant * scale, -scale, 0., 0.]);
++        let outline = glyph_outline(&self.skrifa_font, skrifa::GlyphId::new(glyph_id))?;
++        Some((transform * outline).to_svg())
++    }
++
++    pub(crate) fn has_instance_key(&self, key: FontInstanceKey) -> bool {
++        self.font_instance_key
++            .read()
++            .values()
++            .any(|other| *other == key)
++    }
++
++    pub(crate) fn small_caps_font(&self) -> Option<&FontRef> {
++        self.synthetic_small_caps_font.get()?.as_ref()
++    }
++
+     /// Return the data for this `Font`. Note that this is currently highly inefficient for system
+     /// fonts and should not be used except in legacy canvas code.
+     pub fn font_data_and_index(&self) -> Result<&FontDataAndIndex, FontDataError> {
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 14d8645017dd2820e4017bdc575febaa7351996b..a6b7cae7d9228cf119f070320c4f4801cae72b6d 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -71,7 +71,7 @@ use crate::font_store::{CrossThreadFontStore, FontStore, UnloadedFontFace};
+ #[cfg(target_os = "macos")]
+ use crate::platform::font_list::font_template_for_local_name;
+ use crate::system_font_service_proxy::SystemFontServiceProxy;
+-use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
++use crate::{FontData, GlyphId, LowercaseFontFamilyName, SkrifaFont};
+ 
+ #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
+ pub(crate) struct FontParameters {
+@@ -197,6 +197,10 @@ pub struct FontContext {
+ 
+     /// `@font-face` rules whose fonts finished loading since script last checked.
+     finished_web_font_loads: Mutex<Vec<FinishedWebFontLoad>>,
++
++    /// Whether this is for the HTML in an SVG image. Its web fonts can only come from `data:`
++    /// URLs and the system, and the script thread does not hear about them.
++    is_for_image: AtomicBool,
+ }
+ 
+ /// A callback that will be invoked on the Fetch thread if a web font download
+@@ -272,6 +276,17 @@ impl FontContext {
+         )
+     }
+ 
++    /// The outline of a glyph as SVG path data, in the font that layout used `key` for.
++    pub fn glyph_outline(&self, key: FontInstanceKey, glyph_id: GlyphId) -> Option<String> {
++        self.fonts
++            .read()
++            .values()
++            .flatten()
++            .flat_map(|font| iter::once(font).chain(font.small_caps_font()))
++            .find(|font| font.has_instance_key(key))?
++            .outline_as_svg(glyph_id)
++    }
++
+     /// Creates an empty `FontContext` that uses the same services as this one. Workers use this
+     /// so that the fonts they load are kept separate from the fonts of the page that created them.
+     pub fn new_for_worker(&self) -> Self {
+@@ -310,9 +325,15 @@ impl FontContext {
+             unloaded_font_faces: Default::default(),
+             has_newly_needed_font_faces: Default::default(),
+             finished_web_font_loads: Default::default(),
++            is_for_image: Default::default(),
+         }
+     }
+ 
++    /// Use this for the HTML in an SVG image, which can't load anything.
++    pub fn mark_as_for_image(&self) {
++        self.is_for_image.store(true, Ordering::Relaxed);
++    }
++
+     pub fn web_fonts_still_loading(&self) -> usize {
+         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+     }
+@@ -961,6 +982,11 @@ impl WebFontDownloadState {
+                         succeeded: true,
+                     });
+ 
++                if self.font_context.is_for_image.load(Ordering::Relaxed) {
++                    self.font_context.decrement_count_of_loading_fonts_by_one();
++                    return;
++                }
++
+                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
+                 // That is handled in the callback, which avoids document.fonts.ready being resolved
+                 // prematurely.
+@@ -988,6 +1014,9 @@ impl WebFontDownloadState {
+                     });
+ 
+                 self.font_context.decrement_count_of_loading_fonts_by_one();
++                if self.font_context.is_for_image.load(Ordering::Relaxed) {
++                    return;
++                }
+ 
+                 // Inform the script thread so that it can update the `FontFace` for this rule. This
+                 // is also an opportunity to resolve document.fonts.ready, if this was the last
+@@ -1690,8 +1719,12 @@ impl RemoteWebFontDownloader {
+     ) {
+         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
+         let url = match url_source.url.url() {
+-            Some(url) => url.clone(),
+-            None => return font_context.process_next_web_font_source(state),
++            Some(url)
++                if url.scheme() == "data" || !font_context.is_for_image.load(Ordering::Relaxed) =>
++            {
++                url.clone()
++            },
++            _ => return font_context.process_next_web_font_source(state),
+         };
+ 
+         let webview_id = state.webview_id;
+diff --git a/components/layout/foreign_object.rs b/components/layout/foreign_object.rs
+index 45b0102515f60bedaeb2b59e91a898fec12f02bd..5e335dfe25e6da7b708adc4fcb51d469ad771fa1 100644
+--- a/components/layout/foreign_object.rs
++++ b/components/layout/foreign_object.rs
+@@ -16,9 +16,12 @@ use net_traits::image_cache::VectorImage;
+ use script::layout_dom::{ServoLayoutNode, svg_style_matrix};
+ use servo_arc::Arc as ServoArc;
+ use style::Zero;
++use style::computed_values::mix_blend_mode::T as MixBlendMode;
+ use style::computed_values::position::T as Position;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
++use style::properties::longhands::{filter, mask_image};
++use style::values::computed::basic_shape::ClipPath;
+ use style::values::computed::{
+     Display, Length, LengthPercentage, OffsetPath, Overflow, Rotate, Scale, Size, TransformBox,
+     TransformOrigin, Translate,
+@@ -69,6 +72,8 @@ struct ImageLayer {
+ pub(crate) struct ForeignObjects {
+     #[ignore_malloc_size_of = "Plain numbers"]
+     view_box: Option<SVGViewBox>,
++    /// Whether something else draws the effects of the elements.
++    without_effects: bool,
+     /// The images that blend with what is behind them, below all of the elements.
+     lowest: Vec<ImageLayer>,
+     objects: Vec<ForeignObject>,
+@@ -80,8 +85,10 @@ impl ForeignObjects {
+         svg: ServoLayoutNode<'_>,
+         propagated_data: PropagatedBoxTreeData,
+     ) -> Self {
++        let data = svg.svg_data();
+         let mut result = Self {
+-            view_box: svg.svg_data().and_then(|data| data.view_box),
++            view_box: data.as_ref().and_then(|data| data.view_box),
++            without_effects: data.is_some_and(|data| data.is_image_root),
+             lowest: Vec::new(),
+             objects: Vec::new(),
+         };
+@@ -210,7 +217,9 @@ impl ForeignObjects {
+             }
+         }
+         for object in &self.objects {
+-            if let Some((fragment, rect)) = object.layout(layout_context, to_box, viewport) {
++            if let Some((fragment, rect)) =
++                object.layout(layout_context, to_box, viewport, self.without_effects)
++            {
+                 push(fragment, rect);
+             }
+             for layer in &object.drawn_after {
+@@ -245,7 +254,6 @@ impl ImageLayer {
+         let image = Fragment::Image(Arc::new(ImageFragment {
+             base: BaseFragment::new(svg.base_fragment_info, size),
+             style: svg.style.clone().into(),
+-            selected_style: svg.style.clone().into(),
+             clip: PhysicalRect::new(PhysicalPoint::origin(), size),
+             image_key: Some(image_key),
+             generated_image: None,
+@@ -254,6 +262,8 @@ impl ImageLayer {
+             url: None,
+             load_time: None,
+             is_view_transition_image: false,
++            is_empty_svg_element: false,
++            svg_images: None,
+             natural_width: None,
+             natural_height: None,
+             selected: Default::default(),
+@@ -286,6 +296,7 @@ impl ForeignObject {
+         layout_context: &LayoutContext,
+         to_box: Affine,
+         viewport: (f64, f64),
++        without_effects: bool,
+     ) -> Option<(Fragment, PhysicalRect<Au>)> {
+         let contents = self.contents.borrow();
+         let style = &contents.base.style;
+@@ -342,6 +353,16 @@ impl ForeignObject {
+             matrix.then_translate((-origin.0, -origin.1).into()),
+             opacity,
+         );
++        if without_effects {
++            let style = ServoArc::make_mut(&mut style);
++            let effects = style.mutate_effects();
++            effects.opacity = 1.;
++            effects.filter = filter::get_initial_value();
++            effects.mix_blend_mode = MixBlendMode::Normal;
++            let svg = style.mutate_svg();
++            svg.clip_path = ClipPath::None;
++            svg.mask_image = mask_image::get_initial_value();
++        }
+         if width <= 0. || height <= 0. {
+             // An element without an area is not drawn, nor what overflows it.
+             let box_style = ServoArc::make_mut(&mut style).mutate_box();
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 7e22a14b2b76212bb4ed791896e872dc403f02a8..d147a0b5651425e82f8445a1fe9bfb6e4f1db658 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -18,7 +18,7 @@ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf as MallocSizeOfTrait,
+ use malloc_size_of_derive::MallocSizeOf;
+ use mime::Mime;
+ use net_traits::image_cache::{
+-    FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheRequest,
++    FontResolver, ForeignObjectPainter, Image, ImageCache, ImageCacheFactory, ImageCacheRequest,
+     ImageCacheResponseCallback, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
+     ImageOrMetadataAvailable, ImageResponse, PendingImageId, RasterizationCompleteResponse,
+     RasterizationResult, RasterizationSize, VectorImage, VectorImageMetadata, VectorImageView,
+@@ -185,6 +185,16 @@ fn has_raster_image(group: &usvg::Group) -> bool {
+     })
+ }
+ 
++fn is_svg(content_type: Option<&Mime>) -> bool {
++    content_type.is_some_and(|content_type| {
++        (
++            content_type.type_(),
++            content_type.subtype(),
++            content_type.suffix(),
++        ) == (mime::IMAGE, mime::SVG, Some(mime::XML))
++    })
++}
++
+ fn decode_bytes_sync(
+     image_decoder: &dyn ImageCodec,
+     key: LoadKey,
+@@ -196,15 +206,7 @@ fn decode_bytes_sync(
+     fragment_url: Option<ServoUrl>,
+     keep_source: bool,
+ ) -> DecoderMsg {
+-    let is_svg_document = content_type.is_some_and(|content_type| {
+-        (
+-            content_type.type_(),
+-            content_type.subtype(),
+-            content_type.suffix(),
+-        ) == (mime::IMAGE, mime::SVG, Some(mime::XML))
+-    });
+-
+-    let image = if is_svg_document {
++    let image = if is_svg(content_type.as_ref()) {
+         parse_svg_document_in_memory(
+             bytes,
+             usvg_options.clone(),
+@@ -1162,6 +1164,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+             usvg_options: Arc::new(opt),
+             usvg_font_resolver: font_resolver,
+             image_codec: self.image_decoder.clone(),
++            foreign_object_painter: Default::default(),
+         })
+     }
+ }
+@@ -1184,6 +1187,7 @@ pub struct ImageCacheImpl {
+     usvg_font_resolver: Arc<dyn FontResolver>,
+     /// The [`ImageCodec`] instance we will use to decode and encode images.
+     image_codec: Arc<dyn ImageCodec>,
++    foreign_object_painter: Mutex<Option<ForeignObjectPainter>>,
+ }
+ 
+ impl ImageCache for ImageCacheImpl {
+@@ -1578,6 +1582,10 @@ impl ImageCache for ImageCacheImpl {
+         }
+     }
+ 
++    fn set_foreign_object_painter(&self, painter: ForeignObjectPainter) {
++        *self.foreign_object_painter.lock() = Some(painter);
++    }
++
+     /// Inform the image cache about a response for a pending request.
+     fn notify_pending_response(&self, id: PendingImageId, action: FetchResponseMsg) {
+         match (action, id) {
+@@ -1667,33 +1675,41 @@ impl ImageCache for ImageCacheImpl {
+                         let usvg_options = self.usvg_options.clone();
+                         let font_resolver = self.usvg_font_resolver.clone();
+                         let image_decoder = self.image_codec.clone();
+-                        self.thread_pool.spawn(move || {
+-                            loop {
+-                                let font_generation = font_resolver.generation();
+-                                let msg = decode_bytes_sync(
+-                                    image_decoder.as_ref(),
+-                                    key,
+-                                    &bytes,
+-                                    cors_status,
+-                                    content_type.clone(),
+-                                    usvg_options.clone(),
+-                                    font_resolver.clone(),
+-                                    fragment_url.clone(),
+-                                    keep_source,
+-                                );
+-                                let mut store = local_store.lock();
+-                                // Text in an SVG is shaped while decoding. If a web font arrived
+-                                // in the meantime, the eviction for that font did not find this
+-                                // image yet, so decode it again.
+-                                if matches!(msg.image, Some(RasterOrVectorImage::Vector(..))) &&
+-                                    font_generation != font_resolver.generation()
+-                                {
+-                                    continue;
++                        let thread_pool = self.thread_pool.clone();
++                        let is_svg_document = is_svg(content_type.as_ref());
++                        let decode = move |bytes: Arc<Vec<u8>>| {
++                            thread_pool.spawn(move || {
++                                loop {
++                                    let font_generation = font_resolver.generation();
++                                    let msg = decode_bytes_sync(
++                                        image_decoder.as_ref(),
++                                        key,
++                                        &bytes,
++                                        cors_status,
++                                        content_type.clone(),
++                                        usvg_options.clone(),
++                                        font_resolver.clone(),
++                                        fragment_url.clone(),
++                                        keep_source,
++                                    );
++                                    let mut store = local_store.lock();
++                                    // Text in an SVG is shaped while decoding. If a web font arrived
++                                    // in the meantime, the eviction for that font did not find this
++                                    // image yet, so decode it again.
++                                    if matches!(msg.image, Some(RasterOrVectorImage::Vector(..))) &&
++                                        font_generation != font_resolver.generation()
++                                    {
++                                        continue;
++                                    }
++                                    store.handle_decoder(msg);
++                                    break;
+                                 }
+-                                store.handle_decoder(msg);
+-                                break;
+-                            }
+-                        });
++                            });
++                        };
++                        match &*self.foreign_object_painter.lock() {
++                            Some(painter) if is_svg_document => painter(bytes, Box::new(decode)),
++                            _ => decode(bytes),
++                        }
+                     },
+                     Err(error) => {
+                         debug!("Processing error for {key:?}: {error:?}");
+diff --git a/components/script/css/stylesheet_loader.rs b/components/script/css/stylesheet_loader.rs
+index 1f007452baf2fe77f2946b8910b7881d09722491..4654ce901419640bdb51b44eeb8d4f2dea637644 100644
+--- a/components/script/css/stylesheet_loader.rs
++++ b/components/script/css/stylesheet_loader.rs
+@@ -544,6 +544,9 @@ impl ElementStylesheetLoader<'_> {
+         cryptographic_nonce_metadata: String,
+     ) {
+         let document = owner_node.owner_document();
++        if document.is_svg_image() {
++            return;
++        }
+         let shadow_root = owner_node
+             .containing_shadow_root()
+             .map(|shadow_root| Trusted::new(&*shadow_root));
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 60461ceb3575c11e652d014dfac7f204eb0c10e3..ad72e15d783baed68b897ab68277a0c329cc8192 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -40,7 +40,7 @@ use js::jsapi::JSObject;
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
+-    AccessibilityDamage, CapturedNode, ContainerTimingRecord, LCPCandidate, PendingRestyle,
++    AccessibilityDamage, CapturedNode, ContainerTimingRecord, LCPCandidate, Layout, PendingRestyle,
+     QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowStatistics, RestyleReason,
+     ScrollContainerQueryFlags, ScrollIntent, SelectorDependencies, TrustedNodeAddress,
+ };
+@@ -595,6 +595,8 @@ pub(crate) struct Document {
+     is_html_document: bool,
+     /// Set during navigation and independent of any DOM origin checks.
+     is_svg_object: Cell<bool>,
++    /// Whether this is only for drawing an SVG image, which can't load anything.
++    is_svg_image: Cell<bool>,
+     #[no_trace]
+     activity: Cell<DocumentActivity>,
+     /// <https://html.spec.whatwg.org/multipage/#the-document%27s-address>
+@@ -1625,6 +1627,14 @@ impl Document {
+         self.is_svg_object.set(self.is_svg_document());
+     }
+ 
++    pub(crate) fn mark_as_svg_image(&self) {
++        self.is_svg_image.set(true);
++    }
++
++    pub(crate) fn is_svg_image(&self) -> bool {
++        self.is_svg_image.get()
++    }
++
+     /// <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>
+     pub(crate) fn update_object_svg_size(&self, no_gc: &NoGC) {
+         if !self.is_svg_object.get() || !self.is_active() {
+@@ -3581,6 +3591,9 @@ impl Document {
+         request_builder: RequestBuilder,
+         listener: Listener,
+     ) {
++        if self.is_svg_image() {
++            return;
++        }
+         let networking_task_source = self
+             .owner_global()
+             .task_manager()
+@@ -6788,6 +6801,11 @@ impl<'dom> LayoutDom<'dom, Document> {
+         self.unsafe_get().is_svg_object.get()
+     }
+ 
++    #[inline]
++    pub(crate) fn is_svg_image_for_layout(&self) -> bool {
++        self.unsafe_get().is_svg_image.get()
++    }
++
+     #[inline]
+     #[expect(unsafe_code)]
+     pub(crate) fn active_view_transition_for_layout(
+@@ -7014,6 +7032,7 @@ impl Document {
+             encoding: Cell::new(encoding),
+             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
+             is_svg_object: Cell::new(false),
++            is_svg_image: Cell::new(false),
+             activity: Cell::new(activity),
+             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+@@ -7988,6 +8007,16 @@ impl Document {
+         );
+     }
+ 
++    /// Use the stylesheets of this document in the layout of an image.
++    pub(crate) fn add_stylesheets_to_layout(&self, layout: &mut dyn Layout) {
++        let stylesheets = self.stylesheets.borrow();
++        for index in 0..stylesheets.sheet_count(Origin::Author) {
++            if let Some(sheet) = stylesheets.get(Origin::Author, index) {
++                layout.add_stylesheet(sheet.sheet.clone(), None, sheet.owner.implicit_scope_root());
++            }
++        }
++    }
++
+     pub(crate) fn add_stylesheet_to_stylist(
+         &self,
+         stylesheet: Arc<Stylesheet>,
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index 8b6e3d24121d227c8b1ab86349c63c76f546e9f7..0adc668f796b5c328d9f097be0bda9ed3e9ec271 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -623,6 +623,17 @@ impl HTMLImageElement {
+         self.resolve_image_decode_promises(cx);
+     }
+ 
++    /// Show an image that something else has loaded.
++    pub(crate) fn show_image(&self, no_gc: &NoGC, image: Image) {
++        {
++            let mut current_request = self.current_request.safe_borrow_mut(no_gc);
++            current_request.state = State::CompletelyAvailable;
++            current_request.metadata = Some(image.metadata());
++            current_request.image = Some(image);
++        }
++        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
++    }
++
+     /// <https://www.w3.org/TR/paint-timing/#process-an-image-that-finished-loading>
+     fn process_image_that_finished_loading(&self) {
+         // Step 1. Let root be element’s root.
+diff --git a/components/script/dom/svg/displaylistsvg.rs b/components/script/dom/svg/displaylistsvg.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..18fd4a96c901e2b54595064f04e792a4dce9248a
+--- /dev/null
++++ b/components/script/dom/svg/displaylistsvg.rs
+@@ -0,0 +1,771 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Writes a display list as SVG, for the HTML in an SVG that is used as an image.
++//!
++//! TODO: Box shadows, conic gradients, border images and image masks are left out. Double borders
++//! and the ones that look three-dimensional are drawn as solid ones.
++
++use std::fmt::Write;
++
++use euclid::SideOffsets2D;
++use fonts::FontContext;
++use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, RoundedRectRadii, Shape};
++use rustc_hash::FxHashMap;
++use webrender_api::units::{LayoutPixel, LayoutRect, LayoutSize, LayoutTransform};
++use webrender_api::{
++    BorderDetails, BorderDisplayItem, BorderRadius, BorderSide, BorderStyle, BuiltDisplayList,
++    ClipChainId, ClipId, ClipMode, ColorF, CommonItemProperties, DisplayItem, ExtendMode, FilterOp,
++    GradientStop, ImageKey, LineOrientation, LineStyle, MixBlendMode, ReferenceTransformBinding,
++    SpatialId, SpatialTreeItem,
++};
++
++/// How precise curves are that stand in for elliptical corners, in pixels.
++const TOLERANCE: f64 = 0.01;
++
++pub(super) struct ImageMarkup {
++    /// Returns the markup of the image with a size.
++    pub(super) draw: Box<dyn Fn(f64, f64) -> String>,
++    /// Whether to show what is outside of the image.
++    pub(super) overflows: bool,
++}
++
++pub(super) struct Resources<'a> {
++    pub(super) fonts: &'a FontContext,
++    pub(super) images: FxHashMap<ImageKey, ImageMarkup>,
++}
++
++/// A coordinate system of the display list.
++#[derive(Clone, Copy)]
++struct Space {
++    /// The index of the `foreignObject` element that it is in.
++    object: usize,
++    /// Maps to the content of that element.
++    transform: Affine,
++}
++
++struct Clip {
++    space: SpatialId,
++    rect: Rect,
++    path: BezPath,
++    is_rectangle: bool,
++    mode: ClipMode,
++}
++
++struct ClipChain {
++    parent: Option<ClipChainId>,
++    clips: Vec<ClipId>,
++}
++
++struct Writer<'a> {
++    resources: &'a Resources<'a>,
++    /// Goes in front of each id, so that it is unique in the document.
++    prefix: &'a str,
++    ids: usize,
++    spaces: FxHashMap<SpatialId, Space>,
++    clips: FxHashMap<ClipId, Clip>,
++    chains: FxHashMap<ClipChainId, ClipChain>,
++    objects: Vec<String>,
++}
++
++/// Write what each `foreignObject` element contains, in document order. The caller draws the
++/// transform and effects of the elements themselves.
++pub(super) fn write_display_list(
++    list: &BuiltDisplayList,
++    resources: &Resources,
++    prefix: &str,
++    count: usize,
++) -> Vec<String> {
++    let mut writer = Writer {
++        resources,
++        prefix,
++        ids: 0,
++        spaces: Default::default(),
++        clips: Default::default(),
++        chains: Default::default(),
++        objects: vec![String::new(); count],
++    };
++    writer.read_spaces(list);
++    writer.write_items(list);
++    writer.objects
++}
++
++impl Writer<'_> {
++    fn read_spaces(&mut self, list: &BuiltDisplayList) {
++        let mut objects = 0;
++        let count = self.objects.len();
++        list.iter_spatial_tree(|item| {
++            let (id, parent, transform) = match item {
++                SpatialTreeItem::ReferenceFrame(frame) => {
++                    let transform = match &frame.reference_frame.transform {
++                        ReferenceTransformBinding::Static { binding } => match binding {
++                            webrender_api::PropertyBinding::Value(value) |
++                            webrender_api::PropertyBinding::Binding(_, value) => affine(value),
++                        },
++                        ReferenceTransformBinding::Computed { .. } => Affine::IDENTITY,
++                    };
++                    let origin = (f64::from(frame.origin.x), f64::from(frame.origin.y));
++                    let transform = Affine::translate(origin) * transform;
++                    // The outermost frames belong to the `foreignObject` elements, because the
++                    // rest of an SVG has no CSS boxes.
++                    if !self.spaces.contains_key(&frame.parent_spatial_id) {
++                        if objects < count {
++                            let space = Space {
++                                object: objects,
++                                transform: Affine::IDENTITY,
++                            };
++                            self.spaces.insert(frame.reference_frame.id, space);
++                        }
++                        objects += 1;
++                        return;
++                    }
++                    (frame.reference_frame.id, frame.parent_spatial_id, transform)
++                },
++                SpatialTreeItem::ScrollFrame(frame) => {
++                    (frame.scroll_frame_id, frame.parent_space, Affine::IDENTITY)
++                },
++                SpatialTreeItem::StickyFrame(frame) => {
++                    (frame.id, frame.parent_spatial_id, Affine::IDENTITY)
++                },
++                SpatialTreeItem::Invalid => return,
++            };
++            if let Some(parent) = self.spaces.get(&parent).copied() {
++                let space = Space {
++                    object: parent.object,
++                    transform: parent.transform * transform,
++                };
++                self.spaces.insert(id, space);
++            }
++        });
++    }
++
++    fn write_items(&mut self, list: &BuiltDisplayList) {
++        // What to close at the end of each stacking context.
++        let mut contexts: Vec<Option<(usize, usize)>> = Vec::new();
++        let mut items = list.iter();
++        while let Some(item) = items.next() {
++            match item.item() {
++                DisplayItem::RectClip(clip) => {
++                    let rect = rect(clip.clip_rect);
++                    self.clips.insert(
++                        clip.id,
++                        Clip {
++                            space: clip.spatial_id,
++                            rect,
++                            path: rect.to_path(TOLERANCE),
++                            is_rectangle: true,
++                            mode: ClipMode::Clip,
++                        },
++                    );
++                },
++                DisplayItem::RoundedRectClip(clip) => {
++                    let bounds = rect(clip.clip.rect);
++                    self.clips.insert(
++                        clip.id,
++                        Clip {
++                            space: clip.spatial_id,
++                            rect: bounds,
++                            path: rounded_rect(bounds, &clip.clip.radii),
++                            is_rectangle: clip.clip.radii.is_zero(),
++                            mode: clip.clip.mode,
++                        },
++                    );
++                },
++                DisplayItem::ClipChain(chain) => {
++                    let chain_data = ClipChain {
++                        parent: chain.parent,
++                        clips: item.clip_chain_items().iter().collect(),
++                    };
++                    self.chains.insert(chain.id, chain_data);
++                },
++                DisplayItem::PushStackingContext(context) => {
++                    let Some(space) = self.spaces.get(&context.spatial_id).copied() else {
++                        contexts.push(None);
++                        continue;
++                    };
++                    let context = &context.stacking_context;
++                    let (mut start, mut depth) = (String::new(), 1);
++                    if let Some(chain) = context.clip_chain_id {
++                        depth += self.start_clips(&mut start, chain, space.object, None);
++                    }
++                    let mut style = String::new();
++                    if let Some(mode) = blend_mode(context.mix_blend_mode) {
++                        let _ = write!(style, "mix-blend-mode:{mode};");
++                    }
++                    let filters = item.filters();
++                    write_filters(&mut style, filters.iter());
++                    let _ = write!(start, "<g style=\"isolation:isolate;{style}\">");
++                    self.objects[space.object].push_str(&start);
++                    contexts.push(Some((space.object, depth)));
++                },
++                DisplayItem::PopStackingContext => {
++                    if let Some(Some((object, depth))) = contexts.pop() {
++                        self.objects[object].push_str(&"</g>".repeat(depth));
++                    }
++                },
++                DisplayItem::Rectangle(rectangle) => {
++                    let color = match rectangle.color {
++                        webrender_api::PropertyBinding::Value(color) |
++                        webrender_api::PropertyBinding::Binding(_, color) => color,
++                    };
++                    let bounds = rect(rectangle.bounds).intersect(rect(rectangle.common.clip_rect));
++                    if color.a > 0. && bounds.area() > 0. {
++                        let shape = path(&bounds.to_path(TOLERANCE), &fill(color));
++                        self.write_item(&rectangle.common, &shape, bounds);
++                    }
++                },
++                DisplayItem::Text(text) => {
++                    let mut glyphs = String::new();
++                    for glyph in item.glyphs().iter() {
++                        if let Some(outline) = self
++                            .resources
++                            .fonts
++                            .glyph_outline(text.font_key, glyph.index)
++                        {
++                            let _ = write!(
++                                glyphs,
++                                "<path transform=\"translate({} {})\" d=\"{outline}\"/>",
++                                glyph.point.x, glyph.point.y
++                            );
++                        }
++                    }
++                    if !glyphs.is_empty() && text.color.a > 0. {
++                        let glyphs = format!("<g {}>{glyphs}</g>", fill(text.color));
++                        self.write_clipped_item(&text.common, &glyphs);
++                    }
++                },
++                DisplayItem::Line(line) => {
++                    let area = rect(line.area);
++                    let shape = if line.style == LineStyle::Solid {
++                        path(&area.to_path(TOLERANCE), &fill(line.color))
++                    } else {
++                        // TODO: Draw waves.
++                        let center = area.center();
++                        let (from, to, width) = match line.orientation {
++                            LineOrientation::Horizontal => (
++                                Point::new(area.x0, center.y),
++                                Point::new(area.x1, center.y),
++                                area.height(),
++                            ),
++                            LineOrientation::Vertical => (
++                                Point::new(center.x, area.y0),
++                                Point::new(center.x, area.y1),
++                                area.width(),
++                            ),
++                        };
++                        let style = match line.style {
++                            LineStyle::Dotted => BorderStyle::Dotted,
++                            LineStyle::Dashed => BorderStyle::Dashed,
++                            _ => BorderStyle::Solid,
++                        };
++                        stroke(from, to, width, style, line.color)
++                    };
++                    self.write_clipped_item(&line.common, &shape);
++                },
++                DisplayItem::Border(border) => self.write_border(border),
++                DisplayItem::Image(image) => {
++                    let bounds = rect(image.bounds);
++                    if let Some(image_markup) = self.resources.images.get(&image.image_key) {
++                        let markup = place(
++                            &(image_markup.draw)(bounds.width(), bounds.height()),
++                            bounds.origin(),
++                        );
++                        if image_markup.overflows {
++                            self.write_item(&image.common, &markup, Rect::ZERO.inflate(1e5, 1e5));
++                        } else {
++                            self.write_clipped_item(&image.common, &markup);
++                        }
++                    }
++                },
++                DisplayItem::RepeatingImage(image) => {
++                    if let Some(image_markup) = self.resources.images.get(&image.image_key) {
++                        let tile = (image_markup.draw)(
++                            f64::from(image.stretch_size.width),
++                            f64::from(image.stretch_size.height),
++                        );
++                        self.write_tiles(
++                            &image.common,
++                            image.bounds,
++                            image.stretch_size,
++                            image.tile_spacing,
++                            &tile,
++                        );
++                    }
++                },
++                DisplayItem::Gradient(gradient) => {
++                    let line = &gradient.gradient;
++                    let markup = format!(
++                        "<linearGradient x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"",
++                        line.start_point.x, line.start_point.y, line.end_point.x, line.end_point.y
++                    );
++                    self.write_gradient(
++                        &gradient.common,
++                        (gradient.bounds, gradient.tile_size, gradient.tile_spacing),
++                        ("linearGradient", &markup),
++                        line.extend_mode,
++                        item.gradient_stops().iter(),
++                    );
++                },
++                DisplayItem::RadialGradient(gradient) => {
++                    let circle = &gradient.gradient;
++                    let radius = circle.radius;
++                    let markup = format!(
++                        "<radialGradient cx=\"0\" cy=\"0\" r=\"{}\" fr=\"{}\" \
++                         gradientTransform=\"translate({} {}) scale({} {})\"",
++                        circle.end_offset,
++                        circle.start_offset,
++                        circle.center.x,
++                        circle.center.y,
++                        radius.width,
++                        radius.height
++                    );
++                    self.write_gradient(
++                        &gradient.common,
++                        (gradient.bounds, gradient.tile_size, gradient.tile_spacing),
++                        ("radialGradient", &markup),
++                        circle.extend_mode,
++                        item.gradient_stops().iter(),
++                    );
++                },
++                _ => {},
++            }
++        }
++    }
++
++    fn next_id(&mut self) -> String {
++        self.ids += 1;
++        format!("{}-{}", self.prefix, self.ids)
++    }
++
++    /// Open a group for each clip of the chain that is not in `without`, and return how many
++    /// there are.
++    fn start_clips(
++        &mut self,
++        output: &mut String,
++        chain: ClipChainId,
++        object: usize,
++        bounds: Option<(Affine, Rect)>,
++    ) -> usize {
++        let mut depth = 0;
++        let mut next = Some(chain);
++        // The chains are in a tree, unless the display list is broken.
++        for _ in 0..self.chains.len() {
++            let Some(chain) = next.and_then(|chain| self.chains.get(&chain)) else {
++                break;
++            };
++            next = chain.parent;
++            for id in chain.clips.clone() {
++                let Some(clip) = self.clips.get(&id) else {
++                    continue;
++                };
++                // The caller applies clips from outside of the element.
++                let Some(space) = self
++                    .spaces
++                    .get(&clip.space)
++                    .filter(|space| space.object == object)
++                else {
++                    continue;
++                };
++                let mut path = clip.path.clone();
++                let transform = space.transform;
++                if clip.mode == ClipMode::ClipOut {
++                    let everything = clip.rect.inflate(1e5, 1e5);
++                    path.extend(everything.path_elements(TOLERANCE));
++                } else if clip.is_rectangle &&
++                    let Some((item_transform, item)) = bounds &&
++                    transform == item_transform &&
++                    clip.rect.union(item) == clip.rect
++                {
++                    continue;
++                }
++                let path = path.to_svg();
++                let id = self.next_id();
++                let _ = write!(
++                    output,
++                    "<clipPath id=\"{id}\"><path clip-rule=\"evenodd\" transform=\"{}\" \
++                     d=\"{path}\"/></clipPath><g clip-path=\"url(#{id})\">",
++                    matrix(transform)
++                );
++                depth += 1;
++            }
++        }
++        depth
++    }
++
++    /// Write an item that draws only inside of `bounds`.
++    fn write_item(&mut self, common: &CommonItemProperties, markup: &str, bounds: Rect) {
++        let Some(space) = self.spaces.get(&common.spatial_id).copied() else {
++            return;
++        };
++        let mut output = String::new();
++        let depth = self.start_clips(
++            &mut output,
++            common.clip_chain_id,
++            space.object,
++            Some((space.transform, bounds)),
++        );
++        let _ = write!(
++            output,
++            "<g transform=\"{}\">{markup}</g>",
++            matrix(space.transform)
++        );
++        output.push_str(&"</g>".repeat(depth));
++        self.objects[space.object].push_str(&output);
++    }
++
++    /// Write an item that can draw outside of its clip rectangle.
++    fn write_clipped_item(&mut self, common: &CommonItemProperties, markup: &str) {
++        let bounds = rect(common.clip_rect);
++        if bounds.area() <= 0. {
++            return;
++        }
++        let id = self.next_id();
++        let markup = format!(
++            "<clipPath id=\"{id}\">{}</clipPath><g clip-path=\"url(#{id})\">{markup}</g>",
++            path(&bounds.to_path(TOLERANCE), "")
++        );
++        self.write_item(common, &markup, bounds);
++    }
++
++    fn write_tiles(
++        &mut self,
++        common: &CommonItemProperties,
++        bounds: LayoutRect,
++        tile_size: LayoutSize,
++        spacing: LayoutSize,
++        tile: &str,
++    ) {
++        let bounds = rect(bounds);
++        let (width, height) = (
++            f64::from(tile_size.width + spacing.width),
++            f64::from(tile_size.height + spacing.height),
++        );
++        if width <= 0. || height <= 0. {
++            return;
++        }
++        if width >= bounds.width() && height >= bounds.height() {
++            return self.write_clipped_item(common, &place(tile, bounds.origin()));
++        }
++        let area = bounds.intersect(rect(common.clip_rect));
++        if area.area() <= 0. {
++            return;
++        }
++        let id = self.next_id();
++        let markup = format!(
++            "<pattern id=\"{id}\" x=\"{}\" y=\"{}\" width=\"{width}\" height=\"{height}\" \
++             patternUnits=\"userSpaceOnUse\">{tile}</pattern>{}",
++            bounds.x0,
++            bounds.y0,
++            path(&area.to_path(TOLERANCE), &format!("fill=\"url(#{id})\""))
++        );
++        self.write_item(common, &markup, area);
++    }
++
++    fn write_gradient(
++        &mut self,
++        common: &CommonItemProperties,
++        (bounds, tile_size, spacing): (LayoutRect, LayoutSize, LayoutSize),
++        (name, start): (&str, &str),
++        extend_mode: ExtendMode,
++        stops: impl Iterator<Item = GradientStop>,
++    ) {
++        let id = self.next_id();
++        let spread = match extend_mode {
++            ExtendMode::Clamp => "pad",
++            ExtendMode::Repeat => "repeat",
++        };
++        let mut markup = format!(
++            "{start} id=\"{id}\" gradientUnits=\"userSpaceOnUse\" spreadMethod=\"{spread}\">"
++        );
++        for stop in stops {
++            let _ = write!(
++                markup,
++                "<stop offset=\"{}\" stop-color=\"{}\" stop-opacity=\"{}\"/>",
++                stop.offset,
++                rgb(stop.color),
++                stop.color.a
++            );
++        }
++        let area = Rect::new(
++            0.,
++            0.,
++            f64::from(tile_size.width),
++            f64::from(tile_size.height),
++        );
++        let _ = write!(
++            markup,
++            "</{name}>{}",
++            path(&area.to_path(TOLERANCE), &format!("fill=\"url(#{id})\""))
++        );
++        self.write_tiles(common, bounds, tile_size, spacing, &markup);
++    }
++
++    fn write_border(&mut self, border: &BorderDisplayItem) {
++        let BorderDetails::Normal(details) = &border.details else {
++            return;
++        };
++        let outer = rect(border.bounds);
++        let widths = SideOffsets2D::<f64, LayoutPixel>::new(
++            border.widths.top.into(),
++            border.widths.right.into(),
++            border.widths.bottom.into(),
++            border.widths.left.into(),
++        );
++        let inner = Rect::new(
++            outer.x0 + widths.left,
++            outer.y0 + widths.top,
++            (outer.x1 - widths.right).max(outer.x0 + widths.left),
++            (outer.y1 - widths.bottom).max(outer.y0 + widths.top),
++        );
++        let mut ring = rounded_rect(outer, &details.radius);
++        ring.extend(rounded_rect(inner, &inner_radius(&details.radius, border)));
++
++        let sides = [
++            (details.top, widths.top),
++            (details.right, widths.right),
++            (details.bottom, widths.bottom),
++            (details.left, widths.left),
++        ];
++        let is_solid =
++            |side: &BorderSide| !matches!(side.style, BorderStyle::Dotted | BorderStyle::Dashed);
++        let is_visible =
++            |side: &BorderSide| !matches!(side.style, BorderStyle::None | BorderStyle::Hidden);
++        let visible = || sides.iter().filter(|(_, width)| *width > 0.);
++        let Some((first, _)) = visible().next() else {
++            return;
++        };
++        if visible()
++            .all(|(side, _)| is_visible(side) && is_solid(side) && side.color == first.color)
++        {
++            let ring = path(
++                &ring,
++                &format!("fill-rule=\"evenodd\" {}", fill(first.color)),
++            );
++            return self.write_clipped_item(&border.common, &ring);
++        }
++
++        let corners = |rect: Rect| {
++            [
++                Point::new(rect.x0, rect.y0),
++                Point::new(rect.x1, rect.y0),
++                Point::new(rect.x1, rect.y1),
++                Point::new(rect.x0, rect.y1),
++            ]
++        };
++        let (outside, inside) = (corners(outer), corners(inner));
++        let mut markup = String::new();
++        for (index, (side, width)) in sides.iter().enumerate() {
++            if *width <= 0. || !is_visible(side) {
++                continue;
++            }
++            let next = (index + 1) % 4;
++            if is_solid(side) {
++                let mut shape = BezPath::new();
++                shape.move_to(outside[index]);
++                shape.line_to(outside[next]);
++                shape.line_to(inside[next]);
++                shape.line_to(inside[index]);
++                shape.close_path();
++                markup.push_str(&path(&shape, &fill(side.color)));
++            } else {
++                let (mut from, mut to) = (outside[index], outside[next]);
++                let offset = width / 2.;
++                match index {
++                    0 => (from.y, to.y) = (outer.y0 + offset, outer.y0 + offset),
++                    1 => (from.x, to.x) = (outer.x1 - offset, outer.x1 - offset),
++                    2 => (from.y, to.y) = (outer.y1 - offset, outer.y1 - offset),
++                    _ => (from.x, to.x) = (outer.x0 + offset, outer.x0 + offset),
++                }
++                markup.push_str(&stroke(from, to, *width, side.style, side.color));
++            }
++        }
++        if !details.radius.is_zero() {
++            let id = self.next_id();
++            markup = format!(
++                "<clipPath id=\"{id}\">{}</clipPath><g clip-path=\"url(#{id})\">{markup}</g>",
++                path(&ring, "clip-rule=\"evenodd\"")
++            );
++        }
++        self.write_clipped_item(&border.common, &markup);
++    }
++}
++
++fn affine(transform: &LayoutTransform) -> Affine {
++    let [a, b, c, d, e, f] = transform.to_2d().to_array().map(f64::from);
++    Affine::new([a, b, c, d, e, f])
++}
++
++fn matrix(transform: Affine) -> String {
++    let [a, b, c, d, e, f] = transform.as_coeffs();
++    format!("matrix({a} {b} {c} {d} {e} {f})")
++}
++
++fn rect(rect: LayoutRect) -> Rect {
++    let rect = rect.to_f64();
++    Rect::new(rect.min.x, rect.min.y, rect.max.x, rect.max.y)
++}
++
++fn place(markup: &str, origin: Point) -> String {
++    format!(
++        "<g transform=\"translate({} {})\">{markup}</g>",
++        origin.x, origin.y
++    )
++}
++
++fn path(path: &BezPath, attributes: &str) -> String {
++    format!("<path d=\"{}\" {attributes}/>", path.to_svg())
++}
++
++fn stroke(from: Point, to: Point, width: f64, style: BorderStyle, color: ColorF) -> String {
++    let length = from.distance(to);
++    let (dash, cap) = match style {
++        BorderStyle::Dotted => (0., "round"),
++        BorderStyle::Dashed => (2. * width, "butt"),
++        _ => (length, "butt"),
++    };
++    // Fit a whole number of dashes, with one at each end.
++    let period = if style == BorderStyle::Dotted {
++        2. * width
++    } else {
++        3. * width
++    };
++    let (mut from, mut to, mut available) = (from, to, length - dash);
++    if style == BorderStyle::Dotted && length > width {
++        let inset = (to - from) / length * (width / 2.);
++        (from, to) = (from + inset, to - inset);
++        available -= width;
++    }
++    let count = (available / period).round().max(1.);
++    let gap = (available / count - dash).max(0.);
++    format!(
++        "<path d=\"M{} {}L{} {}\" stroke=\"{}\" stroke-opacity=\"{}\" stroke-width=\"{width}\" \
++         stroke-linecap=\"{cap}\" stroke-dasharray=\"{dash} {gap}\"/>",
++        from.x,
++        from.y,
++        to.x,
++        to.y,
++        rgb(color),
++        color.a
++    )
++}
++
++fn rgb(color: ColorF) -> String {
++    let [r, g, b] =
++        [color.r, color.g, color.b].map(|value| (value.clamp(0., 1.) * 255.).round() as u8);
++    format!("#{r:02x}{g:02x}{b:02x}")
++}
++
++fn fill(color: ColorF) -> String {
++    format!("fill=\"{}\" fill-opacity=\"{}\"", rgb(color), color.a)
++}
++
++/// The corners can be elliptical, which `kurbo` has no shape for.
++fn rounded_rect(rect: Rect, radius: &BorderRadius) -> BezPath {
++    if radius.is_zero() {
++        return rect.to_path(TOLERANCE);
++    }
++    let corners = [
++        radius.top_left,
++        radius.top_right,
++        radius.bottom_right,
++        radius.bottom_left,
++    ];
++    if corners.iter().all(|corner| corner.width == corner.height) {
++        let [a, b, c, d] = corners.map(|corner| f64::from(corner.width));
++        return RoundedRect::from_rect(rect, RoundedRectRadii::new(a, b, c, d)).to_path(TOLERANCE);
++    }
++    // The distance of the control points of a curve that is close to a quarter of a circle.
++    const CONTROL: f64 = 0.552_284_75;
++    let [tl, tr, br, bl] = corners.map(|corner| corner.to_f64());
++    let k = 1. - CONTROL;
++    let Rect { x0, y0, x1, y1 } = rect;
++    let mut path = BezPath::new();
++    path.move_to((x0 + tl.width, y0));
++    path.line_to((x1 - tr.width, y0));
++    path.curve_to(
++        (x1 - tr.width * k, y0),
++        (x1, y0 + tr.height * k),
++        (x1, y0 + tr.height),
++    );
++    path.line_to((x1, y1 - br.height));
++    path.curve_to(
++        (x1, y1 - br.height * k),
++        (x1 - br.width * k, y1),
++        (x1 - br.width, y1),
++    );
++    path.line_to((x0 + bl.width, y1));
++    path.curve_to(
++        (x0 + bl.width * k, y1),
++        (x0, y1 - bl.height * k),
++        (x0, y1 - bl.height),
++    );
++    path.line_to((x0, y0 + tl.height));
++    path.curve_to(
++        (x0, y0 + tl.height * k),
++        (x0 + tl.width * k, y0),
++        (x0 + tl.width, y0),
++    );
++    path.close_path();
++    path
++}
++
++fn inner_radius(radius: &BorderRadius, border: &BorderDisplayItem) -> BorderRadius {
++    let widths = &border.widths;
++    let shrink = |corner: LayoutSize, horizontal: f32, vertical: f32| {
++        let (width, height) = (corner.width - horizontal, corner.height - vertical);
++        if width <= 0. || height <= 0. {
++            LayoutSize::zero()
++        } else {
++            LayoutSize::new(width, height)
++        }
++    };
++    BorderRadius {
++        top_left: shrink(radius.top_left, widths.left, widths.top),
++        top_right: shrink(radius.top_right, widths.right, widths.top),
++        bottom_left: shrink(radius.bottom_left, widths.left, widths.bottom),
++        bottom_right: shrink(radius.bottom_right, widths.right, widths.bottom),
++    }
++}
++
++fn write_filters(style: &mut String, filters: impl Iterator<Item = FilterOp>) {
++    let mut functions = String::new();
++    for filter in filters {
++        let _ = match filter {
++            FilterOp::Opacity(_, value) => write!(functions, "opacity({value}) "),
++            FilterOp::Blur(x, _) => write!(functions, "blur({x}px) "),
++            FilterOp::Brightness(value) => write!(functions, "brightness({value}) "),
++            FilterOp::Contrast(value) => write!(functions, "contrast({value}) "),
++            FilterOp::Grayscale(value) => write!(functions, "grayscale({value}) "),
++            FilterOp::HueRotate(value) => write!(functions, "hue-rotate({value}deg) "),
++            FilterOp::Invert(value) => write!(functions, "invert({value}) "),
++            FilterOp::Saturate(value) => write!(functions, "saturate({value}) "),
++            FilterOp::Sepia(value) => write!(functions, "sepia({value}) "),
++            _ => Ok(()),
++        };
++    }
++    if !functions.is_empty() {
++        let _ = write!(style, "filter:{functions};");
++    }
++}
++
++fn blend_mode(mode: MixBlendMode) -> Option<&'static str> {
++    Some(match mode {
++        MixBlendMode::Multiply => "multiply",
++        MixBlendMode::Screen => "screen",
++        MixBlendMode::Overlay => "overlay",
++        MixBlendMode::Darken => "darken",
++        MixBlendMode::Lighten => "lighten",
++        MixBlendMode::ColorDodge => "color-dodge",
++        MixBlendMode::ColorBurn => "color-burn",
++        MixBlendMode::HardLight => "hard-light",
++        MixBlendMode::SoftLight => "soft-light",
++        MixBlendMode::Difference => "difference",
++        MixBlendMode::Exclusion => "exclusion",
++        MixBlendMode::Hue => "hue",
++        MixBlendMode::Saturation => "saturation",
++        MixBlendMode::Color => "color",
++        MixBlendMode::Luminosity => "luminosity",
++        MixBlendMode::Normal | MixBlendMode::PlusLighter => return None,
++    })
++}
+diff --git a/components/script/dom/svg/foreignobjectimage.rs b/components/script/dom/svg/foreignobjectimage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8376ca16f732dd1b8f478f0dd58ab014c70e8069
+--- /dev/null
++++ b/components/script/dom/svg/foreignobjectimage.rs
+@@ -0,0 +1,628 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Shows the HTML in the `foreignObject` elements of an SVG that is used as an image. The image
++//! decoder only knows SVG, so lay out the document of the image here and replace the content of
++//! these elements with SVG that looks the same.
++//! <https://svgwg.org/svg2-draft/conform.html#secure-static-mode>
++
++use std::sync::Arc;
++use std::sync::mpsc::{Receiver, channel};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use base64::Engine;
++use data_url::DataUrl;
++use embedder_traits::ViewportDetails;
++use euclid::{Scale, Size2D};
++use fonts::FontContext;
++use html5ever::{local_name, ns};
++use js::context::JSContext;
++use layout_api::{
++    BoxAreaType, Layout, PendingImage, PendingImageState, PendingRasterizationImage, ReflowGoal,
++    ReflowRequest, ReflowRequestRestyle, RestyleReason,
++};
++use markup5ever::QualName;
++use net_traits::image_cache::{
++    Image, ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
++    ImageOrMetadataAvailable, ImageResponse, PendingImageId, RasterizationResult,
++};
++use net_traits::request::RequestId;
++use net_traits::{
++    FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
++};
++use paint_api::display_list::PaintDisplayListInfo;
++use paint_api::{CrossProcessPaintApi, PaintMessage, SerializableDisplayListPayload};
++use pixels::EncodedImageType;
++use rustc_hash::FxHashMap;
++use script_traits::DocumentActivity;
++use servo_base::generic_channel::GenericReceiver;
++use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
++use style::properties::LonghandId;
++use style::values::computed::Overflow;
++use webrender_api::{
++    BuiltDisplayList, BuiltDisplayListDescriptor, DisplayListPayload, IdNamespace, ImageKey,
++};
++
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
++use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
++use crate::dom::html::embedded_content::htmlimageelement::HTMLImageElement;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
++use crate::dom::servoparser::ServoParser;
++use crate::dom::svg::displaylistsvg::{ImageMarkup, Resources, write_display_list};
++use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgsvgelement::{RESOLVED_GEOMETRY_ATTRIBUTE, SVGSVGElement};
++use crate::dom::xml::xmlserialization::serialize_node;
++use crate::event_loop::document_loader::DocumentLoader;
++use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
++
++/// The size of an SVG image without a size of its own.
++const DEFAULT_SIZE: (f32, f32) = (300., 150.);
++
++/// Each pass of layout can discover more images.
++const MAX_PASSES: usize = 8;
++
++/// How long to wait for a font or the image decoder. Their data is already in memory.
++const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
++
++/// Draw the `foreignObject` elements of the images that `page` loads.
++pub(crate) fn draw_foreign_objects_of_images(page: &Document) {
++    let task_source = page
++        .owner_global()
++        .task_manager()
++        .networking_task_source()
++        .to_sendable();
++    let pipeline_id = page.pipeline_id();
++    page.image_cache()
++        .set_foreign_object_painter(Box::new(move |source, callback| {
++            if !may_have_foreign_objects(&source) {
++                return callback(source);
++            }
++            task_source.queue(task!(replace_foreign_objects: move |cx| {
++                let drawn = ScriptThread::find_document(pipeline_id)
++                    .and_then(|page| draw_foreign_objects(cx, &page, &source));
++                callback(drawn.map_or(source, Arc::new));
++            }));
++        }));
++}
++
++/// Whether an SVG document contains elements that [`draw_foreign_objects`] is for.
++fn may_have_foreign_objects(source: &[u8]) -> bool {
++    let contains = |text: &str| {
++        source
++            .windows(text.len())
++            .any(|window| window == text.as_bytes())
++    };
++    contains("foreignObject") && !contains(RESOLVED_GEOMETRY_ATTRIBUTE)
++}
++
++type DisplayListMessage = (
++    BuiltDisplayListDescriptor,
++    // Layout sends the rest only if this still exists.
++    GenericReceiver<PaintDisplayListInfo>,
++    GenericReceiver<SerializableDisplayListPayload>,
++);
++
++/// The document of an image, with a layout of its own that nothing else can see.
++struct ImageDocument {
++    document: DomRoot<Document>,
++    layout: Box<dyn Layout>,
++    image_cache: Arc<dyn ImageCache>,
++    font_context: Arc<FontContext>,
++    display_lists: Receiver<DisplayListMessage>,
++    /// Images that are ready, by the key in the display list. An inline SVG is drawn from its
++    /// element, which keeps it sharp.
++    images: FxHashMap<ImageKey, String>,
++    inline_svgs: FxHashMap<ImageKey, DomRoot<SVGSVGElement>>,
++}
++
++/// Replace what is in the `foreignObject` elements of an SVG image with SVG. Returns `None` if
++/// there is nothing to replace. `page` is the document that shows the image.
++fn draw_foreign_objects(cx: &mut JSContext, page: &Document, source: &[u8]) -> Option<Vec<u8>> {
++    let mut image = ImageDocument::new(cx, page, source)?;
++    let root = image.document.GetDocumentElement()?;
++    root.downcast::<SVGSVGElement>()?;
++    image.lay_out(cx);
++    let list = image.take_display_list()?;
++
++    // The elements with a CSS box, in document order.
++    let objects: Vec<_> = root
++        .upcast::<Node>()
++        .traverse_preorder(ShadowIncluding::No)
++        .filter_map(DomRoot::downcast::<SVGForeignObjectElement>)
++        .filter(|object| {
++            let node = object.upcast::<Node>();
++            image.has_box(node) &&
++                !node
++                    .ancestors()
++                    .any(|ancestor| ancestor.is::<SVGForeignObjectElement>())
++        })
++        .collect();
++
++    let resources = image.resources();
++    // The markup of the image can't guess these.
++    let prefix = format!("servo-{}", uuid::Uuid::new_v4().simple());
++    let contents = write_display_list(&list, &resources, &prefix, objects.len());
++
++    let mut replacements = Vec::new();
++    for (index, (object, content)) in objects.iter().zip(contents).enumerate() {
++        let (x, y) = position(cx, object);
++        let marker = format!("{prefix}-object-{index}");
++        replace_with_group(cx, object.upcast(), &marker);
++        replacements.push((
++            format!("<!--{marker}-->"),
++            format!("<g transform=\"translate({x} {y})\">{content}</g>"),
++        ));
++    }
++    let mut markup = String::from(serialize_node(cx, root.upcast(), false).ok()?);
++    for (marker, content) in replacements {
++        markup = markup.replacen(&marker, &content, 1);
++    }
++    Some(markup.into_bytes())
++}
++
++impl ImageDocument {
++    fn new(cx: &mut JSContext, page: &Document, source: &[u8]) -> Option<Self> {
++        let (sender, display_lists) = channel();
++        let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |message| {
++            if let PaintMessage::SendDisplayList {
++                display_list_descriptor,
++                display_list_info_receiver,
++                display_list_data_receiver,
++                ..
++            } = message
++            {
++                let _ = sender.send((
++                    display_list_descriptor,
++                    display_list_info_receiver,
++                    display_list_data_receiver,
++                ));
++            }
++        })));
++        let pipeline_id = page.pipeline_id();
++        let url = ServoUrl::parse("about:blank").ok()?;
++        let (document, layout, image_cache, font_context) = with_script_thread(|script_thread| {
++            let config = script_thread.layout_config_for_image(
++                page.window(),
++                url.clone(),
++                viewport_details(DEFAULT_SIZE.0, DEFAULT_SIZE.1),
++                paint_api,
++            );
++            let image_cache = config.image_cache.clone();
++            let font_context = config.font_context.clone();
++            // The display list only has to tell the images apart.
++            let keys = (0..1024).map(|key| ImageKey::new(IdNamespace(0), key));
++            image_cache.dispatch_fill_key_cache_with_batch_of_keys(keys.collect());
++            let document = Document::new(
++                cx,
++                page.window(),
++                HasBrowsingContext::No,
++                Some(url.clone()),
++                None,
++                MutableOrigin::new(ImmutableOrigin::new_opaque()),
++                None,
++                IsHTMLDocument::NonHTMLDocument,
++                "image/svg+xml".parse().ok(),
++                None,
++                DocumentActivity::Inactive,
++                DocumentLoader::new(&page.loader()),
++                None,
++                None,
++                false,
++                false,
++                Some(page.insecure_requests_policy()),
++                false,
++                page.custom_element_reaction_stack(),
++                page.creation_sandboxing_flag_set(),
++                pipeline_id,
++                image_cache.clone(),
++            );
++            let layout = script_thread.create_layout(config);
++            Some((document, layout, image_cache, font_context))
++        })?;
++        document.mark_as_svg_image();
++        let source = String::from_utf8_lossy(source).into_owned();
++        if !ServoParser::parse_xml_document(cx, &document, Some(source.into()), url, None) {
++            return None;
++        }
++        Some(Self {
++            document,
++            layout,
++            image_cache,
++            font_context,
++            display_lists,
++            images: Default::default(),
++            inline_svgs: Default::default(),
++        })
++    }
++
++    fn lay_out(&mut self, cx: &mut JSContext) {
++        self.document.add_stylesheets_to_layout(&mut *self.layout);
++        // Nothing scrolls in an image, so don't skip what `content-visibility: auto` is on.
++        let elements = self
++            .document
++            .upcast::<Node>()
++            .traverse_preorder(ShadowIncluding::Yes)
++            .filter(|node| node.is::<Element>())
++            .map(|node| node.to_opaque())
++            .collect();
++        self.layout.set_relevant_auto_contents(elements);
++        self.load_image_elements(cx);
++        for _ in 0..MAX_PASSES {
++            let Some(result) = self.reflow(cx) else {
++                return;
++            };
++            let mut changed = Vec::new();
++            for node in result.pending_svg_elements_for_serialization {
++                #[expect(unsafe_code)]
++                let node = unsafe { from_untrusted_node_address(node) };
++                // The image itself shows the rest of its SVG.
++                let is_root = node
++                    .GetParentNode()
++                    .is_some_and(|parent| parent.is::<Document>());
++                if let Some(svg) = node.downcast::<SVGSVGElement>().filter(|_| !is_root) {
++                    svg.serialize_and_cache_subtree(cx);
++                    changed.push(node);
++                }
++            }
++            for image in result.pending_images {
++                changed.extend(self.load_image(image));
++            }
++            for image in result.pending_rasterization_images {
++                changed.extend(self.rasterize_image(image));
++            }
++            if self.wait_for_fonts() {
++                self.document.dirty_all_nodes_after_font_change(cx.no_gc());
++                continue;
++            }
++            if changed.is_empty() {
++                return;
++            }
++            for node in changed {
++                node.dirty(cx.no_gc(), NodeDamage::Other);
++            }
++        }
++    }
++
++    /// Wait for fonts in the document. Returns whether there are new ones.
++    fn wait_for_fonts(&self) -> bool {
++        let start = Instant::now();
++        while self.font_context.web_fonts_still_loading() > 0 && start.elapsed() < LOAD_TIMEOUT {
++            thread::sleep(Duration::from_millis(1));
++        }
++        self.font_context
++            .take_finished_web_font_loads()
++            .iter()
++            .any(|load| load.succeeded)
++    }
++
++    fn reflow(&mut self, cx: &mut JSContext) -> Option<layout_api::ReflowResult> {
++        let document = &self.document;
++        let window = document.window();
++        let root = document.GetDocumentElement()?;
++        document.id_map().resolve_all(cx.no_gc(), document.upcast());
++        let stylesheets_changed = document.flush_stylesheets_for_reflow();
++        document.clear_restyle_reasons();
++        let pending_restyles = document.drain_pending_restyles(cx.no_gc());
++        let dirty_root = document
++            .take_dirty_root()
++            .filter(|_| !stylesheets_changed)
++            .unwrap_or_else(|| root.clone());
++        let request = ReflowRequest {
++            document: document.upcast::<Node>().to_trusted_node_address(),
++            epoch: Default::default(),
++            restyle: Some(ReflowRequestRestyle {
++                reason: RestyleReason::DOMChanged | RestyleReason::StylesheetsChanged,
++                dirty_root: Some(dirty_root.upcast::<Node>().to_trusted_node_address()),
++                stylesheets_changed,
++                pending_restyles,
++            }),
++            viewport_details: image_viewport(root.downcast()?),
++            origin: document.origin().immutable().clone(),
++            reflow_goal: ReflowGoal::UpdateTheRendering,
++            animation_timeline_value: 0.,
++            animations: document.animation_manager().sets(),
++            animating_images: document.animation_manager().animating_images(),
++            highlighted_dom_node: None,
++            frame_focused: false,
++            halt_lcp: true,
++            paint_timing_eligible: false,
++            paint_timing_info: document.paint_timing_info(),
++            document_context: window.as_global_scope().web_font_context(cx.no_gc()),
++            accessibility: None,
++            new_top_layer: Vec::new(),
++            scroll_snap_preferences: Default::default(),
++            is_viewport_covered: false,
++            scroll_anchor_priority_candidate: None,
++            svg_path_clips: document.svg_path_clips(cx),
++            svg_filters: document.svg_filters(cx),
++            cross_origin_frames: Default::default(),
++            svg_masks: document.svg_masks(cx),
++            svg_paths: document.svg_paths(cx.no_gc()),
++            highlighted_text: None,
++            view_transition_captures: Vec::new(),
++        };
++        self.layout.reflow(request)
++    }
++
++    /// Load what the `img` elements show.
++    fn load_image_elements(&mut self, cx: &mut JSContext) {
++        let elements: Vec<_> = self
++            .document
++            .upcast::<Node>()
++            .traverse_preorder(ShadowIncluding::Yes)
++            .filter_map(DomRoot::downcast::<HTMLImageElement>)
++            .collect();
++        for element in elements {
++            let source = element
++                .upcast::<Element>()
++                .get_string_attribute(&local_name!("src"));
++            let Ok(url) = ServoUrl::parse(&source.str()) else {
++                continue;
++            };
++            let status = self.image_cache.get_cached_image_status(
++                url.clone(),
++                self.document.origin().immutable(),
++                None,
++            );
++            let image = match status {
++                ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
++                    image,
++                    ..
++                }) => Some(image),
++                ImageCacheResult::ReadyForRequest(id) => self.decode(id, Some(url)),
++                _ => None,
++            };
++            if let Some(image) = image {
++                if let Image::Raster(raster) = &image {
++                    self.add_raster_image(raster);
++                }
++                element.show_image(cx.no_gc(), image);
++            }
++        }
++    }
++
++    /// Load an image that the style of an element or an inline SVG needs.
++    fn load_image(&mut self, image: PendingImage) -> Option<DomRoot<Node>> {
++        let url = match image.state {
++            PendingImageState::Unrequested(url, _) => Some(url),
++            _ => None,
++        };
++        if let Image::Raster(raster) = self.decode(image.id, url)? {
++            self.add_raster_image(&raster);
++        }
++        #[expect(unsafe_code)]
++        Some(unsafe { from_untrusted_node_address(image.node) })
++    }
++
++    /// Decode an image if the document contains it. Images can't load anything else. Without a
++    /// URL, the decoder already has the data.
++    /// <https://svgwg.org/svg2-draft/conform.html#secure-static-mode>
++    fn decode(&self, id: PendingImageId, url: Option<ServoUrl>) -> Option<Image> {
++        if let Some(url) = url {
++            if url.scheme() != "data" {
++                return None;
++            }
++            let data = DataUrl::process(url.as_str()).ok()?;
++            let mime = data.mime_type().to_string();
++            let (data, _) = data.decode_to_vec().ok()?;
++            let mut metadata = Metadata::default(url);
++            metadata.set_content_type(mime.parse().ok().as_ref());
++            let request = RequestId::default();
++            for message in [
++                FetchResponseMsg::ProcessResponse(request, Ok(FetchMetadata::Unfiltered(metadata))),
++                FetchResponseMsg::ProcessResponseChunk(request, data.into()),
++                FetchResponseMsg::ProcessResponseEOF(
++                    request,
++                    Ok(()),
++                    ResourceFetchTiming::new(ResourceTimingType::None),
++                ),
++            ] {
++                self.image_cache.notify_pending_response(id, message);
++            }
++        }
++        let (sender, receiver) = channel();
++        self.image_cache.add_listener(ImageLoadListener::new(
++            Box::new(move |message| {
++                let _ = sender.send(message);
++            }),
++            self.document.pipeline_id(),
++            id,
++        ));
++        loop {
++            let ImageCacheResponseMessage::NotifyPendingImageLoadStatus(status) =
++                receiver.recv_timeout(LOAD_TIMEOUT).ok()?
++            else {
++                continue;
++            };
++            match status.response {
++                ImageResponse::MetadataLoaded(_) => continue,
++                ImageResponse::FailedToLoadOrDecode => return None,
++                ImageResponse::Loaded(image, _) => return Some(image),
++            }
++        }
++    }
++
++    fn rasterize_image(&mut self, image: PendingRasterizationImage) -> Option<DomRoot<Node>> {
++        let (sender, receiver) = channel();
++        self.image_cache.add_rasterization_complete_listener(
++            self.document.pipeline_id(),
++            image.id,
++            image.size,
++            Box::new(move |message| {
++                let _ = sender.send(message);
++            }),
++        );
++        receiver.recv_timeout(LOAD_TIMEOUT).ok()?;
++        let RasterizationResult::Image(raster) = self
++            .image_cache
++            .rasterize_vector_image(image.id, image.size, None)
++        else {
++            return None;
++        };
++        #[expect(unsafe_code)]
++        let node = unsafe { from_untrusted_node_address(image.node) };
++        let svg = DomRoot::downcast::<SVGSVGElement>(node.clone());
++        match (svg, raster.id) {
++            (Some(svg), Some(key)) if svg.serialized_image().is_some() => {
++                self.inline_svgs.insert(key, svg);
++            },
++            _ => self.add_raster_image(&raster),
++        }
++        Some(node)
++    }
++
++    fn add_raster_image(&mut self, image: &pixels::RasterImage) {
++        let Some(key) = image.id else {
++            return;
++        };
++        let mut png = Vec::new();
++        if image
++            .as_snapshot()
++            .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
++            .is_ok()
++        {
++            let data = base64::engine::general_purpose::STANDARD.encode(png);
++            self.images.insert(key, data);
++        }
++    }
++
++    fn has_box(&self, node: &Node) -> bool {
++        self.layout
++            .query_box_area(node.to_trusted_node_address(), BoxAreaType::Border, true)
++            .is_some()
++    }
++
++    fn take_display_list(&self) -> Option<BuiltDisplayList> {
++        let (descriptor, _info, receiver) = self.display_lists.try_iter().last()?;
++        let payload = receiver.recv().ok()?;
++        Some(BuiltDisplayList::from_data(
++            DisplayListPayload {
++                items_data: payload.items_data,
++                spatial_tree: payload.spatial_tree,
++            },
++            descriptor,
++        ))
++    }
++
++    fn resources(&self) -> Resources<'_> {
++        let raster = self.images.iter().map(|(key, data)| {
++            let data = data.clone();
++            let draw = Box::new(move |width, height| {
++                format!(
++                    "<image width=\"{width}\" height=\"{height}\" preserveAspectRatio=\"none\" \
++                     href=\"data:image/png;base64,{data}\"/>"
++                )
++            });
++            let markup = ImageMarkup {
++                draw,
++                overflows: false,
++            };
++            (*key, markup)
++        });
++        let inline = self.inline_svgs.iter().filter_map(|(key, svg)| {
++            let markup = svg.serialized_image()?;
++            let overflows = svg
++                .upcast::<Element>()
++                .style_without_reflow()
++                .is_some_and(|style| style.get_box().overflow_x == Overflow::Visible);
++            let draw = Box::new(move |width, height| nested_svg(&markup, width, height, overflows));
++            Some((*key, ImageMarkup { draw, overflows }))
++        });
++        Resources {
++            fonts: &self.font_context,
++            images: raster.chain(inline).collect(),
++        }
++    }
++}
++
++fn image_viewport(root: &SVGSVGElement) -> ViewportDetails {
++    let size = root.intrinsic_size();
++    let (mut width, mut height) = (size.width, size.height);
++    if let Some(ratio) = size.ratio.filter(|ratio| *ratio > 0.) {
++        width = width.or(height.map(|height| height * ratio));
++        height = height.or(width.map(|width| width / ratio));
++    }
++    viewport_details(
++        width.unwrap_or(DEFAULT_SIZE.0),
++        height.unwrap_or(DEFAULT_SIZE.1),
++    )
++}
++
++fn viewport_details(width: f32, height: f32) -> ViewportDetails {
++    ViewportDetails {
++        size: Size2D::new(width, height),
++        hidpi_scale_factor: Scale::new(1.),
++        device_size: Size2D::new(width, height),
++        embedding_theme: None,
++        hides_scrollbars: true,
++    }
++}
++
++fn position(cx: &mut JSContext, object: &SVGForeignObjectElement) -> (f32, f32) {
++    let Some(style) = object.upcast::<Element>().style_without_reflow() else {
++        return (0., 0.);
++    };
++    let element = object.upcast::<SVGGraphicsElement>();
++    let resolve = |property| {
++        element
++            .resolved_geometry(cx.no_gc(), &style, property)
++            .unwrap_or(0.)
++    };
++    (resolve(LonghandId::X), resolve(LonghandId::Y))
++}
++
++/// Put a group with a marker in place of the element. The attributes of the group give it the
++/// same transform and effects.
++fn replace_with_group(cx: &mut JSContext, object: &Element, marker: &str) {
++    let document = object.owner_document();
++    let group = Element::create(
++        cx,
++        QualName::new(None, ns!(svg), local_name!("g")),
++        None,
++        &document,
++        ElementCreator::ScriptCreated,
++        CustomElementCreationMode::Synchronous,
++        None,
++    );
++    object.copy_all_attributes_to_other_element(cx, &group);
++    let comment = document.CreateComment(cx, marker.to_string().into());
++    let _ = group.upcast::<Node>().AppendChild(cx, comment.upcast());
++    let node = object.upcast::<Node>();
++    if let Some(parent) = node.GetParentNode() {
++        let _ = parent.ReplaceChild(cx, group.upcast(), node);
++    }
++}
++
++/// Set the size of the root element in serialized markup, to use it inside of another SVG.
++fn nested_svg(markup: &str, width: f64, height: f64, overflows: bool) -> String {
++    // The serializer escapes this character in the values of attributes.
++    let end = markup.find('>').unwrap_or(markup.len());
++    let (tag, rest) = markup.split_at(end);
++    let mut tag = tag.to_string();
++    for name in [" width=\"", " height=\""] {
++        if let Some(start) = tag.find(name) &&
++            let Some(length) = tag[start + name.len()..].find('"')
++        {
++            tag.replace_range(start..start + name.len() + length + 1, "");
++        }
++    }
++    let overflow = if overflows && !tag.contains(" overflow=\"") {
++        " overflow=\"visible\""
++    } else {
++        ""
++    };
++    let name_end = tag.find([' ', '/']).unwrap_or(tag.len());
++    tag.insert_str(
++        name_end,
++        &format!(" width=\"{width}\" height=\"{height}\"{overflow}"),
++    );
++    tag + rest
++}
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index 9eda07e90add702a19f9629a8f58012a654b3a4f..998f2191211580d2c61aadb76c02b046a0a03b5c 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -4,8 +4,10 @@
+ 
+ mod animatedlist;
+ mod animation;
++mod displaylistsvg;
+ mod drawnstyle;
+ mod filter;
++pub(crate) mod foreignobjectimage;
+ mod geometry;
+ mod layers;
+ mod numeric;
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 3f1546730109cca2f34f5d9e0ac583fe4de0b7fb..927e159255c1735cf54e9085272b8208a11be116 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -10,6 +10,7 @@ use app_units::Au;
+ use atomic_refcell::AtomicRefCell;
+ use base64::Engine as _;
+ use cssparser::Parser;
++use data_url::DataUrl;
+ use dom_struct::dom_struct;
+ use euclid::Size2D;
+ use euclid::default::{Rect as UntypedRect, Transform3D};
+@@ -121,6 +122,10 @@ impl AnimationClock {
+     }
+ }
+ 
++/// Marks the copy of an inline `svg` element that the image decoder gets. The geometry
++/// attributes in it have the used values, and layout draws its `foreignObject` elements.
++pub(super) const RESOLVED_GEOMETRY_ATTRIBUTE: &str = "data-resolved-geometry";
++
+ #[dom_struct]
+ pub(crate) struct SVGSVGElement {
+     svggraphicselement: SVGGraphicsElement,
+@@ -420,7 +425,7 @@ impl SVGSVGElement {
+         // The attributes of the copy get the used values of the geometry properties.
+         element.set_attribute(
+             cx,
+-            &LocalName::from("data-resolved-geometry"),
++            &LocalName::from(RESOLVED_GEOMETRY_ATTRIBUTE),
+             String::new().into(),
+         );
+         // It also paints the background.
+@@ -1070,6 +1075,16 @@ impl SVGSVGElement {
+         image_cache.evict_completed_image(url, owner_window.origin().immutable(), &None);
+     }
+ 
++    /// The markup of the image that shows this element, if a single image does.
++    pub(super) fn serialized_image(&self) -> Option<String> {
++        if !self.layers.borrow().is_empty() {
++            return None;
++        }
++        let url = self.cached_serialized_data_url.borrow().clone()?.ok()?;
++        let (data, _) = DataUrl::process(url.as_str()).ok()?.decode_to_vec().ok()?;
++        String::from_utf8(data).ok()
++    }
++
+     pub(crate) fn invalidate_serialized_subtree(&self, no_gc: &NoGC) {
+         if let Some(animations) = self.animations.borrow_mut().as_mut() {
+             animations.clear_samples();
+@@ -1367,6 +1382,11 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+                     .upcast::<Node>()
+                     .owner_doc_for_layout()
+                     .is_svg_object_for_layout(),
++            is_image_root: element.is_root() &&
++                element
++                    .upcast::<Node>()
++                    .owner_doc_for_layout()
++                    .is_svg_image_for_layout(),
+             serialized_viewport: self.unsafe_get().serialized_viewport.get(),
+             view_box,
+             svg_id,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index d88e2b87a405216abb842fe66b9346296461f069..3eab0c116043b5e346add9d15fdf5b437e99df4c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -60,7 +60,7 @@ use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
+ use js::jsval::UndefinedValue;
+ use js::rust::ParentRuntime;
+ use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
+-use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
++use layout_api::{Layout, LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
+ use media::WindowGLContext;
+ use metrics::MAX_TASK_NS;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+@@ -169,6 +169,7 @@ use crate::dom::navigationactivation::ActivationData;
+ use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::servoparser::{ParserContext, ServoParser};
++use crate::dom::svg::foreignobjectimage::draw_foreign_objects_of_images;
+ #[cfg(feature = "devtools")]
+ use crate::dom::types::DebuggerGlobalScope;
+ #[cfg(feature = "webgpu")]
+@@ -4793,6 +4794,7 @@ impl ScriptThread {
+ 
+         // Step 10. Set window's associated Document to document.
+         window.init_document(&document);
++        draw_foreign_objects_of_images(&document);
+         if !incomplete.load_data.reload_navigation && !incomplete.load_data.history_navigation {
+             document.update_text_directives(
+                 &incomplete.load_data.load_origin,
+@@ -6084,6 +6086,48 @@ impl ScriptThread {
+         }
+     }
+ 
++    /// What the layout of an SVG image needs. It paints to `paint_api` instead of to the screen.
++    pub(crate) fn layout_config_for_image(
++        &self,
++        window: &Window,
++        url: ServoUrl,
++        viewport_details: ViewportDetails,
++        paint_api: CrossProcessPaintApi,
++    ) -> LayoutConfig {
++        let font_context = Arc::new(FontContext::new(
++            self.system_font_service.clone(),
++            paint_api.clone(),
++            self.resource_threads.clone(),
++        ));
++        font_context.mark_as_for_image();
++        let image_cache = self.image_cache_factory.create(
++            window.webview_id(),
++            window.pipeline_id(),
++            &paint_api,
++            Arc::new(SvgFontResolver::new(font_context.clone())),
++        );
++        LayoutConfig {
++            id: window.pipeline_id(),
++            webview_id: window.webview_id(),
++            url,
++            is_iframe: false,
++            script_chan: self.senders.constellation_sender.clone(),
++            image_cache,
++            font_context,
++            time_profiler_chan: self.senders.time_profiler_sender.clone(),
++            paint_api,
++            viewport_details,
++            user_stylesheets: Default::default(),
++            theme: window.webview_state().theme.get(),
++            embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
++            document_random_hasher_key: Default::default(),
++        }
++    }
++
++    pub(crate) fn create_layout(&self, config: LayoutConfig) -> Box<dyn Layout> {
++        self.layout_factory.create(config)
++    }
++
+     /// Set whether the agent cluster of a new window is origin-keyed.
+     ///
+     /// <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 293af1bbabf7aa2dae5ea85a9afb7845b530e333..68805f94944832961f159163b55289f51232ddf3 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -327,6 +327,8 @@ pub struct SVGElementData<'dom> {
+     pub view_box_ratio: Option<f32>,
+     /// The root of an SVG document embedded in an HTML object.
+     pub is_object_root: bool,
++    /// Whether this is the root of the document of an SVG image, which another SVG shows.
++    pub is_image_root: bool,
+     /// The CSS viewport used to resolve percentages in the cached SVG source.
+     pub serialized_viewport: Option<(f32, f32)>,
+     /// How the coordinate system of the content fits into the element.
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index d30638a6b89d38ec635b41d814df7f651def99ae..571f1019cf3d4b2aabb1b0bf911dbaefdb024872 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -314,6 +314,11 @@ pub trait ImageCacheFactory: Sync + Send {
+     ) -> Arc<dyn ImageCache>;
+ }
+ 
++/// Gets the source of an SVG image and calls the callback with a source in which other elements
++/// replace the `foreignObject` elements, whose HTML the image decoder doesn't know.
++pub type ForeignObjectPainter =
++    Box<dyn Fn(Arc<Vec<u8>>, Box<dyn FnOnce(Arc<Vec<u8>>) + Send>) + Send>;
++
+ /// An [`ImageCache`] manages fetching and decoding images for a single `Pipeline` for its
+ /// `Document` and all of its associated `Worker`s.
+ pub trait ImageCache: Sync + Send {
+@@ -434,6 +439,9 @@ pub trait ImageCache: Sync + Send {
+     /// Inform the image cache about a response for a pending request.
+     fn notify_pending_response(&self, id: PendingImageId, action: FetchResponseMsg);
+ 
++    /// Set what draws the HTML in SVG images. Without it, the images don't show any.
++    fn set_foreign_object_painter(&self, painter: ForeignObjectPainter);
++
+     /// Fills the image cache with a batch of keys.
+     fn dispatch_fill_key_cache_with_batch_of_keys(&self, image_keys: Vec<ImageKey>);
+ 

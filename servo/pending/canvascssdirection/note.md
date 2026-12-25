@@ -1,1 +1,0 @@
-**Use the CSS direction for text that inherits it.** With `direction = "inherit"`, text follows the CSS `direction` of the canvas element, as in Chromium and WebKit. The specification uses the `dir` attribute. `compat_canvas_css_direction_enabled` turns this off.

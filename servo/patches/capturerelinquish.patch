@@ -1,0 +1,1081 @@
+diff --git a/components/media/backends/gstreamer/capture_device.rs b/components/media/backends/gstreamer/capture_device.rs
+index 911b6f61b4d0c8ced86b67363bb65c9c53faa4e5..2d0c8dcc4aeefb5e1712ddf82863661316bc871c 100644
+--- a/components/media/backends/gstreamer/capture_device.rs
++++ b/components/media/backends/gstreamer/capture_device.rs
+@@ -17,7 +17,13 @@ use super::BACKEND_BASE_TIME;
+ const MAX_QUEUED_VIDEO_BUFFERS: u64 = 4;
+ const MAX_QUEUED_AUDIO_BUFFERS: u64 = 100;
+ 
+-type Outputs = Arc<Mutex<Vec<AppSrc>>>;
++struct Output {
++    element: AppSrc,
++    /// Whether the stream needs the device. The device is off while no stream does.
++    active: bool,
++}
++
++type Outputs = Arc<Mutex<Vec<Output>>>;
+ 
+ /// A capture device in a pipeline of its own, which hands every buffer to each stream. The streams
+ /// can then be in different pipelines, and change the media without affecting each other.
+@@ -30,8 +36,14 @@ pub struct CaptureDevice {
+ struct State {
+     /// The element for the device. `None` once the device was stopped for good.
+     source: Option<gstreamer::Element>,
+-    /// The pipeline of the device. `None` until a consumer attaches to one of the streams.
+-    pipeline: Option<gstreamer::Pipeline>,
++    /// Whether a consumer has attached to one of the streams.
++    started: bool,
++    /// Whether the device is open.
++    is_on: bool,
++    /// The pipeline of the device and its sink. `None` until the device is opened.
++    pipeline: Option<(gstreamer::Pipeline, AppSink)>,
++    /// What provides silence or black frames while the device is off, so that consumers keep going.
++    filler: Option<gstreamer::Pipeline>,
+ }
+ 
+ impl CaptureDevice {
+@@ -41,7 +53,10 @@ impl CaptureDevice {
+             outputs: Default::default(),
+             state: Mutex::new(State {
+                 source: Some(source),
++                started: false,
++                is_on: false,
+                 pipeline: None,
++                filler: None,
+             }),
+         })
+     }
+@@ -53,22 +68,32 @@ impl CaptureDevice {
+             .is_live(true)
+             .max_bytes(0)
+             .build();
+-        self.outputs.lock().unwrap().push(output.clone());
++        self.outputs.lock().unwrap().push(Output {
++            element: output.clone(),
++            active: true,
++        });
+         output
+     }
+ 
+     /// Stop providing media to one stream. The device stops for good with the last one.
+-    pub fn remove_output(&self, output: &gstreamer::Element) {
++    pub fn remove_output(self: &Arc<Self>, output: &gstreamer::Element) {
+         let mut outputs = self.outputs.lock().unwrap();
+-        outputs.retain(|other| other.upcast_ref::<gstreamer::Element>() != output);
+-        if !outputs.is_empty() {
++        outputs.retain(|other| other.element.upcast_ref::<gstreamer::Element>() != output);
++        let is_last = outputs.is_empty();
++        drop(outputs);
++        if !is_last {
++            // The others may all be inactive.
++            self.update();
+             return;
+         }
+-        drop(outputs);
+ 
+         let mut state = self.state.lock().unwrap();
++        state.is_on = false;
+         let source = state.source.take();
+-        if let Some(pipeline) = state.pipeline.take() {
++        if let Some(filler) = state.filler.take() {
++            let _ = filler.set_state(gstreamer::State::Null);
++        }
++        if let Some((pipeline, _)) = state.pipeline.take() {
+             // This waits for the streaming thread of the device, so do it on another thread.
+             pipeline.call_async(move |pipeline| {
+                 let _ = pipeline.set_state(gstreamer::State::Null);
+@@ -79,24 +104,92 @@ impl CaptureDevice {
+         }
+     }
+ 
+-    /// Open the device, unless it is open or was stopped for good.
+-    pub fn start(&self) {
++    /// Set whether a stream needs the device. Returns false if the device could not be opened.
++    pub fn set_active(self: &Arc<Self>, output: &gstreamer::Element, active: bool) -> bool {
++        for other in self.outputs.lock().unwrap().iter_mut() {
++            if other.element.upcast_ref::<gstreamer::Element>() == output {
++                other.active = active;
++            }
++        }
++        self.update()
++    }
++
++    /// Provide media from now on, because a consumer has attached to one of the streams.
++    pub fn start(self: &Arc<Self>) {
++        self.state.lock().unwrap().started = true;
++        self.update();
++    }
++
++    /// Open the device if a stream needs it, and close it otherwise.
++    fn update(self: &Arc<Self>) -> bool {
+         let mut state = self.state.lock().unwrap();
+-        let Some(source) = &state.source else {
+-            return;
++        let Some(source) = state.source.clone().filter(|_| state.started) else {
++            return true;
+         };
+-        if state.pipeline.is_some() {
+-            return;
++        let is_needed = self.outputs.lock().unwrap().iter().any(|o| o.active);
++        if is_needed {
++            if state.is_on {
++                return true;
++            }
++            let (pipeline, _) = state
++                .pipeline
++                .get_or_insert_with(|| self.create_pipeline(&source, None));
++            if let Err(error) = pipeline.set_state(gstreamer::State::Playing) {
++                log::warn!("Could not open a capture device: {error}");
++                let _ = pipeline.set_state(gstreamer::State::Null);
++                return false;
++            }
++            state.is_on = true;
++            if let Some(filler) = state.filler.take() {
++                let _ = filler.set_state(gstreamer::State::Null);
++            }
++            return true;
+         }
+-        let pipeline = self.create_pipeline(source);
+-        if let Err(error) = pipeline.set_state(gstreamer::State::Playing) {
+-            log::warn!("Could not start a capture device: {error}");
++
++        if state.filler.is_none() {
++            // Keep the format, so that consumers don't have to change theirs.
++            let caps = state
++                .pipeline
++                .as_ref()
++                .and_then(|(_, sink)| sink.static_pad("sink")?.current_caps());
++            let (filler, _) = self.create_pipeline(&self.create_filler_source(), caps);
++            let _ = filler.set_state(gstreamer::State::Playing);
++            state.filler = Some(filler);
+         }
+-        state.pipeline = Some(pipeline);
++        if std::mem::replace(&mut state.is_on, false) &&
++            let Some((pipeline, _)) = &state.pipeline
++        {
++            // This waits for the streaming thread of the device, so do it on another thread.
++            let this = self.clone();
++            pipeline.call_async(move |pipeline| {
++                // The lock makes a stream that needs the device again wait until it is closed.
++                let state = this.state.lock().unwrap();
++                if !state.is_on {
++                    let _ = pipeline.set_state(gstreamer::State::Null);
++                }
++            });
++        }
++        true
++    }
++
++    fn create_filler_source(&self) -> gstreamer::Element {
++        let (factory, property, value) = match self.type_ {
++            MediaStreamType::Audio => ("audiotestsrc", "wave", "silence"),
++            MediaStreamType::Video => ("videotestsrc", "pattern", "black"),
++        };
++        gstreamer::ElementFactory::make(factory)
++            .property("is-live", true)
++            .property_from_str(property, value)
++            .build()
++            .unwrap()
+     }
+ 
+     /// Create a pipeline that hands the media of `source` to the streams.
+-    fn create_pipeline(&self, source: &gstreamer::Element) -> gstreamer::Pipeline {
++    fn create_pipeline(
++        &self,
++        source: &gstreamer::Element,
++        caps: Option<gstreamer::Caps>,
++    ) -> (gstreamer::Pipeline, AppSink) {
+         let format = match self.type_ {
+             MediaStreamType::Audio => "audio/x-raw",
+             MediaStreamType::Video => "video/x-raw",
+@@ -107,7 +200,7 @@ impl CaptureDevice {
+         };
+         let outputs = self.outputs.clone();
+         let sink = AppSink::builder()
+-            .caps(&gstreamer::Caps::new_empty_simple(format))
++            .caps(&caps.unwrap_or_else(|| gstreamer::Caps::new_empty_simple(format)))
+             .sync(false)
+             .callbacks(
+                 AppSinkCallbacks::builder()
+@@ -115,9 +208,9 @@ impl CaptureDevice {
+                         let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                         let size = sample.buffer().map_or(0, |buffer| buffer.size() as u64);
+                         for output in outputs.lock().unwrap().iter() {
+-                            if output.current_level_bytes() <= max_queued * size {
++                            if output.element.current_level_bytes() <= max_queued * size {
+                                 // This fails while nothing plays the stream.
+-                                let _ = output.push_sample(&sample);
++                                let _ = output.element.push_sample(&sample);
+                             }
+                         }
+                         Ok(gstreamer::FlowSuccess::Ok)
+@@ -138,6 +231,6 @@ impl CaptureDevice {
+         if let Err(error) = source.link(&sink) {
+             log::warn!("Could not link a capture device: {error}");
+         }
+-        pipeline
++        (pipeline, sink)
+     }
+ }
+diff --git a/components/media/backends/gstreamer/media_stream.rs b/components/media/backends/gstreamer/media_stream.rs
+index 9fd7baa7857ed4e690a8b17700b384e2ae66d02b..65735b029fd22e0408dd7b19acc7bc4334119e7e 100644
+--- a/components/media/backends/gstreamer/media_stream.rs
++++ b/components/media/backends/gstreamer/media_stream.rs
+@@ -92,6 +92,13 @@ impl MediaStream for GStreamerMediaStream {
+         }
+     }
+ 
++    fn set_active(&mut self, active: bool) -> bool {
++        match &self.device {
++            Some(device) => device.set_active(&self.elements[0], active),
++            None => true,
++        }
++    }
++
+     fn stop(&mut self) {
+         if std::mem::replace(&mut self.stopped, true) {
+             return;
+@@ -702,4 +709,103 @@ mod tests {
+             unregister_stream(&clone_id);
+         }
+     }
++
++    #[test]
++    fn a_capture_device_is_closed_while_no_stream_is_active() {
++        gstreamer::init().unwrap();
++        for (type_, factory, format) in [
++            (
++                MediaStreamType::Audio,
++                "audiotestsrc",
++                "audio/x-raw,format=S16LE",
++            ),
++            (
++                MediaStreamType::Video,
++                "videotestsrc",
++                "video/x-raw,format=RGB",
++            ),
++        ] {
++            let source = gstreamer::ElementFactory::make(factory)
++                .property("is-live", true)
++                .build()
++                .unwrap();
++            let is_closed = || source.current_state() == gstreamer::State::Null;
++            let id = GStreamerMediaStream::create_capture_from(type_, source.clone(), "x".into());
++            let original = get_stream(&id).unwrap();
++            let clone_id = original.lock().unwrap().try_clone().unwrap();
++            let clone = get_stream(&clone_id).unwrap();
++            let set_active = |stream: &Arc<Mutex<dyn MediaStream>>, active| {
++                stream.lock().unwrap().set_active(active)
++            };
++
++            let (pipeline, sink) = play(
++                original
++                    .lock()
++                    .unwrap()
++                    .as_mut_any()
++                    .downcast_mut()
++                    .unwrap(),
++                format,
++            );
++            let becomes = |silent| (0..100).any(|_| is_silent(&sink) == silent);
++            assert!(becomes(false) && !is_closed());
++
++            // It stays open for the clone.
++            assert!(set_active(&original, false));
++            sleep(Duration::from_millis(200));
++            assert!(!is_closed());
++            assert!(set_active(&clone, false));
++            assert!(wait_until(is_closed));
++            // The consumer still gets media, which has nothing in it.
++            assert!(becomes(true));
++            for _ in 0..20 {
++                assert!(is_silent(&sink));
++            }
++
++            // The last change counts, however fast they follow each other.
++            for _ in 0..20 {
++                assert!(set_active(&original, true));
++                assert!(set_active(&original, false));
++            }
++            assert!(wait_until(is_closed));
++            assert!(set_active(&original, true));
++            assert!(becomes(false) && !is_closed());
++
++            // The remaining stream does not need the device.
++            original.lock().unwrap().stop();
++            assert!(wait_until(is_closed));
++            assert!(source.parent().is_some());
++            clone.lock().unwrap().stop();
++            assert!(wait_until(|| source.parent().is_none()));
++
++            pipeline.set_state(gstreamer::State::Null).unwrap();
++            unregister_stream(&id);
++            unregister_stream(&clone_id);
++        }
++    }
++
++    #[test]
++    fn a_stream_reports_that_its_device_does_not_open() {
++        gstreamer::init().unwrap();
++        // A file that does not exist stands for a camera that was unplugged.
++        let source = gstreamer::ElementFactory::make("filesrc")
++            .property("location", "/nonexistent/camera")
++            .build()
++            .unwrap();
++        let id =
++            GStreamerMediaStream::create_capture_from(MediaStreamType::Video, source, "x".into());
++        let stream = get_stream(&id).unwrap();
++        let mut stream = stream.lock().unwrap();
++        assert!(stream.set_active(false));
++        let pipeline = stream
++            .as_mut_any()
++            .downcast_mut::<GStreamerMediaStream>()
++            .unwrap()
++            .pipeline_or_new();
++        assert!(!stream.set_active(true));
++        assert!(stream.set_active(false));
++        stream.stop();
++        pipeline.set_state(gstreamer::State::Null).unwrap();
++        unregister_stream(&id);
++    }
+ }
+diff --git a/components/media/streams/lib.rs b/components/media/streams/lib.rs
+index 077bd3339fc773182f4326d201efedc1bbb1c4b1..9d17c9e17652a04fd0ec2cdc05711abd82813b18 100644
+--- a/components/media/streams/lib.rs
++++ b/components/media/streams/lib.rs
+@@ -35,6 +35,12 @@ pub trait MediaStream: Any + Send {
+     fn stop(&mut self) {}
+     /// Provide silence or black frames while no track that uses the stream is enabled.
+     fn set_enabled(&mut self, _enabled: bool) {}
++    /// Set whether a track needs the source. A capture device is closed while no stream from it is
++    /// active, and its streams provide silence or black frames. Returns false if the device could
++    /// not be opened again.
++    fn set_active(&mut self, _active: bool) -> bool {
++        true
++    }
+     /// Follow the settings that were chosen from the device's configurations.
+     fn set_settings(&mut self, _settings: &Settings) {}
+     /// Another stream from the same source with settings of its own. `None` if the backend has no
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6db0616a395e3252bdca9737b8e27f3eca5e66d9..e584b1c4d2990687ab716205aef859d38538e4d6 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -8137,6 +8137,11 @@ impl Document {
+             geolocation.handle_visibility_change(visibility_state);
+         }
+ 
++        // <https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow>
++        if visibility_state == DocumentVisibilityState::Visible {
++            self.window.capture_came_into_view();
++        }
++
+         // <https://www.w3.org/TR/gamepad/#handling-visibility-change>
+         #[cfg(feature = "gamepad")]
+         if visibility_state == DocumentVisibilityState::Hidden {
+diff --git a/components/script/dom/media/mediadevices.rs b/components/script/dom/media/mediadevices.rs
+index 0d3db6863537fef636d6dc6a8152b3e0cf134f3e..7d9eab1225c825d946dd384b6e99090c8888daba 100644
+--- a/components/script/dom/media/mediadevices.rs
++++ b/components/script/dom/media/mediadevices.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::collections::HashMap;
+ use std::sync::{Arc, Mutex};
++use std::time::Duration;
+ 
+ use dom_struct::dom_struct;
+ use embedder_traits::{AllowOrDeny, EmbedderControlId, EmbedderMsg, MediaCaptureState};
+@@ -27,6 +28,7 @@ use servo_media::streams::settings::{
+ use uuid::Uuid;
+ 
+ use crate::conversions::Convert;
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::MediaDeviceKind;
+ use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
+     MediaDevicesMethods, MediaStreamConstraints, MediaTrackSupportedConstraints,
+@@ -56,6 +58,7 @@ use crate::dom::permissions::{
+     request_permission_to_use_async,
+ };
+ use crate::dom::promise::{Promise, RootedPromise};
++use crate::event_loop::timers::OneshotTimerCallback;
+ 
+ #[dom_struct]
+ pub(crate) struct MediaDevices {
+@@ -129,14 +132,21 @@ impl MediaDevices {
+         self.report_capture_state();
+     }
+ 
+-    /// Tell the embedder which kinds of devices are open, so that it can show that to the user. A
+-    /// device stays open while its tracks are disabled.
++    /// Tell the embedder which kinds of devices the document has, so that it can show that to the
++    /// user. That includes a device that is off because its tracks are disabled, as the page can
++    /// turn it on again without asking.
+     fn report_capture_state(&self) {
+         let mut state = MediaCaptureState::default();
+         for track in self.capture_tracks.borrow().iter() {
+             match track.ty() {
+-                MediaStreamType::Audio => state.microphone = true,
+-                MediaStreamType::Video => state.camera = true,
++                MediaStreamType::Audio => {
++                    state.microphone = true;
++                    state.microphone_live |= !track.device_off();
++                },
++                MediaStreamType::Video => {
++                    state.camera = true;
++                    state.camera_live |= !track.device_off();
++                },
+             }
+         }
+         if self.reported_capture_state.replace(state) == state {
+@@ -183,6 +193,99 @@ impl MediaDevices {
+         }
+     }
+ 
++    /// Turn the device of a track off some time after it was disabled, or on again at once.
++    ///
++    /// <https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow>
++    pub(crate) fn track_enabled_changed(&self, track: &MediaStreamTrack) {
++        if let Some(timer) = track.replace_device_off_timer(None) {
++            self.global().unschedule_callback(timer);
++        }
++        if !self.is_capturing(track) || track.device_off() != track.Enabled() {
++            return;
++        }
++        if track.Enabled() {
++            self.turn_device_on(track);
++            return;
++        }
++        // > the UA SHOULD relinquish the device within 3 seconds while allowing time for a
++        // > reasonably-observant user to become aware of the transition.
++        let callback = OneshotTimerCallback::TrackDisabledTimeout(TrackDisabledTimeoutCallback {
++            media_devices: Trusted::new(self),
++            track: Trusted::new(track),
++        });
++        let timer = self
++            .global()
++            .schedule_callback(callback, DISABLED_DEVICE_DELAY);
++        track.replace_device_off_timer(Some(timer));
++    }
++
++    fn turn_device_on(&self, track: &MediaStreamTrack) {
++        if !self.is_in_view() {
++            // > If the document is not in view at that time, the UA SHOULD instead queue a task to
++            // > mute the track, and not queue a task to unmute it until the document comes into
++            // > view.
++            self.queue_muted_update(track);
++            return;
++        }
++        if track.set_device_off(false) {
++            self.report_capture_state();
++            self.queue_muted_update(track);
++        } else {
++            // > If reacquiring the device fails, the UA MUST end the track
++            self.end_capture_tracks(vec![DomRoot::from_ref(track)]);
++        }
++    }
++
++    /// Queue a task to mute the track if it waits for the document to come into view, or to unmute
++    /// it if it no longer does.
++    fn queue_muted_update(&self, track: &MediaStreamTrack) {
++        let this = Trusted::new(self);
++        let track = Trusted::new(track);
++        self.global()
++            .task_manager()
++            .media_element_task_source()
++            .queue(task!(update_track_muted: move |cx| {
++                let this = this.root();
++                let track = track.root();
++                if this.is_capturing(&track) {
++                    let waits = track.Enabled() ||
++                        (track.is_muted_by_user_agent() && !this.is_in_view());
++                    let muted = track.device_off() && waits;
++                    track.set_muted(cx, muted);
++                }
++            }));
++    }
++
++    /// <https://w3c.github.io/mediacapture-main/#dfn-is-in-view>
++    fn is_in_view(&self) -> bool {
++        let global = self.global();
++        let window = global.as_window();
++        let document = window.Document();
++        // The visibility state does not follow tabs that are in the background yet, but those are
++        // throttled.
++        document.is_fully_active() && !document.Hidden() && !window.throttled()
++    }
++
++    /// Turn on the devices of tracks that were enabled while the document was not in view.
++    pub(crate) fn came_into_view(&self) {
++        if !self.is_in_view() {
++            return;
++        }
++        let tracks: Vec<_> = self
++            .capture_tracks
++            .borrow()
++            .iter()
++            .map(|track| track.as_rooted())
++            .collect();
++        for track in tracks {
++            if track.device_off() && track.Enabled() {
++                self.turn_device_on(&track);
++            } else if track.is_muted_by_user_agent() {
++                self.queue_muted_update(&track);
++            }
++        }
++    }
++
+     /// Whether `track` can still receive data from its device.
+     pub(crate) fn is_capturing(&self, track: &MediaStreamTrack) -> bool {
+         self.capture_tracks
+@@ -635,6 +738,33 @@ impl MediaDevices {
+     }
+ }
+ 
++/// How long a track has to be disabled before its device is turned off.
++///
++/// This gives the user time to notice, and keeps the device on if a page soon enables the track
++/// again.
++const DISABLED_DEVICE_DELAY: Duration = Duration::from_secs(2);
++
++/// Turns off the device of a track that is still disabled.
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) struct TrackDisabledTimeoutCallback {
++    #[ignore_malloc_size_of = "Because it is non-owning"]
++    media_devices: Trusted<MediaDevices>,
++    #[ignore_malloc_size_of = "Because it is non-owning"]
++    track: Trusted<MediaStreamTrack>,
++}
++
++impl TrackDisabledTimeoutCallback {
++    pub(crate) fn invoke(self) {
++        let media_devices = self.media_devices.root();
++        let track = self.track.root();
++        track.replace_device_off_timer(None);
++        if media_devices.is_capturing(&track) && !track.Enabled() {
++            track.set_device_off(true);
++            media_devices.report_capture_state();
++        }
++    }
++}
++
+ /// The media backend, set up to use fake capture devices if the tests ask for them.
+ fn media_backend() -> Arc<ServoMedia> {
+     let media = ServoMedia::get();
+diff --git a/components/script/dom/media/mediastreamtrack.rs b/components/script/dom/media/mediastreamtrack.rs
+index a50592023764f498527640bc8ac26ad24eb2aa78..60a849fcab293aa1bf075d91641db0a8e5260462 100644
+--- a/components/script/dom/media/mediastreamtrack.rs
++++ b/components/script/dom/media/mediastreamtrack.rs
+@@ -15,6 +15,7 @@ use servo_media::streams::settings::{
+     Capability, Configuration, Constraints, Property, Settings, Value, capabilities,
+     select_settings,
+ };
++use stylo_atoms::Atom;
+ use uuid::Uuid;
+ 
+ use crate::dom::bindings::codegen::Bindings::HTMLCanvasElementBinding::HTMLCanvasElementMethods;
+@@ -39,6 +40,7 @@ use crate::dom::mediadeviceinfo::device_id_for_origin;
+ use crate::dom::mediastream::MediaStream;
+ use crate::dom::overconstrainederror::OverconstrainedError;
+ use crate::dom::promise::{Promise, RootedPromise};
++use crate::event_loop::timers::OneshotTimerHandle;
+ 
+ #[dom_struct]
+ pub(crate) struct MediaStreamTrack {
+@@ -73,6 +75,13 @@ pub(crate) struct MediaStreamTrack {
+     ended: Cell<bool>,
+     /// <https://w3c.github.io/mst-content-hint/#dom-mediastreamtrack-contenthint>
+     content_hint: Cell<&'static str>,
++    /// <https://w3c.github.io/mediacapture-main/#track-muted>
++    muted: Cell<bool>,
++    /// Whether the track does not need its capture device, because it has been disabled for a while
++    /// or was enabled while the document was not in view.
++    device_off: Cell<bool>,
++    /// What turns the device off after the track was disabled.
++    device_off_timer: Cell<Option<OneshotTimerHandle>>,
+     /// The streams with this track that media elements have as their source.
+     playing_streams: DomRefCell<Vec<WeakRef<MediaStream>>>,
+ }
+@@ -101,6 +110,9 @@ impl MediaStreamTrack {
+             enabled: Cell::new(true),
+             ended: Cell::new(false),
+             content_hint: Cell::new(""),
++            muted: Cell::new(false),
++            device_off: Cell::new(false),
++            device_off_timer: Default::default(),
+             playing_streams: Default::default(),
+         }
+     }
+@@ -245,6 +257,47 @@ impl MediaStreamTrack {
+         }
+     }
+ 
++    pub(crate) fn device_off(&self) -> bool {
++        self.device_off.get()
++    }
++
++    /// Let go of the capture device or take it again. Returns false if it can't be opened.
++    pub(crate) fn set_device_off(&self, off: bool) -> bool {
++        if let Some(stream) = self.source.as_ref().and_then(get_stream) &&
++            !stream.lock().unwrap().set_active(!off)
++        {
++            return false;
++        }
++        self.device_off.set(off);
++        true
++    }
++
++    /// Replace what turns the device off, and return the previous one.
++    pub(crate) fn replace_device_off_timer(
++        &self,
++        timer: Option<OneshotTimerHandle>,
++    ) -> Option<OneshotTimerHandle> {
++        self.device_off_timer.replace(timer)
++    }
++
++    pub(crate) fn is_muted_by_user_agent(&self) -> bool {
++        self.muted.get()
++    }
++
++    /// <https://w3c.github.io/mediacapture-main/#set-track-muted>
++    pub(crate) fn set_muted(&self, cx: &mut JSContext, muted: bool) {
++        // Step 1. If track.[[Muted]] is already newState, then abort these steps.
++        // Step 2. Set track.[[Muted]] to newState.
++        if self.muted.replace(muted) == muted {
++            return;
++        }
++        // Step 3. If newState is true let eventName be mute, otherwise unmute.
++        // Step 4. Fire an event named eventName on track.
++        let name = if muted { "mute" } else { "unmute" };
++        self.upcast::<EventTarget>()
++            .fire_event(cx, Atom::from(name));
++    }
++
+     fn set_settings(&self, settings: Settings) {
+         if let Some(stream) = self.source.as_ref().and_then(get_stream) {
+             stream.lock().unwrap().set_settings(&settings);
+@@ -327,6 +380,11 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+         // not a capture device.
+         if self.enabled.replace(enabled) != enabled {
+             self.update_source_enabled();
++            if self.capture &&
++                let Some(devices) = self.global().as_window().maybe_media_devices()
++            {
++                devices.track_enabled_changed(self);
++            }
+         }
+     }
+ 
+@@ -334,7 +392,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+     fn Muted(&self) -> bool {
+         // TODO: No media backend reports that a source is temporarily unable to provide media. No
+         // media comes from other peers yet.
+-        self.remote.get() && self.source.is_none()
++        self.muted.get() || (self.remote.get() && self.source.is_none())
+     }
+ 
+     /// <https://w3c.github.io/mst-content-hint/#dom-mediastreamtrack-contenthint>
+@@ -404,8 +462,13 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+             !self.ended.get() &&
+             let Some(devices) = global.as_window().maybe_media_devices()
+         {
++            clone.muted.set(self.muted.get());
++            if self.device_off.get() {
++                clone.set_device_off(true);
++            }
+             devices.register_capture_track(&clone);
+             clone.update_source_enabled();
++            devices.track_enabled_changed(&clone);
+             // This track is about to end, so its clone has to end too.
+             if !devices.is_capturing(self) {
+                 devices.end_capture_tracks(vec![clone.clone()]);
+diff --git a/components/script/dom/permission/permissions.rs b/components/script/dom/permission/permissions.rs
+index 2a79fede14ea5ed7d357c0b77ac389a11c37885f..733451718dc899056fde65faa39aff89e240e79e 100644
+--- a/components/script/dom/permission/permissions.rs
++++ b/components/script/dom/permission/permissions.rs
+@@ -412,6 +412,7 @@ pub(crate) fn revoke_media_capture_for_origin(name: PermissionName, global_scope
+     let kinds = MediaCaptureState {
+         camera: name == PermissionName::Camera,
+         microphone: name == PermissionName::Microphone,
++        ..Default::default()
+     };
+     if kinds.is_capturing() {
+         let _ = global_scope.script_to_constellation_chan().send(
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index de72872364cb7fd669f5bc6ab6972249199d9a9c..f3a001f96ec45d1bef29fec8ac0a92de15c21d4e 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -780,6 +780,13 @@ impl Window {
+         }
+     }
+ 
++    /// Turn on the devices of tracks that were enabled while the document was not in view.
++    pub(crate) fn capture_came_into_view(&self) {
++        if let Some(media_devices) = self.maybe_media_devices() {
++            media_devices.came_into_view();
++        }
++    }
++
+     /// A convenience method for
+     /// <https://html.spec.whatwg.org/multipage/#a-browsing-context-is-discarded>
+     pub(crate) fn discard_browsing_context(&self) {
+@@ -4830,6 +4837,7 @@ impl Window {
+             self.as_global_scope().slow_down_timers();
+         } else {
+             self.as_global_scope().speed_up_timers();
++            self.capture_came_into_view();
+         }
+     }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 40d8488c20363a4f7e1c6fd6445fdf92d0fc9dfc..996a91f946310861f6b20aa162b98c590607d6e6 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2388,6 +2388,7 @@ impl ScriptThread {
+                     window.revoke_media_capture(MediaCaptureState {
+                         camera: true,
+                         microphone: true,
++                        ..Default::default()
+                     });
+                 }
+             },
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index 4e717a9c7309ae76327b754cde5c9e176a694389..59951ade098dfa7a968886b94946d0958d2782b4 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -39,6 +39,7 @@ use crate::dom::document::RefreshRedirectDue;
+ use crate::dom::eventsource::EventSourceTimeoutCallback;
+ use crate::dom::geolocation::geolocation::GeolocationTimeoutCallback;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediadevices::TrackDisabledTimeoutCallback;
+ #[cfg(feature = "testbinding")]
+ use crate::dom::testbinding::TestBindingCallback;
+ use crate::dom::trustedtypes::trustedscript::TrustedScript;
+@@ -213,6 +214,8 @@ pub(crate) enum OneshotTimerCallback {
+     EventSourceTimeout(EventSourceTimeoutCallback),
+     /// <https://www.w3.org/TR/geolocation/#dom-positionoptions-timeout>
+     GeolocationTimeout(GeolocationTimeoutCallback),
++    /// <https://w3c.github.io/mediacapture-main/#life-cycle-and-media-flow>
++    TrackDisabledTimeout(TrackDisabledTimeoutCallback),
+     #[cfg(feature = "testbinding")]
+     TestBindingCallback(TestBindingCallback),
+     RefreshRedirectDue(RefreshRedirectDue),
+@@ -239,6 +242,7 @@ impl OneshotTimerCallback {
+             OneshotTimerCallback::XhrTimeout(callback) => callback.invoke(cx),
+             OneshotTimerCallback::EventSourceTimeout(callback) => callback.invoke(),
+             OneshotTimerCallback::GeolocationTimeout(callback) => callback.invoke(),
++            OneshotTimerCallback::TrackDisabledTimeout(callback) => callback.invoke(),
+             #[cfg(feature = "testbinding")]
+             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
+diff --git a/components/servo/tests/webview.rs b/components/servo/tests/webview.rs
+index 8d5663a43ac392ed359e1e553b919aa5752844e0..43cc16fd8ae2502057bab1ab7483749e0e3772b5 100644
+--- a/components/servo/tests/webview.rs
++++ b/components/servo/tests/webview.rs
+@@ -1280,8 +1280,10 @@ fn wait_for_media_capture_state(
+     microphone: bool,
+ ) {
+     let webview = webview.clone();
+-    let expected = MediaCaptureState { camera, microphone };
+-    servo_test.spin(move || webview.media_capture_state() != expected);
++    servo_test.spin(move || {
++        let state = webview.media_capture_state();
++        (state.camera, state.microphone) != (camera, microphone)
++    });
+ }
+ 
+ #[test]
+@@ -1300,7 +1302,7 @@ fn test_media_capture_state() {
+     );
+     wait_for_media_capture_state(&servo_test, &webview, true, true);
+ 
+-    // The device stays open while a track is disabled, and until its last clone stops.
++    // The page keeps the device while a track is disabled, and until its last clone stops.
+     run("window.clone = stream.getVideoTracks()[0].clone();
+          stream.getVideoTracks()[0].enabled = false;
+          clone.enabled = false;
+@@ -1384,11 +1386,75 @@ fn test_revoking_stops_capture_in_every_document_of_the_origin() {
+         {
+         }
+     }
+-    let both = MediaCaptureState {
+-        camera: true,
+-        microphone: true,
++    let state = other.media_capture_state();
++    assert!(state.camera && state.microphone);
++}
++
++#[test]
++fn test_disabled_tracks_turn_the_device_off() {
++    let servo_test = ServoTest::new();
++    let delegate = Rc::new(WebViewDelegateImpl::default());
++    let (_server, webview) = webview_with_fake_capture_devices(&servo_test, &delegate, true);
++    let run = |script: &str| {
++        evaluate_javascript(&servo_test, webview.clone(), script).expect("The script failed")
+     };
+-    assert_eq!(other.media_capture_state(), both);
++    let wait_for_camera = |is_live: bool| {
++        let webview = webview.clone();
++        let expected = MediaCaptureState {
++            camera: true,
++            camera_live: is_live,
++            ..Default::default()
++        };
++        servo_test.spin(move || webview.media_capture_state() != expected);
++    };
++    let camera_stays_on = || {
++        let start = Instant::now();
++        while start.elapsed() < Duration::from_secs(3) {
++            run("0");
++            assert!(webview.media_capture_state().camera_live);
++        }
++    };
++
++    run("window.events = [];
++         navigator.mediaDevices.getUserMedia({video: true}).then(stream => {
++            window.track = stream.getVideoTracks()[0];
++            window.other = track.clone();
++            for (const type of ['mute', 'unmute', 'ended'])
++                track.addEventListener(type, () => events.push(`${type} ${track.muted}`));
++         }); 0");
++    wait_for_camera(true);
++
++    // One enabled track keeps the device on.
++    run("track.enabled = false");
++    camera_stays_on();
++    // So does a track that is only disabled for a moment.
++    run("other.enabled = false; track.enabled = true; track.enabled = false; track.enabled = true");
++    camera_stays_on();
++
++    run("track.enabled = false");
++    wait_for_camera(false);
++    // A clone does not turn the device on, until it is enabled.
++    run("window.clone = other.clone(); 0");
++    assert!(!webview.media_capture_state().camera_live);
++    run("clone.enabled = true");
++    wait_for_camera(true);
++    run("clone.stop(); 0");
++    wait_for_camera(false);
++
++    // A page in the background can't turn the device on.
++    webview.hide();
++    run("track.enabled = true");
++    while run("events.join()") != JSValue::String("mute true".into()) {}
++    assert!(!webview.media_capture_state().camera_live);
++    webview.show();
++    wait_for_camera(true);
++    while run("events.join()") != JSValue::String("mute true,unmute false".into()) {}
++
++    // Stopping the last track ends it all, even while the device is off.
++    run("track.enabled = false");
++    wait_for_camera(false);
++    run("track.stop(); other.stop()");
++    wait_for_media_capture_state(&servo_test, &webview, false, false);
+ }
+ 
+ #[test]
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 3ecbabec3140435515a7f6f27ae2ad19da47377c..4a211ea80ccd3f654a7d685c3008606606b2a82a 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -675,10 +675,15 @@ impl Debug for EmbedderMsg {
+ /// The kinds of devices that web content is capturing from.
+ #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+ pub struct MediaCaptureState {
+-    /// Whether a camera is open.
++    /// Whether a page has a camera. It may have turned it off by disabling its tracks, but can turn
++    /// it on again without asking.
+     pub camera: bool,
+-    /// Whether a microphone is open.
++    /// Whether a page has a microphone, as for the camera.
+     pub microphone: bool,
++    /// Whether a camera is on.
++    pub camera_live: bool,
++    /// Whether a microphone is on.
++    pub microphone_live: bool,
+ }
+ 
+ impl MediaCaptureState {
+@@ -692,6 +697,8 @@ impl MediaCaptureState {
+         Self {
+             camera: self.camera || other.camera,
+             microphone: self.microphone || other.microphone,
++            camera_live: self.camera_live || other.camera_live,
++            microphone_live: self.microphone_live || other.microphone_live,
+         }
+     }
+ }
+diff --git a/ports/servoshell/desktop/gui.rs b/ports/servoshell/desktop/gui.rs
+index 324192f603cfd6df792f2e6ce242aab45e84ac2f..3223708f92fb1ec30e22df62d31874bea23c5dce 100644
+--- a/ports/servoshell/desktop/gui.rs
++++ b/ports/servoshell/desktop/gui.rs
+@@ -353,13 +353,23 @@ impl Gui {
+             .min_size(Vec2 { x: 20.0, y: 20.0 })
+     }
+ 
+-    /// The text that tells the user which devices are capturing, or `None` if none are.
++    /// The text that tells the user which devices are capturing, or `None` if none are. A device is
++    /// paused if it is off, but the page can turn it on again without asking.
+     fn media_capture_text(state: MediaCaptureState) -> Option<&'static str> {
+-        match (state.camera, state.microphone) {
+-            (true, true) => Some("● Camera and microphone on"),
+-            (true, false) => Some("● Camera on"),
+-            (false, true) => Some("● Microphone on"),
+-            (false, false) => None,
++        let device = |has_device: bool, is_live: bool| has_device.then_some(is_live);
++        match (
++            device(state.camera, state.camera_live),
++            device(state.microphone, state.microphone_live),
++        ) {
++            (Some(true), Some(true)) => Some("● Camera and microphone on"),
++            (Some(true), Some(false)) => Some("● Camera on, microphone paused"),
++            (Some(false), Some(true)) => Some("● Microphone on, camera paused"),
++            (Some(false), Some(false)) => Some("○ Camera and microphone paused"),
++            (Some(true), None) => Some("● Camera on"),
++            (Some(false), None) => Some("○ Camera paused"),
++            (None, Some(true)) => Some("● Microphone on"),
++            (None, Some(false)) => Some("○ Microphone paused"),
++            (None, None) => None,
+         }
+     }
+ 
+@@ -417,9 +427,11 @@ impl Gui {
+                 Self::media_capture_text(window.media_capture_state_for_tab(webview.id()))
+             {
+                 let color = tab_frame.content_ui.visuals().error_fg_color;
++                // The symbol at the start also tells whether the devices are paused.
++                let symbol = text.split(' ').next().unwrap_or_default();
+                 let marker = tab_frame
+                     .content_ui
+-                    .colored_label(color, "●")
++                    .colored_label(color, symbol)
+                     .on_hover_text(text);
+                 marker.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+             }
+diff --git a/ports/servoshell/media_capture_indicator.rs b/ports/servoshell/media_capture_indicator.rs
+index 8ab274721dc90a232f9e067a2b808c8bf054918f..86589dd5a2b1b90d916a98d36d02e0e0684529b7 100644
+--- a/ports/servoshell/media_capture_indicator.rs
++++ b/ports/servoshell/media_capture_indicator.rs
+@@ -20,18 +20,31 @@ const MINIMUM_TIME: Duration = Duration::from_secs(3);
+ #[derive(Default)]
+ struct Tab {
+     state: MediaCaptureState,
+-    /// When the camera and the microphone were last turned on.
+-    camera_start: Option<Instant>,
+-    microphone_start: Option<Instant>,
++    /// When each of the `flags` was last set.
++    starts: [Option<Instant>; 4],
++}
++
++fn flags(state: MediaCaptureState) -> [bool; 4] {
++    [
++        state.camera,
++        state.microphone,
++        state.camera_live,
++        state.microphone_live,
++    ]
+ }
+ 
+ impl Tab {
+     fn shown(&self, now: Instant) -> MediaCaptureState {
+-        let is_recent =
+-            |start: Option<Instant>| start.is_some_and(|start| now < start + MINIMUM_TIME);
++        let mut shown = flags(self.state);
++        for (shown, start) in shown.iter_mut().zip(self.starts) {
++            *shown |= start.is_some_and(|start| now < start + MINIMUM_TIME);
++        }
++        let [camera, microphone, camera_live, microphone_live] = shown;
+         MediaCaptureState {
+-            camera: self.state.camera || is_recent(self.camera_start),
+-            microphone: self.state.microphone || is_recent(self.microphone_start),
++            camera: camera || camera_live,
++            microphone: microphone || microphone_live,
++            camera_live,
++            microphone_live,
+         }
+     }
+ }
+@@ -53,11 +66,11 @@ impl<Id: Eq + Hash> MediaCaptureIndicator<Id> {
+             return;
+         }
+         let tab = self.0.entry(id).or_default();
+-        if state.camera && !tab.state.camera {
+-            tab.camera_start = Some(now);
+-        }
+-        if state.microphone && !tab.state.microphone {
+-            tab.microphone_start = Some(now);
++        let old_flags = flags(tab.state);
++        for ((start, is_on), was_on) in tab.starts.iter_mut().zip(flags(state)).zip(old_flags) {
++            if is_on && !was_on {
++                *start = Some(now);
++            }
+         }
+         tab.state = state;
+     }
+@@ -79,12 +92,7 @@ impl<Id: Eq + Hash> MediaCaptureIndicator<Id> {
+     pub(crate) fn time_to_next_change(&self, now: Instant) -> Option<Duration> {
+         self.0
+             .values()
+-            .flat_map(|tab| {
+-                [
+-                    (tab.state.camera, tab.camera_start),
+-                    (tab.state.microphone, tab.microphone_start),
+-                ]
+-            })
++            .flat_map(|tab| flags(tab.state).into_iter().zip(tab.starts))
+             .filter(|(is_on, _)| !is_on)
+             .filter_map(|(_, start)| (start? + MINIMUM_TIME).checked_duration_since(now))
+             .filter(|time| !time.is_zero())
+@@ -99,14 +107,20 @@ mod test {
+     const OFF: MediaCaptureState = MediaCaptureState {
+         camera: false,
+         microphone: false,
++        camera_live: false,
++        microphone_live: false,
+     };
+     const CAMERA: MediaCaptureState = MediaCaptureState {
+         camera: true,
+         microphone: false,
++        camera_live: true,
++        microphone_live: false,
+     };
+     const BOTH: MediaCaptureState = MediaCaptureState {
+         camera: true,
+         microphone: true,
++        camera_live: true,
++        microphone_live: true,
+     };
+ 
+     #[test]
+@@ -148,8 +162,9 @@ mod test {
+         // The camera was on for long enough, but the microphone was not.
+         indicator.set_state(1, OFF, at(11));
+         let microphone = MediaCaptureState {
+-            camera: false,
+             microphone: true,
++            microphone_live: true,
++            ..OFF
+         };
+         assert_eq!(indicator.tab(&1, at(11)), microphone);
+         assert_eq!(indicator.all(at(11)), BOTH);
+@@ -171,4 +186,22 @@ mod test {
+         assert_eq!(indicator.all(at(4)), CAMERA);
+         assert_eq!(indicator.all(at(5)), OFF);
+     }
++
++    #[test]
++    fn turning_a_paused_device_on_is_shown_for_the_minimum_time() {
++        let start = Instant::now();
++        let at = |secs| start + Duration::from_secs(secs);
++        let paused = MediaCaptureState {
++            camera_live: false,
++            ..CAMERA
++        };
++        let mut indicator = MediaCaptureIndicator::default();
++        indicator.set_state(1, CAMERA, at(0));
++        indicator.set_state(1, paused, at(10));
++        assert_eq!(indicator.all(at(10)), paused);
++        indicator.set_state(1, CAMERA, at(20));
++        indicator.set_state(1, OFF, at(21));
++        assert_eq!(indicator.all(at(22)), CAMERA);
++        assert_eq!(indicator.all(at(23)), OFF);
++    }
+ }

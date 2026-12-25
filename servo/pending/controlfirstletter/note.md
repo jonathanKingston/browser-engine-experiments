@@ -1,1 +1,0 @@
-**Let a control character be the first letter.** `::first-letter` skipped it, but such characters are visible, as [CSS Text](https://drafts.csswg.org/css-text-3/#white-space-processing) asks. Drop when upstream does this.

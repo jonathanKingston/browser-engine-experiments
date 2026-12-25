@@ -1,1 +1,0 @@
-**Move the focus as soon as a modal dialog makes an element inert.** The specification does so in the next rendering update, but other browsers do not wait. `compat_modal_dialog_focus_fixup_enabled` controls it. Drop when the specification or the other browsers change.

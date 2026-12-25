@@ -1,1 +1,0 @@
-**Resolve `-webkit-transform` in `getComputedStyle()`.** The prefixed names are shorthands in Stylo, so script got the computed list of functions, not the matrix that `transform` returns. `-webkit-perspective` has the same fix. Drop when upstream returns the resolved value for the prefixed names.

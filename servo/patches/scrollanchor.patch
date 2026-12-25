@@ -1,0 +1,1173 @@
+Subject: [PATCH] layout: Add scroll anchoring
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index eb3fa96070036f23cb0fb88f9b3b8f0215c2e9a7..63872b7acf872adb75985168a9fccfcc602b56d5 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -113,6 +113,7 @@ mod mask;
+ mod paint_timing_handler;
+ pub(crate) mod paint_traversal;
+ mod painted_region;
++mod scroll_anchoring;
+ mod scroll_snap;
+ mod skip_ink;
+ mod snapshot;
+@@ -128,6 +129,7 @@ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest, cursor};
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
++pub(crate) use scroll_anchoring::ScrollAnchoringState;
+ pub(crate) use scroll_snap::ScrollSnapState;
+ pub(crate) use skip_ink::SkipInkCache;
+ pub(crate) use snapshot::{CapturedNodes, SnapshotAreaCollector};
+diff --git a/components/layout/display_list/scroll_anchoring.rs b/components/layout/display_list/scroll_anchoring.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3b1d27a7c28cfd55daf77cbd69e1445d4301323
+--- /dev/null
++++ b/components/layout/display_list/scroll_anchoring.rs
+@@ -0,0 +1,703 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Adjust scroll positions so that content doesn't jump when something before it changes size.
++//! <https://drafts.csswg.org/css-scroll-anchoring/>
++
++use std::cell::{Cell, OnceCell};
++
++use layout_api::{
++    AxesOverflow, BoxAreaType, FragmentType, LayoutElement, LayoutNode,
++    combine_id_with_fragment_type, node_id_from_scroll_id,
++};
++use malloc_size_of_derive::MallocSizeOf;
++use paint_api::display_list::{ScrollTree, ScrollableNodeInfo, SpatialTreeNodeInfo};
++use rustc_hash::{FxHashMap, FxHashSet};
++use script::layout_dom::ServoLayoutNode;
++use servo_arc::Arc as ServoArc;
++use servo_base::id::ScrollTreeNodeId;
++use style::computed_values::position::T as Position;
++use style::dom::{NodeInfo, OpaqueNode};
++use style::logical_geometry::WritingMode;
++use style::properties::ComputedValues;
++use style::values::specified::Overflow;
++use style::values::specified::box_::{Contain, OverflowAnchor};
++use webrender_api::ExternalScrollId;
++use webrender_api::units::{LayoutRect, LayoutVector2D};
++
++use super::scroll_snap::{optimal_viewing_region, rect_in_nearest_scroll_node};
++use super::{StackingContextTree, ToWebRender};
++use crate::dom::NodeExt;
++use crate::fragment_tree::{CumulativeContentRectCalculation, Fragment, FragmentTree};
++use crate::geom::PhysicalPoint;
++use crate::style_ext::ComputedValuesExt;
++
++/// The node that a scroll container keeps in place.
++/// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node>
++#[derive(MallocSizeOf)]
++struct ScrollAnchor {
++    #[ignore_malloc_size_of = "Contains a foreign type"]
++    node: OpaqueNode,
++    /// The distance from the block start edge of the scrollport to that of the node, when
++    /// the container isn't scrolled. It grows from left to right and from top to bottom.
++    position: f32,
++    /// Whether to select another anchor after the next layout, because this one was selected
++    /// while there were nodes without a box that can be better.
++    is_provisional: bool,
++}
++
++/// The anchors of all scroll containers that are scrolled, once a layout needs them.
++#[derive(Default, MallocSizeOf)]
++pub(crate) struct ScrollAnchoringState {
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    anchors: FxHashMap<ExternalScrollId, ScrollAnchor>,
++    /// The containers that were adjusted since the last rendering update, with the offsets that
++    /// they had before. Script can cause several adjustments that cancel each other out.
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    adjusted: FxHashMap<ExternalScrollId, LayoutVector2D>,
++}
++
++impl ScrollAnchoringState {
++    /// Select other anchors before the next change to the layout, because something else has
++    /// scrolled a container. It can be a part of other containers and have their anchors in it.
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-invalidation>
++    pub(crate) fn note_scroll(&mut self, id: ExternalScrollId) {
++        self.anchors.clear();
++        self.adjusted.remove(&id);
++    }
++
++    /// Don't follow the anchors through the next layout, which only updates the boxes that anchor
++    /// positioning moves along with a scroll offset. An adjustment would move them again.
++    pub(crate) fn ignore_next_layout(&mut self) {
++        self.anchors.clear();
++    }
++
++    /// Take the containers out of `moved_scroll_nodes` that script should hear about now.
++    /// Adjustments wait for a rendering update, and don't matter if they had no effect by then.
++    pub(crate) fn take_moved_scroll_nodes(
++        &mut self,
++        moved_scroll_nodes: &mut Vec<ExternalScrollId>,
++        scroll_tree: &ScrollTree,
++        is_rendering_update: bool,
++    ) -> Vec<ExternalScrollId> {
++        let mut result: Vec<_> = moved_scroll_nodes
++            .extract_if(.., |id| {
++                is_rendering_update || !self.adjusted.contains_key(id)
++            })
++            .collect();
++        if is_rendering_update {
++            let adjusted = std::mem::take(&mut self.adjusted);
++            result.retain(|id| {
++                adjusted
++                    .get(id)
++                    .is_none_or(|old_offset| scroll_tree.scroll_offset(*id) != Some(*old_offset))
++            });
++        }
++        result
++    }
++
++    /// Forget a node that leaves the flat tree. This also keeps the nodes in here valid.
++    pub(crate) fn forget_node(&mut self, node: OpaqueNode) {
++        if !self.anchors.is_empty() {
++            self.anchors.retain(|_, anchor| anchor.node != node);
++        }
++    }
++
++    /// Whether [`Self::select_anchors`] has anything to do.
++    pub(crate) fn needs_anchors(&self, scroll_tree: &ScrollTree) -> bool {
++        scrolled_nodes(scroll_tree).any(|(_, info)| !self.anchors.contains_key(&info.external_id))
++    }
++
++    /// Select an anchor for every scroll container that has none, unless it is still at the start.
++    ///
++    /// The fragments have to be those that `stacking_context_tree` was built from.
++    /// `is_in_document` tells whether the node of a scroll container still exists.
++    pub(crate) fn select_anchors(
++        &mut self,
++        stacking_context_tree: &StackingContextTree,
++        fragment_tree: &FragmentTree,
++        document: ServoLayoutNode<'_>,
++        is_in_document: impl Fn(ExternalScrollId) -> bool,
++    ) {
++        let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
++        for (scroll_node_id, info) in scrolled_nodes(scroll_tree) {
++            let id = info.external_id;
++            if self.anchors.contains_key(&id) || !is_in_document(id) {
++                continue;
++            }
++            let Some(container) = AnchoredContainer::new(
++                stacking_context_tree,
++                fragment_tree,
++                document,
++                scroll_node_id,
++                info,
++            ) else {
++                continue;
++            };
++            if let Some(node) = container.select_anchor() &&
++                let Some(position) = container.position(node)
++            {
++                let node = node.opaque();
++                self.anchors.insert(
++                    id,
++                    ScrollAnchor {
++                        node,
++                        position,
++                        is_provisional: container.has_nodes_without_box.get(),
++                    },
++                );
++            }
++        }
++    }
++
++    /// Scroll every container by the distance that its anchor has moved since the last call.
++    /// `old_offsets` are the offsets before the change, which the new scrollable area can have
++    /// clamped since. Containers for which `is_scrolling` returns true stay where they are.
++    /// Returns the containers that have moved.
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#scroll-adjustment>
++    pub(crate) fn adjust(
++        &mut self,
++        old_offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
++        stacking_context_tree: &mut StackingContextTree,
++        fragment_tree: &FragmentTree,
++        document: ServoLayoutNode<'_>,
++        is_scrolling: impl Fn(ExternalScrollId) -> bool,
++    ) -> Vec<ExternalScrollId> {
++        if self.anchors.is_empty() {
++            return Vec::new();
++        }
++        let mut offsets = FxHashMap::default();
++        let mut anchors = std::mem::take(&mut self.anchors);
++        for (index, node) in stacking_context_tree
++            .paint_info
++            .scroll_tree
++            .nodes
++            .iter()
++            .enumerate()
++        {
++            let SpatialTreeNodeInfo::Scroll(info) = &node.info else {
++                continue;
++            };
++            let id = info.external_id;
++            let Some(mut anchor) = anchors.remove(&id) else {
++                continue;
++            };
++            if is_scrolling(id) {
++                continue;
++            }
++            let Some(old_offset) = old_offsets.get(&id) else {
++                continue;
++            };
++            let Some(container) = AnchoredContainer::new(
++                stacking_context_tree,
++                fragment_tree,
++                document,
++                ScrollTreeNodeId { index },
++                info,
++            ) else {
++                continue;
++            };
++            // Content that appears at the start of the scrollable area should be visible.
++            if container.block_offset(old_offset) == 0. {
++                continue;
++            }
++            let Some(position) = container.position(node_from_opaque(anchor.node)) else {
++                continue;
++            };
++            let distance = position - anchor.position;
++            if distance != 0. {
++                let mut offset = *old_offset;
++                if container.writing_mode.is_horizontal() {
++                    offset.y += distance;
++                } else {
++                    offset.x += distance;
++                }
++                offsets.insert(id, offset);
++            }
++            if !anchor.is_provisional {
++                anchor.position = position;
++                self.anchors.insert(id, anchor);
++            }
++        }
++
++        let scroll_tree = &mut stacking_context_tree.paint_info.scroll_tree;
++        let moved: Vec<_> = scroll_tree
++            .set_all_scroll_offsets(&offsets)
++            .into_keys()
++            .collect();
++        for id in &moved {
++            self.adjusted.entry(*id).or_insert(old_offsets[id]);
++        }
++        moved
++    }
++}
++
++/// The scroll containers that aren't at the start of their scrollable area.
++fn scrolled_nodes(
++    scroll_tree: &ScrollTree,
++) -> impl Iterator<Item = (ScrollTreeNodeId, &ScrollableNodeInfo)> {
++    scroll_tree
++        .nodes
++        .iter()
++        .enumerate()
++        .filter_map(|(index, node)| match &node.info {
++            SpatialTreeNodeInfo::Scroll(info) if info.offset != LayoutVector2D::zero() => {
++                Some((ScrollTreeNodeId { index }, info))
++            },
++            _ => None,
++        })
++}
++
++/// Only for nodes in the flat tree, see [`ScrollAnchoringState::forget_node`].
++#[expect(unsafe_code)]
++fn node_from_opaque<'dom>(node: OpaqueNode) -> ServoLayoutNode<'dom> {
++    unsafe { ServoLayoutNode::from_opaque(node) }
++}
++
++fn computed_style(node: ServoLayoutNode<'_>) -> Option<ServoArc<ComputedValues>> {
++    let data = node.as_element()?.style_data()?.element_data.borrow();
++    data.styles.get_primary().cloned()
++}
++
++enum Visibility {
++    /// This includes boxes without an area, which can't show that content moved.
++    Clipped,
++    Partial,
++    Full,
++}
++
++/// A scroll container while looking for its anchor, or for the position of its anchor.
++struct AnchoredContainer<'a, 'dom> {
++    stacking_context_tree: &'a StackingContextTree,
++    fragment_tree: &'a FragmentTree,
++    scroll_node_id: ScrollTreeNodeId,
++    info: &'a ScrollableNodeInfo,
++    /// The document for the viewport.
++    node: ServoLayoutNode<'dom>,
++    style: ServoArc<ComputedValues>,
++    writing_mode: WritingMode,
++    /// Whether the search for an anchor has seen a node that is new or was hidden.
++    has_nodes_without_box: Cell<bool>,
++}
++
++type TextRects = OnceCell<FxHashMap<OpaqueNode, LayoutRect>>;
++
++impl<'a, 'dom> AnchoredContainer<'a, 'dom> {
++    fn new(
++        stacking_context_tree: &'a StackingContextTree,
++        fragment_tree: &'a FragmentTree,
++        document: ServoLayoutNode<'dom>,
++        scroll_node_id: ScrollTreeNodeId,
++        info: &'a ScrollableNodeInfo,
++    ) -> Option<Self> {
++        let id = info.external_id;
++        let (node, style, writing_mode) = if id.is_root() {
++            // The viewport takes these properties from the root element.
++            let root = document
++                .flat_tree_children()
++                .find(|node| node.as_element().is_some_and(|element| element.is_root()))?;
++            let writing_mode = fragment_tree.viewport_writing_mode;
++            (document, computed_style(root)?, writing_mode)
++        } else {
++            let node_id = node_id_from_scroll_id(id.0 as usize);
++            if id.0 != combine_id_with_fragment_type(node_id, FragmentType::FragmentBody) {
++                // The contents of a pseudo-element are not nodes.
++                return None;
++            }
++            let node = node_from_opaque(OpaqueNode(node_id));
++            let style = computed_style(node)?;
++            let writing_mode = style.writing_mode;
++            (node, style, writing_mode)
++        };
++        Some(Self {
++            stacking_context_tree,
++            fragment_tree,
++            scroll_node_id,
++            info,
++            node,
++            style,
++            writing_mode,
++            has_nodes_without_box: Default::default(),
++        })
++    }
++
++    fn block_offset(&self, offset: &LayoutVector2D) -> f32 {
++        if self.writing_mode.is_horizontal() {
++            offset.y
++        } else {
++            offset.x
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-selection-algorithm>
++    fn select_anchor(&self) -> Option<ServoLayoutNode<'dom>> {
++        if self.style.get_box().overflow_anchor == OverflowAnchor::None {
++            return None;
++        }
++        if self.block_offset(&self.info.offset) == 0. {
++            return None;
++        }
++        let region =
++            optimal_viewing_region(&self.info.clip_rect, &self.style).translate(self.info.offset);
++        self.examine_children(self.node, &region, &TextRects::new())
++            .or_else(|| self.examine_absolute_descendants(self.node, &region))
++    }
++
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#candidate-examination-algorithm>
++    fn examine(
++        &self,
++        node: ServoLayoutNode<'dom>,
++        region: &LayoutRect,
++        text_rects: &TextRects,
++    ) -> Option<ServoLayoutNode<'dom>> {
++        if node.is_text_node() {
++            let rect = text_rects
++                .get_or_init(|| self.text_rects(node))
++                .get(&node.opaque())?;
++            return (!matches!(visibility(rect, region), Visibility::Clipped)).then_some(node);
++        }
++
++        let Some(style) = computed_style(node) else {
++            if node.as_element().is_some() {
++                self.has_nodes_without_box.set(true);
++            }
++            return None;
++        };
++        if is_excluded(&style) {
++            return None;
++        }
++        if style.get_box().display.is_contents() {
++            return self.examine_children(node, region, text_rects);
++        }
++
++        let text_rects = TextRects::new();
++        let (is_inline_box, overflow, skips_contents) = self
++            .stacking_context_tree
++            .with_box_fragments(node, |fragments| {
++                let fragment = fragments.iter().find_map(Fragment::retrieve_box_fragment)?;
++                Some((
++                    fragment.with_style().is_inline_box(),
++                    style.effective_overflow(fragment.base.flags),
++                    style.skips_contents_or_is_not_relevant(fragment.base.flags),
++                ))
++            })?;
++        if is_inline_box {
++            return self.examine_children(node, region, &text_rects);
++        }
++
++        let rect = self.bounding_rect(node, &style)?;
++        // The contents can appear once the user has scrolled here, and should stay visible then.
++        if skips_contents && rect.is_empty() && region.contains(rect.min) {
++            return Some(node);
++        }
++        match visibility(&rect, region) {
++            Visibility::Clipped => None,
++            Visibility::Full => Some(node),
++            // This container has an anchor of its own.
++            Visibility::Partial if self.is_scrolled(node) => Some(node),
++            Visibility::Partial => {
++                let mut region = *region;
++                if overflow.x != Overflow::Visible {
++                    region.min.x = region.min.x.max(rect.min.x);
++                    region.max.x = region.max.x.min(rect.max.x);
++                }
++                if overflow.y != Overflow::Visible {
++                    region.min.y = region.min.y.max(rect.min.y);
++                    region.max.y = region.max.y.min(rect.max.y);
++                }
++                self.examine_children(node, &region, &text_rects)
++                    .or_else(|| self.examine_absolute_descendants(node, &region))
++                    .or(Some(node))
++            },
++        }
++    }
++
++    fn examine_children(
++        &self,
++        node: ServoLayoutNode<'dom>,
++        region: &LayoutRect,
++        text_rects: &TextRects,
++    ) -> Option<ServoLayoutNode<'dom>> {
++        node.flat_tree_children()
++            .find_map(|child| self.examine(child, region, text_rects))
++    }
++
++    /// > For each absolutely-positioned element A whose containing block is N, but whose DOM
++    /// > parent is not N, perform the candidate examination algorithm for A in S
++    fn examine_absolute_descendants(
++        &self,
++        node: ServoLayoutNode<'dom>,
++        region: &LayoutRect,
++    ) -> Option<ServoLayoutNode<'dom>> {
++        let mut candidates = FxHashSet::default();
++        let mut collect = |fragments: &[Fragment]| {
++            candidates.extend(fragments.iter().filter_map(|fragment| {
++                let fragment = fragment.retrieve_box_fragment()?;
++                let is_absolute = fragment.style().get_box().position == Position::Absolute;
++                fragment
++                    .base
++                    .tag
++                    .filter(|_| is_absolute)
++                    .map(|tag| tag.node)
++            }));
++        };
++        if node.is_document() {
++            collect(&self.fragment_tree.root_fragments);
++        } else {
++            node.with_layout_box_base(|base| {
++                for fragment in base.fragments().iter() {
++                    if let Some(children) = fragment.children() {
++                        collect(&children);
++                    }
++                }
++            });
++        }
++        if candidates.is_empty() {
++            return None;
++        }
++
++        // The fragments only have the addresses of nodes that can be gone by now.
++        let mut nodes: Vec<_> = node.flat_tree_children().collect();
++        nodes.reverse();
++        while let Some(child) = nodes.pop() {
++            let Some(style) = computed_style(child) else {
++                continue;
++            };
++            if is_excluded(&style) || self.is_scrolled(child) {
++                continue;
++            }
++            if candidates.remove(&child.opaque()) &&
++                let Some(anchor) = self.examine(child, region, &TextRects::new())
++            {
++                return Some(anchor);
++            }
++            if candidates.is_empty() {
++                return None;
++            }
++            let first_child = nodes.len();
++            nodes.extend(child.flat_tree_children());
++            nodes[first_child..].reverse();
++        }
++        None
++    }
++
++    /// The distance from the block start edge of the scrollport to that of the node.
++    fn position(&self, node: ServoLayoutNode<'dom>) -> Option<f32> {
++        let rect = if node.is_text_node() {
++            *self.text_rects(node).get(&node.opaque())?
++        } else {
++            self.border_box(node)?
++        };
++        let scrollport = &self.info.clip_rect;
++        let position = if self.writing_mode.is_horizontal() {
++            rect.min.y - scrollport.min.y
++        } else if self.writing_mode.is_vertical_lr() {
++            rect.min.x - scrollport.min.x
++        } else {
++            rect.max.x - scrollport.max.x
++        };
++        // A transform can move the node infinitely far.
++        position.is_finite().then_some(position)
++    }
++
++    /// The union of the rectangles that `rect` gives for the fragments of a node, in the
++    /// coordinates of the unscrolled contents. Returns `None` if this container does not
++    /// scroll the node.
++    fn rect_of_fragments(
++        &self,
++        node: ServoLayoutNode<'dom>,
++        rect: impl Fn(&Fragment) -> Option<LayoutRect>,
++    ) -> Option<LayoutRect> {
++        self.stacking_context_tree
++            .with_box_fragments(node, |fragments| {
++                fragments
++                    .iter()
++                    .filter_map(|fragment| {
++                        self.rect_in_contents(fragment.spatial_tree_node()?, rect(fragment)?)
++                    })
++                    .reduce(|union, rect| {
++                        LayoutRect::new(union.min.min(rect.min), union.max.max(rect.max))
++                    })
++            })
++    }
++
++    /// Map a rectangle of a fragment, which ignores transforms.
++    ///
++    /// The scroll containers in between have to be unscrolled for this to be where the
++    /// rectangle is. That way the result doesn't depend on their offsets.
++    fn rect_in_contents(
++        &self,
++        spatial_node_id: ScrollTreeNodeId,
++        mut rect: LayoutRect,
++    ) -> Option<LayoutRect> {
++        let scroll_tree = &self.stacking_context_tree.paint_info.scroll_tree;
++        let reference_frame_offset = scroll_tree.reference_frame_offset(spatial_node_id);
++        rect = rect.translate(-reference_frame_offset.to_vector());
++        let mut node_id = spatial_node_id;
++        loop {
++            (node_id, rect) = rect_in_nearest_scroll_node(scroll_tree, node_id, rect)?;
++            if node_id == self.scroll_node_id {
++                return Some(rect);
++            }
++            node_id = scroll_tree.get_node(node_id).parent?;
++        }
++    }
++
++    fn is_scrolled(&self, node: ServoLayoutNode<'dom>) -> bool {
++        let id = combine_id_with_fragment_type(node.opaque().id(), FragmentType::FragmentBody);
++        let id = ExternalScrollId(id, self.info.external_id.1);
++        let scroll_tree = &self.stacking_context_tree.paint_info.scroll_tree;
++        scroll_tree
++            .scroll_offset(id)
++            .is_some_and(|offset| offset != LayoutVector2D::zero())
++    }
++
++    fn border_box(&self, node: ServoLayoutNode<'dom>) -> Option<LayoutRect> {
++        self.rect_of_fragments(node, |fragment| {
++            fragment
++                .cumulative_box_area_rect(
++                    BoxAreaType::Border,
++                    CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
++                )
++                .map(|rect| rect.to_webrender())
++        })
++    }
++
++    /// The scrollable overflow of a node, without the part before its block start edge. That
++    /// edge is the one that matters for adjustments.
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#scroll-anchoring-bounding-rect>
++    fn bounding_rect(
++        &self,
++        node: ServoLayoutNode<'dom>,
++        style: &ComputedValues,
++    ) -> Option<LayoutRect> {
++        let border_box = self.border_box(node)?;
++        let overflow = self.rect_of_fragments(node, |fragment| {
++            let fragment = fragment.retrieve_box_fragment()?;
++            let flags = fragment.base.flags;
++            if style.effective_overflow(flags) != AxesOverflow::default() ||
++                style.has_containment(flags, Contain::PAINT | Contain::LAYOUT)
++            {
++                return None;
++            }
++            Some(
++                fragment
++                    .offset_by_cumulative_content_offset(
++                        &fragment.with_style().scrollable_overflow(),
++                        CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
++                    )
++                    .to_webrender(),
++            )
++        });
++        let Some(mut rect) = overflow else {
++            return Some(border_box);
++        };
++        rect = LayoutRect::new(rect.min.min(border_box.min), rect.max.max(border_box.max));
++        if self.writing_mode.is_horizontal() {
++            rect.min.y = border_box.min.y;
++        } else if self.writing_mode.is_vertical_lr() {
++            rect.min.x = border_box.min.x;
++        } else {
++            rect.max.x = border_box.max.x;
++        }
++        Some(rect)
++    }
++
++    /// The rectangles of all text that has the same closest ancestor with a box as `text_node`.
++    #[expect(unsafe_code)]
++    fn text_rects(&self, text_node: ServoLayoutNode<'dom>) -> FxHashMap<OpaqueNode, LayoutRect> {
++        let mut rects = FxHashMap::default();
++        let mut ancestor = unsafe { text_node.dangerous_flat_tree_parent() };
++        while let Some(node) = ancestor {
++            let fragments = self
++                .stacking_context_tree
++                .with_box_fragments(node, |fragments| fragments.to_vec());
++            for fragment in &fragments {
++                if let Some(rect) = fragment.cumulative_box_area_rect(
++                    BoxAreaType::Content,
++                    CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
++                ) && let Some(spatial_node_id) = fragment.spatial_tree_node()
++                {
++                    self.collect_text_rects(
++                        node.opaque(),
++                        fragment,
++                        rect.origin,
++                        spatial_node_id,
++                        &mut rects,
++                    );
++                }
++            }
++            // An ancestor with `display: contents` has no fragments.
++            if !fragments.is_empty() {
++                break;
++            }
++            ancestor = unsafe { node.dangerous_flat_tree_parent() };
++        }
++        rects
++    }
++
++    fn collect_text_rects(
++        &self,
++        container: OpaqueNode,
++        fragment: &Fragment,
++        origin: PhysicalPoint<app_units::Au>,
++        spatial_node_id: ScrollTreeNodeId,
++        rects: &mut FxHashMap<OpaqueNode, LayoutRect>,
++    ) {
++        let Some(children) = fragment.children() else {
++            return;
++        };
++        for child in children.iter() {
++            let Some(base) = child.base() else {
++                continue;
++            };
++            let rect = base.rect().translate(origin.to_vector());
++            if let Fragment::Text(_) = child {
++                if let Some(tag) = base.tag &&
++                    let Some(rect) = self.rect_in_contents(spatial_node_id, rect.to_webrender())
++                {
++                    rects
++                        .entry(tag.node)
++                        .and_modify(|union| {
++                            *union =
++                                LayoutRect::new(union.min.min(rect.min), union.max.max(rect.max))
++                        })
++                        .or_insert(rect);
++                }
++                continue;
++            }
++            // Between the container and its text are only lines, anonymous boxes, and
++            // pseudo-elements such as `::first-letter`.
++            if base.tag.is_none_or(|tag| tag.node == container) {
++                self.collect_text_rects(
++                    container,
++                    child,
++                    rect.origin,
++                    child.spatial_tree_node().unwrap_or(spatial_node_id),
++                    rects,
++                );
++            }
++        }
++    }
++}
++
++/// Whether a node and its descendants can't be an anchor because of its style. Absolutely
++/// positioned boxes that another container scrolls are found by their spatial node instead.
++/// <https://drafts.csswg.org/css-scroll-anchoring/#excluded-subtree>
++fn is_excluded(style: &ComputedValues) -> bool {
++    let box_style = style.get_box();
++    box_style.display.is_none() ||
++        matches!(box_style.position, Position::Fixed | Position::Sticky) ||
++        box_style.overflow_anchor == OverflowAnchor::None
++}
++
++fn visibility(rect: &LayoutRect, region: &LayoutRect) -> Visibility {
++    if rect.is_empty() || !rect.intersects(region) {
++        Visibility::Clipped
++    } else if region.contains_box(rect) {
++        Visibility::Full
++    } else {
++        Visibility::Partial
++    }
++}
+diff --git a/components/layout/display_list/scroll_snap.rs b/components/layout/display_list/scroll_snap.rs
+index f24c52f13b8f13f5162e19fb3594f8f62bc6e185..c869b8f72d8910f09960b60909b3d6ac7a42e6d8 100644
+--- a/components/layout/display_list/scroll_snap.rs
++++ b/components/layout/display_list/scroll_snap.rs
+@@ -161,6 +161,11 @@ impl ScrollSnapState {
+         }
+     }
+ 
++    /// Whether something is still moving the scroll container.
++    pub(crate) fn is_scrolling(&self, id: ExternalScrollId) -> bool {
++        self.scrolling.contains(&id)
++    }
++
+     /// Snap all containers in `scroll_tree` again after a change to the layout. Returns the
+     /// ones that scrolled.
+     /// <https://drafts.csswg.org/css-scroll-snap-1/#re-snap>
+@@ -380,30 +385,13 @@ impl ScrollSnapData {
+             false => ScrollSnapStrictness::None,
+         });
+ 
+-        let scrollport = info.clip_rect;
+-        let resolve = |value: &NonNegativeLengthPercentageOrAuto, basis: f32| match value {
+-            LengthPercentageOrAuto::Auto => 0.,
+-            LengthPercentageOrAuto::LengthPercentage(value) => {
+-                value.0.resolve(Length::new(basis)).px().min(basis)
+-            },
+-        };
+-        let padding = style.get_padding();
+-        let min = LayoutPoint::new(
+-            scrollport.min.x + resolve(&padding.scroll_padding_left, scrollport.width()),
+-            scrollport.min.y + resolve(&padding.scroll_padding_top, scrollport.height()),
+-        );
+-        let max = LayoutPoint::new(
+-            scrollport.max.x - resolve(&padding.scroll_padding_right, scrollport.width()),
+-            scrollport.max.y - resolve(&padding.scroll_padding_bottom, scrollport.height()),
+-        );
+-
+         let (min_offset, max_offset) = info.scroll_range();
+         self.containers.insert(
+             scroll_node_id.index,
+             SnapContainer {
+                 external_scroll_id: info.external_id,
+                 strictness,
+-                snapport: LayoutRect::new(min, max.max(min)),
++                snapport: optimal_viewing_region(&info.clip_rect, style),
+                 min_offset,
+                 max_offset,
+                 writing_mode,
+@@ -478,10 +466,34 @@ impl ScrollSnapData {
+     }
+ }
+ 
++/// The scrollport inset by `scroll-padding`.
++/// <https://drafts.csswg.org/css-scroll-snap-1/#optimal-viewing-region>
++pub(super) fn optimal_viewing_region(
++    scrollport: &LayoutRect,
++    style: &ComputedValues,
++) -> LayoutRect {
++    let resolve = |value: &NonNegativeLengthPercentageOrAuto, basis: f32| match value {
++        LengthPercentageOrAuto::Auto => 0.,
++        LengthPercentageOrAuto::LengthPercentage(value) => {
++            value.0.resolve(Length::new(basis)).px().min(basis)
++        },
++    };
++    let padding = style.get_padding();
++    let min = LayoutPoint::new(
++        scrollport.min.x + resolve(&padding.scroll_padding_left, scrollport.width()),
++        scrollport.min.y + resolve(&padding.scroll_padding_top, scrollport.height()),
++    );
++    let max = LayoutPoint::new(
++        scrollport.max.x - resolve(&padding.scroll_padding_right, scrollport.width()),
++        scrollport.max.y - resolve(&padding.scroll_padding_bottom, scrollport.height()),
++    );
++    LayoutRect::new(min, max.max(min))
++}
++
+ /// Map a rectangle from the coordinates of a spatial tree node to the unscrolled contents of
+ /// its nearest inclusive scroll node. Snap positions disregard sticky offsets, because those
+ /// depend on the scroll offset.
+-fn rect_in_nearest_scroll_node(
++pub(super) fn rect_in_nearest_scroll_node(
+     scroll_tree: &ScrollTree,
+     mut node_id: ScrollTreeNodeId,
+     mut rect: LayoutRect,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 3e85b2e2ee2272a8206bf172d820f5f811d6330a..09f7abdc4a1d3e2a125fc405646fbe2f7382f9c0 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -118,8 +118,8 @@ use crate::context::{
+ use crate::counters::{CounterValues, affects_counters, rebuild_marker};
+ use crate::display_list::{
+     CapturedNodes, ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest,
+-    PaintTimingHandler, ScrollSnapState, SkipInkCache, SnapshotAreaCollector, StackingContextTree,
+-    TextHighlight, TopLayerContents, cursor,
++    PaintTimingHandler, ScrollAnchoringState, ScrollSnapState, SkipInkCache, SnapshotAreaCollector,
++    StackingContextTree, TextHighlight, TopLayerContents, cursor,
+ };
+ use crate::dom::NodeExt;
+ use crate::positioned::{AnchorInputs, AnchorTree, PositionOptions};
+@@ -426,12 +426,16 @@ pub struct LayoutThread {
+     /// What the scroll containers are snapped to.
+     scroll_snap_state: RefCell<ScrollSnapState>,
+ 
+-    /// Scroll containers that were snapped again after a layout, which script doesn't know yet.
+-    resnapped_scroll_nodes: RefCell<Vec<ExternalScrollId>>,
++    /// The nodes that the scroll containers keep in place.
++    scroll_anchoring_state: RefCell<ScrollAnchoringState>,
+ 
+-    /// Scroll containers that were snapped again since `Paint` received a display list. It
++    /// Scroll containers that a layout moved, by snapping them again or because of their
++    /// scroll anchor. Script doesn't know about these yet.
++    moved_scroll_nodes: RefCell<Vec<ExternalScrollId>>,
++
++    /// Scroll containers that a layout moved since `Paint` received a display list. It
+     /// applies its own scroll offsets to that, so it needs to hear about the new ones.
+-    resnapped_scroll_nodes_for_paint: RefCell<Vec<ExternalScrollId>>,
++    moved_scroll_nodes_for_paint: RefCell<Vec<ExternalScrollId>>,
+ 
+     // A cache that maps image resources specified in CSS (e.g as the `url()` value
+     // for `background-image` or `content` properties) to either the final resolved
+@@ -1408,6 +1412,9 @@ impl Layout for LayoutThread {
+             .paint_info
+             .scroll_tree
+             .set_all_scroll_offsets(scroll_states);
++        for id in offsets.keys() {
++            self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
++        }
+ 
+         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
+         // makes every one of them stale without any reflow occurring. Requesting an accessibility
+@@ -1445,6 +1452,10 @@ impl Layout for LayoutThread {
+         }
+     }
+ 
++    fn forget_scroll_anchor(&self, node: OpaqueNode) {
++        self.scroll_anchoring_state.borrow_mut().forget_node(node);
++    }
++
+     fn script_scroll_offsets(
+         &self,
+         id: ExternalScrollId,
+@@ -1740,8 +1751,9 @@ impl LayoutThread {
+             stacking_context_tree: Default::default(),
+             known_scroll_containers: Default::default(),
+             scroll_snap_state: Default::default(),
+-            resnapped_scroll_nodes: Default::default(),
+-            resnapped_scroll_nodes_for_paint: Default::default(),
++            scroll_anchoring_state: Default::default(),
++            moved_scroll_nodes: Default::default(),
++            moved_scroll_nodes_for_paint: Default::default(),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+@@ -2110,7 +2122,7 @@ impl LayoutThread {
+                 container_timing_records: std::mem::take(
+                     &mut *self.pending_container_timing_records.borrow_mut(),
+                 ),
+-                resnapped_scroll_nodes: self.resnapped_scroll_nodes.take(),
++                moved_scroll_nodes: self.take_moved_scroll_nodes(&reflow_request.reflow_goal),
+                 ..Default::default()
+             })
+         } else {
+@@ -2301,6 +2313,8 @@ impl LayoutThread {
+             None => return Default::default(),
+         };
+ 
++        self.select_scroll_anchors(reflow_request);
++
+         let shared_locks = document.shared_style_locks();
+         let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);
+         let guards = StylesheetGuards {
+@@ -2721,16 +2735,16 @@ impl LayoutThread {
+                 self.stacking_context_tree.borrow().is_none()
+             {
+                 self.need_new_display_list.set(true);
+-                let resnapped = self.resnapped_scroll_nodes.borrow().len();
++                let moved_before = self.moved_scroll_nodes.borrow().len();
+                 self.build_stacking_context_tree(
+                     reflow_request.viewport_details,
+                     reflow_request.document,
+                     reflow_request.scroll_snap_preferences,
+                 );
+                 // The previous pass can have had a smaller scrollable area. Containers
+-                // that have just snapped again keep their new position.
++                // that have just snapped again or followed their anchor keep their new position.
+                 if let Some(tree) = self.stacking_context_tree.borrow_mut().as_mut() {
+-                    for id in &self.resnapped_scroll_nodes.borrow()[resnapped..] {
++                    for id in &self.moved_scroll_nodes.borrow()[moved_before..] {
+                         if let Some(offset) = tree.paint_info.scroll_tree.scroll_offset(*id) {
+                             scroll_offsets.insert(*id, offset);
+                         }
+@@ -2759,6 +2773,9 @@ impl LayoutThread {
+             let Some(box_tree) = box_tree.as_ref() else {
+                 break;
+             };
++            self.scroll_anchoring_state
++                .borrow_mut()
++                .ignore_next_layout();
+             self.layout_box_tree(box_tree, layout_context, rayon_pool);
+             self.need_new_stacking_context_tree.set(true);
+             self.need_new_display_list.set(true);
+@@ -2775,6 +2792,76 @@ impl LayoutThread {
+         ran_layout
+     }
+ 
++    fn take_moved_scroll_nodes(&self, reflow_goal: &ReflowGoal) -> Vec<ExternalScrollId> {
++        let stacking_context_tree = self.stacking_context_tree.borrow();
++        let Some(stacking_context_tree) = stacking_context_tree.as_ref() else {
++            return self.moved_scroll_nodes.take();
++        };
++        self.scroll_anchoring_state
++            .borrow_mut()
++            .take_moved_scroll_nodes(
++                &mut self.moved_scroll_nodes.borrow_mut(),
++                &stacking_context_tree.paint_info.scroll_tree,
++                matches!(reflow_goal, ReflowGoal::UpdateTheRendering),
++            )
++    }
++
++    /// Remember what the user sees in each scroll container, as long as the fragments are those
++    /// from before the changes that this reflow is for.
++    /// <https://drafts.csswg.org/css-scroll-anchoring/#anchor-node-selection-algorithm>
++    fn select_scroll_anchors(&self, reflow_request: &ReflowRequest) {
++        if !pref!(layout_css_scroll_anchoring_enabled) {
++            return;
++        }
++        let needs_anchors = || {
++            self.stacking_context_tree
++                .borrow()
++                .as_ref()
++                .is_some_and(|tree| {
++                    self.scroll_anchoring_state
++                        .borrow()
++                        .needs_anchors(&tree.paint_info.scroll_tree)
++                })
++        };
++        if !needs_anchors() {
++            return;
++        }
++        if self.need_new_stacking_context_tree.get() {
++            let known_scroll_containers: FxHashSet<_> = self
++                .known_scroll_containers
++                .borrow()
++                .keys()
++                .copied()
++                .collect();
++            self.need_new_display_list.set(true);
++            self.build_stacking_context_tree(
++                reflow_request.viewport_details,
++                reflow_request.document,
++                reflow_request.scroll_snap_preferences,
++            );
++            // The old fragments can include nodes that have left the document since.
++            self.known_scroll_containers
++                .borrow_mut()
++                .retain(|id, _| known_scroll_containers.contains(id));
++        }
++
++        let stacking_context_tree = self.stacking_context_tree.borrow();
++        let fragment_tree = self.fragment_tree.borrow();
++        let (Some(stacking_context_tree), Some(fragment_tree)) =
++            (&*stacking_context_tree, &*fragment_tree)
++        else {
++            return;
++        };
++        let known_scroll_containers = self.known_scroll_containers.borrow();
++        let scroll_snap_state = self.scroll_snap_state.borrow();
++        self.scroll_anchoring_state.borrow_mut().select_anchors(
++            stacking_context_tree,
++            fragment_tree,
++            unsafe { ServoLayoutNode::new(&reflow_request.document) },
++            |id| known_scroll_containers.contains_key(&id) && !scroll_snap_state.is_scrolling(id),
++        );
++    }
++
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+             .contains(ReflowPhases::StackingContextTreeConstruction)
+@@ -2874,22 +2961,45 @@ impl LayoutThread {
+             &mut new_stacking_context_tree.paint_info.scroll_tree,
+         );
+ 
+-        let resnapped_scroll_nodes = self.scroll_snap_state.borrow_mut().resnap(
++        let document = unsafe { ServoLayoutNode::new(&document) };
++        let anchored_scroll_nodes = old_scroll_offsets
++            .as_ref()
++            .map(|old_scroll_offsets| {
++                let scroll_snap_state = self.scroll_snap_state.borrow();
++                self.scroll_anchoring_state.borrow_mut().adjust(
++                    old_scroll_offsets,
++                    &mut new_stacking_context_tree,
++                    fragment_tree,
++                    document,
++                    |id| scroll_snap_state.is_scrolling(id),
++                )
++            })
++            .unwrap_or_default();
++
++        let mut moved_scroll_nodes = self.scroll_snap_state.borrow_mut().resnap(
+             stacking_context_tree
+                 .as_ref()
+                 .map(|tree| &tree.scroll_snap_data)
+                 .zip(old_scroll_offsets.as_ref()),
+             &new_stacking_context_tree.scroll_snap_data,
+             &mut new_stacking_context_tree.paint_info.scroll_tree,
+-            unsafe { ServoLayoutNode::new(&document) },
++            document,
+             scroll_snap_preferences,
+         );
+-        self.resnapped_scroll_nodes_for_paint
++        for id in &moved_scroll_nodes {
++            self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
++        }
++        for id in anchored_scroll_nodes {
++            if !moved_scroll_nodes.contains(&id) {
++                moved_scroll_nodes.push(id);
++            }
++        }
++        self.moved_scroll_nodes_for_paint
+             .borrow_mut()
+-            .extend(&resnapped_scroll_nodes);
+-        self.resnapped_scroll_nodes
++            .extend(&moved_scroll_nodes);
++        self.moved_scroll_nodes
+             .borrow_mut()
+-            .extend(resnapped_scroll_nodes);
++            .extend(moved_scroll_nodes);
+ 
+         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
+             new_stacking_context_tree
+@@ -3060,7 +3170,7 @@ impl LayoutThread {
+             &stacking_context_tree.paint_info,
+             built_display_list,
+         );
+-        for id in self.resnapped_scroll_nodes_for_paint.take() {
++        for id in self.moved_scroll_nodes_for_paint.take() {
+             if let Some(offset) = stacking_context_tree
+                 .paint_info
+                 .scroll_tree
+@@ -3104,6 +3214,9 @@ impl LayoutThread {
+                 ScrollType::Script,
+             )
+         {
++            self.scroll_anchoring_state
++                .borrow_mut()
++                .note_scroll(external_scroll_id);
+             self.paint_api.scroll_node_by_delta(
+                 self.webview_id,
+                 self.id.into(),
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index d93cd0aee3df567d562bed326fc9b830a287cc8b..fb0db5eec33d567ba83fcb4b1adc2445724e205a 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -123,7 +123,7 @@ bitflags! {
+ impl StackingContextTree {
+     /// Borrow the fragments participating in the current display list. For a split
+     /// box the layout cache still holds the original, unfragmented box.
+-    fn with_box_fragments<T>(
++    pub(crate) fn with_box_fragments<T>(
+         &self,
+         node: ServoLayoutNode<'_>,
+         callback: impl Fn(&[Fragment]) -> T,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6f341f683f80e175c0195dcc05edf9af316e61b5..7a7b09b95a0a71efbb81d7afb810b5f068a34b4e 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -8203,6 +8203,9 @@ impl Document {
+                 .layout_mut()
+                 .detach_intrinsic_size_observer(node.to_opaque());
+         }
++        self.window()
++            .layout()
++            .forget_scroll_anchor(node.to_opaque());
+         if let Some(element) = node.downcast::<Element>() {
+             if !self.query_container_sizes.borrow().is_empty() {
+                 self.query_container_sizes
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 14aa1b8623b836306993c4313900cfb035b99f11..3da198a39d3780dff290968c918ebce87e713eb8 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3552,7 +3552,7 @@ impl Window {
+             self.reflow_for_non_flushing_update_the_rendering_queries(cx);
+         }
+ 
+-        for scroll_id in reflow_result.resnapped_scroll_nodes {
++        for scroll_id in reflow_result.moved_scroll_nodes {
+             document
+                 .event_handler()
+                 .handle_embedder_scroll_event(scroll_id);
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+index 1c3bb72f56f05c87e59113489963d17467efc2c1..046df048300069d180e1262321c27897481fc963 100644
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -26,7 +26,7 @@ use servo_url::ServoUrl;
+ use style;
+ use style::computed_value_flags::ComputedValueFlags;
+ use style::context::SharedStyleContext;
+-use style::dom::{LayoutIterator, NodeInfo};
++use style::dom::{LayoutIterator, NodeInfo, OpaqueNode};
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
+ use style_traits::CSSPixel;
+@@ -87,6 +87,16 @@ impl<'dom> ServoLayoutNode<'dom> {
+         unsafe { LayoutDom::from_trusted_node_address(*address) }.into()
+     }
+ 
++    /// Create a new [`ServoLayoutNode`] for the node with this [`OpaqueNode`].
++    ///
++    /// # Safety
++    ///
++    /// The node should still exist.
++    pub unsafe fn from_opaque(node: OpaqueNode) -> Self {
++        let node = unsafe { Node::from_untrusted_node_address(node.into()) };
++        unsafe { Self::new(&node.to_trusted_node_address()) }
++    }
++
+     /// Get the first child of this node.
+     ///
+     /// # Safety
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 39ffa450c18969aecb5cbce206402b80f26aa995..f96a4b58c96d928cdc695a1d340d90b30628a614 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -538,6 +538,9 @@ pub trait Layout {
+     /// while they have no scroll container, and get them back with their next one.
+     fn forget_scroll_offsets(&self, node: OpaqueNode);
+ 
++    /// Select another scroll anchor in place of a node that leaves the flat tree.
++    fn forget_scroll_anchor(&self, node: OpaqueNode);
++
+     /// Compute both endpoints of a script scroll in one scroll-tree lookup.
+     fn script_scroll_offsets(
+         &self,
+@@ -1124,7 +1127,7 @@ pub struct ReflowResult {
+     /// The containers whose painted area grew during this layout pass, if any.
+     pub container_timing_records: Vec<ContainerTimingRecord>,
+     /// The scroll containers that scrolled in order to stay snapped after a layout change.
+-    pub resnapped_scroll_nodes: Vec<ExternalScrollId>,
++    pub moved_scroll_nodes: Vec<ExternalScrollId>,
+ }
+ 
+ bitflags! {

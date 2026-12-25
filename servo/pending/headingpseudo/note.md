@@ -1,1 +1,0 @@
-**Support `:heading` and `:heading()`.** `:heading` matches `h1` to `h6`, and `:heading(1, 2)` the listed levels. The level is part of the element state, so `:has()` and invalidation work. Drop when upstream supports `:heading`.

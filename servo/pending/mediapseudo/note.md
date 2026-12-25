@@ -1,1 +1,0 @@
-**Support the media pseudo-classes.** `:playing`, `:paused`, `:seeking`, `:buffering`, `:stalled`, `:muted` and `:volume-locked` now parse and match media elements. An element counts as stalled when no data has come for three seconds. `:volume-locked` never matches, because script can always set the volume. Drop when upstream supports these pseudo-classes.

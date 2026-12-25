@@ -1,1 +1,0 @@
-**Load a frame whose parent in another process has left.** An assertion ended the process if the parent page navigated away at that moment. It happened once in `async-writeText-readText.https.html` with one process per site. Send upstream.

@@ -1,1 +1,0 @@
-**Give the remaining DOM exceptions of the series a message.** These are in Remote Playback, media capture, `MediaList`, data channels, WebGL video textures, `TaskSignal` and read-only style declarations. The list of files that tidy lets throw without one is updated for the four that now have fewer.

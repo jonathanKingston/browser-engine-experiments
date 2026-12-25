@@ -1,1 +1,0 @@
-**Keep the spaces in the type of a fetched blob.** The type of `response.blob()` lost the space after a semicolon in `Content-Type`. Chrome and Safari keep it. `compat_body_type_spaces_enabled` turns this off.

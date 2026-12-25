@@ -1,1 +1,0 @@
-**Draw gradient masks with one hard edge.** A mask such as `linear-gradient(black 30px, transparent 30px)` has a gradient line without a length, which the SVG for the mask can't draw, so the whole box disappeared. The line is made longer around the edge. No test covers this. Drop when upstream draws such masks.

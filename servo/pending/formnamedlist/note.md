@@ -1,1 +1,0 @@
-**Return the same list for a form name each time.** `form.x === form.x` was false when several controls share the name, because each access made a new `RadioNodeList`. Drop when upstream keeps the list.

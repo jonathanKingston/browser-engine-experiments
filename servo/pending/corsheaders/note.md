@@ -1,1 +1,0 @@
-**Parse CORS headers and safelisted values as Fetch says.** `Access-Control-Expose-Headers` ignored the whole list for some values that Fetch accepts. The checks for safelisted `Content-Type` and `Range` values accepted some that need a preflight, and refused others.

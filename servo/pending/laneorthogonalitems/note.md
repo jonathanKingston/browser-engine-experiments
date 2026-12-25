@@ -1,1 +1,0 @@
-**Don't limit the height of orthogonal items when grid lanes size their columns.** The items were measured with the least possible height, so their lines were too short and the columns too wide. Drop when upstream Taffy supports orthogonal items.

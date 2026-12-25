@@ -1,1 +1,0 @@
-**Let a flex item with `flex-basis: content` grow with its content in a column.** The item kept the size of its `height` when a break inside it needed more space. Drop when upstream Servo has CSS fragmentation.

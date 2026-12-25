@@ -1,1 +1,0 @@
-**Compute keyframes of pseudo-elements for the pseudo-element.** Keyframes for `::before` and others were computed as if they were for the element, so rules such as the ones for `display` used the wrong style. Drop when upstream passes the pseudo-element to the keyframes.

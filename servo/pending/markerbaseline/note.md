@@ -1,1 +1,0 @@
-**Align an outside marker with the first line of its list item.** It was at the top of the item, also when the first line was in a child with padding or a larger font. Drop when upstream Servo aligns markers by their baseline.

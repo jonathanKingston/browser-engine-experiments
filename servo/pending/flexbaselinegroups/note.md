@@ -1,1 +1,0 @@
-**Group flex items by the side that their baselines align toward.** Items in opposite writing modes shared one group, and the synthesized baselines of vertical text used the wrong edge. Drop when upstream Servo has these groups.

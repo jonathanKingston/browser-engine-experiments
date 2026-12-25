@@ -1,1 +1,0 @@
-**Ignore new transitions in `@starting-style` with size container queries.** Style is resolved again after layout when a size query changes. The transition rule from the first round overrode the starting style in the second. Drop when upstream removes the rule.

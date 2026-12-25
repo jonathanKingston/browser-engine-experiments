@@ -1,1 +1,0 @@
-**Write specification links the way tidy accepts.** Nine links to HTML named the page of the multipage version, which Servo’s tidy check rejects because pages move. One documentation comment held a bare URL. Comments only.

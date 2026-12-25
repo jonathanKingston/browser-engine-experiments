@@ -1,1 +1,0 @@
-**Let the `allow` attribute of a frame control capture and encrypted media.** It adds `camera`, `microphone`, `display-capture` and `encrypted-media` to the features of `containerpolicy`, so a page can now give a frame from another origin its camera. See [the results](../../notes/safari-gap-media.md#smaller-features).

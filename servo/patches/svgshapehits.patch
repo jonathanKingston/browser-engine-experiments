@@ -1,0 +1,328 @@
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index c00256df154476606ee0a6e76f9686ded7468452..3adce0023cccf7ae8e670d51ed27c96d2b029433 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -23,6 +23,7 @@ use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize
+ use style::values::specified::svg_path::{PathCommand, SVGPathData, SVGPathPosition};
+ 
+ mod bounds;
++mod clip_shape;
+ mod hit_test;
+ mod matrix;
+ mod motion;
+diff --git a/components/script/dom/svg/geometry/clip_shape.rs b/components/script/dom/svg/geometry/clip_shape.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac475a96f190cd382d0059b564abaa6e3a16b13e
+--- /dev/null
++++ b/components/script/dom/svg/geometry/clip_shape.rs
+@@ -0,0 +1,187 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://drafts.csswg.org/css-shapes-1/#basic-shape-functions>
++
++use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
++
++use kurbo::{Affine, Arc, BezPath, ParamCurve, Point, Rect, Size};
++use style::values::computed::basic_shape::{BasicShape, InsetRect, PathOrShapeFunction};
++use style::values::computed::{BorderCornerRadius, LengthPercentage, Position, Zoom};
++use style::values::generics::basic_shape::{FillRule, GenericShapeRadius};
++use style::values::generics::position::GenericPositionOrAuto;
++
++use super::{ellipse, path_commands, resolve_unzoomed, tolerance};
++
++/// The outline of a shape in `clip-path`, in user units, and which side of it is inside.
++/// Returns nothing if the renderer doesn't clip to this shape.
++pub(super) fn clip_shape(
++    shape: &BasicShape,
++    reference: Rect,
++    zoom: Zoom,
++) -> Option<(BezPath, FillRule)> {
++    let resolve = |length: &LengthPercentage, basis: f64| {
++        f64::from(resolve_unzoomed(length, basis as f32, zoom))
++    };
++    let center = |position: &GenericPositionOrAuto<Position>| match position {
++        GenericPositionOrAuto::Position(position) => Point::new(
++            reference.x0 + resolve(&position.horizontal, reference.width()),
++            reference.y0 + resolve(&position.vertical, reference.height()),
++        ),
++        GenericPositionOrAuto::Auto => reference.center(),
++    };
++    // The distances to the sides of the reference box, which can be outside of the shape.
++    let distances = |center: Point| {
++        [
++            [center.x - reference.x0, reference.x1 - center.x].map(f64::abs),
++            [center.y - reference.y0, reference.y1 - center.y].map(f64::abs),
++        ]
++    };
++    let path = match shape {
++        BasicShape::Circle(circle) => {
++            let center = center(&circle.position);
++            let [[left, right], [top, bottom]] = distances(center);
++            let nearest = (left.min(right), top.min(bottom));
++            let farthest = (left.max(right), top.max(bottom));
++            let radius = match &circle.radius {
++                GenericShapeRadius::ClosestSide => nearest.0.min(nearest.1),
++                GenericShapeRadius::FarthestSide => farthest.0.max(farthest.1),
++                GenericShapeRadius::ClosestCorner => nearest.0.hypot(nearest.1),
++                GenericShapeRadius::FarthestCorner => farthest.0.hypot(farthest.1),
++                GenericShapeRadius::Length(length) => {
++                    let basis = reference.width().hypot(reference.height()) / SQRT_2;
++                    resolve(&length.0, basis)
++                },
++            };
++            ellipse(center, radius, radius).collect()
++        },
++        BasicShape::Ellipse(shape) => {
++            let center = center(&shape.position);
++            let [horizontal, vertical] = distances(center);
++            let radius = |radius: &GenericShapeRadius<LengthPercentage>,
++                          [a, b]: [f64; 2],
++                          basis| {
++                match radius {
++                    GenericShapeRadius::Length(length) => resolve(&length.0, basis),
++                    GenericShapeRadius::FarthestSide | GenericShapeRadius::FarthestCorner => {
++                        a.max(b)
++                    },
++                    GenericShapeRadius::ClosestSide | GenericShapeRadius::ClosestCorner => a.min(b),
++                }
++            };
++            let rx = radius(&shape.semiaxis_x, horizontal, reference.width());
++            let ry = radius(&shape.semiaxis_y, vertical, reference.height());
++            ellipse(center, rx, ry).collect()
++        },
++        BasicShape::Rect(rect) => inset(rect, reference, resolve),
++        BasicShape::Polygon(polygon) => {
++            let mut path = BezPath::new();
++            for (index, coordinate) in polygon.coordinates.iter().enumerate() {
++                let point = Point::new(
++                    reference.x0 + resolve(&coordinate.0, reference.width()),
++                    reference.y0 + resolve(&coordinate.1, reference.height()),
++                );
++                if index == 0 {
++                    path.move_to(point);
++                } else {
++                    path.line_to(point);
++                }
++            }
++            if !path.is_empty() {
++                path.close_path();
++            }
++            return Some((path, polygon.fill));
++        },
++        BasicShape::PathOrShape(PathOrShapeFunction::Path(shape)) => {
++            let path: BezPath = path_commands(&shape.path.normalize(true))
++                .flatten()
++                .collect();
++            let path = Affine::translate(reference.origin().to_vec2()) * path;
++            return Some((super::hit_test::closed(&path), shape.fill));
++        },
++        // The renderer can't read `shape()`.
++        BasicShape::PathOrShape(PathOrShapeFunction::Shape(_)) => return None,
++    };
++    Some((path, FillRule::Nonzero))
++}
++
++/// <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-inset>
++fn inset(
++    shape: &InsetRect,
++    reference: Rect,
++    resolve: impl Fn(&LengthPercentage, f64) -> f64,
++) -> BezPath {
++    // Insets that are larger than the box together are reduced proportionally.
++    let sides = |start: &LengthPercentage, end: &LengthPercentage, basis: f64| {
++        let (start, end) = (resolve(start, basis), resolve(end, basis));
++        let scale = if start + end > basis {
++            basis / (start + end)
++        } else {
++            1.
++        };
++        (start * scale, end * scale)
++    };
++    let (left, right) = sides(&shape.rect.3, &shape.rect.1, reference.width());
++    let (top, bottom) = sides(&shape.rect.0, &shape.rect.2, reference.height());
++    let rect = Rect::new(
++        reference.x0 + left,
++        reference.y0 + top,
++        reference.x1 - right,
++        reference.y1 - bottom,
++    );
++    let radius = |corner: &BorderCornerRadius| {
++        Size::new(
++            resolve(&corner.0.width.0, reference.width()),
++            resolve(&corner.0.height.0, reference.height()),
++        )
++    };
++    let [top_left, top_right, bottom_right, bottom_left] = [
++        &shape.round.top_left,
++        &shape.round.top_right,
++        &shape.round.bottom_right,
++        &shape.round.bottom_left,
++    ]
++    .map(radius);
++    // <https://drafts.csswg.org/css-backgrounds-3/#corner-overlap>
++    let scale = [
++        (rect.width(), top_left.width + top_right.width),
++        (rect.width(), bottom_left.width + bottom_right.width),
++        (rect.height(), top_left.height + bottom_left.height),
++        (rect.height(), top_right.height + bottom_right.height),
++    ]
++    .into_iter()
++    .filter(|(side, radii)| radii > side)
++    .fold(1., |scale: f64, (side, radii)| scale.min(side / radii));
++
++    let mut path = BezPath::new();
++    for (corner, inward, radii, angle) in [
++        ((rect.x0, rect.y0), (1., 1.), top_left, PI),
++        ((rect.x1, rect.y0), (-1., 1.), top_right, -FRAC_PI_2),
++        ((rect.x1, rect.y1), (-1., -1.), bottom_right, 0.),
++        ((rect.x0, rect.y1), (1., -1.), bottom_left, FRAC_PI_2),
++    ] {
++        let radii = radii * scale;
++        if radii.is_zero_area() {
++            add_point(&mut path, corner.into());
++            continue;
++        }
++        let center = (
++            corner.0 + inward.0 * radii.width,
++            corner.1 + inward.1 * radii.height,
++        );
++        let arc = Arc::new(center, (radii.width, radii.height), angle, FRAC_PI_2, 0.);
++        add_point(&mut path, arc.start());
++        path.extend(arc.append_iter(tolerance(radii.width.max(radii.height))));
++    }
++    path.close_path();
++    path
++}
++
++fn add_point(path: &mut BezPath, point: Point) {
++    if path.elements().is_empty() {
++        path.move_to(point);
++    } else {
++        path.line_to(point);
++    }
++}
+diff --git a/components/script/dom/svg/geometry/hit_test.rs b/components/script/dom/svg/geometry/hit_test.rs
+index 90e35ca51fa48875e5f9746dcc4ce88ffe7cbd3b..bab7511e6f941306f32640dd9123c8480bf14e0e 100644
+--- a/components/script/dom/svg/geometry/hit_test.rs
++++ b/components/script/dom/svg/geometry/hit_test.rs
+@@ -13,14 +13,16 @@ use kurbo::{
+ };
+ use style::computed_values::visibility::T as Visibility;
+ use style::properties::ComputedValues;
++use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{
+     Inert, Interactivity, LengthPercentage, Overflow, PointerEvents, StrokeLinecap, StrokeLinejoin,
+     VectorEffect,
+ };
+-use style::values::generics::basic_shape::{ClipPath, FillRule};
++use style::values::generics::basic_shape::{ClipPath, FillRule, ShapeBox, ShapeGeometryBox};
+ use style::values::generics::svg::{SVGLength, SVGPaintKind, SVGStrokeDashArray};
+ 
+ use super::bounds::BoundsType;
++use super::clip_shape::clip_shape;
+ use super::{Axis, GeometryQuery, ellipse, resolve_unzoomed, rounded_rect, tolerance};
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+@@ -345,7 +347,7 @@ impl SVGElement {
+         // A clip path of its own applies in the space of the element that is clipped.
+         let style = element.style_without_reflow();
+         if style.is_some_and(|style| {
+-            !self.is_inside_clip(no_gc, &style, point, || bounds, animated_root, depth)
++            !self.is_inside_clip(no_gc, &style, point, |_| bounds, animated_root, depth)
+         }) {
+             return false;
+         }
+@@ -367,14 +369,48 @@ impl SVGElement {
+         no_gc: &NoGC,
+         style: &ComputedValues,
+         point: Point,
+-        bounds: impl FnOnce() -> Rect,
++        bounds: impl Fn(BoundsType) -> Rect,
+         animated_root: Option<&SVGSVGElement>,
+         depth: usize,
+     ) -> bool {
+-        // TODO: Test basic shapes once they are drawn.
+-        let ClipPath::Url(url) = &style.get_svg().clip_path else {
+-            return true;
++        let (shape, reference) = match &style.get_svg().clip_path {
++            ClipPath::Url(url) => {
++                return self.is_inside_clip_path(no_gc, url, point, bounds, animated_root, depth);
++            },
++            ClipPath::Shape(shape, reference) => (Some(&**shape), *reference),
++            ClipPath::Box(reference) => (None, *reference),
++            ClipPath::None => return true,
++        };
++        // <https://drafts.fxtf.org/css-masking-1/#typedef-geometry-box>
++        let reference = match reference {
++            ShapeGeometryBox::FillBox |
++            ShapeGeometryBox::ShapeBox(ShapeBox::ContentBox | ShapeBox::PaddingBox) => {
++                bounds(BoundsType::Fill)
++            },
++            ShapeGeometryBox::ViewBox => {
++                let (width, height) = self.animation_viewport_size(no_gc);
++                Rect::new(0., 0., f64::from(width), f64::from(height))
++            },
++            ShapeGeometryBox::ElementDependent |
++            ShapeGeometryBox::StrokeBox |
++            ShapeGeometryBox::ShapeBox(_) => bounds(BoundsType::Stroke),
+         };
++        let Some(shape) = shape else {
++            return contains_or_touches(reference, point);
++        };
++        clip_shape(shape, reference, style.effective_zoom)
++            .is_none_or(|(path, rule)| path_contains(&path, point, rule))
++    }
++
++    fn is_inside_clip_path(
++        &self,
++        no_gc: &NoGC,
++        url: &ComputedUrl,
++        point: Point,
++        bounds: impl Fn(BoundsType) -> Rect,
++        animated_root: Option<&SVGSVGElement>,
++        depth: usize,
++    ) -> bool {
+         let Some(clip) = url
+             .url()
+             .and_then(|url| url.fragment())
+@@ -383,8 +419,13 @@ impl SVGElement {
+         else {
+             return true;
+         };
+-        clip.upcast::<SVGElement>()
+-            .clip_contains(no_gc, point, bounds(), animated_root, depth + 1)
++        clip.upcast::<SVGElement>().clip_contains(
++            no_gc,
++            point,
++            bounds(BoundsType::Fill),
++            animated_root,
++            depth + 1,
++        )
+     }
+ 
+     /// The element that a `use` element makes an instance of.
+@@ -434,8 +475,8 @@ impl SVGGraphicsElement {
+             return false;
+         };
+         let svg = self.upcast::<SVGElement>();
+-        let bounds = || {
+-            self.object_bounds_with_style(no_gc, Some(&style), BoundsType::Fill)
++        let bounds = |bounds| {
++            self.object_bounds_with_style(no_gc, Some(&style), bounds)
+                 .unwrap_or_default()
+         };
+         if !svg.is_inside_clip(no_gc, &style, local, bounds, animated_root, depth) {
+@@ -751,9 +792,9 @@ impl SVGSVGElement {
+                     continue;
+                 }
+                 let local = transform.inverse() * point;
+-                let bounds = || {
++                let bounds = |bounds| {
+                     graphics
+-                        .object_bounds_with_style(no_gc, Some(&style), BoundsType::Fill)
++                        .object_bounds_with_style(no_gc, Some(&style), bounds)
+                         .unwrap_or_default()
+                 };
+                 if !svg_element.is_inside_clip(no_gc, &style, local, bounds, animated_root, 0) {

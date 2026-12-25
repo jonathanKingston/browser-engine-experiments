@@ -1,1 +1,0 @@
-**Don’t limit an orthogonal table cell to its `height`.** The height of a cell is a minimum, but the lines of a cell with vertical text wrapped at it. Only `max-height` is a limit now. Drop when upstream does this.

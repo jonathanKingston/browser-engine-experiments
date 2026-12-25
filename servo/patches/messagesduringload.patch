@@ -1,0 +1,143 @@
+Subject: [PATCH] servo: Send the messages of a frame from another origin after its load event
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index e0f7e7de718277578cf1e956120aa7991f9b1557..60a74b5d3b529daef2329073043e5c5ca44f0d3a 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -754,6 +754,11 @@ pub(crate) struct Document {
+     throw_on_dynamic_markup_insertion_counter: Cell<u64>,
+     /// <https://html.spec.whatwg.org/multipage/#page-showing>
+     page_showing: Cell<bool>,
++    /// While the `load` event fires, the messages for windows in other script threads. A parent that
++    /// starts to listen for them in the `load` event of its `<iframe>` has to get that event first.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Only lasts as long as the load event"]
++    messages_during_load_event: DomRefCell<Option<Vec<ScriptToConstellationMessage>>>,
+     /// <https://html.spec.whatwg.org/multipage/#has-been-revealed>
+     has_been_revealed: Cell<bool>,
+     /// Whether the document is salvageable.
+@@ -4125,6 +4130,24 @@ impl Document {
+         // TODO
+     }
+ 
++    /// Send the message of a `postMessage()` to a window in another script thread.
++    pub(crate) fn post_message_to_constellation(
++        &self,
++        no_gc: &NoGC,
++        message: ScriptToConstellationMessage,
++    ) {
++        match &mut *self.messages_during_load_event.safe_borrow_mut(no_gc) {
++            Some(messages) => messages.push(message),
++            None => {
++                let _ = self
++                    .window
++                    .as_global_scope()
++                    .script_to_constellation_chan()
++                    .send(message);
++            },
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#completely-finish-loading>
+     pub(crate) fn completely_finish_loading(&self) {
+         // Step 1. Assert: document's browsing context is non-null.
+@@ -4271,6 +4294,9 @@ impl Document {
+                 );
+                 load_event.set_trusted(true);
+                 debug!("About to dispatch load for {:?}", document.url());
++                *document
++                    .messages_during_load_event
++                    .safe_borrow_mut(cx.no_gc()) = Some(Vec::new());
+                 window.dispatch_event_with_target_override(cx, &load_event);
+ 
+                 // Scripts have added their form controls and set initial values by now.
+@@ -4311,6 +4337,17 @@ impl Document {
+                 // Step 9.12. Completely finish loading the Document.
+                 document.completely_finish_loading();
+ 
++                let messages = document
++                    .messages_during_load_event
++                    .safe_borrow_mut(cx.no_gc())
++                    .take();
++                for message in messages.into_iter().flatten() {
++                    let _ = window
++                        .as_global_scope()
++                        .script_to_constellation_chan()
++                        .send(message);
++                }
++
+                 // Step 9.13. Queue the navigation timing entry for the Document.
+                 document.global().performance(cx).queue_navigation_entry();
+ 
+@@ -6797,6 +6834,7 @@ impl Document {
+             tti_window: DomRefCell::new(InteractiveWindow::default()),
+             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
+             page_showing: Cell::new(false),
++            messages_during_load_event: DomRefCell::new(None),
+             has_been_revealed: Cell::new(false),
+             salvageable: Cell::new(true),
+             active_parser_was_aborted: Cell::new(false),
+diff --git a/components/script/dom/window/dissimilaroriginwindow.rs b/components/script/dom/window/dissimilaroriginwindow.rs
+index 09df0b53d7acdbefadfb7f1b35831925a6065202..0d9e77f25b9b6d777e64f2e50ddd9c507e464278 100644
+--- a/components/script/dom/window/dissimilaroriginwindow.rs
++++ b/components/script/dom/window/dissimilaroriginwindow.rs
+@@ -5,10 +5,11 @@
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use js::jsapi::JSObject;
+ use js::jsval::UndefinedValue;
+ use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
++use script_bindings::inheritance::Castable;
+ use script_bindings::interfaces::HasOrigin;
+ use servo_base::generic_channel;
+ use servo_base::id::PipelineId;
+@@ -19,13 +20,16 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ 
+ use crate::dom::bindings::codegen::Bindings::DissimilarOriginWindowBinding;
+ use crate::dom::bindings::codegen::Bindings::DissimilarOriginWindowBinding::DissimilarOriginWindowMethods;
+-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowPostMessageOptions;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::{
++    WindowMethods, WindowPostMessageOptions,
++};
+ use crate::dom::bindings::error::{Error, ErrorResult};
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::USVString;
+ use crate::dom::bindings::structuredclone;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::location::Location;
++use crate::dom::window::Window;
+ use crate::dom::windowproxy::WindowProxy;
+ 
+ /// Represents a dissimilar-origin `Window` that exists in another script thread.
+@@ -270,12 +274,13 @@ impl DissimilarOriginWindow {
+         // Step 6-7.
+         let data = structuredclone::write(cx, message, Some(transfer))?;
+ 
+-        self.post_message(target_origin, data)
++        self.post_message(cx.no_gc(), target_origin, data)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#window-post-message-steps>
+     pub(crate) fn post_message(
+         &self,
++        no_gc: &NoGC,
+         target_origin: &USVString,
+         data: StructuredSerializedData,
+     ) -> ErrorResult {
+@@ -309,7 +314,12 @@ impl DissimilarOriginWindow {
+             data,
+         };
+         // Step 8
+-        let _ = incumbent.script_to_constellation_chan().send(msg);
++        match incumbent.downcast::<Window>() {
++            Some(window) => window.Document().post_message_to_constellation(no_gc, msg),
++            None => {
++                let _ = incumbent.script_to_constellation_chan().send(msg);
++            },
++        }
+         Ok(())
+     }
+ }

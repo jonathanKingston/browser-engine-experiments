@@ -1,0 +1,414 @@
+diff --git a/components/script/css/stylesheet_loader.rs b/components/script/css/stylesheet_loader.rs
+index 82ecb1742ae8a90f5a411ea6999eb74c4a4c871f..1f007452baf2fe77f2946b8910b7881d09722491 100644
+--- a/components/script/css/stylesheet_loader.rs
++++ b/components/script/css/stylesheet_loader.rs
+@@ -332,7 +332,9 @@ impl StylesheetContext {
+             },
+             StylesheetContextSource::Import(import_rule) => {
+                 let mut guard = document.style_shared_author_lock().write();
+-                import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
++                let import_rule = import_rule.write_with(&mut guard);
++                import_rule.stylesheet = ImportSheet::Sheet(stylesheet);
++                import_rule.origin_clean = self.origin_clean;
+             },
+         }
+ 
+@@ -341,7 +343,11 @@ impl StylesheetContext {
+         } else {
+             document.invalidate_stylesheets(cx.no_gc());
+         }
+-        owner.set_origin_clean(cx, self.origin_clean);
++        // An imported sheet has its own flag, so it doesn't change whether script can read the sheet
++        // that imports it.
++        if !matches!(self.source, StylesheetContextSource::Import(_)) {
++            owner.set_origin_clean(cx, self.origin_clean);
++        }
+ 
+         // Remaining steps are a combination of
+         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
+@@ -669,6 +675,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+                 stylesheet: ImportSheet::new_refused(),
+                 supports,
+                 layer,
++                media,
++                origin_clean: true,
+                 source_location,
+             }));
+         }
+@@ -681,6 +689,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+                     stylesheet: ImportSheet::new_refused(),
+                     supports,
+                     layer,
++                    media,
++                    origin_clean: true,
+                     source_location,
+                 }));
+             },
+@@ -691,6 +701,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
+             stylesheet: ImportSheet::new_pending(),
+             supports,
+             layer,
++            media: media.clone(),
++            origin_clean: true,
+             source_location,
+         }));
+ 
+diff --git a/components/script/dom/css/cssimportrule.rs b/components/script/dom/css/cssimportrule.rs
+index 1f170d581e68566f15dc510aa9de0629f24be111..b57616c70af045360faaf86aee08f3b43eb2a2a3 100644
+--- a/components/script/dom/css/cssimportrule.rs
++++ b/components/script/dom/css/cssimportrule.rs
+@@ -8,7 +8,7 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::reflect_dom_object;
+ use servo_arc::Arc;
+-use style::shared_lock::{Locked, ToCssWithGuard};
++use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
+ use style::stylesheets::import_rule::ImportLayer;
+ use style::stylesheets::{CssRuleType, ImportRule};
+ use style_traits::ToCss;
+@@ -16,9 +16,11 @@ use style_traits::ToCss;
+ use super::cssrule::{CSSRule, SpecificCSSRule};
+ use super::cssstylesheet::CSSStyleSheet;
+ use crate::dom::bindings::codegen::Bindings::CSSImportRuleBinding::CSSImportRuleMethods;
+-use crate::dom::bindings::root::DomRoot;
+-use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::cssgroupingrule::CSSGroupingRule;
++use crate::dom::medialist::MediaList;
+ use crate::dom::window::Window;
+ 
+ #[dom_struct]
+@@ -27,6 +29,9 @@ pub(crate) struct CSSImportRule {
+     #[ignore_malloc_size_of = "Stylo"]
+     #[no_trace]
+     import_rule: RefCell<Arc<Locked<ImportRule>>>,
++    media_list: MutNullableDom<MediaList>,
++    /// The CSSOM object for the imported style sheet, once script has asked for it.
++    style_sheet: MutNullableDom<CSSStyleSheet>,
+ }
+ 
+ impl CSSImportRule {
+@@ -38,6 +43,8 @@ impl CSSImportRule {
+         CSSImportRule {
+             css_rule: CSSRule::new_inherited(parent_rule, parent_stylesheet),
+             import_rule: RefCell::new(import_rule),
++            media_list: MutNullableDom::new(None),
++            style_sheet: MutNullableDom::new(None),
+         }
+     }
+ 
+@@ -59,7 +66,29 @@ impl CSSImportRule {
+         )
+     }
+ 
+-    pub(crate) fn update_rule(&self, import_rule: Arc<Locked<ImportRule>>) {
++    /// The imported style sheet no longer has a parent once this rule is removed.
++    pub(super) fn detach_stylesheet(&self) {
++        if let Some(sheet) = self.style_sheet.get() {
++            sheet.set_owner_rule(None);
++        }
++    }
++
++    pub(crate) fn update_rule(
++        &self,
++        import_rule: Arc<Locked<ImportRule>>,
++        guard: &SharedRwLockReadGuard,
++    ) {
++        {
++            let rule = import_rule.read_with(guard);
++            if let Some(media_list) = self.media_list.get() {
++                media_list.update_media_list(rule.media.clone());
++            }
++            if let Some(sheet) = self.style_sheet.get() &&
++                let Some(style_sheet) = rule.stylesheet.as_sheet()
++            {
++                sheet.update_style_stylesheet(style_sheet, guard);
++            }
++        }
+         *self.import_rule.borrow_mut() = import_rule;
+     }
+ }
+@@ -80,6 +109,72 @@ impl SpecificCSSRule for CSSImportRule {
+ }
+ 
+ impl CSSImportRuleMethods<crate::DomTypeHolder> for CSSImportRule {
++    /// <https://drafts.csswg.org/cssom/#dom-cssimportrule-href>
++    fn Href(&self) -> USVString {
++        let guard = self.css_rule.shared_lock().read();
++        let import_rule = self.import_rule.borrow();
++        USVString(import_rule.read_with(&guard).url.as_str().to_owned())
++    }
++
++    /// <https://drafts.csswg.org/cssom/#dom-cssimportrule-media>
++    fn Media(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
++        self.media_list.or_init(|| {
++            let media = {
++                let guard = self.css_rule.shared_lock().read();
++                self.import_rule.borrow().read_with(&guard).media.clone()
++            };
++            MediaList::new(
++                cx,
++                self.global().as_window(),
++                self.css_rule.parent_stylesheet(),
++                media,
++            )
++        })
++    }
++
++    /// <https://drafts.csswg.org/cssom/#dom-cssimportrule-stylesheet>
++    fn GetStyleSheet(&self, cx: &mut JSContext) -> Option<DomRoot<CSSStyleSheet>> {
++        if let Some(sheet) = self.style_sheet.get() {
++            return Some(sheet);
++        }
++        let (style_sheet, href, origin_clean) = {
++            let guard = self.css_rule.shared_lock().read();
++            let import_rule = self.import_rule.borrow();
++            let import_rule = import_rule.read_with(&guard);
++            (
++                import_rule.stylesheet.as_sheet()?.clone(),
++                import_rule
++                    .url
++                    .url()
++                    .map(|url| DOMString::from(url.as_str())),
++                import_rule.origin_clean,
++            )
++        };
++        let sheet = CSSStyleSheet::new(
++            cx,
++            self.global().as_window(),
++            None,
++            DOMString::from_static("text/css"),
++            href,
++            style_sheet,
++            None,
++        );
++        sheet.set_origin_clean(origin_clean);
++        if !self.css_rule.is_parent_stylesheet_removed() {
++            sheet.set_owner_rule(Some(self));
++        }
++        self.style_sheet.set(Some(&sheet));
++        Some(sheet)
++    }
++
++    /// <https://drafts.csswg.org/cssom/#dom-cssimportrule-supportstext>
++    fn GetSupportsText(&self) -> Option<DOMString> {
++        let guard = self.css_rule.shared_lock().read();
++        let import_rule = self.import_rule.borrow();
++        let supports = import_rule.read_with(&guard).supports.as_ref()?;
++        Some(supports.condition.to_css_string().into())
++    }
++
+     /// <https://drafts.csswg.org/cssom-1/#dom-cssimportrule-layername>
+     fn GetLayerName(&self) -> Option<DOMString> {
+         let guard = self.css_rule.shared_lock().read();
+diff --git a/components/script/dom/css/cssrule.rs b/components/script/dom/css/cssrule.rs
+index ae7f6a35e8e3dc6a360afcebada33fa3e427a7db..97ad51579f9b1c1ae4b3fe880abe728e67e0cc09 100644
+--- a/components/script/dom/css/cssrule.rs
++++ b/components/script/dom/css/cssrule.rs
+@@ -285,6 +285,10 @@ impl CSSRule {
+         no_gc: &'a NoGC,
+     ) -> Option<UnrootedDom<'a, CSSRuleList>> {
+         self.parent_stylesheet_removed.set(true);
++        if let Some(rule) = self.downcast::<CSSImportRule>() {
++            rule.detach_stylesheet();
++            return None;
++        }
+         if let Some(group) = self.downcast::<CSSGroupingRule>() {
+             return group.existing_rule_list(no_gc);
+         }
+@@ -306,6 +310,11 @@ impl CSSRule {
+         self.parent_rule(no_gc)?.parse_relative_rule_type(no_gc)
+     }
+ 
++    /// Whether this rule was taken out of its style sheet.
++    pub(super) fn is_parent_stylesheet_removed(&self) -> bool {
++        self.parent_stylesheet_removed.get()
++    }
++
+     pub(crate) fn parent_stylesheet(&self) -> &CSSStyleSheet {
+         &self.parent_stylesheet
+     }
+@@ -322,7 +331,7 @@ impl CSSRule {
+         match style_rule {
+             StyleCssRule::Import(s) => {
+                 if let Some(rule) = self.downcast::<CSSImportRule>() {
+-                    rule.update_rule(s.clone());
++                    rule.update_rule(s.clone(), guard);
+                 }
+             },
+             StyleCssRule::Style(s) => {
+diff --git a/components/script/dom/css/cssrulelist.rs b/components/script/dom/css/cssrulelist.rs
+index 1469c321392654305672c2b127f775afd982a88f..eb579281bd99f34ab97fdc2f5fe0a662a995b59f 100644
+--- a/components/script/dom/css/cssrulelist.rs
++++ b/components/script/dom/css/cssrulelist.rs
+@@ -139,7 +139,7 @@ impl CSSRuleList {
+         let index = idx as usize;
+ 
+         let parent_stylesheet = self.parent_stylesheet.style_stylesheet();
+-        let owner = self.parent_stylesheet.owner_node();
++        let owner = self.parent_stylesheet.outermost_owner_node();
+         let loader = owner
+             .as_ref()
+             .map(|node| ElementStylesheetLoader::new(node));
+diff --git a/components/script/dom/css/cssstylesheet.rs b/components/script/dom/css/cssstylesheet.rs
+index c7e2b9af861f7df05078e44180332f507125ac20..0d8fe67ea0961a1da1aacfa81187526eee0c0542 100644
+--- a/components/script/dom/css/cssstylesheet.rs
++++ b/components/script/dom/css/cssstylesheet.rs
+@@ -22,6 +22,7 @@ use style::stylesheets::{
+     StylesheetInDocument, UrlExtraData,
+ };
+ 
++use super::cssimportrule::CSSImportRule;
+ use super::cssrule::CSSRule;
+ use super::cssrulelist::{CSSRuleList, RulesSource};
+ use super::stylesheet::StyleSheet;
+@@ -54,6 +55,11 @@ pub(crate) struct CSSStyleSheet {
+     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
+     owner_node: MutNullableDom<Node>,
+ 
++    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule>
++    ///
++    /// The parent style sheet is the one that has this rule.
++    owner_rule: MutNullableDom<CSSImportRule>,
++
+     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
+     rule_list: MutNullableDom<CSSRuleList>,
+ 
+@@ -98,6 +104,7 @@ impl CSSStyleSheet {
+         CSSStyleSheet {
+             stylesheet: StyleSheet::new_inherited(type_, href),
+             owner_node: MutNullableDom::new(owner),
++            owner_rule: MutNullableDom::new(None),
+             rule_list: MutNullableDom::new(None),
+             style_shared_lock: stylesheet.shared_lock.clone(),
+             style_stylesheet: DomRefCell::new(stylesheet),
+@@ -209,6 +216,27 @@ impl CSSStyleSheet {
+         }
+     }
+ 
++    pub(crate) fn set_owner_rule(&self, rule: Option<&CSSImportRule>) {
++        self.owner_rule.set(rule);
++    }
++
++    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-parent-css-style-sheet>
++    pub(crate) fn parent_stylesheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
++        let rule = self.owner_rule.get()?;
++        Some(DomRoot::from_ref(
++            rule.upcast::<CSSRule>().parent_stylesheet(),
++        ))
++    }
++
++    /// The owner node of this sheet or of the outermost one that imports it.
++    pub(crate) fn outermost_owner_node(&self) -> Option<DomRoot<Node>> {
++        let mut sheet = DomRoot::from_ref(self);
++        while let Some(parent) = sheet.parent_stylesheet() {
++            sheet = parent;
++        }
++        sheet.owner_node()
++    }
++
+     pub(crate) fn set_owner_node(&self, value: Option<&Node>) {
+         self.owner_node.set(value);
+     }
+@@ -263,7 +291,7 @@ impl CSSStyleSheet {
+     }
+ 
+     pub(crate) fn will_modify(&self, no_gc: &NoGC) {
+-        let Some(node) = self.owner_node.get() else {
++        let Some(node) = self.outermost_owner_node() else {
+             return;
+         };
+ 
+@@ -294,7 +322,7 @@ impl CSSStyleSheet {
+ 
+     /// Invalidate all stylesheet set this stylesheet is a part on.
+     pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
+-        if let Some(owner) = self.owner_node() {
++        if let Some(owner) = self.outermost_owner_node() {
+             owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
+         }
+         for adopter in self.adopters.borrow().iter() {
+@@ -312,7 +340,8 @@ impl CSSStyleSheet {
+         rule: &CssRule,
+         change_kind: RuleChangeKind,
+     ) {
+-        if !matches!(rule, CssRule::Style(_)) {
++        // The stylesheet sets don't have the imported stylesheets.
++        if !matches!(rule, CssRule::Style(_)) || self.owner_rule.get().is_some() {
+             return self.notify_invalidations(no_gc);
+         }
+         let stylesheet = self.style_stylesheet().clone();
+@@ -438,8 +467,8 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+     fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+-        // Only the style sheet of an `@import` rule has one, and script can't get those yet.
+-        None
++        // Only the style sheet of an `@import` rule has one.
++        self.owner_rule.get().map(DomRoot::upcast)
+     }
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>
+diff --git a/components/script/dom/css/stylesheet.rs b/components/script/dom/css/stylesheet.rs
+index 6f9e01b3ab1bb8baf6311a95b843d9fef7a16859..eba8409dad54077ed4154234cb4e9d54af19cb77 100644
+--- a/components/script/dom/css/stylesheet.rs
++++ b/components/script/dom/css/stylesheet.rs
+@@ -56,6 +56,11 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/cssom/#dom-stylesheet-parentstylesheet>
++    fn GetParentStyleSheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
++        self.downcast::<CSSStyleSheet>()?.parent_stylesheet()
++    }
++
+     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-media>
+     fn Media(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
+         self.downcast::<CSSStyleSheet>().unwrap().medialist(cx)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 987de726f7e39ea1fecf6bccb620e417050981d2..3e1a252ef0a2b66413ecc3bfdc72734499eb02e9 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -306,6 +306,10 @@ DOMInterfaces = {
+     'cx': ['NameList'],
+ },
+ 
++'CSSImportRule': {
++    'cx': ['GetStyleSheet', 'Media'],
++},
++
+ 'CSSMediaRule': {
+     'cx': ['Media'],
+ },
+diff --git a/components/script_bindings/webidls/CSSImportRule.webidl b/components/script_bindings/webidls/CSSImportRule.webidl
+index 31340776f2571e1c9b7c8fe18e958046fa34d8b7..f82f0d9dfdd9d51957e2fbf787b4474107b7c7ef 100644
+--- a/components/script_bindings/webidls/CSSImportRule.webidl
++++ b/components/script_bindings/webidls/CSSImportRule.webidl
+@@ -5,8 +5,9 @@
+ // https://drafts.csswg.org/cssom/#cssimportrule
+ [Exposed=Window]
+ interface CSSImportRule : CSSRule {
+-  // readonly attribute DOMString href;
+-  // [SameObject, PutForwards=mediaText] readonly attribute MediaList media;
+-  // [SameObject] readonly attribute CSSStyleSheet styleSheet;
++  readonly attribute USVString href;
++  [SameObject, PutForwards=mediaText] readonly attribute MediaList media;
++  [SameObject] readonly attribute CSSStyleSheet? styleSheet;
+   readonly attribute DOMString? layerName;
++  readonly attribute DOMString? supportsText;
+ };
+diff --git a/components/script_bindings/webidls/StyleSheet.webidl b/components/script_bindings/webidls/StyleSheet.webidl
+index b5d4b65197f51706da51982de4cef24d5c317f60..e67b6a91b62b4de3176197f3292c32787539770d 100644
+--- a/components/script_bindings/webidls/StyleSheet.webidl
++++ b/components/script_bindings/webidls/StyleSheet.webidl
+@@ -9,7 +9,7 @@ interface StyleSheet {
+   readonly attribute DOMString? href;
+ 
+   readonly attribute (Element or ProcessingInstruction)? ownerNode;
+-  // readonly attribute StyleSheet? parentStyleSheet;
++  readonly attribute CSSStyleSheet? parentStyleSheet;
+   readonly attribute DOMString? title;
+ 
+   [SameObject, PutForwards=mediaText] readonly attribute MediaList media;

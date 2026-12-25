@@ -1,1 +1,0 @@
-**Accept minimum in WebAssembly descriptors.** A memory or table can be described with `minimum` instead of `initial`, from the [type reflection proposal](https://github.com/WebAssembly/js-types), as in Safari. The rest of that proposal stays off, as in release versions of Firefox.

@@ -1,0 +1,420 @@
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 6fa4dd00819a1a2a4cf651f8c659e09508353f58..83756f1ab4220319c125f73e6930eab3a1ac15b6 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -32,7 +32,8 @@ use style::properties::ComputedValues;
+ use style::values::computed::color::Color;
+ use style::values::computed::image::{Gradient, Image, ImageSet};
+ use style::values::computed::url::ComputedUrl;
+-use style_traits::DevicePixel;
++use style::values::computed::{Filter, ImageOrientation, Overflow};
++use style_traits::{DevicePixel, ToCss};
+ use uuid::Uuid;
+ use webrender_api::ImageKey;
+ use webrender_api::units::DeviceSize;
+@@ -687,6 +688,36 @@ impl ImageResolver {
+         }
+     }
+ 
++    /// Apply the filters of a `filter()` image to the pixels of a raster image.
++    ///
++    /// <https://drafts.csswg.org/filter-effects-1/#FilterCSSImageValue>
++    pub(crate) fn filter_image(
++        &self,
++        image: &CachedImage,
++        filters: &[Filter],
++        style: &ComputedValues,
++    ) -> Option<CachedImage> {
++        // TODO: Filter vector images, and apply the filters of SVG `<filter>` elements.
++        let CachedImage::Raster(image) = image else {
++            return None;
++        };
++        if filters
++            .iter()
++            .any(|filter| matches!(filter, Filter::Url(_)))
++        {
++            return None;
++        }
++        let filters = filters
++            .iter()
++            .map(|filter| filter.to_css_string())
++            .collect::<Vec<_>>()
++            .join(" ");
++        let color = style.get_inherited_text().color.to_css_string();
++        self.image_cache
++            .filtered_image(image.clone(), &filters, &color)
++            .map(CachedImage::Raster)
++    }
++
+     /// Resolve a cached image to a WebRender [`ImageKey`]
+     pub(crate) fn image_key_from_cached_image(
+         &self,
+@@ -869,6 +900,20 @@ impl ImageResolver {
+                     url: image_url.clone().into(),
+                 })
+             },
++            Image::Filter(filter) => {
++                let mut resolved =
++                    self.resolve_image_with_request(node, &filter.image, style, request_for_url)?;
++                match &mut resolved {
++                    ResolvedImage::Image { image, .. } => {
++                        *image = self
++                            .filter_image(image, &filter.filters.0, style)
++                            .ok_or(ResolveImageError::NotImplementedYet)?;
++                        Ok(resolved)
++                    },
++                    // These have no pixels until they are painted.
++                    _ => Err(ResolveImageError::NotImplementedYet),
++                }
++            },
+             Image::ImageSet(set) => {
+                 let (candidate, resolution) = Self::image_set_candidate(set)?;
+                 let mut resolved =
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+index db15b02de5f01a471ee44c5b72e4d90996164053..e95a7248e291d81299332acf7997230c75fa38ee 100644
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -24,6 +24,7 @@ use style::values::computed::image::{Gradient, Image};
+ use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{Color, Filter};
+ use style::values::specified::svg::{MaskBorderMode, MaskComposite, MaskMode};
++use style_traits::ToCss;
+ use webrender_api::units::{
+     LayoutPixel, LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D,
+ };
+@@ -687,6 +688,19 @@ impl DisplayListBuilder<'_> {
+                 .mask_element(mask, index, url, offset)
+                 .map_or(MaskLayer::Svg(String::new()), MaskLayer::Element));
+         }
++        // The filters apply to the image at its final size.
++        let (image, filters) = match image {
++            Image::Filter(filter)
++                if !filter
++                    .filters
++                    .0
++                    .iter()
++                    .any(|filter| matches!(filter, Filter::Url(_))) =>
++            {
++                (&filter.image, &*filter.filters.0)
++            },
++            _ => (image, &[][..]),
++        };
+         let resolved = match self
+             .image_resolver
+             .resolve_mask_image(mask.node, image, style)
+@@ -737,6 +751,7 @@ impl DisplayListBuilder<'_> {
+         if *get_cyclic(&svg.mask_mode.0, index) != MaskMode::Luminance &&
+             tile_spacing == LayoutSize::zero() &&
+             area.contains_box(&mask_bounds) &&
++            filters.is_empty() &&
+             match &resolved {
+                 ResolvedImage::Gradient(gradient) => gradient::is_opaque(gradient, opaque),
+                 ResolvedImage::Color(color) => opaque(color),
+@@ -746,9 +761,22 @@ impl DisplayListBuilder<'_> {
+             return Ok(MaskLayer::Opaque);
+         }
+         let id = index.to_string();
+-        let Some(tile_content) = self.mask_tile(mask, resolved, tile_size, &id, defs)? else {
++        let Some(mut tile_content) = self.mask_tile(mask, resolved, tile_size, &id, defs)? else {
+             return Ok(MaskLayer::Svg(String::new()));
+         };
++        if !filters.is_empty() {
++            let functions: Vec<_> = filters
++                .iter()
++                .map(|filter| filter.to_css_string())
++                .collect();
++            tile_content = format!(
++                "<svg width='{}' height='{}'><g color='{}' filter='{}'>{tile_content}</g></svg>",
++                tile_size.width,
++                tile_size.height,
++                style.get_inherited_text().color.to_css_string(),
++                functions.join(" "),
++            );
++        }
+         let origin = bounds.min + offset;
+         let area = area.translate(offset);
+         let _ = write!(
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 67270b250a09443c4eea2bd110406f2f1a4ed951..20cd428bbfad60a68a1ed65e7e63ca9a6686d29c 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -3666,6 +3666,15 @@ impl<'a> BuilderForBoxFragment<'a> {
+             if !painter.paints_layer(index) {
+                 continue;
+             }
++            // Images without pixels of their own are filtered while they are painted.
++            let (image, filters) = match image {
++                Image::Filter(filter)
++                    if matches!(filter.image, Image::Gradient(_) | Image::Image(_)) =>
++                {
++                    (&filter.image, &*filter.filters.0)
++                },
++                _ => (image, &[][..]),
++            };
+             let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image, style)
+             else {
+                 continue;
+@@ -3684,6 +3693,25 @@ impl<'a> BuilderForBoxFragment<'a> {
+                         push_stacking_context(builder, layer.blend_mode, Default::default());
+                     }
+                     self.with_background_clip(builder, state, painter, index, |builder| {
++                        if !filters.is_empty() {
++                            let filters: Vec<_> = filters
++                                .iter()
++                                .map(|filter| FilterToWebRender::to_webrender(filter, style))
++                                .collect();
++                            builder.wr().push_stacking_context(
++                                layer.common.spatial_id,
++                                layer.common.flags,
++                                (layer.common.clip_chain_id != ClipChainId::INVALID)
++                                    .then_some(layer.common.clip_chain_id),
++                                wr::TransformStyle::Flat,
++                                wr::MixBlendMode::Normal,
++                                &filters,
++                                &[],
++                                wr::RasterSpace::Screen,
++                                Default::default(),
++                                None,
++                            );
++                        }
+                         builder.push_generated_image(
+                             style,
+                             &resolved_image,
+@@ -3692,6 +3720,9 @@ impl<'a> BuilderForBoxFragment<'a> {
+                             layer.tile_size,
+                             layer.tile_spacing,
+                         );
++                        if !filters.is_empty() {
++                            builder.wr().pop_stacking_context();
++                        }
+                     });
+                     if needs_blending {
+                         builder.wr().pop_stacking_context();
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index c54b16450170b1bd5787534da2b97f61549ececd..e845759ed55b831a25a010cbde16b21e9fac9ba8 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -583,6 +583,10 @@ impl ReplacedContents {
+         context: &LayoutContext,
+         image: &ComputedImage,
+     ) -> Option<Self> {
++        let (image, filters) = match image {
++            ComputedImage::Filter(filter) => (&filter.image, &*filter.filters.0),
++            _ => (image, &[][..]),
++        };
+         let (image, resolution) = match image {
+             ComputedImage::ImageSet(set) => ImageResolver::image_set_candidate(set).ok()?,
+             _ => (image, 1.0),
+@@ -613,11 +617,14 @@ impl ReplacedContents {
+         ) {
+             LayoutImageCacheResult::DataAvailable(img_or_meta) => match img_or_meta {
+                 ImageOrMetadataAvailable::ImageAvailable { image, .. } => {
+-                    let orientation = node
+-                        .style(&context.style_context)
+-                        .get_inherited_box()
+-                        .image_orientation;
+-                    let image = context.image_resolver.orient_image(image, orientation);
++                    let style = node.style(&context.style_context);
++                    let orientation = style.get_inherited_box().image_orientation;
++                    let mut image = context.image_resolver.orient_image(image, orientation);
++                    if !filters.is_empty() {
++                        image = context
++                            .image_resolver
++                            .filter_image(&image, filters, &style)?;
++                    }
+                     if let Image::Raster(image) = &image {
+                         context
+                             .image_resolver
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 7e6898b9e2084af35cf1510c9fc7a05477b6bd27..76607c88d2bfad72707efa4b8e4eddc3147c1306 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -344,6 +344,51 @@ fn draw_svg(
+     resvg_result.ok()
+ }
+ 
++/// Apply CSS filter functions to the first frame of a raster image.
++fn draw_filtered_image(
++    image: &RasterImage,
++    filters: &str,
++    color: &str,
++    usvg_options: &usvg::Options,
++    font_resolver: &dyn FontResolver,
++) -> Option<RasterImage> {
++    let png = Arc::new(image.first_frame_as_png()?);
++    let (width, height) = (image.metadata.width, image.metadata.height);
++    let document = format!(
++        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
++        <g color="{color}" filter="{filters}">
++        <image href="image" width="{width}" height="{height}"/></g></svg>"#
++    );
++    let resolvers = usvg::Resolvers {
++        image_href: usvg::ImageHrefResolver {
++            resolve_data: Box::new(|_, _, _, _| None),
++            resolve_string: Box::new(move |_, _, _| Some(usvg::ImageKind::PNG(png.clone()))),
++        },
++        font: font_resolver,
++    };
++    let svg_tree = usvg::Tree::from_data_with_fragment(
++        document.as_bytes(),
++        usvg_options,
++        &resolvers,
++        None,
++        None,
++    )
++    .ok()?;
++    let vector_image = VectorImageData {
++        svg_tree: Arc::new(svg_tree),
++        display_p3_svg_tree: None,
++        resizable_source: None,
++        cors_status: image.cors_status,
++        source: None,
++    };
++    draw_svg(
++        &vector_image,
++        tiny_skia::IntSize::from_wh(width, height)?,
++        None,
++        None,
++    )
++}
++
+ fn set_webrender_image_key(
+     paint_api: &CrossProcessPaintApi,
+     image: &mut RasterImage,
+@@ -762,6 +807,11 @@ struct ImageCacheStore {
+     #[conditional_malloc_size_of]
+     unoriented_images: FxHashMap<WebRenderImageKey, Arc<RasterImage>>,
+ 
++    /// Copies of loaded images with the filters of CSS `filter()` functions, by the key of the
++    /// original image, the filters and the value of `currentcolor`.
++    #[conditional_malloc_size_of]
++    filtered_images: FxHashMap<(WebRenderImageKey, String, String), Arc<RasterImage>>,
++
+     /// The [`RasterImage`] used for the broken image icon, initialized lazily, only when necessary.
+     #[conditional_malloc_size_of]
+     broken_image_icon_image: OnceCell<Option<Arc<RasterImage>>>,
+@@ -977,10 +1027,17 @@ impl ImageCacheStore {
+         {
+             let unoriented = self.unoriented_images.remove(&id);
+             let unoriented_id = unoriented.and_then(|image| image.id);
++            // The filtered copies can be of the image without its orientation too.
++            let filtered_ids: Vec<_> = self
++                .filtered_images
++                .extract_if(|(original, ..), _| *original == id || Some(*original) == unoriented_id)
++                .filter_map(|(_, image)| image.id)
++                .collect();
+             self.paint_api.update_images(
+                 self.webview_id.into(),
+                 std::iter::once(id)
+                     .chain(unoriented_id)
++                    .chain(filtered_ids)
+                     .map(ImageUpdate::DeleteImage)
+                     .collect(),
+             );
+@@ -1091,6 +1148,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+                 vector_images: FxHashMap::default(),
+                 rasterized_vector_images: FxHashMap::default(),
+                 unoriented_images: FxHashMap::default(),
++                filtered_images: FxHashMap::default(),
+                 broken_image_icon_image: OnceCell::new(),
+                 paint_api: paint_api.clone(),
+                 pipeline_id,
+@@ -1739,6 +1797,34 @@ impl ImageCache for ImageCacheImpl {
+         unoriented
+     }
+ 
++    fn filtered_image(
++        &self,
++        image: Arc<RasterImage>,
++        filters: &str,
++        color: &str,
++    ) -> Option<Arc<RasterImage>> {
++        let key = (image.id?, filters.to_owned(), color.to_owned());
++        if let Some(filtered) = self.store.lock().filtered_images.get(&key) {
++            return Some(filtered.clone());
++        }
++        let mut filtered = draw_filtered_image(
++            &image,
++            filters,
++            color,
++            &self.usvg_options,
++            self.usvg_font_resolver.as_ref(),
++        )?;
++        filtered.load_time = image.load_time;
++        let mut store = self.store.lock();
++        let image_key = store
++            .paint_api
++            .generate_image_key_blocking(store.webview_id)?;
++        set_webrender_image_key(&store.paint_api, &mut filtered, image_key);
++        let filtered = Arc::new(filtered);
++        store.filtered_images.insert(key, filtered.clone());
++        Some(filtered)
++    }
++
+     fn get_broken_image_icon(&self) -> Option<Arc<RasterImage>> {
+         let store = self.store.lock();
+         store
+@@ -1799,6 +1885,7 @@ impl ImageCacheStore {
+             .chain(
+                 self.unoriented_images
+                     .values()
++                    .chain(self.filtered_images.values())
+                     .filter_map(|image| image.id.map(ImageUpdate::DeleteImage)),
+             )
+             .chain(
+@@ -1820,6 +1907,7 @@ impl ImageCacheStore {
+         self.vector_images = Default::default();
+         self.rasterized_vector_images = Default::default();
+         self.unoriented_images = Default::default();
++        self.filtered_images = Default::default();
+         self.svg_rasterization_task_store = Default::default();
+         self.pending_loads = Default::default();
+         self.key_cache = Default::default();
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index db4ad0d8c042b72d4ce2c116509236bccea3af4b..1d8b67dbf8789dfff68409be4fb7e7f0c75831e0 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -485,6 +485,22 @@ impl RasterImage {
+         }
+     }
+ 
++    /// The first frame as a PNG file, or `None` if its pixels cannot be converted.
++    pub fn first_frame_as_png(&self) -> Option<Vec<u8>> {
++        let frame = self.first_frame();
++        let mut pixels = frame.bytes.to_vec();
++        match self.format {
++            PixelFormat::RGBA8 => unmultiply_inplace::<false>(&mut pixels),
++            PixelFormat::BGRA8 => unmultiply_inplace::<true>(&mut pixels),
++            _ => return None,
++        }
++        let mut png = Vec::new();
++        ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, pixels)?
++            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
++            .ok()?;
++        Some(png)
++    }
++
+     /// The image without its Exif orientation, or `None` if it has none. The new
+     /// image has no key.
+     pub fn without_exif_orientation(&self) -> Option<Self> {
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index dc3930a76ca8a114311638fa2fe502d5c8e6d77d..68cae1ac37ed31f330307892eef860c423b1a7cc 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -384,6 +384,16 @@ pub trait ImageCache: Sync + Send {
+     /// reveal information about a cross-origin image.
+     fn image_without_exif_orientation(&self, image: Arc<RasterImage>) -> Arc<RasterImage>;
+ 
++    /// The first frame of the given image with CSS filter functions applied to it, or `None` if
++    /// they cannot be. `filters` is the serialization of the functions, and `color` that of the
++    /// value of `currentcolor` in them.
++    fn filtered_image(
++        &self,
++        image: Arc<RasterImage>,
++        filters: &str,
++        color: &str,
++    ) -> Option<Arc<RasterImage>>;
++
+     /// Adds a new listener to be notified once the given `image_id` has been rasterized at
+     /// the given `size`. The listener will receive a `VectorImageRasterizationComplete`
+     /// message even if the task has already completed or was evicted. The listener

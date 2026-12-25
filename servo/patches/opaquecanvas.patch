@@ -1,0 +1,202 @@
+Subject: [PATCH] servo: Support 2D canvas contexts without alpha
+
+diff --git a/components/canvas/canvas_data.rs b/components/canvas/canvas_data.rs
+index f4cd51084aa5cba940854e2002d881fc3bbdd891..ccc39c366271f3ebc1e571ddcee1875965765163 100644
+--- a/components/canvas/canvas_data.rs
++++ b/components/canvas/canvas_data.rs
+@@ -6,10 +6,11 @@ use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+ use euclid::vec2;
+ use malloc_size_of::MallocSizeOfOps;
+ use paint_api::CrossProcessPaintApi;
+-use pixels::Snapshot;
++use pixels::{Snapshot, SnapshotAlphaMode};
+ use profile_traits::mem::Report;
+ use servo_base::Epoch;
+ use servo_canvas_traits::canvas::*;
++use style::color::AbsoluteColor;
+ use webrender_api::ImageKey;
+ 
+ use crate::backend::GenericDrawTarget;
+@@ -34,6 +35,23 @@ pub(crate) struct CanvasData<DrawTarget: GenericDrawTarget> {
+     draw_target: DrawTarget,
+     paint_api: CrossProcessPaintApi,
+     image_key: Option<ImageKey>,
++    /// Whether the pixels always have an alpha of one.
++    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-alpha>
++    is_opaque: bool,
++}
++
++/// Whether the operator can make an opaque destination transparent.
++fn can_remove_alpha(operation: CompositionOrBlending) -> bool {
++    match operation {
++        CompositionOrBlending::Composition(style) => !matches!(
++            style,
++            CompositionStyle::SourceOver |
++                CompositionStyle::DestinationOver |
++                CompositionStyle::SourceAtop |
++                CompositionStyle::Lighter
++        ),
++        CompositionOrBlending::Blending(_) => false,
++    }
+ }
+ 
+ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+@@ -45,9 +63,35 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             draw_target: DrawTarget::new(size.max(MIN_WR_IMAGE_SIZE).cast()),
+             paint_api,
+             image_key: None,
++            is_opaque: false,
+         }
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-alpha>
++    pub(crate) fn disable_alpha(&mut self) {
++        self.is_opaque = true;
++        self.restore_alpha();
++    }
++
++    /// If the canvas is opaque, set the alpha of its pixels to one after an operation that could
++    /// have changed it. The premultiplied color components stay the same.
++    fn restore_alpha(&mut self) {
++        if !self.is_opaque {
++            return;
++        }
++        self.draw_target.fill_rect(
++            &Rect::from_size(self.draw_target.get_size().to_f32()),
++            FillOrStrokeStyle::Color(AbsoluteColor::BLACK),
++            CompositionOptions {
++                alpha: 1.0,
++                composition_operation: CompositionOrBlending::Composition(
++                    CompositionStyle::DestinationOver,
++                ),
++            },
++            Transform2D::identity(),
++        );
++    }
++
+     pub(crate) fn set_image_key(&mut self, image_key: ImageKey) {
+         let (descriptor, data) = self.draw_target.image_descriptor_and_serializable_data();
+         self.paint_api.add_image(image_key, descriptor, data, false);
+@@ -210,6 +254,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+ 
+     pub(crate) fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
+         self.draw_target.clear_rect(rect, transform);
++        self.restore_alpha();
+     }
+ 
+     pub(crate) fn stroke_rect(
+@@ -309,6 +354,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         self.draw_target = self
+             .draw_target
+             .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
++        self.restore_alpha();
+ 
+         self.update_image_rendering(None);
+     }
+@@ -330,8 +376,20 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
+-    pub(crate) fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>) {
++    pub(crate) fn put_image_data(&mut self, mut snapshot: Snapshot, rect: Rect<u32>) {
+         assert_eq!(rect.size, snapshot.size());
++        if self.is_opaque {
++            // The alpha of the image data is ignored.
++            snapshot.transform(
++                SnapshotAlphaMode::Transparent {
++                    premultiplied: false,
++                },
++                snapshot.format(),
++            );
++            for pixel in snapshot.as_raw_bytes_mut().chunks_exact_mut(4) {
++                pixel[3] = u8::MAX;
++            }
++        }
+         let source_surface = self
+             .draw_target
+             .create_source_surface_from_data(snapshot)
+@@ -375,6 +433,9 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             );
+         }
+         draw(&mut self.draw_target, source, options, transform);
++        if can_remove_alpha(options.composition_operation) {
++            self.restore_alpha();
++        }
+     }
+ 
+     fn draw_shape(
+diff --git a/components/canvas/canvas_paint_thread.rs b/components/canvas/canvas_paint_thread.rs
+index 750f3bc34be1eb71251684b51aabe5d73c7c9778..120542d7311c7f001d0455fff52ec9eda9fde5a1 100644
+--- a/components/canvas/canvas_paint_thread.rs
++++ b/components/canvas/canvas_paint_thread.rs
+@@ -136,6 +136,7 @@ impl CanvasPaintThread {
+             CanvasCommand::SetImageKey(image_key) => {
+                 self.canvas(canvas_id).set_image_key(image_key);
+             },
++            CanvasCommand::DisableAlpha => self.canvas(canvas_id).disable_alpha(),
+             CanvasCommand::FillText(
+                 text_bounds,
+                 text_runs,
+@@ -360,6 +361,12 @@ impl Canvas {
+         }
+     }
+ 
++    fn disable_alpha(&mut self) {
++        match self {
++            Canvas::VelloCPU(canvas_data) => canvas_data.disable_alpha(),
++        }
++    }
++
+     fn pop_clips(&mut self, clips: usize) {
+         match self {
+             Canvas::VelloCPU(canvas_data) => canvas_data.pop_clips(clips),
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 052a258298af6853a503765b36e6226df4394f34..5102d34bc7b872ae77a1be47b365591ff6f82be1 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -332,6 +332,16 @@ impl CanvasState {
+         })
+     }
+ 
++    /// Set the [alpha] of the context to false.
++    ///
++    /// [alpha]: https://html.spec.whatwg.org/multipage/#concept-canvas-alpha
++    pub(super) fn disable_alpha(&self) {
++        // This also applies to an empty canvas, because it can be resized later.
++        self.buffered_sender
++            .send_immediate(CanvasCommand::DisableAlpha)
++            .unwrap();
++    }
++
+     pub(super) fn set_image_key(&self, image_key: ImageKey) {
+         // Flushing is not required for correctness, but optimization heuristics for heavy command.
+         self.send_canvas_command_immediate(CanvasCommand::SetImageKey(image_key));
+diff --git a/components/script/dom/canvas/2d/canvasrenderingcontext2d.rs b/components/script/dom/canvas/2d/canvasrenderingcontext2d.rs
+index c2145f3eb1f7a27a9c5e64e693810674304b43be..4321d487def86ed76d76b2c658f96cf7b1f623a6 100644
+--- a/components/script/dom/canvas/2d/canvasrenderingcontext2d.rs
++++ b/components/script/dom/canvas/2d/canvasrenderingcontext2d.rs
+@@ -102,6 +102,9 @@ impl CanvasRenderingContext2D {
+     ) -> Option<CanvasRenderingContext2D> {
+         let canvas_state =
+             CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
++        if !settings.alpha {
++            canvas_state.disable_alpha();
++        }
+         Some(CanvasRenderingContext2D {
+             reflector_: Reflector::new(),
+             canvas,
+diff --git a/components/shared/canvas/canvas.rs b/components/shared/canvas/canvas.rs
+index 80676b7c687b89e12c522dc36d49d0d51cb8c287..8472ab7ec6c7deb6fb8e15e630c643241f2a2fb5 100644
+--- a/components/shared/canvas/canvas.rs
++++ b/components/shared/canvas/canvas.rs
+@@ -623,6 +623,10 @@ pub enum CanvasCommand {
+     /// Destroy the canvas (its id will be invalidated).
+     Destroy,
+     SetImageKey(ImageKey),
++    /// Keep every pixel of the canvas opaque from now on, for a context whose [alpha] is false.
++    ///
++    /// [alpha]: https://html.spec.whatwg.org/multipage/#concept-canvas-alpha
++    DisableAlpha,
+     DrawImage(
+         SharedSnapshot,
+         Rect<f64>,

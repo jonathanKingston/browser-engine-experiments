@@ -1,1 +1,0 @@
-**Don't round `font-size: math`.** Stylo keeps 10 bits of sizes above 1024px, which made a large size at another `math-depth` wrong by more than a pixel. Gecko scales these after rounding, so its result is exact too. Drop when upstream does this.

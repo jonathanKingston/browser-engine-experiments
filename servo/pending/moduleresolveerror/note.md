@@ -1,1 +1,0 @@
-**Reuse the error for an import that cannot be resolved.** Each import of a module with a bad specifier failed with a new error object. The module map now [keeps the first one](https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script). Drop when upstream stores it as the parse error.

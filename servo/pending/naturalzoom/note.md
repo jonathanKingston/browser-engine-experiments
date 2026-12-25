@@ -1,1 +1,0 @@
-**Apply `zoom` to natural sizes, and leave it out of canvas text.** Images, the default object size, masks and backgrounds with natural sizes keep their proportions. Text that is drawn into a canvas is scaled with the canvas only once. Drop when upstream Servo implements `zoom` for these.

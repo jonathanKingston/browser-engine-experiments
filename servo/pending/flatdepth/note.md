@@ -1,1 +1,0 @@
-**Drop the depth of flattened transforms.** `getBoundingClientRect()` and hit testing kept the depth of a transform inside a flat parent, so an outer perspective applied to it again. A view transition also could not show an element inside an ancestor that is turned by 90 degrees. Drop when upstream flattens transforms for layout queries.

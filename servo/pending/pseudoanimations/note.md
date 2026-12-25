@@ -1,1 +1,0 @@
-**Animate `::marker` and other lazy pseudo-elements from script.** `element.animate()` with a `pseudoElement` changed nothing for a pseudo-element whose style is only computed when its box is built. A change now rebuilds or repaints that box. Two caches of the style system can exist twice in a thread, as such a style can be needed during a restyle. Drop when upstream does this.

@@ -1,1 +1,0 @@
-**Match the tracks of a subgrid with those of its parent.** Lines stay in place when the edges of the subgrid are wider than a track, and gutters over empty tracks take no space. Subgrid items also contribute to flexible tracks and to the lanes that they could end up in. Drop when upstream Taffy has subgrid.

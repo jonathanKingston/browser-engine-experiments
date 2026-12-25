@@ -1,1 +1,0 @@
-**Support `x-start` and the like in `background-position-x`.** `background-position-x` now takes `x-start` and `x-end`, and `background-position-y` takes `y-start` and `y-end`. They depend on the writing mode and direction of the element. The shorthands cannot hold them, so they serialize to an empty string. Drop when upstream supports the flow-relative keywords.

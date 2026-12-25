@@ -1,1 +1,0 @@
-**Paint all fragments of a positioned inline box below its positioned descendants.** A later line of the box covered descendants from an earlier line. Drop when upstream Servo paints the box as one stacking container.

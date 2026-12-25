@@ -1,0 +1,709 @@
+Subject: [PATCH] servo: Add missing members of WebTransport
+
+diff --git a/components/net/webtransport/mod.rs b/components/net/webtransport/mod.rs
+index d723035e7f31f2ec525232d6f872eea969624049..d9a920947b91f93c5aca2cdb3ce1ef8e25648333 100644
+--- a/components/net/webtransport/mod.rs
++++ b/components/net/webtransport/mod.rs
+@@ -827,6 +827,17 @@ impl Session {
+             WebTransportDomAction::GetStats => {
+                 self.send_event(WebTransportNetworkEvent::Stats(self.stats()));
+             },
++            WebTransportDomAction::ExportKeyingMaterial {
++                request_id,
++                label,
++                context,
++                length,
++            } => {
++                self.send_event(WebTransportNetworkEvent::KeyingMaterial {
++                    request_id,
++                    material: self.export_keying_material(&label, &context, length),
++                });
++            },
+         }
+     }
+ 
+@@ -986,6 +997,27 @@ impl Session {
+         self.send_event(WebTransportNetworkEvent::Datagram(datagram.to_vec()));
+     }
+ 
++    /// <https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-15.html#name-use-of-keying-material-expor>
++    fn export_keying_material(
++        &self,
++        label: &[u8],
++        context: &[u8],
++        length: usize,
++    ) -> Option<Vec<u8>> {
++        // The session is the only one of its connection, with the first stream as its own.
++        let mut exporter_context = SESSION_ID.to_be_bytes().to_vec();
++        for value in [label, context] {
++            exporter_context.push(u8::try_from(value.len()).ok()?);
++            exporter_context.extend_from_slice(value);
++        }
++        let mut material = vec![0; length];
++        self.connection
++            .connection
++            .export_keying_material(&mut material, b"EXPORTER-WebTransport", &exporter_context)
++            .ok()?;
++        Some(material)
++    }
++
+     fn stats(&self) -> WebTransportStats {
+         let stats = self.connection.connection.stats();
+         WebTransportStats {
+diff --git a/components/script/dom/stream/writablestreamdefaultwriter.rs b/components/script/dom/stream/writablestreamdefaultwriter.rs
+index ebf682d4cdf1dbf8256ec6ddf21e5d4eff68ea8a..1f5827316f308bacc135f5dfc9c330a8c9c274e9 100644
+--- a/components/script/dom/stream/writablestreamdefaultwriter.rs
++++ b/components/script/dom/stream/writablestreamdefaultwriter.rs
+@@ -35,7 +35,7 @@ pub struct WritableStreamDefaultWriter {
+ impl WritableStreamDefaultWriter {
+     /// <https://streams.spec.whatwg.org/#set-up-writable-stream-default-writer>
+     /// The parts that create a new promise.
+-    fn new_inherited(
++    pub(crate) fn new_inherited(
+         closed_promise: &RootedPromise,
+         ready_promise: &RootedPromise,
+     ) -> WritableStreamDefaultWriter {
+diff --git a/components/script/dom/webtransport/mod.rs b/components/script/dom/webtransport/mod.rs
+index 8f7c364c21995615889c7bfb3e8d404cc6b7ff10..8d0e98022959a55cbbf76d7c33bbe94dff26002c 100644
+--- a/components/script/dom/webtransport/mod.rs
++++ b/components/script/dom/webtransport/mod.rs
+@@ -15,3 +15,4 @@ pub(crate) mod webtransporterror;
+ pub(crate) mod webtransportreceivestream;
+ pub(crate) mod webtransportsendgroup;
+ pub(crate) mod webtransportsendstream;
++pub(crate) mod webtransportwriter;
+diff --git a/components/script/dom/webtransport/webtransport.rs b/components/script/dom/webtransport/webtransport.rs
+index 9795c8e0d126720d063dd5b2781bf331d73aaa7d..a6b263d7b659bd3c59df5e3493a546aaa78151e3 100644
+--- a/components/script/dom/webtransport/webtransport.rs
++++ b/components/script/dom/webtransport/webtransport.rs
+@@ -3,14 +3,17 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::ptr;
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+ use http::HeaderMap;
+ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
++use js::jsapi::JSObject;
+ use js::jsval::UndefinedValue;
+ use js::rust::{HandleObject, HandleValue};
++use js::typedarray::Uint8;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+     CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder, RequestMode,
+@@ -30,13 +33,14 @@ use servo_base::generic_channel::{LazyCallback, lazy_callback};
+ use servo_config::compat;
+ use servo_url::ServoUrl;
+ 
+-use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_copy};
+ use crate::dom::bindings::codegen::Bindings::HeadersBinding::HeadersMethods;
+ use crate::dom::bindings::codegen::Bindings::WebTransportBinding::{
+     WebTransportCloseInfo, WebTransportCongestionControl, WebTransportConnectionStats,
+     WebTransportMethods, WebTransportOptions, WebTransportReliabilityMode,
+     WebTransportSendStreamOptions,
+ };
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -81,6 +85,17 @@ struct PendingStream {
+     wait_until_available: bool,
+ }
+ 
++/// A call of `exportKeyingMaterial` that the network did not answer yet.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingExport {
++    request_id: u64,
++    promise: TracedPromise,
++    label: Vec<u8>,
++    context: Vec<u8>,
++    length: usize,
++}
++
+ /// The promise returned by the last pull from a stream of incoming streams,
+ /// until the network has one.
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+@@ -133,6 +148,9 @@ pub(crate) struct WebTransport {
+     pending_streams: DomRefCell<Vec<PendingStream>>,
+     /// The promises of `getStats` calls that the network did not answer yet.
+     pending_stats: DomRefCell<Vec<TracedPromise>>,
++    /// The calls of `exportKeyingMaterial` that the network did not answer yet, with the message
++    /// to send once the session is established.
++    pending_exports: DomRefCell<Vec<PendingExport>>,
+     /// The last statistics received from the network.
+     #[no_trace]
+     stats: Cell<WebTransportStats>,
+@@ -179,6 +197,7 @@ impl WebTransport {
+                 receive_streams: Default::default(),
+                 pending_streams: Default::default(),
+                 pending_stats: Default::default(),
++                pending_exports: Default::default(),
+                 stats: Default::default(),
+                 last_id: Default::default(),
+             }),
+@@ -435,6 +454,10 @@ impl WebTransport {
+         }
+ 
+         match event {
++            WebTransportNetworkEvent::KeyingMaterial {
++                request_id,
++                material,
++            } => self.handle_keying_material(cx, request_id, material),
+             WebTransportNetworkEvent::ReportCSPViolations(_) |
+             WebTransportNetworkEvent::Stats(_) => unreachable!("Handled above"),
+             WebTransportNetworkEvent::ConnectionEstablished {
+@@ -543,9 +566,47 @@ impl WebTransport {
+         if !self.pending_stats.borrow().is_empty() {
+             self.send(WebTransportDomAction::GetStats);
+         }
++        for export in self.pending_exports.borrow().iter() {
++            self.request_export(export);
++        }
+         self.ready_promise.root(cx).resolve_native(cx, &());
+     }
+ 
++    fn request_export(&self, export: &PendingExport) {
++        self.send(WebTransportDomAction::ExportKeyingMaterial {
++            request_id: export.request_id,
++            label: export.label.clone(),
++            context: export.context.clone(),
++            length: export.length,
++        });
++    }
++
++    fn handle_keying_material(
++        &self,
++        cx: &mut JSContext,
++        request_id: u64,
++        material: Option<Vec<u8>>,
++    ) {
++        let promise = {
++            let mut pending_exports = self.pending_exports.safe_borrow_mut(cx.no_gc());
++            let Some(index) = pending_exports
++                .iter()
++                .position(|export| export.request_id == request_id)
++            else {
++                return;
++            };
++            pending_exports.swap_remove(index).promise
++        }
++        .root(cx);
++        rooted!(&in(cx) let mut array = ptr::null_mut::<JSObject>());
++        match material
++            .map(|material| create_buffer_source::<Uint8>(cx, &material, array.handle_mut()))
++        {
++            Some(Ok(array)) => promise.resolve_native(cx, &array),
++            _ => promise.reject_error(cx, Error::Operation(None)),
++        }
++    }
++
+     fn handle_stream_created(
+         &self,
+         cx: &mut JSContext,
+@@ -689,6 +750,19 @@ impl WebTransport {
+         }
+         self.datagrams().clean_up(cx, error, failed);
+ 
++        let pending_exports: Vec<_> = self
++            .pending_exports
++            .safe_borrow_mut(cx.no_gc())
++            .drain(..)
++            .map(|export| export.promise.root(cx))
++            .collect();
++        for promise in pending_exports {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some("The session is closed".into())),
++            );
++        }
++
+         let pending_streams: Vec<_> = self
+             .pending_streams
+             .safe_borrow_mut(cx.no_gc())
+@@ -916,6 +990,45 @@ impl WebTransportMethods<crate::DomTypeHolder> for WebTransport {
+         promise
+     }
+ 
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-exportkeyingmaterial>
++    fn ExportKeyingMaterial(
++        &self,
++        cx: &mut JSContext,
++        label: ArrayBufferViewOrArrayBuffer,
++        context: ArrayBufferViewOrArrayBuffer,
++        length: u32,
++    ) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        let label = get_buffer_source_copy((&label).into());
++        let context = get_buffer_source_copy((&context).into());
++        // The lengths go into a single byte, and a hash of 32 bytes can be expanded 255 times.
++        if label.len() > 255 || context.len() > 255 || length > 255 * 32 {
++            promise.reject_error(
++                cx,
++                Error::Range(c"The label, context or length is too long".to_owned()),
++            );
++            return promise;
++        }
++        if let Err(error) = self.check_not_closed() {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++        self.pending_exports
++            .safe_borrow_mut(cx.no_gc())
++            .push(PendingExport {
++                request_id: self.next_id(),
++                promise: promise.to_traced(),
++                label,
++                context,
++                length: length as usize,
++            });
++        // While the session is not established yet, this is done later.
++        if let Some(export) = self.pending_exports.borrow().last() {
++            self.request_export(export);
++        }
++        promise
++    }
++
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-ready>
+     fn Ready(&self, cx: &JSContext) -> RootedPromise {
+         self.ready_promise.root(cx)
+diff --git a/components/script/dom/webtransport/webtransportreceivestream.rs b/components/script/dom/webtransport/webtransportreceivestream.rs
+index 88fe26f75c0612819564f48eca4ede243cc050fd..a028bd784699c0d791ab26986c9971cf9d5e93e1 100644
+--- a/components/script/dom/webtransport/webtransportreceivestream.rs
++++ b/components/script/dom/webtransport/webtransportreceivestream.rs
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
+@@ -11,6 +13,9 @@ use net_traits::webtransport::{WebTransportDomAction, WebTransportStreamId};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ 
++use crate::dom::bindings::codegen::Bindings::WebTransportReceiveStreamBinding::{
++    WebTransportReceiveStreamMethods, WebTransportReceiveStreamStats,
++};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+@@ -32,6 +37,8 @@ pub(crate) struct WebTransportReceiveStream {
+     stream_id: WebTransportStreamId,
+     /// The promise returned by the last pull, until its data arrives.
+     pull_promise: DomRefCell<Option<TracedPromise>>,
++    /// The number of bytes that arrived. They only arrive when they are to be read.
++    bytes_received: Cell<u64>,
+ }
+ 
+ impl WebTransportReceiveStream {
+@@ -49,6 +56,7 @@ impl WebTransportReceiveStream {
+                 transport: Dom::from_ref(transport),
+                 stream_id,
+                 pull_promise: Default::default(),
++                bytes_received: Default::default(),
+             }),
+             global,
+         );
+@@ -102,7 +110,11 @@ impl WebTransportReceiveStream {
+         let stream = self.upcast::<ReadableStream>();
+         if stream.is_readable() {
+             match data {
+-                Some(data) => stream.enqueue_native(cx, data),
++                Some(data) => {
++                    self.bytes_received
++                        .set(self.bytes_received.get() + data.len() as u64);
++                    stream.enqueue_native(cx, data);
++                },
+                 None => stream.controller_close_native(cx),
+             }
+         }
+@@ -129,3 +141,18 @@ impl WebTransportReceiveStream {
+         self.resolve_pull(cx);
+     }
+ }
++
++impl WebTransportReceiveStreamMethods<crate::DomTypeHolder> for WebTransportReceiveStream {
++    /// <https://w3c.github.io/webtransport/#dom-webtransportreceivestream-getstats>
++    fn GetStats(&self, cx: &mut JSContext) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        promise.resolve_native(
++            cx,
++            &WebTransportReceiveStreamStats {
++                bytesRead: Some(self.bytes_received.get()),
++                bytesReceived: Some(self.bytes_received.get()),
++            },
++        );
++        promise
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportsendgroup.rs b/components/script/dom/webtransport/webtransportsendgroup.rs
+index 2660a59d1865376a1699b1dc9c38af9068752753..51849a31b1b5bc7bae29d663a1aadf28d5cc1498 100644
+--- a/components/script/dom/webtransport/webtransportsendgroup.rs
++++ b/components/script/dom/webtransport/webtransportsendgroup.rs
+@@ -2,12 +2,18 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
++use crate::dom::bindings::codegen::Bindings::WebTransportSendGroupBinding::WebTransportSendGroupMethods;
++use crate::dom::bindings::codegen::Bindings::WebTransportSendStreamBinding::WebTransportSendStreamStats;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::webtransport::WebTransport;
+ 
+ /// <https://w3c.github.io/webtransport/#webtransportsendgroup>
+@@ -18,6 +24,8 @@ pub(crate) struct WebTransportSendGroup {
+     transport: Dom<WebTransport>,
+     /// Identifies this group among those of its transport.
+     id: u64,
++    /// The number of bytes that script wrote to the streams of the group.
++    bytes_written: Cell<u64>,
+ }
+ 
+ impl WebTransportSendGroup {
+@@ -33,6 +41,7 @@ impl WebTransportSendGroup {
+                 reflector_: Reflector::new(),
+                 transport: Dom::from_ref(transport),
+                 id,
++                bytes_written: Default::default(),
+             }),
+             global,
+         )
+@@ -42,7 +51,25 @@ impl WebTransportSendGroup {
+         self.id
+     }
+ 
++    pub(crate) fn add_bytes_written(&self, length: u64) {
++        self.bytes_written.set(self.bytes_written.get() + length);
++    }
++
+     pub(crate) fn belongs_to(&self, transport: &WebTransport) -> bool {
+         &*self.transport == transport
+     }
+ }
++
++impl WebTransportSendGroupMethods<crate::DomTypeHolder> for WebTransportSendGroup {
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendgroup-getstats>
++    fn GetStats(&self, cx: &mut JSContext) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        promise.resolve_native(
++            cx,
++            &WebTransportSendStreamStats {
++                bytesWritten: Some(self.bytes_written.get()),
++            },
++        );
++        promise
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportsendstream.rs b/components/script/dom/webtransport/webtransportsendstream.rs
+index a7451b33035386d1511afda832590e6298962acb..2625c4f3287bd24a49fa1d79e2f6bcfbc1edb2c4 100644
+--- a/components/script/dom/webtransport/webtransportsendstream.rs
++++ b/components/script/dom/webtransport/webtransportsendstream.rs
+@@ -8,6 +8,7 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
+ use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use net_traits::webtransport::{
+     WebTransportDomAction, WebTransportSendOrder, WebTransportStreamId,
+@@ -17,7 +18,9 @@ use script_bindings::reflector::reflect_dom_object;
+ 
+ use crate::dom::bindings::buffer_source::get_buffer_source_copy;
+ use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
+-use crate::dom::bindings::codegen::Bindings::WebTransportSendStreamBinding::WebTransportSendStreamMethods;
++use crate::dom::bindings::codegen::Bindings::WebTransportSendStreamBinding::{
++    WebTransportSendStreamMethods, WebTransportSendStreamStats,
++};
+ use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::conversions::FromJSValConvertible;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+@@ -27,9 +30,11 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::countqueuingstrategy::extract_size_algorithm;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::stream::writablestreamdefaultwriter::WritableStreamDefaultWriter;
+ use crate::dom::webtransport::WebTransport;
+ use crate::dom::webtransporterror::WebTransportError;
+ use crate::dom::webtransportsendgroup::WebTransportSendGroup;
++use crate::dom::webtransportwriter::WebTransportWriter;
+ use crate::dom::writablestream::WritableStream;
+ use crate::dom::writablestreamdefaultcontroller::{
+     UnderlyingSinkTypeRef, WritableStreamDefaultController,
+@@ -65,6 +70,8 @@ pub(crate) struct WebTransportSendStream {
+     send_order: Cell<i64>,
+     /// Whether the stream was abandoned by either side.
+     is_reset: Cell<bool>,
++    /// The number of bytes that script wrote to the stream.
++    bytes_written: Cell<u64>,
+ }
+ 
+ impl WebTransportSendStream {
+@@ -87,6 +94,7 @@ impl WebTransportSendStream {
+                 send_group: MutNullableDom::new(send_group),
+                 send_order: Cell::new(send_order),
+                 is_reset: Default::default(),
++                bytes_written: Default::default(),
+             }),
+             global,
+         );
+@@ -134,6 +142,11 @@ impl WebTransportSendStream {
+                 return promise;
+             },
+         };
++        let length = bytes.len() as u64;
++        self.bytes_written.set(self.bytes_written.get() + length);
++        if let Some(group) = self.send_group.get() {
++            group.add_bytes_written(length);
++        }
+         let promise = self.start_operation(cx);
+         self.transport
+             .send(WebTransportDomAction::WriteStream(self.stream_id, bytes));
+@@ -232,4 +245,26 @@ impl WebTransportSendStreamMethods<crate::DomTypeHolder> for WebTransportSendStr
+         self.send_order.set(value);
+         self.update_send_order();
+     }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-getstats>
++    fn GetStats(&self, cx: &mut JSContext) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        promise.resolve_native(
++            cx,
++            &WebTransportSendStreamStats {
++                bytesWritten: Some(self.bytes_written.get()),
++            },
++        );
++        promise
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-getwriter>
++    fn GetWriter(&self, cx: &mut CurrentRealm) -> Fallible<DomRoot<WebTransportWriter>> {
++        let global = GlobalScope::from_current_realm(cx);
++        let writer = WebTransportWriter::new(cx, &global);
++        writer
++            .upcast::<WritableStreamDefaultWriter>()
++            .setup(cx, self.upcast())?;
++        Ok(writer)
++    }
+ }
+diff --git a/components/script/dom/webtransport/webtransportwriter.rs b/components/script/dom/webtransport/webtransportwriter.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cd268ef7bcc7af483a181bc3472acb30ccfb41e
+--- /dev/null
++++ b/components/script/dom/webtransport/webtransportwriter.rs
+@@ -0,0 +1,54 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::realm::CurrentRealm;
++use js::rust::HandleValue;
++use script_bindings::reflector::reflect_dom_object;
++
++use crate::dom::bindings::codegen::Bindings::WebTransportWriterBinding::WebTransportWriterMethods;
++use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultWriterBinding::WritableStreamDefaultWriterMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::stream::writablestreamdefaultwriter::WritableStreamDefaultWriter;
++
++/// <https://w3c.github.io/webtransport/#webtransportwriter>
++#[dom_struct]
++pub(crate) struct WebTransportWriter {
++    writer: WritableStreamDefaultWriter,
++}
++
++impl WebTransportWriter {
++    /// <https://w3c.github.io/webtransport/#webtransportwriter-create>
++    pub(crate) fn new(cx: &mut CurrentRealm, global: &GlobalScope) -> DomRoot<Self> {
++        let closed_promise = Promise::new_in_realm(cx);
++        let ready_promise = Promise::new_in_realm(cx);
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                writer: WritableStreamDefaultWriter::new_inherited(&closed_promise, &ready_promise),
++            }),
++            global,
++        )
++    }
++}
++
++impl WebTransportWriterMethods<crate::DomTypeHolder> for WebTransportWriter {
++    /// <https://w3c.github.io/webtransport/#dom-webtransportwriter-atomicwrite>
++    ///
++    /// A write that has to wait for flow control must be rejected. The network does not tell
++    /// that it has to wait, so such a write goes through later.
++    fn AtomicWrite(&self, cx: &mut CurrentRealm, chunk: HandleValue) -> RootedPromise {
++        self.upcast::<WritableStreamDefaultWriter>()
++            .Write(cx, chunk)
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportwriter-commit>
++    ///
++    /// The data before this point is to arrive even if the stream is reset later. QUIC has no
++    /// widely supported way to do that yet, so a reset still abandons it.
++    fn Commit(&self) {}
++}
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index a9942ee6767b8d56e6855ab92a858d1646fb9da4..4d25a5a3c9489e6b56d59c7390301f4b84663b43 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -3019,7 +3019,7 @@ DOMInterfaces = {
+ 
+ 'WebTransport': {
+     'weakReferenceable': True,
+-    'cx': ['Close', 'CreateBidirectionalStream', 'CreateSendGroup', 'CreateUnidirectionalStream', 'GetStats'],
++    'cx': ['Close', 'CreateBidirectionalStream', 'CreateSendGroup', 'CreateUnidirectionalStream', 'ExportKeyingMaterial', 'GetStats'],
+     'cx_no_gc': ['Closed', 'Draining', 'Ready'],
+ },
+ 
+@@ -3027,6 +3027,23 @@ DOMInterfaces = {
+     'cx': ['CreateWritable'],
+ },
+ 
++'WebTransportReceiveStream': {
++    'cx': ['GetStats'],
++},
++
++'WebTransportSendGroup': {
++    'cx': ['GetStats'],
++},
++
++'WebTransportSendStream': {
++    'cx': ['GetStats'],
++    'realm': ['GetWriter'],
++},
++
++'WebTransportWriter': {
++    'realm': ['AtomicWrite'],
++},
++
+ 'WritableStream': {
+     'realm': ['Abort', 'Close', 'GetWriter'],
+ },
+diff --git a/components/script_bindings/webidls/WebTransport.webidl b/components/script_bindings/webidls/WebTransport.webidl
+index 698049141ee2ecc2555f167b99249b307e0dd1fb..c11e7b9d1491b3f3cd71b958ebc684fe9bb220e9 100644
+--- a/components/script_bindings/webidls/WebTransport.webidl
++++ b/components/script_bindings/webidls/WebTransport.webidl
+@@ -9,8 +9,8 @@ interface WebTransport {
+   [Throws] constructor(USVString url, optional WebTransportOptions options = {});
+ 
+   Promise<WebTransportConnectionStats> getStats();
+-  // [NewObject] Promise<Uint8Array> exportKeyingMaterial(
+-  //     BufferSource label, BufferSource context, unsigned long outputLength);
++  [NewObject] Promise<Uint8Array> exportKeyingMaterial(
++      BufferSource label, BufferSource context, unsigned long outputLength);
+   readonly attribute Promise<undefined> ready;
+   readonly attribute WebTransportReliabilityMode reliability;
+   readonly attribute WebTransportCongestionControl congestionControl;
+diff --git a/components/script_bindings/webidls/WebTransportReceiveStream.webidl b/components/script_bindings/webidls/WebTransportReceiveStream.webidl
+index 2508400a4cf4564ee7a317d74d2dee4ba7cdfe80..dc4a80d21e5225d29198d2dd1c9552156373438d 100644
+--- a/components/script_bindings/webidls/WebTransportReceiveStream.webidl
++++ b/components/script_bindings/webidls/WebTransportReceiveStream.webidl
+@@ -6,5 +6,10 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
+ interface WebTransportReceiveStream : ReadableStream {
+-  // Promise<WebTransportReceiveStreamStats> getStats();
++  Promise<WebTransportReceiveStreamStats> getStats();
++};
++
++dictionary WebTransportReceiveStreamStats {
++  unsigned long long bytesReceived;
++  unsigned long long bytesRead;
+ };
+diff --git a/components/script_bindings/webidls/WebTransportSendGroup.webidl b/components/script_bindings/webidls/WebTransportSendGroup.webidl
+index a096ecc7edae6c67eaf5e608da7e848667f1c9a7..3d58d53e390fb83f3069a9b03384ca0750a4bc62 100644
+--- a/components/script_bindings/webidls/WebTransportSendGroup.webidl
++++ b/components/script_bindings/webidls/WebTransportSendGroup.webidl
+@@ -6,5 +6,5 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
+ interface WebTransportSendGroup {
+-  // Promise<WebTransportSendStreamStats> getStats();
++  Promise<WebTransportSendStreamStats> getStats();
+ };
+diff --git a/components/script_bindings/webidls/WebTransportSendStream.webidl b/components/script_bindings/webidls/WebTransportSendStream.webidl
+index 617d1d00bdc66db498b5c64e8a2c30ca43c64bde..08a0345dd51cf3a5cab6259dbdb694beb6a65afd 100644
+--- a/components/script_bindings/webidls/WebTransportSendStream.webidl
++++ b/components/script_bindings/webidls/WebTransportSendStream.webidl
+@@ -8,6 +8,12 @@
+ interface WebTransportSendStream : WritableStream {
+   [SetterThrows] attribute WebTransportSendGroup? sendGroup;
+   attribute long long sendOrder;
+-  // Promise<WebTransportSendStreamStats> getStats();
+-  // WebTransportWriter getWriter();
++  Promise<WebTransportSendStreamStats> getStats();
++  [Throws] WebTransportWriter getWriter();
++};
++
++dictionary WebTransportSendStreamStats {
++  unsigned long long bytesWritten;
++  // unsigned long long bytesSent;
++  // unsigned long long bytesAcknowledged;
+ };
+diff --git a/components/script_bindings/webidls/WebTransportWriter.webidl b/components/script_bindings/webidls/WebTransportWriter.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..b66ef5f1cab1f68403458a4807fe87b3c10be54b
+--- /dev/null
++++ b/components/script_bindings/webidls/WebTransportWriter.webidl
+@@ -0,0 +1,11 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/webtransport/#webtransportwriter
++
++[Exposed=*, SecureContext, Pref="dom_webtransport_enabled"]
++interface WebTransportWriter : WritableStreamDefaultWriter {
++  Promise<undefined> atomicWrite(optional any chunk);
++  undefined commit();
++};
+diff --git a/components/shared/net/webtransport.rs b/components/shared/net/webtransport.rs
+index 64c81154c76505b27463a93e2e3b53e4a67f085f..b16e9691c859c20541eb0719965ba312a7a31892 100644
+--- a/components/shared/net/webtransport.rs
++++ b/components/shared/net/webtransport.rs
+@@ -86,6 +86,14 @@ pub enum WebTransportDomAction {
+     AllowDatagrams(usize),
+     /// Ask for [`WebTransportNetworkEvent::Stats`].
+     GetStats,
++    /// Derive a secret from those of the connection. This is answered with
++    /// [`WebTransportNetworkEvent::KeyingMaterial`].
++    ExportKeyingMaterial {
++        request_id: u64,
++        label: Vec<u8>,
++        context: Vec<u8>,
++        length: usize,
++    },
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -135,6 +143,12 @@ pub enum WebTransportNetworkEvent {
+         max_datagram_size: usize,
+     },
+     Stats(WebTransportStats),
++    /// The answer to [`WebTransportDomAction::ExportKeyingMaterial`], or `None` if it is not
++    /// possible to export that much.
++    KeyingMaterial {
++        request_id: u64,
++        material: Option<Vec<u8>>,
++    },
+ }
+ 
+ /// <https://w3c.github.io/webtransport/#dictdef-webtransportconnectionstats>

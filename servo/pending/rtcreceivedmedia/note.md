@@ -1,1 +1,0 @@
-**Receive the audio and video of WebRTC tracks, on libwebrtc.** Remote tracks play in media elements and Web Audio. They start muted, with `mute` and `unmute` events, and know the size of their pictures. It needs `dom_webrtc_transceiver_enabled` and the `libwebrtc` feature. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

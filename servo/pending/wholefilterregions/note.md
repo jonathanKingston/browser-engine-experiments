@@ -1,1 +1,0 @@
-**Use whole pixels for filter regions.** The default region of a filter is 10% larger than the box, which is seldom a whole number of pixels. WebRender scaled its texture to fit, which blurred the output by a part of a pixel. The region is now rounded. Drop when upstream stops scaling fractional regions.

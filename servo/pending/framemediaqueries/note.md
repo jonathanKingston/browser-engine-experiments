@@ -1,1 +1,0 @@
-**Report media query changes in frames in the same update.** A resize of a frame during the layout of its parent only reached its media query listeners in the next update. Those changes are now reported before the animation frame callbacks of the same update. Drop when upstream updates frames in one rendering update.

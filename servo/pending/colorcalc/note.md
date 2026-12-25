@@ -1,1 +1,0 @@
-**Keep math functions in specified colors.** `lab(calc(1 + 2) …)` and the other functions without legacy syntax serialized with the result of the function. The specified value now keeps the function, and writes the other components as numbers in their range. An infinite or NaN hue is 0. Drop when upstream serializes `calc()` in specified colors.

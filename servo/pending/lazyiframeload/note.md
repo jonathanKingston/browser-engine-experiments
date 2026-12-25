@@ -1,1 +1,0 @@
-**Do not delay the `load` event for a lazy frame.** An `<iframe loading=lazy>` that starts to load early held back the `load` event of the page. Only a frame [that was not lazy loaded](https://html.spec.whatwg.org/multipage/#current-navigation-was-lazy-loaded) does so. Drop when upstream checks this.

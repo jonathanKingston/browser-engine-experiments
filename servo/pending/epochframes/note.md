@@ -1,1 +1,0 @@
-**Wait for the frame of a late epoch.** `lateepochs` looked for waiting screenshots at every epoch, also when its display list was not in a frame yet. A screenshot could then show the old picture. An epoch now says whether a frame follows, and only one without a frame looks. Found by reading the code. [Checks](notes/multiprocess.md#wpt). Drop with `lateepochs`.

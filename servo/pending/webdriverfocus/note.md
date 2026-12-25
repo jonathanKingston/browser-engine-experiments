@@ -1,1 +1,0 @@
-**Let WebDriver type into SVG and MathML elements.** [Element Send Keys](https://w3c.github.io/webdriver/#element-send-keys) refused every element that isn't an HTML element, so a test could not send a key to a focused `<svg>` or `<math>`. It now focuses any element that can have focus, the same way as `focus()` from script. Drop when upstream Servo does.

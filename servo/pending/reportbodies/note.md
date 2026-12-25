@@ -1,1 +1,0 @@
-**Give each report the members of its type.** Reports for `ReportingObserver` and for endpoints had the same members whatever their type was. Fill in the ones that their specification has, and leave positions out that did not come from a script. This also adds WebDriver's command to generate a test report.

@@ -1,1 +1,0 @@
-**Report no direction for a double-click selection.** `getSelection().direction` is `none` until the user extends the selection. An empty direction also no longer swaps the anchor and the focus. Send upstream.

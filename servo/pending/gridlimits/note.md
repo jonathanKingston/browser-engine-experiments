@@ -1,1 +1,0 @@
-**Resolve `stretch` and intrinsic sizes in the limits of grid items.** They were treated as automatic, and the space for baseline alignment made items smaller. Drop when upstream Taffy supports these keywords.

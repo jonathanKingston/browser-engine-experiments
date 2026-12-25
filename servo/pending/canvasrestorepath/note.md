@@ -1,1 +1,0 @@
-**Keep the current path in place when a state is restored.** The current path is not part of the saved state, but `restore()` moved it with the transform. A transform without an inverse no longer loses the path.

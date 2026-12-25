@@ -1,1 +1,0 @@
-**Decode AVIF.** Decode still and animated AVIF images with [`rav1d`](https://github.com/memorysafety/rav1d), the Rust translation of the AV1 decoder dav1d. The container is parsed in safe Rust, with grids, layers, alpha, rotation, clean aperture and color profiles. Images with an HDR transfer function are not tone mapped.

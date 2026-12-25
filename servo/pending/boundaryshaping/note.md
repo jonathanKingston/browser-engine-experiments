@@ -1,1 +1,0 @@
-**Shape text apart at the right edge of an inline box.** Padding or a border between two letters should break ligatures and joined forms. In text that runs against the direction of the box, the wrong end was checked. Drop when upstream does this.

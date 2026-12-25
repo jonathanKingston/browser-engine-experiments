@@ -1,1 +1,0 @@
-**Keep the focused text field in place.** A scroll container first looks for its anchor in the focused element if the user can type there, as the [specification](https://drafts.csswg.org/css-scroll-anchoring/#anchor-priority-candidates) says. [Differences](notes/scroll-anchoring.md#differences) has what Chromium does.

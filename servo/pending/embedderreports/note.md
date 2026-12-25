@@ -1,1 +1,0 @@
-**Report violations of the embedder policy.** `Cross-Origin-Embedder-Policy` blocked responses without a report, and its report-only header did nothing. Frames, workers and other requests now queue `coep` reports. A module worker that is blocked also fires `error` now.

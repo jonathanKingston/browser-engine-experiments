@@ -1,1 +1,0 @@
-**Show the values of a `<datalist>` on a slider.** `<input type=range list>` has a mark for each value that the slider can take. Disabled options and values between steps have none. The marks are updated once before layout. Drop when upstream shows them.

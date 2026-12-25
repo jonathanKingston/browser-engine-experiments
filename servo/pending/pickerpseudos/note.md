@@ -1,1 +1,0 @@
-**Parse the pseudo-elements of a customizable `<select>`.** `::checkmark`, `::picker-icon` and `::picker(select)` made a rule invalid. They now parse, and `getComputedStyle()` returns their style. No element creates them yet, because Servo has no `appearance: base-select`. Drop when upstream supports these pseudo-elements.

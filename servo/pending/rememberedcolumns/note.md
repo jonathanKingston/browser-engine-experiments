@@ -1,1 +1,0 @@
-**Count columns and gaps for `contain-intrinsic-size: auto none` without a remembered size.** Only `none` did so. A remembered size is the one of the whole box, so columns and gaps are not added to it. Drop when upstream Servo does this.

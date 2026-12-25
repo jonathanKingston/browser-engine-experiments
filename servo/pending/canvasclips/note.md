@@ -1,1 +1,0 @@
-**Let drawing inside a canvas clip reach what was there before.** Each clip was a separate layer, so `clearRect()` and compositing modes inside one could not change earlier contents. Clips now limit each drawing operation, and shadows and compositing use a layer only for the operation itself. Send upstream.

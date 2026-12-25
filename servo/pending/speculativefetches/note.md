@@ -1,1 +1,0 @@
-**Fetch what the parser finds ahead once.** The parser requested scripts and style sheets early, and the element often requested them again. The element now takes the early response, whose timing starts when the parser asked for it. `@import` rules at the start of a `style` element are requested early too.

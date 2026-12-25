@@ -1,1 +1,0 @@
-**Hit test basic shapes in `clip-path` on SVG elements.** Shapes with a reference box such as `fill-box`, `stroke-box` or `view-box` now limit where an SVG element can be hit. Drop when upstream hit tests SVG clip paths.

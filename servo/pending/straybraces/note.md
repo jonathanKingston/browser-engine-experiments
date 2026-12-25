@@ -1,1 +1,0 @@
-**Skip stray closing braces in `style` attributes.** A `}` at the top level of a declaration list is a parse error that only affects the declaration it is in, so the ones after it now apply. Drop when upstream Stylo recovers the same way.

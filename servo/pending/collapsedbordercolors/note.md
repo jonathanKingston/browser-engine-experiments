@@ -1,1 +1,0 @@
-**Update the colors of collapsed borders.** Layout resolves the conflicts between collapsed borders and stores the winners with their colors. A change of only the color, or of the `color-scheme` that it depends on, repainted the old ones. Table boxes with such a change now get a new layout. Drop when upstream updates the colors of collapsed borders without another change.

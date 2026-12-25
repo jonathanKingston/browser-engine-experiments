@@ -1,0 +1,396 @@
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 4e4839fc0fdc4cc3bc2482f552c09177ecf8c3ca..02fc94a085dcd258b789edaf5a418a361426484a 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -40,6 +40,7 @@ use style::Zero;
+ use style::color::{AbsoluteColor, ColorSpace};
+ use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
+ use style::computed_values::border_image_outset::T as BorderImageOutset;
++use style::computed_values::direction::T as Direction;
+ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
+ use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
+ use style::dom::OpaqueNode;
+@@ -52,7 +53,7 @@ use style::values::computed::basic_shape::{
+ use style::values::computed::{
+     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
+     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle, Overflow as ComputedOverflow,
+-    TextUnderlinePosition, Zoom,
++    Resize, TextUnderlinePosition, Zoom,
+ };
+ use style::values::generics::NonNegative;
+ use style::values::generics::color::ColorOrAuto;
+@@ -1579,6 +1580,30 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         // The interior of the `<iframe>` will do its own hit testing, so anything painted after
+         // it cannot rely on hit test items underneath it.
+         self.previous_hit_test_items.clear();
++
++        // Except for the corner that changes the size of the `<iframe>`.
++        if style.get_box().resize != Resize::None {
++            let size = layout_api::RESIZER_SIZE * style.effective_zoom.value();
++            let left = if style.get_inherited_box().direction == Direction::Rtl {
++                rect.min.x
++            } else {
++                rect.max.x - size
++            };
++            let corner = LayoutRect::from_origin_and_size(
++                LayoutPoint::new(left, rect.max.y - size),
++                LayoutSize::new(size, size),
++            );
++            if let Some(corner) = corner.intersection(&rect) {
++                self.push_hit_test(
++                    state,
++                    &style,
++                    state.spatial_id,
++                    None,
++                    corner,
++                    state.touch_action,
++                );
++            }
++        }
+     }
+ 
+     fn visit_image(
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index b4a0652a0ac88f7d865421901310e64fda795bfc..c480eaf37ec6234eea84a1b5a236d4bfc8e62c05 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -108,8 +108,9 @@ use crate::dom::types::{
+ };
+ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+ use crate::dom::window::windowproxy::WindowOpenType;
+-use crate::drag::drag_gesture::DragGesture;
++use crate::drag::drag_gesture::{DragGesture, DragHandler};
+ use crate::drag::drag_session::DragSource;
++use crate::drag::resize_drag::ResizeDragHandler;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::messaging::CommonScriptMsg;
+ use crate::navigation::navigate;
+@@ -2042,7 +2043,11 @@ impl DocumentEventHandler {
+                         .GetTarget()
+                         .and_then(DomRoot::downcast::<Node>)
+                 {
+-                    if matches!(drag_source, Some(DragSource::Selection(_))) {
++                    if mouse_button == MouseButton::Primary &&
++                        self.start_resize(cx, &hit_test_result)
++                    {
++                        mouse_event.upcast::<Event>().mark_as_handled();
++                    } else if matches!(drag_source, Some(DragSource::Selection(_))) {
+                         self.collapse_selection_on_mouse_up.set(true);
+                     } else {
+                         let editing_context = document.editing_context(cx, &node);
+@@ -4567,6 +4572,14 @@ impl DocumentEventHandler {
+     pub(crate) fn cancel_drag_gesture(&self) {
+         *self.drag_gesture.borrow_mut() = None;
+     }
++    /// Starts a drag that resizes an element, if the pointer is on the corner of one.
++    fn start_resize(&self, cx: &mut JSContext, hit_test_result: &HitTestResult) -> bool {
++        ResizeDragHandler::new(cx, hit_test_result)
++            .map(|handler| {
++                self.install_drag_gesture(DragGesture::new(DragHandler::Resize(handler)))
++            })
++            .is_some()
++    }
+ 
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+     pub(crate) fn install_drag_gesture(&self, drag_gesture: DragGesture) {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index c5ce682a3f533f71cda19f788f757854425703c8..d3b96d0d63dd3931463c1eb8f8de89d139a3e9f4 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -30,7 +30,8 @@ use embedder_traits::{
+     PromptResponse, ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress,
+     ViewportDetails,
+ };
+-use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
++use euclid::default::{Point2D as UntypedPoint2D, Rect as UntypedRect};
++use euclid::{Point2D, Rect, Scale, Size2D, Transform3D, UnknownUnit, Vector2D};
+ use fonts::{
+     CanvasPalette, CspViolationHandler, FontContext, FontRef, NetworkTimingHandler,
+     WebFontSetDifference,
+@@ -3983,6 +3984,47 @@ impl Window {
+         ))
+     }
+ 
++    /// A point in the viewport in the box's own coordinates, and the border box there. This
++    /// undoes the transforms of the box and its ancestors.
++    pub(crate) fn border_box_and_point_query(
++        &self,
++        cx: &mut JSContext,
++        node: &Node,
++        point: Point2D<f32, CSSPixel>,
++    ) -> Option<(UntypedPoint2D<f32>, UntypedRect<f32>)> {
++        let rect = self.box_area_query(cx, node, BoxAreaType::Border, true)?;
++        let transform = self
++            .layout
++            .borrow()
++            .query_node_to_viewport_transform(node.to_trusted_node_address())
++            .unwrap_or_default();
++        // Only the points in the plane of the box matter, so leave out its Z axis.
++        let plane = Transform3D::<f32, UnknownUnit, UnknownUnit>::new(
++            transform.m11,
++            transform.m12,
++            0.0,
++            transform.m14,
++            transform.m21,
++            transform.m22,
++            0.0,
++            transform.m24,
++            0.0,
++            0.0,
++            1.0,
++            0.0,
++            transform.m41,
++            transform.m42,
++            0.0,
++            transform.m44,
++        );
++        let point = plane.inverse()?.transform_point2d(point.to_untyped())?;
++        let rect = UntypedRect::new(
++            Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
++            Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
++        );
++        Some((point, rect))
++    }
++
+     /// <https://drafts.csswg.org/css-view-transitions-2/#document-resolve-view-transition-rule>
+     pub(crate) fn view_transition_navigation_types(&self, cx: &mut JSContext) -> Option<Vec<Atom>> {
+         self.layout_reflow(cx, QueryMsg::StyleQuery);
+diff --git a/components/script/drag/drag_gesture.rs b/components/script/drag/drag_gesture.rs
+index 7cc0edadc0192ec487f5f871b0a3439ad0b4c946..d56f4c8cf5a7ed6a92185c6d3ae9ceda5a19f4b7 100644
+--- a/components/script/drag/drag_gesture.rs
++++ b/components/script/drag/drag_gesture.rs
+@@ -8,6 +8,7 @@ use script_traits::ConstellationInputEvent;
+ use crate::dom::inputevent::HitTestResult;
+ use crate::dom::text_input::TextInputSelectionDragHandler;
+ use crate::drag::document_selection_drag::DocumentSelectionDragHandler;
++use crate::drag::resize_drag::ResizeDragHandler;
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+@@ -31,6 +32,7 @@ impl DragGesture {
+         match &self.handler {
+             DragHandler::TextInputSelection(handler) => handler.still_connected(),
+             DragHandler::DocumentSelection(handler) => handler.still_connected(),
++            DragHandler::Resize(handler) => handler.still_connected(),
+         }
+     }
+ 
+@@ -49,6 +51,7 @@ impl DragGesture {
+         match &self.handler {
+             DragHandler::TextInputSelection(handler) => handler.moved(cx, hit_test_result),
+             DragHandler::DocumentSelection(handler) => handler.moved(cx, hit_test_result),
++            DragHandler::Resize(handler) => handler.moved(cx, hit_test_result),
+         }
+     }
+ 
+@@ -62,4 +65,5 @@ impl DragGesture {
+ pub(crate) enum DragHandler {
+     TextInputSelection(TextInputSelectionDragHandler),
+     DocumentSelection(DocumentSelectionDragHandler),
++    Resize(ResizeDragHandler),
+ }
+diff --git a/components/script/drag/mod.rs b/components/script/drag/mod.rs
+index 851d077434fa4e4b1a9d857c398cf87b1764900f..b46c6a41bb59bf9b6d49e1be253e8fa2f8dadcfc 100644
+--- a/components/script/drag/mod.rs
++++ b/components/script/drag/mod.rs
+@@ -6,3 +6,4 @@ pub(crate) mod document_selection_drag;
+ pub(crate) mod drag_data_store;
+ pub(crate) mod drag_gesture;
+ pub(crate) mod drag_session;
++pub(crate) mod resize_drag;
+diff --git a/components/script/drag/resize_drag.rs b/components/script/drag/resize_drag.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..41aeafe496c888863c2c41f5788a245bf77ed1b7
+--- /dev/null
++++ b/components/script/drag/resize_drag.rs
+@@ -0,0 +1,176 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use euclid::default::{Point2D as UntypedPoint2D, Vector2D as UntypedVector2D};
++use js::context::JSContext;
++use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
++use script_bindings::inheritance::Castable;
++use script_bindings::root::{Dom, DomRoot};
++use script_bindings::str::DOMString;
++use style::computed_values::box_sizing::T as BoxSizing;
++use style::computed_values::direction::T as Direction;
++use style::properties::{LonghandId, PropertyId};
++use style::values::computed::Resize;
++
++use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
++use crate::dom::element::Element;
++use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
++use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::inputevent::HitTestResult;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeTraits};
++
++/// The user is changing the size of an element by its corner.
++/// <https://drafts.csswg.org/css-ui/#resize>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct ResizeDragHandler {
++    element: Dom<HTMLElement>,
++    /// The corner's distance from the pointer, in the coordinates of the element.
++    #[no_trace]
++    offset: UntypedVector2D<f32>,
++    horizontal: bool,
++    vertical: bool,
++    /// The corner is on the left.
++    is_at_left: bool,
++}
++
++impl ResizeDragHandler {
++    /// The handler for a press at this point, if it is on the corner of a resizable element.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new(cx: &mut JSContext, hit_test_result: &HitTestResult) -> Option<Self> {
++        let ancestors: Vec<DomRoot<HTMLElement>> = hit_test_result
++            .node
++            .inclusive_ancestors(ShadowIncluding::Yes)
++            .filter_map(DomRoot::downcast::<HTMLElement>)
++            .collect();
++        ancestors
++            .iter()
++            .find_map(|element| Self::for_element(cx, element, hit_test_result))
++    }
++
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    fn for_element(
++        cx: &mut JSContext,
++        element: &HTMLElement,
++        hit_test_result: &HitTestResult,
++    ) -> Option<Self> {
++        let node = element.upcast::<Node>();
++        let style = element.upcast::<Element>().style_without_reflow()?;
++        let (horizontal, vertical) = match style.get_box().resize {
++            Resize::None => return None,
++            Resize::Both => (true, true),
++            Resize::Horizontal => (true, false),
++            Resize::Vertical => (false, true),
++        };
++        // > the resize property applies to elements that are scroll containers. UAs may also
++        // > apply it, regardless of the value of the overflow property, to replaced elements
++        if !element.is::<HTMLIFrameElement>() {
++            node.effective_overflow(cx)
++                .filter(|overflow| overflow.x.is_scrollable() || overflow.y.is_scrollable())?;
++        }
++        let is_at_left = style.get_inherited_box().direction == Direction::Rtl;
++        let (point, border_box) = node.owner_window().border_box_and_point_query(
++            cx,
++            node,
++            hit_test_result.point_in_frame,
++        )?;
++        let corner = UntypedPoint2D::new(
++            if is_at_left {
++                border_box.min_x()
++            } else {
++                border_box.max_x()
++            },
++            border_box.max_y(),
++        );
++        let offset = corner - point;
++        let border = style.get_border();
++        let side_border = if is_at_left {
++            &border.border_left_width
++        } else {
++            &border.border_right_width
++        };
++        let inward = if is_at_left { -offset.x } else { offset.x };
++        let size = layout_api::RESIZER_SIZE * style.effective_zoom.value();
++        let is_on_corner = (0.0..=size + side_border.0.to_f32_px()).contains(&inward) &&
++            (0.0..=size + border.border_bottom_width.0.to_f32_px()).contains(&offset.y);
++        is_on_corner.then(|| Self {
++            element: Dom::from_ref(element),
++            offset,
++            horizontal,
++            vertical,
++            is_at_left,
++        })
++    }
++
++    pub(crate) fn still_connected(&self) -> bool {
++        self.element.upcast::<Node>().is_connected()
++    }
++
++    /// Returns `true` if the drag should continue and `false` otherwise.
++    pub(crate) fn moved(&self, cx: &mut JSContext, hit_test_result: &HitTestResult) -> bool {
++        let element = DomRoot::from_ref(&*self.element);
++        let node = element.upcast::<Node>();
++        let window = node.owner_window();
++        let Some((point, border_box)) =
++            window.border_box_and_point_query(cx, node, hit_test_result.point_in_frame)
++        else {
++            return self.still_connected();
++        };
++        let Some(style) = element.upcast::<Element>().style_without_reflow() else {
++            return false;
++        };
++
++        let corner = point + self.offset;
++        let zoom = style.effective_zoom.value();
++        let width = if self.is_at_left {
++            border_box.max_x() - corner.x
++        } else {
++            corner.x - border_box.min_x()
++        };
++        let change_in_width = ((width - border_box.width()) / zoom).round();
++        let change_in_height =
++            ((corner.y - border_box.min_y() - border_box.height()) / zoom).round();
++        let area = match style.get_position().box_sizing {
++            BoxSizing::BorderBox => layout_api::BoxAreaType::Border,
++            BoxSizing::ContentBox => layout_api::BoxAreaType::Content,
++        };
++        let Some(box_size) = window
++            .box_area_query(cx, node, area, true)
++            .map(|rect| rect.size)
++        else {
++            return true;
++        };
++
++        // > The user agent must set the width and height properties to px unit length values
++        // > of the size indicated by the user, in the HTML style attribute DOM
++        let declarations = element.Style(cx);
++        let declarations = declarations.upcast::<CSSStyleDeclaration>();
++        let mut set = |property: LonghandId, size: f32, change: f32| {
++            if change != 0.0 {
++                let _ = declarations.set_property(
++                    cx,
++                    PropertyId::NonCustom(property.into()),
++                    DOMString::from(format!("{}px", (size / zoom + change).max(0.0))),
++                    DOMString::new(),
++                );
++            }
++        };
++        if self.horizontal {
++            set(
++                LonghandId::Width,
++                box_size.width.to_f32_px(),
++                change_in_width,
++            );
++        }
++        if self.vertical {
++            set(
++                LonghandId::Height,
++                box_size.height.to_f32_px(),
++                change_in_height,
++            );
++        }
++        true
++    }
++}
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 04e9de9d66cc14c892de10ca7c1d066133c66a64..a763c030d4b9b0d152e3be76193ffabcd592dd74 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -266,6 +266,9 @@ pub struct SVGPathClip {
+ /// which do not depend on the base URL.
+ pub type SVGPathClips = FxHashMap<String, SVGPathClip>;
+ 
++/// The width and height of the area in the corner of a box that `resize` lets the user drag.
++pub const RESIZER_SIZE: f32 = 18.0;
++
+ /// The ID of the filter in its markup in [`SVGFilters`].
+ pub const SVG_FILTER_ID: &str = "servo-svg-filter";
+ 

@@ -1,1 +1,0 @@
-**Mix colors whose percentages are all 0%.** The result was transparent black. The spec now mixes the colors in equal parts and makes the result transparent, which script can see and which matters when the result is mixed again. Drop when upstream follows the current rules for a sum of 0%.

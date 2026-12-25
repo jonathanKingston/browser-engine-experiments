@@ -1,1 +1,0 @@
-**Let a `<marquee>` be narrower than its text.** Its text is as wide as one line, so a table or flex container grew to fit it. The min-content contribution is now zero, as in other browsers. Drop when upstream does this.

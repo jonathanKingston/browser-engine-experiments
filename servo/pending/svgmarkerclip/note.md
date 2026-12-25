@@ -1,1 +1,0 @@
-**Don't clip SVG markers whose contents fit.** A marker clips its contents to its view box by default. The renderer antialiased a shape that ends at the edge of the view box twice, once for the shape and once for the clip, so a rotated marker had edges that were too light. The clip is now left out when the contents fit in the view box. Drop when `usvg` does this.

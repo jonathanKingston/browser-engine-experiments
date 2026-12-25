@@ -1,1 +1,0 @@
-**Add `CSS.highlights.highlightsFromPoint()`.** It returns the custom highlights at a point, with their ranges. Send upstream. The pending `highlightsfrompoint` does the same, but it also counts elements in the range that have no highlight painted: land only one.

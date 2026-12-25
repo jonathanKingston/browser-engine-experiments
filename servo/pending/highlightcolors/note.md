@@ -1,1 +1,0 @@
-**Use the system colors for selected text.** The default `::selection` had fixed colors instead of `Highlight` and `HighlightText`, and the value for `Highlight` did not match the painted selection. Pages that use the keywords now get the same colors. Drop when upstream uses the keywords in its stylesheet.

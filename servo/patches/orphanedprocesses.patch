@@ -1,0 +1,157 @@
+Subject: [PATCH] servo: End content processes with the browser
+
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index 0886431e6c173f3ae1fb542be242afa4d9b7eb9e..e71033d8e7213f1ea16d145a1a675502a41168b9 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -5,6 +5,7 @@
+ use std::process::Child;
+ 
+ use crossbeam_channel::{Receiver, Select};
++use ipc_channel::ipc::IpcSender;
+ use log::{debug, warn};
+ use net_traits::storage_key::StorageKey;
+ use profile_traits::mem::{ProfilerChan, ProfilerMsg};
+@@ -13,25 +14,43 @@ use servo_base::id::ScriptEventLoopId;
+ use storage_traits::StorageThreads;
+ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+ 
+-pub enum Process {
++use crate::sandboxing::UnprivilegedContent;
++
++pub enum ProcessHandle {
+     Unsandboxed(Child),
+     Sandboxed(u32),
+ }
+ 
++pub struct Process {
++    handle: ProcessHandle,
++    /// The process exits when this is closed, so that it does not outlive the browser.
++    _content_sender: IpcSender<UnprivilegedContent>,
++}
++
+ impl Process {
++    pub(crate) fn new(
++        handle: ProcessHandle,
++        content_sender: IpcSender<UnprivilegedContent>,
++    ) -> Self {
++        Self {
++            handle,
++            _content_sender: content_sender,
++        }
++    }
++
+     fn pid(&self) -> u32 {
+-        match self {
+-            Self::Unsandboxed(child) => child.id(),
+-            Self::Sandboxed(pid) => *pid,
++        match &self.handle {
++            ProcessHandle::Unsandboxed(child) => child.id(),
++            ProcessHandle::Sandboxed(pid) => *pid,
+         }
+     }
+ 
+     fn wait(&mut self) {
+-        match self {
+-            Self::Unsandboxed(child) => {
++        match &mut self.handle {
++            ProcessHandle::Unsandboxed(child) => {
+                 let _ = child.wait();
+             },
+-            Self::Sandboxed(_pid) => {
++            ProcessHandle::Sandboxed(_pid) => {
+                 // TODO: use nix::waitpid() on supported platforms.
+                 warn!("wait() is not yet implemented for sandboxed processes.");
+             },
+diff --git a/components/constellation/sandboxing.rs b/components/constellation/sandboxing.rs
+index 0552a7340bd1a6d927ba37945c3d5f0180a5b1cf..d1ec864cd02dfa51b0c81f64b63aa47a37d45626 100644
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -24,6 +24,8 @@ use servo_config::opts::Opts;
+ use servo_config::prefs::Preferences;
+ 
+ use crate::event_loop::NewScriptEventLoopProcessInfo;
++#[cfg(not(target_os = "ios"))]
++use crate::process_manager::{Process, ProcessHandle};
+ use crate::serviceworker::ServiceWorkerUnprivilegedContent;
+ use crate::sharedworker::SharedWorkerUnprivilegedContent;
+ 
+@@ -156,9 +158,7 @@ pub fn content_process_sandbox_profile() {
+     target_arch = "riscv32",
+     target_arch = "riscv64"
+ ))]
+-pub fn spawn_multiprocess(
+-    content: UnprivilegedContent,
+-) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
++pub fn spawn_multiprocess(content: UnprivilegedContent) -> Result<Process, ipc_channel::IpcError> {
+     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+     // Note that this function can panic, due to process creation,
+     // avoiding this panic would require a mechanism for dealing
+@@ -178,7 +178,7 @@ pub fn spawn_multiprocess(
+     let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+     sender.send(content)?;
+ 
+-    Ok(crate::process_manager::Process::Unsandboxed(child))
++    Ok(Process::new(ProcessHandle::Unsandboxed(child), sender))
+ }
+ 
+ #[cfg(all(
+@@ -191,9 +191,7 @@ pub fn spawn_multiprocess(
+     not(target_arch = "riscv32"),
+     not(target_arch = "riscv64")
+ ))]
+-pub fn spawn_multiprocess(
+-    content: UnprivilegedContent,
+-) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
++pub fn spawn_multiprocess(content: UnprivilegedContent) -> Result<Process, ipc_channel::IpcError> {
+     use gaol::sandbox::{self, Sandbox, SandboxMethods};
+     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+ 
+@@ -229,7 +227,7 @@ pub fn spawn_multiprocess(
+         setup_common(&mut command, token);
+ 
+         let profile = content_process_sandbox_profile();
+-        crate::process_manager::Process::Sandboxed(
++        ProcessHandle::Sandboxed(
+             Sandbox::new(profile)
+                 .start(&mut command)
+                 .expect("Failed to start sandboxed child process!")
+@@ -240,7 +238,7 @@ pub fn spawn_multiprocess(
+         let mut child_process = process::Command::new(path_to_self);
+         setup_common(&mut child_process, token);
+ 
+-        crate::process_manager::Process::Unsandboxed(
++        ProcessHandle::Unsandboxed(
+             child_process
+                 .spawn()
+                 .expect("Failed to start unsandboxed child process!"),
+@@ -250,7 +248,7 @@ pub fn spawn_multiprocess(
+     let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+     sender.send(content)?;
+ 
+-    Ok(process)
++    Ok(Process::new(process, sender))
+ }
+ 
+ #[cfg(target_os = "ios")]
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index bf6a99e8f739fd1900ae21519c49d885771ca228..48b75eb8abf9563c39315e8e7e2ba198930ec847 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1666,6 +1666,16 @@ pub fn run_content_process(token: String, parameters: ContentProcessParameters)
+         create_sandbox();
+     }
+ 
++    // The browser sends nothing else on this channel, and keeps it open for as long as it wants
++    // this process. If the browser crashes, no other message tells every thread here to stop.
++    std::thread::Builder::new()
++        .name("BrowserWatcher".to_owned())
++        .spawn(move || {
++            let _ = unprivileged_content_receiver.recv();
++            std::process::exit(1);
++        })
++        .expect("Failed to spawn the thread that watches the browser.");
++
+     let _js_engine_setup = script::init();
+ 
+     match unprivileged_content {

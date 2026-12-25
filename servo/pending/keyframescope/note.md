@@ -1,1 +1,0 @@
-**Look up names in keyframes in the tree that the keyframes are from.** `var()` fallbacks and functions in the `@keyframes` rule of a shadow tree were resolved as if it was in the tree of the element. Drop when upstream Stylo keeps the scope of keyframes.

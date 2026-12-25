@@ -1,1 +1,0 @@
-**Report the hashes of scripts.** Support `'report-sha256'`, `'report-sha384'` and `'report-sha512'` in `script-src`. Each external script gives a `csp-hash` report with its hash. This changes `rust-content-security-policy`.

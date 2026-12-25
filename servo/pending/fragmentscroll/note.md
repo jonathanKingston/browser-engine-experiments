@@ -1,1 +1,0 @@
-**Scroll to the fragment before the `load` event.** Listeners for `load` already see the target and the scroll position in other browsers. A restored position and a scroll by a listener still win. A fragment that is not valid UTF-8 also finds its element now.

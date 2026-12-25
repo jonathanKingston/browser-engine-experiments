@@ -1,1 +1,0 @@
-**Add a switch for the negative `Access-Control-Max-Age`.** Stage 1918 stopped caching a preflight with a negative max-age, where Fetch caches it for 5 seconds. Turn off `compat_preflight_negative_max_age_enabled` for that. The comment now says why the header is read twice.

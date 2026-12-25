@@ -1,1 +1,0 @@
-**Apply the default namespace inside `:is()`.** A selector with a default namespace ignored it for every compound selector inside `:is()`, `:where()` and `:not()`. Only the subject of these selectors is exempt, so the parts before a combinator now have the implied type selector. Drop when upstream applies the default namespace inside `:is()`.

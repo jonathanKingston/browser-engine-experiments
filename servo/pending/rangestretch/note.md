@@ -1,1 +1,0 @@
-**Let a range input stretch.** It had a fixed block size, so it stayed 16px high as a stretched flex or grid item. The thumb now gives it the automatic size, and is centered if there is more space. Drop with `verticalwidgets`.

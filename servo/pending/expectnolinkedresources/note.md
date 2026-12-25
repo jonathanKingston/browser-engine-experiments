@@ -1,1 +1,0 @@
-**Follow the `expect-no-linked-resources` hint.** A document with `Document-Policy: expect-no-linked-resources` is not scanned ahead for resources to load. Chromium proposed the hint and no specification has it yet, but it can only save work: whatever the page links to still loads when the parser gets there. Drop when upstream supports the hint.

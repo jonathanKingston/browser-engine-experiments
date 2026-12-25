@@ -1,1 +1,0 @@
-**Allow a click from script during a click by the user.** A click by the user set the flag that stops `click()` from calling itself, so `click()` in its handler did nothing. Drop when upstream sets the flag only in `click()`.

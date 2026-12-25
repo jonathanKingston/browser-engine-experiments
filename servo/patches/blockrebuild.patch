@@ -1,0 +1,219 @@
+Subject: [PATCH] layout: rebuild a block in place when its formatting context is its parent's
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 7c671fa496ddc5464d6d4982e1a223a6a22a773c..179516f5645879ae2d2ae66cbe22bf9c67c06cce 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashMap;
+-use std::sync::atomic::AtomicBool;
++use std::sync::atomic::{AtomicBool, AtomicUsize};
+ use std::sync::{Arc, OnceLock};
+ 
+ use app_units::Au;
+@@ -204,6 +204,12 @@ impl AutoVisibilityBoxes {
+ 
+ pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+ 
++/// The most blocks without a formatting context of their own that one layout builds again
++/// in place. A box that is built again builds its damaged children in parallel, and a
++/// block built in place is built on its own. So when many blocks are damaged at once,
++/// leave them to the box above them.
++pub(crate) const MAX_BLOCKS_REBUILT_IN_PLACE: usize = 8;
++
+ pub(crate) struct LayoutContext<'a> {
+     /// Bits shared by the layout and style system.
+     pub style_context: SharedStyleContext<'a>,
+@@ -239,6 +245,10 @@ pub(crate) struct LayoutContext<'a> {
+     /// Set when this layout leaves out contents that the last layout of their box included.
+     pub left_contents_out_anew: &'a AtomicBool,
+ 
++    /// How many blocks without a formatting context of their own this layout has built
++    /// again in place. See [`MAX_BLOCKS_REBUILT_IN_PLACE`].
++    pub blocks_rebuilt_in_place: AtomicUsize,
++
+     /// Inline sizes measured before cyclic percentages resolve. Only active
+     /// during the first layout of a document with orthogonal size queries.
+     pub intrinsic_queries: Option<OnceLock<Mutex<FxHashMap<OpaqueNode, Au>>>>,
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 5d62aa625e21ff1dafbb17391af4e60656d11741..9ea6abcbd5f7424a36f33cf1d816d2ea4d1e8f85 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -34,7 +34,7 @@ use web_atoms::{local_name, ns};
+ 
+ use crate::BoxTree;
+ use crate::cell::{ArcRefCell, WeakRefCell};
+-use crate::context::LayoutContext;
++use crate::context::{LayoutContext, MAX_BLOCKS_REBUILT_IN_PLACE};
+ use crate::dom_traversal::{Contents, NodeAndStyleInfo};
+ use crate::flexbox::FlexLevelBox;
+ use crate::flow::inline::text_run::{SharedTextRunData, TextRun};
+@@ -1248,6 +1248,57 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+                         independent_formatting_context.rebuild(layout_context, &info);
+                         true
+                     },
++                    BlockLevelBox::SameFormattingContextBlock(block) => {
++                        // Any change to a legend might make it the rendered one.
++                        if box_style.position.is_absolutely_positioned() ||
++                            box_style.float.is_floating() ||
++                            self.is_html_legend_element()
++                        {
++                            return false;
++                        }
++                        let DisplayGeneratingBox::OutsideInside {
++                            outside: DisplayOutside::Block,
++                            inside: display_inside,
++                        } = display()
++                        else {
++                            return false;
++                        };
++                        let Some(parent_box) = block.base.parent_box() else {
++                            // Above we already returned false for the root element.
++                            return false;
++                        };
++                        let block_level_creator = parent_box.with_base(|parent_box_base| {
++                            BlockLevelCreator::new_for_inflow_block_level_element(
++                                &info,
++                                display_inside,
++                                contents.into_inner().unwrap_or_else(compute_contents),
++                                block.propagated_data,
++                                &parent_box_base.style,
++                                // Blocks with a style for their first line are always rebuilt
++                                // together with their contents, and so are their ancestors
++                                // that have one.
++                                Default::default(), /* first_line_styles */
++                                // Above we already returned false for the root and `<body>`,
++                                // the only ones that can propagate their overflow.
++                                FragmentFlags::empty(),
++                            )
++                        });
++                        let Some(BlockLevelCreator::SameFormattingContextBlock(contents)) =
++                            block_level_creator
++                        else {
++                            return false;
++                        };
++                        if layout_context
++                            .blocks_rebuilt_in_place
++                            .fetch_add(1, Ordering::Relaxed) >=
++                            MAX_BLOCKS_REBUILT_IN_PLACE
++                        {
++                            return false;
++                        }
++                        let contents =
++                            contents.finish(layout_context, &info, None /* first_letter */);
++                        block.rebuild(&info, contents)
++                    },
+                     BlockLevelBox::OutOfFlowFloatBox(float_box) => {
+                         if !info.style.get_float().is_floating() {
+                             return false;
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index 14db8eabc5039f2d3b810cac1a681b1fb11e7616..65cf23115ad5ae47a395912eacb16ece305bcd0c 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -1047,7 +1047,12 @@ impl BlockLevelJob<'_> {
+                 base.set_subtree_size(contents.subtree_size() + 1);
+ 
+                 ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
+-                    SameFormattingContextBlock::new(base, contents, contains_floats),
++                    SameFormattingContextBlock::new(
++                        base,
++                        contents,
++                        contains_floats,
++                        self.propagated_data,
++                    ),
+                 ))
+             },
+             BlockLevelCreator::Independent {
+@@ -1122,7 +1127,7 @@ impl BlockLevelJob<'_> {
+ }
+ 
+ impl IntermediateBlockContainer {
+-    fn finish<'dom>(
++    pub(crate) fn finish<'dom>(
+         self,
+         context: &LayoutContext,
+         info: &NodeAndStyleInfo<'dom>,
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index a6da078eb2d9a6db160618c7f5e515c1433138a7..a64f64efd608cb97c2fe874c9394a4c98175dc2f 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -17,8 +17,10 @@ use style::properties::ComputedValues;
+ use style::servo::selector_parser::PseudoElement;
+ use style::values::computed::TextBoxTrim;
+ 
++use crate::PropagatedBoxTreeData;
+ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+ use crate::context::LayoutContext;
++use crate::dom_traversal::NodeAndStyleInfo;
+ use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
+ use crate::flow::{
+     BlockContainer, CollapsibleWithParentStartMargin, ContainingBlockPaddingAndBorder,
+@@ -41,6 +43,9 @@ pub(crate) struct SameFormattingContextBlock {
+     pub base: LayoutBoxBase,
+     pub contents: BlockContainer,
+     pub contains_floats: bool,
++    /// Data propagated to this block during box tree construction, for building its
++    /// contents again.
++    pub propagated_data: PropagatedBoxTreeData,
+ }
+ 
+ impl SameFormattingContextBlock {
+@@ -48,14 +53,44 @@ impl SameFormattingContextBlock {
+         base: LayoutBoxBase,
+         contents: BlockContainer,
+         contains_floats: bool,
++        propagated_data: PropagatedBoxTreeData,
+     ) -> Self {
+         Self {
+             base,
+             contents,
+             contains_floats,
++            propagated_data,
+         }
+     }
+ 
++    /// Replace the contents of this block with new ones, keeping the box itself, as
++    /// [`IndependentFormattingContext::rebuild`] does.
++    ///
++    /// Returns `false` if the block now differs in a way that its ancestors have a record
++    /// of, in which case they need to be built again too.
++    ///
++    /// [`IndependentFormattingContext::rebuild`]: crate::formatting_contexts::IndependentFormattingContext::rebuild
++    pub(crate) fn rebuild(
++        &mut self,
++        node_and_style_info: &NodeAndStyleInfo,
++        contents: BlockContainer,
++    ) -> bool {
++        // Each block up to the one that establishes the formatting context keeps whether
++        // there are floats inside of it.
++        let contains_floats = contents.contains_floats();
++        let ancestors_are_current = contains_floats == self.contains_floats;
++        self.contains_floats = contains_floats;
++
++        self.base.base_fragment_info = node_and_style_info.into();
++        self.base.set_subtree_size(contents.subtree_size() + 1);
++        self.contents = contents;
++
++        self.base.clear_fragments_and_dirty_fragment_cache();
++        *self.base.cached_inline_content_size.borrow_mut() = None;
++        self.base.repair_style(&node_and_style_info.style);
++        ancestors_are_current
++    }
++
+     pub(crate) fn layout_style(&self) -> LayoutStyle<'_> {
+         self.contents.layout_style(&self.base)
+     }
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 73b6043c698a4044d47a5b4b1078141ca9e33331..589fc0fd247563d44019191ff197f6af20cea62f 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -2288,6 +2288,7 @@ impl LayoutThread {
+             anchor_inputs: &self.anchor_inputs,
+             position_options: &self.position_options,
+             top_layer: &reflow_request.new_top_layer,
++            blocks_rebuilt_in_place: Default::default(),
+             intrinsic_queries: None,
+             query_contributions: Default::default(),
+             counter_values: &mut counter_values,

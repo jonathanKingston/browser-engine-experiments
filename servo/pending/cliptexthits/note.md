@@ -1,1 +1,0 @@
-**Hit test text in `<clipPath>` elements.** A shape with a clip that has a `text` element could not be hit at all. The cells of the glyphs now count as the clip. Other browsers test the outlines, so points between the strokes of a letter still differ. Drop when upstream hit tests text clips.

@@ -1,1 +1,0 @@
-**Don't limit columns to the automatic height of a multicol container with size containment.** That height is the one of an empty box. The columns are balanced as if there was no height. Drop when upstream Servo does this.

@@ -1,1 +1,0 @@
-**Copy only the rectangle that `getImageData` reads.** The canvas thread copied the whole canvas and then the rectangle out of that copy, so reading one pixel of an 800×600 canvas copied 1.9 MB. It now copies the rectangle from the canvas. [Timings and checks](notes/canvas-image-data.md). Drop when upstream Servo does this.
