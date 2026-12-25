@@ -1,0 +1,1 @@
+**Match `:host:has()`.** `:has()` next to `:host` searched the light tree. It now searches the shadow tree, where the host is featureless and has no siblings, and a change in the shadow tree restyles the host. `:host-context()` stays unsupported. Drop when upstream matches `:has()` on the shadow host.

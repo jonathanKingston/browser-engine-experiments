@@ -1,0 +1,1 @@
+**Outline SVG shapes inside with a negative offset.** A negative `outline-offset` that is larger than the shape turned the outline inside out. It is now limited in the same way as for CSS boxes. Drop when upstream limits the offset.
