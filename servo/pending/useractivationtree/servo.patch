@@ -1,0 +1,362 @@
+Subject: [PATCH] servo: Share user activation with frames of other origins
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 66acf11db2110aafe299c6674648bce23e160a81..34e4c68650774e18dcdc4f16f73519461b5023b7 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -182,7 +182,8 @@ use servo_constellation_traits::{
+     ServiceWorkerMsg, ServiceWorkerWindowClientState, SessionHistoryTraversalRequest,
+     SharedWorkerClientMessage, SharedWorkerConnect, SharedWorkerManagerMessage,
+     SourceSnapshotParams, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
+-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick, WorkerClientState,
++    UserActivationChange, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
++    WorkerClientState,
+ };
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -2121,6 +2122,9 @@ where
+                 );
+                 let _ = response_sender.send(allowed);
+             },
++            ScriptToConstellationMessage::ChangeUserActivation(change) => {
++                self.handle_change_user_activation(source_pipeline_id, change);
++            },
+             ScriptToConstellationMessage::CloseRemoteWindow(target, params) => {
+                 self.handle_close_remote_window(source_pipeline_id, target, params);
+             },
+@@ -6270,6 +6274,40 @@ where
+         true
+     }
+ 
++    /// Change the user activation of the other windows in the tree of a document. The event loop
++    /// of the document has done this already for its closest ancestors.
++    /// <https://html.spec.whatwg.org/multipage/#user-activation-processing-model>
++    fn handle_change_user_activation(
++        &mut self,
++        source_pipeline_id: PipelineId,
++        change: UserActivationChange,
++    ) {
++        let Some(source) = self.pipelines.get(&source_pipeline_id) else {
++            return;
++        };
++        let pipelines: Vec<_> = match change {
++            UserActivationChange::Notify(..) => self
++                .ancestor_pipelines_of_browsing_context_iter(source.browsing_context_id)
++                .skip_while(|ancestor| ancestor.event_loop.id() == source.event_loop.id())
++                .map(|pipeline| pipeline.id)
++                .collect(),
++            UserActivationChange::Consume | UserActivationChange::ConsumeHistoryAction => self
++                .fully_active_browsing_contexts_iter(source.webview_id)
++                .map(|context| context.pipeline_id)
++                .filter(|pipeline_id| *pipeline_id != source_pipeline_id)
++                .collect(),
++        };
++        for pipeline_id in pipelines {
++            let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
++                continue;
++            };
++            let msg = ScriptThreadMessage::ChangeUserActivation(pipeline_id, change);
++            if let Err(error) = pipeline.event_loop.send(msg) {
++                self.handle_send_error(pipeline_id, error.into());
++            }
++        }
++    }
++
+     /// Ask the event loop of `target` to close it on behalf of another document, if that is
+     /// allowed to navigate it.
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index d2ecf473ba2109b6fe76883bce8fe9784eb3139f..b98f72ad3e36ceba0d85858c74648c1806079483 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -186,6 +186,7 @@ mod from_script {
+                 Self::NavigateRemoteBrowsingContext(..) => {
+                     target!("NavigateRemoteBrowsingContext")
+                 },
++                Self::ChangeUserActivation(..) => target!("ChangeUserActivation"),
+                 Self::CloseRemoteWindow(..) => target!("CloseRemoteWindow"),
+                 Self::GetOpenerOfRemoteWindow(..) => target!("GetOpenerOfRemoteWindow"),
+                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
+diff --git a/components/script/dom/window/useractivation.rs b/components/script/dom/window/useractivation.rs
+index 4472afc0ed97ba64a151c61d3fc150bcb0dcb2fd..a9c88fbd7d6bc70d314302938bae4799b2d8376f 100644
+--- a/components/script/dom/window/useractivation.rs
++++ b/components/script/dom/window/useractivation.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::iter::successors;
+ use std::ops::Add;
+ 
+ use dom_struct::dom_struct;
+@@ -9,6 +10,7 @@ use js::context::JSContext;
+ use script_bindings::codegen::GenericBindings::UserActivationBinding::UserActivationMethods;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::cross_process_instant::CrossProcessInstant;
++use servo_constellation_traits::{ScriptToConstellationMessage, UserActivationChange};
+ use time::Duration;
+ 
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -51,7 +53,7 @@ impl UserActivation {
+ 
+         // Step 3.
+         // > Extend windows with the active window of each of document's ancestor navigables.
+-        // TODO: this would not work for disimilar origin ancestor, since we don't store the document in this script thread.
++        // Note: The constellation notifies those in other script threads.
+         for document in LocalAncestorNavigablesIterator::new(DomRoot::from_ref(document)) {
+             windows.push(Dom::from_ref(document.window()));
+         }
+@@ -59,6 +61,7 @@ impl UserActivation {
+         // Step 4.
+         // > Extend windows with the active window of each of document's descendant navigables, filtered to include only
+         // > those navigables whose active document's origin is same origin with document's origin.
++        // TODO: This does not find a descendant of a frame in another script thread.
+         for descendant in LocalDescendantNavigablesIterator::new(document) {
+             if descendant.origin().same_origin(&document.origin()) {
+                 windows.push(Dom::from_ref(descendant.window()));
+@@ -69,15 +72,18 @@ impl UserActivation {
+         // > For each window in windows:
+         let current_timestamp = CrossProcessInstant::now();
+         for window in windows.iter() {
+-            // Step 5.1.
+-            // > Set window's last activation timestamp to the current high resolution time.
+-            window.set_last_activation_timestamp(UserActivationTimestamp::TimeStamp(
+-                current_timestamp,
+-            ));
++            window.change_user_activation(UserActivationChange::Notify(current_timestamp));
++        }
+ 
+-            // Step 5.2.
+-            // > Notify the close watcher manager about user activation given window.
+-            window.notify_the_close_watcher_manager_about_user_activation();
++        let has_remote_ancestor = successors(
++            owner_window.undiscarded_window_proxy().as_deref(),
++            |window_proxy| window_proxy.parent(),
++        )
++        .any(|window_proxy| window_proxy.document().is_none());
++        if has_remote_ancestor {
++            owner_window.send_to_constellation(ScriptToConstellationMessage::ChangeUserActivation(
++                UserActivationChange::Notify(current_timestamp),
++            ));
+         }
+     }
+ }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 0349de2e30301804f42a6098a505ce4f2214d866..d6aa287ade2794c4f82b966c9501ed994928c2ce 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -100,7 +100,8 @@ use servo_canvas_traits::webgl::WebGLChan;
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
+-    ScriptToConstellationSender, SourceSnapshotParams, StructuredSerializedData, WindowSizeType,
++    ScriptToConstellationSender, SourceSnapshotParams, StructuredSerializedData,
++    UserActivationChange, WindowSizeType,
+ };
+ use servo_geometry::DeviceIndependentIntRect;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+@@ -5197,73 +5198,62 @@ impl Window {
+                     pref!(dom_transient_activation_duration_ms)
+     }
+ 
+-    pub(crate) fn consume_last_activation_timestamp(&self) {
+-        if self.last_activation_timestamp.get() != UserActivationTimestamp::PositiveInfinity {
+-            self.set_last_activation_timestamp(UserActivationTimestamp::NegativeInfinity);
++    /// The step of the user activation algorithms for each of the windows that they apply to.
++    pub(crate) fn change_user_activation(&self, change: UserActivationChange) {
++        let last_activation = self.last_activation_timestamp.get();
++        match change {
++            // > Set window's last activation timestamp to the current high resolution time.
++            // > Notify the close watcher manager about user activation given window.
++            UserActivationChange::Notify(time) => {
++                self.set_last_activation_timestamp(UserActivationTimestamp::TimeStamp(time));
++                self.notify_the_close_watcher_manager_about_user_activation();
++            },
++            // > If window's last activation timestamp is not positive infinity, then set window's
++            // > last activation timestamp to negative infinity.
++            UserActivationChange::Consume => {
++                if last_activation != UserActivationTimestamp::PositiveInfinity {
++                    self.set_last_activation_timestamp(UserActivationTimestamp::NegativeInfinity);
++                }
++            },
++            // > Set window's last history-action activation timestamp to window's last activation
++            // > timestamp.
++            UserActivationChange::ConsumeHistoryAction => {
++                self.set_last_history_action_activation_timestamp(last_activation);
++            },
+         }
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#consume-user-activation>
+     pub(crate) fn consume_user_activation(&self) {
+-        // Step 1.
+-        // > If W's navigable is null, then return.
+-        if self.undiscarded_window_proxy().is_none() {
+-            return;
+-        }
+-
+-        // Step 2.
+-        // > Let top be W's navigable's top-level traversable.
+-        // TODO: This wouldn't work if top level document is in another ScriptThread.
+-        let Some(top_level_document) = self.top_level_document_if_local() else {
+-            return;
+-        };
+-
+-        // Step 3.
+-        // > Let navigables be the inclusive descendant navigables of top's active document.
+-        // Step 4.
+-        // > Let windows be the list of Window objects constructed by taking the active window of each item in navigables.
+-        // Step 5.
+-        // > For each window in windows, if window's last activation timestamp is not positive infinity, then set window's last activation timestamp to negative infinity.
+-        // TODO: this would not work for disimilar origin descendant, since we doesn't store the document in this script thread.
+-        top_level_document
+-            .window()
+-            .consume_last_activation_timestamp();
+-        for document in LocalDescendantNavigablesIterator::new(&top_level_document) {
+-            document.window().consume_last_activation_timestamp();
+-        }
++        self.change_user_activation_of_tree(UserActivationChange::Consume);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#consume-history-action-user-activation>
+     pub(crate) fn consume_history_action_user_activation(&self) {
++        self.change_user_activation_of_tree(UserActivationChange::ConsumeHistoryAction);
++    }
++
++    fn change_user_activation_of_tree(&self, change: UserActivationChange) {
+         // Step 1. If W's navigable is null, then return.
+         if self.undiscarded_window_proxy().is_none() {
+             return;
+         }
+ 
+         // Step 2. Let top be W's navigable's top-level traversable.
+-        // TODO: This wouldn't work if top level document is in another ScriptThread.
+-        let Some(top_level_document) = self.top_level_document_if_local() else {
+-            return;
+-        };
+-
+         // Step 3. Let navigables be the inclusive descendant navigables of top's active document.
+         // Step 4. Let windows be the list of Window objects constructed by taking the active window
+         // of each item in navigables.
+-        // Step 5. For each window in windows, set window's last history-action activation timestamp
+-        // to window's last activation timestamp.
+-        // TODO: this would not work for disimilar origin descendant, since we doesn't store the document in this script thread.
+-        top_level_document
+-            .window()
+-            .set_last_history_action_activation_timestamp(
+-                top_level_document.window().last_activation_timestamp.get(),
+-            );
+-        for document in LocalDescendantNavigablesIterator::new(&top_level_document) {
+-            document
+-                .window()
+-                .set_last_history_action_activation_timestamp(
+-                    document.window().last_activation_timestamp.get(),
+-                );
++        // Step 5. For each window in windows, [...]
++        //
++        // The constellation does this for the windows in other script threads.
++        self.change_user_activation(change);
++        if let Some(top_level_document) = self.top_level_document_if_local() {
++            top_level_document.window().change_user_activation(change);
++            for document in LocalDescendantNavigablesIterator::new(&top_level_document) {
++                document.window().change_user_activation(change);
++            }
+         }
++        self.send_to_constellation(ScriptToConstellationMessage::ChangeUserActivation(change));
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 79cf0c647a3602c96e02058b816b4f0db7d84105..316998e0b051587d52dff35492a12d9c70f2b0fc 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2165,6 +2165,12 @@ impl ScriptThread {
+                     navigate_for_remote_document(cx, &window, load_data, history_handling);
+                 }
+             },
++            ScriptThreadMessage::ChangeUserActivation(pipeline_id, change) => {
++                let window = self.documents.borrow().find_window(pipeline_id);
++                if let Some(window) = window {
++                    window.change_user_activation(change);
++                }
++            },
+             ScriptThreadMessage::CloseFromRemoteDocument(pipeline_id) => {
+                 let window = self.documents.borrow().find_window(pipeline_id);
+                 if let Some(window) = window {
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index 6636812fea892d3d2af71d868124b21f52366f38..81265d0a07159412eceb19bc4f86849197a530d4 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -80,6 +80,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
+                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateFromRemoteDocument(id, ..) => Some(*id),
++                ScriptThreadMessage::ChangeUserActivation(id, ..) => Some(*id),
+                 ScriptThreadMessage::CloseFromRemoteDocument(id) => Some(*id),
+                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateServiceWorkerClient(id, ..) => Some(*id),
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 67e4c056d906e70e37fb7ebaa4ae00a12877ae33..2930e52e101f7e6916934735b26bf02c943f2501 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -42,6 +42,7 @@ use profile_traits::{mem, time as profile_time};
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::Epoch;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendResult};
+ use servo_base::id::{
+     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
+@@ -1296,6 +1297,9 @@ pub enum ScriptToConstellationMessage {
+         SourceSnapshotParams,
+         GenericSender<bool>,
+     ),
++    /// Change the user activation of windows that the source document can't reach, because their
++    /// active documents are in another event loop.
++    ChangeUserActivation(UserActivationChange),
+     /// Close a top-level browsing context whose active document is in another event loop, if the
+     /// source document is allowed to navigate it.
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
+@@ -1450,6 +1454,19 @@ impl fmt::Debug for ScriptToConstellationMessage {
+     }
+ }
+ 
++/// A change to the user activation of other windows in the same tree.
++/// <https://html.spec.whatwg.org/multipage/#user-activation-data-model>
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++pub enum UserActivationChange {
++    /// The user interacted with a descendant of the window at this time.
++    /// <https://html.spec.whatwg.org/multipage/#activation-notification>
++    Notify(CrossProcessInstant),
++    /// <https://html.spec.whatwg.org/multipage/#consume-user-activation>
++    Consume,
++    /// <https://html.spec.whatwg.org/multipage/#consume-history-action-user-activation>
++    ConsumeHistoryAction,
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params>
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+ pub struct SourceSnapshotParams {
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 036478bd4e55dfc5771fbb8f7764f01d6e3901ac..55798b6143f142cd6d6e3dab5934606d2048993e 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -52,7 +52,8 @@ use servo_config::prefs::PrefValue;
+ use servo_constellation_traits::{
+     KeyboardScroll, LoadData, NavigationHistoryBehavior, NavigationTraversalError,
+     PaintMetricEvent, RemoteFocusOperation, SVGIntrinsicSize, ScriptToConstellationSender,
+-    ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams, Violation, WindowSizeType,
++    ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams, UserActivationChange,
++    Violation, WindowSizeType,
+ };
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -232,6 +233,8 @@ pub enum ScriptThreadMessage {
+     /// Navigate the window of this pipeline on behalf of a document in another event loop.
+     /// The constellation has checked that the document is allowed to do so.
+     NavigateFromRemoteDocument(PipelineId, LoadData, NavigationHistoryBehavior),
++    /// Change the user activation of the window of this pipeline.
++    ChangeUserActivation(PipelineId, UserActivationChange),
+     /// Close the window of this pipeline on behalf of a document in another event loop. The
+     /// constellation has checked that the document is allowed to do so.
+     CloseFromRemoteDocument(PipelineId),

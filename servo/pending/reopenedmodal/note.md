@@ -1,0 +1,1 @@
+**Put a reopened modal dialog on top.** After script removed the `open` attribute, [`showModal()`](https://html.spec.whatwg.org/multipage/#show-a-modal-dialog) left the dialog at its old place in the top layer, below dialogs that opened later. Other browsers move it to the top. `compat_modal_dialog_on_top_enabled` turns this off. Drop when the specification and upstream do.

@@ -1,0 +1,1 @@
+**Apply `min-height` to a box whose inner columns get shorter in outer columns.** The box kept the height that its columns had without a break. Drop when upstream Servo lays out nested columns for each fragment.
