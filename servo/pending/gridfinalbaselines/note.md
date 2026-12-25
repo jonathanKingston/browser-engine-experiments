@@ -1,0 +1,1 @@
+**Align baselines with the final track sizes.** Taffy computed the shift of baseline-aligned items during track sizing, when percentages and stretched heights were not final. It now computes the shift again when it places the items. Grids with subgrids keep the old shifts. Drop when upstream does this.

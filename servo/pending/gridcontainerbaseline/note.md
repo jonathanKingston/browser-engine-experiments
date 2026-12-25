@@ -1,0 +1,1 @@
+**Take the baseline of a grid from the first item that has one.** Taffy used the first item in the row even if it had no baseline, and made one up from its edge. It now looks through the items in grid order and only then falls back to the edge of the first item. Drop when upstream does this.
