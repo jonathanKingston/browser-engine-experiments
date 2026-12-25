@@ -985,3 +985,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [observablearrayfreeze – clearedbitmapclips](focused/clearedbitmapclips.json.gz) on `firstletterfloat` (recorded trees) | 8,382 / 9,693 (86.47%) | 8,388 / 9,693 (86.54%) | 6 | 0 | 1 | 0 | 71 | 15 | 0 | 0 | 1 | 0 |
 | [navigationcanceling](focused/navigationcanceling.json.gz) on `firstletterfloat` (recorded trees) | 171 / 5,497 (3.11%) | 4,726 / 5,497 (85.97%) | 4,684 | 129 | 2,310 | 46 | 35,834 | 1,093 | 1 | 15 | 67 | 28 |
 | [highlightroots – initialbodycolor](focused/initialbodycolor.json.gz) | 1,359 / 1,576 (86.23%) | 1,396 / 1,576 (88.58%) | 37 | 0 | 19 | 0 | 267 | 0 | 13 | 0 | 0 | 0 |
+| [avifsignature](focused/avifsignature.json.gz) on `navigationcanceling` (recorded trees) | 4,340 / 5,456 (79.55%) | 4,338 / 5,456 (79.51%) | 3 | 5 | 1 | 4 | 19 | 24 | 3 | 3 | 0 | 1 |
