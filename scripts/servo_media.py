@@ -19,8 +19,8 @@ AREAS = (ELEMENTS + "media-elements", ELEMENTS + "the-audio-element",
 BACKENDS = ("dummy", "gstreamer")
 
 
-def group(test):
-    return next((name for name in AREAS if test.startswith(name + "/")), None)
+def group(test, areas=AREAS):
+    return next((name for name in areas if test.startswith(name + "/")), None)
 
 
 def save(path, stage, dummy, gstreamer):
@@ -35,25 +35,26 @@ def save(path, stage, dummy, gstreamer):
     path.write_bytes(gzip.compress(encode(data), mtime=0))
 
 
-def counts(data, inventory, browsers):
+def counts(data, inventory, browsers, areas=AREAS, backends=BACKENDS):
     """Count the passes in each area, on all pages and on those Chrome and Safari both pass."""
     if data["wpt"] != PINS["wpt"]:
         raise ValueError("Media results use another WPT revision")
-    tests = data["dummy"].keys()
-    if not tests or tests != data["gstreamer"].keys() or tests - inventory.keys():
+    first, second = backends
+    tests = data[first].keys()
+    if not tests or tests != data[second].keys() or tests - inventory.keys():
         raise ValueError("Media backends ran different or unknown URLs")
     priority = browsers["chrome"] & browsers["safari"]
-    rows = {name: Counter(urls=0) for name in AREAS}
+    rows = {name: Counter(urls=0) for name in areas}
     for test in tests:
-        row = rows[group(test)]
+        row = rows[group(test, areas)]
         shared = test in priority
         row["urls"] += 1
         row["priority"] += shared
-        for backend in BACKENDS:
+        for backend in backends:
             passed = data[backend][test] == "PASS"
             row[backend] += passed
             row[f"priority_{backend}"] += passed and shared
-    keys = ("urls", "priority", *BACKENDS, *(f"priority_{backend}" for backend in BACKENDS))
+    keys = ("urls", "priority", *backends, *(f"priority_{backend}" for backend in backends))
     return [{"name": name, **{key: row[key] for key in keys}} for name, row in rows.items()]
 
 

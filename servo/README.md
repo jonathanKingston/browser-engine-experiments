@@ -2868,6 +2868,8 @@ The dashboard's two real-site checks come from [`results/sites.json`](results/si
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
+It compares the WebRTC pages on `rtc` and libwebrtc the same way, from `results/controls/hyphensproperty-rtc-libwebrtc.json.gz`. No score or estimate uses this table either. To replace it, save a pair of a later stage with both backends and name that stage in `scripts/servo_webrtc_backends.py`.
+
 `python3 scripts/servo_devtools.py` tries 51 features of the developer tools through Servo's devtools server, with Firefox as the control, and keeps the answers in `results/devtools.json`. [The note](notes/developer-tools.md) has the figures and says what fails.
 
 ### First 22 patches

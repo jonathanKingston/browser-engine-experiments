@@ -40,6 +40,7 @@ import servo_screenreader
 import servo_site_reports
 import servo_sites
 import servo_tls
+import servo_webrtc_backends
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -757,6 +758,7 @@ def build(tentative=False):
 
     # The media backends are shown side by side and never added to a score.
     media = servo_media.load(inventory, browsers, keep)
+    webrtc = servo_webrtc_backends.load(inventory, browsers, keep)
 
     features = {name: {**row, "tests": sorted(keep(set(row["tests"])))}
                 for name, row in servo_baseline.load()["features"].items()}
@@ -865,6 +867,7 @@ def build(tentative=False):
         "crashes": crashes, "recurring": recurring,
         "recurring_stage": {"name": examined, "stage": index[examined]}, "blitz": blitz,
         "media": {**media, "number": index[media["stage"]]},
+        "webrtc": {**webrtc, "number": index[webrtc["stage"]]},
         "webgl": webgl,
     }
 
