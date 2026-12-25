@@ -1,0 +1,1 @@
+**Give a range input a natural width.** `width: max-content` on `<input type=range>` made it 0px wide. An empty box in its shadow tree is 100px wide. Drop when upstream gives the control an intrinsic size.

@@ -1,0 +1,1 @@
+**Find elements by ID in a document fragment.** `DocumentFragment.getElementById()` always returned null, because only shadow trees register their IDs. A plain fragment is searched in tree order. Drop when upstream fixes this.

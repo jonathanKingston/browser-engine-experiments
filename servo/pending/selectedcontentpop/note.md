@@ -1,0 +1,1 @@
+**Clone an option without an end tag into `<selectedcontent>`.** The parser did so only at `</option>`. The [steps](https://html.spec.whatwg.org/multipage/#the-option-element:html-element-pop-steps) run whenever an option is popped off the stack of open elements. Drop when html5ever fixes [#712](https://github.com/servo/html5ever/issues/712).

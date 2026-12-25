@@ -1,0 +1,1 @@
+**Report the sniffed type in `document.contentType`.** The document was made with the type of the response header, before the contents showed another one. Drop when upstream sniffs before it creates the document.
