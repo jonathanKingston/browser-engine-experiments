@@ -40,7 +40,9 @@ We compared 164 cases with Chromium 159. They cover sizes, source rectangles, tr
 | `createPattern()` on a 100,000 pixel SVG | An empty pattern | Throws `InvalidStateError` |
 | `createImageBitmap()` with a source rectangle on a 100,000 pixel SVG | Works | Rejects |
 
-One case differed for every kind of image, so it isn’t from this patch. When the source rectangle started outside the image, Servo drew the result in the wrong place. The pending patch `drawimageclip` fixes that.
+One case differed for every kind of image, so it isn’t from this patch. When the source rectangle started outside the image, Servo drew the result in the wrong place. Stage `drawimageclip` fixes that.
+
+The [comparison for `drawimageclip`](../results/batches/svgcsstransform-drawimageclip.json.gz) has all 4,208 pages under `html/canvas` and 149 others that call `drawImage()`, on Linux at stage 1504 of Servo `875075355c`. Passes rose from 3,192 to 3,193, and none was lost. A repeat gave the same totals. Six pages under `html/canvas/element/manual/imagebitmap` vary between runs of one build: `createImageBitmap-colorSpaceConversion`, `-drawImage`, `-flipY`, `-premultiplyAlpha`, `-serializable` and `-transfer`. They fail either way, so ignore their changes here. The uncompressed SHA-256 is `839a2a37ad2a24157900744242874d1f5b60f87b63411486569db45958302e15`.
 
 ## Limits
 
