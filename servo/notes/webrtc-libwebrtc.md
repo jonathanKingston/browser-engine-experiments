@@ -137,5 +137,5 @@ Those runs found that `connectionState` often [skipped `connecting`](webrtc-gstr
 
 * A connection between two machines.
 * Any target but Linux x86_64.
-* The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
+* The licence position. The archive has notices that a distributed build must include, and H.264 is an entry of its own.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.
