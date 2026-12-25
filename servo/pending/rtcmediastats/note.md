@@ -1,1 +1,0 @@
-**Report RTP streams in WebRTC’s `getStats()`, on libwebrtc:** codecs, media sources, and the streams of both sides. Those of a sender, a receiver or a track only have what belongs to it. It needs `dom_webrtc_transceiver_enabled` and the `libwebrtc` feature. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

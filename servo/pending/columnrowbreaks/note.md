@@ -1,0 +1,1 @@
+**Break between the rows of wrapped columns in outer columns.** With `column-wrap` and `column-height`, an inner multi-column container was in one piece. Its rows are now, and go to the next outer column if they don't fit. Drop when upstream Servo fragments column rows.

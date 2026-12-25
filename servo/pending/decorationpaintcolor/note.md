@@ -1,1 +1,0 @@
-**Draw decorations in the color of the text fill or stroke.** An underline without its own color used `color`, even if `-webkit-text-fill-color` painted the text in another one. Other browsers match the text, against the specification. `compat_decoration_paint_color_enabled` turns this off. Drop when upstream does this.

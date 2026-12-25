@@ -1,0 +1,373 @@
+Subject: [PATCH] servo: Resolve every relative length in the attributes of an SVG
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 935780460187f8ad013bd6de4ff8b36ba72156cb..60461ceb3575c11e652d014dfac7f204eb0c10e3 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2667,7 +2667,7 @@ impl Document {
+     pub(crate) fn dirty_all_nodes_after_font_change(&self, no_gc: &NoGC) {
+         self.dirty_all_nodes_with(no_gc, |node| {
+             if let Some(svg) = node.downcast::<SVGSVGElement>() {
+-                svg.evict_font_dependent_image();
++                svg.evict_font_dependent_image(no_gc);
+             }
+         });
+     }
+diff --git a/components/script/dom/svg/drawnstyle.rs b/components/script/dom/svg/drawnstyle.rs
+index da2effdf3943e2f1bba98d539efcc51ff6aa8d91..09a106dfb8fab338906755913e447323d44726e8 100644
+--- a/components/script/dom/svg/drawnstyle.rs
++++ b/components/script/dom/svg/drawnstyle.rs
+@@ -28,6 +28,8 @@ use crate::dom::node::NodeTraits;
+ use crate::dom::svg::animation::override_image_style;
+ use crate::dom::svg::svgelement::supports_svg_position_and_size;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svglength::resolve_relative_lengths;
++use crate::dom::window::Window;
+ 
+ /// The properties that descendants inherit, with their initial values. The color of the
+ /// root usually comes from the page, and so do its fonts.
+@@ -107,6 +109,32 @@ fn is_geometry_property(tag: &LocalName, id: LonghandId) -> bool {
+     }
+ }
+ 
++/// The attributes with lengths that are not presentation attributes, or not on every element.
++const LENGTH_ATTRIBUTES: [&str; 22] = [
++    "cx",
++    "cy",
++    "dx",
++    "dy",
++    "fr",
++    "fx",
++    "fy",
++    "height",
++    "markerHeight",
++    "markerWidth",
++    "r",
++    "refX",
++    "refY",
++    "startOffset",
++    "textLength",
++    "width",
++    "x",
++    "x1",
++    "x2",
++    "y",
++    "y1",
++    "y2",
++];
++
+ /// Where the image gets the value of a property that is set on an element.
+ #[derive(Clone, Copy, PartialEq)]
+ enum Source {
+@@ -441,6 +469,30 @@ pub(super) fn drawn_declarations(
+     declarations
+ }
+ 
++/// Resolve the lengths in the attributes of an element in the image that the renderer
++/// can't. Returns whether there were any.
++pub(super) fn apply_relative_lengths(
++    cx: &mut JSContext,
++    copy: &Element,
++    window: &Window,
++    style: &ComputedValues,
++) -> bool {
++    let mut resolved = SmallVec::<[(LocalName, String); 4]>::new();
++    for name in LENGTH_ATTRIBUTES {
++        let name = LocalName::from(name);
++        if let Some(attribute) = copy.attribute_str_ref(&ns!(), &name) &&
++            let Some(value) = resolve_relative_lengths(window, style, &attribute.value())
++        {
++            resolved.push((name, value));
++        }
++    }
++    let changed = !resolved.is_empty();
++    for (name, value) in resolved {
++        copy.set_attribute(cx, &name, value.into());
++    }
++    changed
++}
++
+ /// Give an element in the image its style in the page. Leave out the properties for which
+ /// `is_animated` is true, because the copy already has their sampled values. Also leave out
+ /// what the element inherits anyway, if the style of its `parent` is known to apply.
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+index 9ce970f55c54cc3940d9486526a33158a039f3ba..69055a13b63c69763d9838e1923ead7b18051f2d 100644
+--- a/components/script/dom/svg/svglength.rs
++++ b/components/script/dom/svg/svglength.rs
+@@ -210,6 +210,7 @@ impl Length {
+     }
+ }
+ 
++/// The size of a relative unit in user units, which don't change with zoom.
+ fn relative_unit_scale(
+     window: &Window,
+     style: Option<&ComputedValues>,
+@@ -229,7 +230,60 @@ fn relative_unit_scale(
+         &DummyElementContext,
+         &mut caches,
+     );
+-    f64::from(length.to_computed_value(&context).px())
++    let px = length.to_computed_value(&context).px();
++    f64::from(context.builder.effective_zoom.unzoom(px))
++}
++
++/// What the lengths in the attributes of an image depend on, besides the font of an element.
++#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
++pub(crate) struct RelativeLengthBasis([f64; 8]);
++
++impl RelativeLengthBasis {
++    pub(crate) fn new(window: &Window) -> Self {
++        // Viewport units are rounded, so ask for a large one.
++        let scale = |unit, value| relative_unit_scale(window, None, NoCalcLength::new(unit, value));
++        Self([
++            scale(LengthUnit::Rem, 1.),
++            scale(LengthUnit::Rex, 1.),
++            scale(LengthUnit::Rch, 1.),
++            scale(LengthUnit::Rcap, 1.),
++            scale(LengthUnit::Ric, 1.),
++            scale(LengthUnit::Rlh, 1.),
++            scale(LengthUnit::Vw, 100.),
++            scale(LengthUnit::Vh, 100.),
++        ])
++    }
++}
++
++/// Resolve the lengths in an attribute that the renderer can't, or return None if there are
++/// none. It can resolve `em`, with the font that a copy for a `use` element inherits.
++pub(super) fn resolve_relative_lengths(
++    window: &Window,
++    style: &ComputedValues,
++    value: &str,
++) -> Option<String> {
++    let mut resolved = String::new();
++    let mut changed = false;
++    for token in value.split_inclusive(|c: char| c == ',' || c.is_ascii_whitespace()) {
++        let source = token.trim_end_matches(|c: char| c == ',' || c.is_ascii_whitespace());
++        let length = Length::parse(source).and_then(|length| match length.unit {
++            Unit::Dimension(unit)
++                if unit != LengthUnit::Em &&
++                    (unit.is_font_relative() || unit.is_viewport_percentage()) =>
++            {
++                Some(NoCalcLength::new(unit, length.value))
++            },
++            _ => None,
++        });
++        if let Some(length) = length {
++            changed = true;
++            resolved.push_str(&relative_unit_scale(window, Some(style), length).to_string());
++            resolved.push_str(&token[source.len()..]);
++        } else {
++            resolved.push_str(token);
++        }
++    }
++    changed.then_some(resolved)
+ }
+ 
+ /// Resolve mixed units against the target's most recent style and SVG
+@@ -323,7 +377,14 @@ pub(super) fn attribute_length(
+         Unit::Number => f64::from(length.value),
+         Unit::Percentage => f64::from(length.value) * f64::from(basis()) / 100.,
+         Unit::Dimension(unit) => {
+-            f64::from(NoCalcLength::new(unit, length.value).to_px_if_absolute()?)
++            let length = NoCalcLength::new(unit, length.value);
++            length.to_px_if_absolute().map_or_else(
++                || {
++                    let style = element.style_without_reflow();
++                    relative_unit_scale(&element.owner_window(), style.as_deref(), length)
++                },
++                f64::from,
++            )
+         },
+     };
+     value.is_finite().then_some(value)
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 4cb33386df9483f49f57bebf34611eb82e36f305..3f1546730109cca2f34f5d9e0ac583fe4de0b7fb 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -77,7 +77,7 @@ use crate::dom::nodelist::NodeList;
+ use crate::dom::svg::animation::{
+     AnimationSet, override_image_style, override_image_transform, set_image_transform,
+ };
+-use crate::dom::svg::drawnstyle::apply_drawn_style;
++use crate::dom::svg::drawnstyle::{apply_drawn_style, apply_relative_lengths};
+ use crate::dom::svg::geometry::{Overlap, layout_view_box};
+ use crate::dom::svg::layers::Layer;
+ use crate::dom::svg::outline::Outline;
+@@ -90,15 +90,15 @@ use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgimageelement::SVGImageElement;
+-use crate::dom::svg::svglength::SVGLength;
++use crate::dom::svg::svglength::{RelativeLengthBasis, SVGLength};
+ use crate::dom::svg::svgnumber::SVGNumber;
+ use crate::dom::svg::svgtextelement::SVGTextElement;
+ use crate::dom::svg::svgtransform::{SVGTransform, Transform};
+ use crate::dom::text::Text;
+ use crate::dom::xmlserialization::serialize_node;
+ 
+-/// Whether a serialized image can contain a length in `em` or `ex`. The renderer knows no
+-/// other font-relative units.
++/// Whether a serialized image can contain a length in `em` or `ex`. Other font-relative
++/// units are resolved already.
+ fn has_font_relative_length(source: &str) -> bool {
+     source.as_bytes().windows(3).any(|bytes| {
+         (bytes[0].is_ascii_digit() || bytes[0] == b'.') &&
+@@ -151,6 +151,10 @@ pub(crate) struct SVGSVGElement {
+     serialized_subtree_uses_color: Cell<bool>,
+     /// Whether the image has text or lengths that depend on the font.
+     serialized_subtree_uses_font: Cell<bool>,
++    /// What the relative lengths in the image depended on, if it had any that the renderer
++    /// can't resolve.
++    #[no_trace]
++    serialized_length_basis: Cell<Option<RelativeLengthBasis>>,
+     /// Without a viewBox the outer CSS box defines the SVG viewport.
+     serialized_viewport: Cell<Option<(f32, f32)>>,
+     // The XML source of subtree rooted at this SVG element, serialized into
+@@ -187,6 +191,7 @@ impl SVGSVGElement {
+             serialized_subtree_has_text: Default::default(),
+             serialized_subtree_uses_color: Default::default(),
+             serialized_subtree_uses_font: Default::default(),
++            serialized_length_basis: Default::default(),
+             serialized_viewport: Default::default(),
+             cached_serialized_data_url: Default::default(),
+             layers: Default::default(),
+@@ -456,8 +461,11 @@ impl SVGSVGElement {
+         let xml_source: String = serialize_node(cx, node, false).map_err(|_| ())?.into();
+         self.serialized_subtree_uses_color
+             .set(xml_source.to_ascii_lowercase().contains("currentcolor"));
+-        self.serialized_subtree_uses_font
+-            .set(self.serialized_subtree_has_text.get() || has_font_relative_length(&xml_source));
++        self.serialized_subtree_uses_font.set(
++            self.serialized_subtree_has_text.get() ||
++                self.serialized_length_basis.get().is_some() ||
++                has_font_relative_length(&xml_source),
++        );
+         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
+         let mut data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
+         if let Some(fragment) = self.document_fragment() {
+@@ -511,6 +519,7 @@ impl SVGSVGElement {
+     fn prepare_serialized_subtree(&self, cx: &mut JSContext, root_node: &Node) -> Vec<Layer> {
+         let mut layers = self.split_layers(cx.no_gc(), root_node);
+         self.serialized_subtree_has_text.set(false);
++        self.serialized_length_basis.set(None);
+         let animated = self.animations.borrow().is_some();
+         // Other CSS cannot change how the renderer transforms an element.
+         let sets_transform = |css: &str| css.contains("transform");
+@@ -616,6 +625,7 @@ impl SVGSVGElement {
+                     parent.as_deref(),
+                     |id| animated && self.is_animated_property(original, id),
+                 );
++                self.resolve_relative_lengths(cx, element, &style);
+             }
+             // Links refer to elements by the same ID in the copy already. A shape or a box
+             // can also come from an animation or a stylesheet outside of the image.
+@@ -872,6 +882,29 @@ impl SVGSVGElement {
+         }
+     }
+ 
++    fn resolve_relative_lengths(&self, cx: &mut JSContext, copy: &Element, style: &ComputedValues) {
++        let window = self.owner_window();
++        if apply_relative_lengths(cx, copy, &window, style) &&
++            self.serialized_length_basis.get().is_none()
++        {
++            self.serialized_length_basis
++                .set(Some(RelativeLengthBasis::new(&window)));
++            window.add_svg_with_relative_lengths(cx.no_gc(), self);
++        }
++    }
++
++    /// Draw the image again if its relative lengths change. Returns whether it stays the same.
++    pub(crate) fn check_relative_lengths(&self, no_gc: &NoGC, basis: RelativeLengthBasis) -> bool {
++        let Some(old_basis) = self.serialized_length_basis.get() else {
++            return false;
++        };
++        let is_same = old_basis == basis;
++        if !is_same {
++            self.invalidate_animated_image(no_gc);
++        }
++        is_same
++    }
++
+     /// The renderer does not know `outline`, so draw it as a rectangle after the element.
+     /// <https://drafts.csswg.org/css-ui/#outline-props>
+     fn outline_of(
+@@ -1001,16 +1034,19 @@ impl SVGSVGElement {
+                 apply_drawn_style(cx, original, copy, &style, false, None, |id| {
+                     animated.is_some_and(|(original, root)| root.is_animated_property(original, id))
+                 });
++                self.resolve_relative_lengths(cx, copy, &style);
+             }
+         }
+         referenced.push(referenced_element);
+         Some(cloned_node)
+     }
+ 
+-    /// A changed font can invalidate the decoded tree and all raster sizes,
+-    /// but the serialized XML remains valid.
+-    pub(crate) fn evict_font_dependent_image(&self) {
+-        if self.serialized_subtree_has_text.get() &&
++    /// A changed font can invalidate the decoded tree and all raster sizes. The serialized
++    /// XML remains valid, unless it has resolved lengths.
++    pub(crate) fn evict_font_dependent_image(&self, no_gc: &NoGC) {
++        if self.serialized_length_basis.get().is_some() {
++            self.invalidate_animated_image(no_gc);
++        } else if self.serialized_subtree_has_text.get() &&
+             matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(_)))
+         {
+             self.evict_decoded_image();
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 306157cb49034dc2f112397ac73f1a50a8399ebd..b973a1df1af7f7d64bfab342b8c49d7708d1fb63 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -225,6 +225,7 @@ use crate::dom::serviceworker::cachestorage::CacheStorage;
+ use crate::dom::shadowroot::shadowroot::ShadowRoot;
+ use crate::dom::speech::speechsynthesis::SpeechSynthesis;
+ use crate::dom::storage::Storage;
++use crate::dom::svg::svglength::RelativeLengthBasis;
+ #[cfg(feature = "bluetooth")]
+ use crate::dom::testrunner::TestRunner;
+ use crate::dom::text::Text;
+@@ -515,6 +516,8 @@ pub(crate) struct Window {
+     /// serialized for the next rendering update, because no query needs their image.
+     #[no_trace]
+     svg_elements_to_serialize: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
++    /// The SVG elements with lengths that can depend on the viewport or on the root element.
++    svg_elements_with_relative_lengths: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
+ 
+     /// The SVG elements whose images show selected text in another style.
+     #[no_trace]
+@@ -5246,6 +5249,26 @@ impl Window {
+                 element.drawn_style_changed(no_gc, change);
+             }
+         }
++
++        // The styles of the elements stay the same when only the size of a unit changes.
++        let mut elements = self
++            .svg_elements_with_relative_lengths
++            .safe_borrow_mut(no_gc);
++        if !elements.is_empty() {
++            let basis = RelativeLengthBasis::new(self);
++            elements.retain(|element| {
++                element
++                    .root()
++                    .is_some_and(|element| element.check_relative_lengths(no_gc, basis))
++            });
++        }
++    }
++
++    /// Draw an SVG element again when the viewport or the font of the root element changes.
++    pub(crate) fn add_svg_with_relative_lengths(&self, no_gc: &NoGC, element: &SVGSVGElement) {
++        self.svg_elements_with_relative_lengths
++            .safe_borrow_mut(no_gc)
++            .insert(WeakRef::new(element));
+     }
+ 
+     #[expect(unsafe_code)]
+@@ -5705,6 +5728,7 @@ impl Window {
+             svg_elements_to_serialize: Default::default(),
+             svg_elements_with_selection: Default::default(),
+             showing_payment_request: Default::default(),
++            svg_elements_with_relative_lengths: Default::default(),
+             unminify_css,
+             local_script_source_override: local_script_source,
+             test_worklet: Default::default(),

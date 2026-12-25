@@ -1,1 +1,0 @@
-**Clamp variations to the ranges in `@font-face`.** With `font-weight: 100 400` in the rule, a weight of 700 still asked a variable font for 700. The descriptors now limit the weight and the width. Drop when upstream does this.

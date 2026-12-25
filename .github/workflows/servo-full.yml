@@ -1,0 +1,202 @@
+name: Servo full WPT
+
+# Runs all of WPT on two versions of the series and lists the losses. The weekly
+# run covers the stages that main gained in the last week. The label covers those
+# that a pull request adds. Each page with a loss runs once more on both versions.
+# Losses are reported without failing the run. Nothing is saved to servo/results,
+# where the full runs come from macOS.
+on:
+  schedule:
+    - cron: '41 2 * * 0'  # Sunday at 02:41 UTC
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Stage to compare the newest one with, or base. Empty uses last week's.
+        type: string
+  # Adding the servo-full label starts one run, which takes hours on six runners.
+  # Later pushes don't repeat it. Keep it for branches that land many stages.
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+# Every new label starts this workflow, so the group includes its name. Otherwise
+# an unrelated label would cancel a full run.
+concurrency:
+  group: servo-full-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash  # Adds pipefail.
+
+jobs:
+  stages:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'servo-full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      before: ${{ steps.choose.outputs.before }}
+      after: ${{ steps.choose.outputs.after }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          # Holds last week's series.
+          fetch-depth: 0
+      - name: Choose the two versions
+        id: choose
+        env:
+          BEFORE: ${{ inputs.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The merge commit's first parent is the target branch.
+            old=HEAD^1
+          else
+            # A day more than a week, because scheduled runs can start late.
+            old=$(git log --first-parent --before='8 days ago' -1 --format=%H -- servo/pins.json)
+          fi
+          # Until the series is that old, start from its first version.
+          old=${old:-$(git log --reverse --format=%H -- servo/pins.json | sed -n 1p)}
+          pair=$(python3 scripts/servo_full.py --since "$old")
+          read -r before after <<< "$pair"
+          before=${BEFORE:-$before}
+          if [ "$before" = "$after" ]; then
+            echo "No stage was added after $before, so there is nothing to compare." |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              echo "::error::This pull request adds no stage. Land its pending entries first."
+              exit 1
+            fi
+            exit
+          fi
+          echo "$before to $after"
+          printf '%s\n' "before=$before" "after=$after" >> "$GITHUB_OUTPUT"
+
+  # Every shard makes its own builds, which saves moving them between machines.
+  shard:
+    needs: stages
+    if: needs.stages.outputs.after
+    # As for the Servo build workflow.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      OUT: .runs/servo-full
+      WPT: .runs/servo-wpt-tests
+      BEFORE: ${{ needs.stages.outputs.before }}
+      AFTER: ${{ needs.stages.outputs.after }}
+      SHARD: ${{ matrix.shard }}
+      # libwebrtc needs a newer clang than this runner has.
+      WEBRTC: rtc
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned WPT revision
+        run: |
+          git init -q "$WPT"
+          git -C "$WPT" fetch -q --depth=1 https://github.com/web-platform-tests/wpt.git \
+            "$(jq -r .wpt servo/pins.json)"
+          git -C "$WPT" checkout -q --detach FETCH_HEAD
+          python3 scripts/replay_servo_harness.py --harness h2flow --out "$WPT"
+      - name: Apply the series to the first build
+        run: python3 scripts/replay_servo.py --out "$OUT" --through "$BEFORE"
+      - name: Install Servo's build prerequisites
+        run: |
+          pipx install uv==0.11.16
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cd "$OUT/servo"
+          ./mach bootstrap --yes --skip-lints --skip-nextest
+          # The runner has several LLVM versions. Use the libclang that matches clang.
+          clang --version
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" | tee -a "$GITHUB_ENV"
+      - name: Build both versions
+        run: |
+          for stage in "$BEFORE" "$AFTER"; do
+            python3 scripts/replay_servo.py --out "$OUT" --through "$stage" --build \
+              --webrtc "$WEBRTC" --jobs "$(nproc)"
+          done
+      - name: Run this shard on both versions
+        run: |
+          df -h /
+          mkdir -p .runs/reports
+          for stage in "$BEFORE" "$AFTER"; do
+            "$OUT/servo/.venv/bin/python" scripts/servo_wpt.py --out "$OUT" --wpt "$WPT" \
+              --harness h2flow --webrtc "$WEBRTC" --stage "$stage" --shard "$SHARD" \
+              --report ".runs/reports/$stage-$SHARD.json" --processes "$(nproc)"
+          done
+      - name: Repeat the pages with losses on both versions
+        run: |
+          python3 scripts/servo_full.py --lost "$BEFORE" "$AFTER" \
+            ".runs/reports/$BEFORE-$SHARD.json" ".runs/reports/$AFTER-$SHARD.json" > .runs/lost.txt
+          echo "$(wc -l < .runs/lost.txt) pages"
+          if [ ! -s .runs/lost.txt ]; then exit; fi
+          for stage in "$BEFORE" "$AFTER"; do
+            "$OUT/servo/.venv/bin/python" scripts/servo_wpt.py --out "$OUT" --wpt "$WPT" \
+              --harness h2flow --webrtc "$WEBRTC" --stage "$stage" --urls .runs/lost.txt \
+              --report ".runs/reports/$stage-$SHARD-again.json" \
+              --raw-log ".runs/reports/$stage-$SHARD-again.raw" --processes "$(nproc)"
+            # The raw log holds the screenshots of each reftest that failed.
+            gzip ".runs/reports/$stage-$SHARD-again.raw"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: servo-full-${{ matrix.shard }}
+          path: .runs/reports/
+          include-hidden-files: true
+          # A second attempt at a failed shard replaces its reports.
+          overwrite: true
+          retention-days: 30
+
+  compare:
+    needs: [stages, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BEFORE: ${{ needs.stages.outputs.before }}
+      AFTER: ${{ needs.stages.outputs.after }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: servo-full-[1-6]
+          path: .runs/reports
+          merge-multiple: true
+      - name: Compare the results
+        run: |
+          python3 scripts/servo_full.py --compare "$BEFORE" "$AFTER" .runs/reports > .runs/losses.txt
+          # Prints the losses that did or did not repeat. A summary has a size limit.
+          losses() {
+            tail -n +4 .runs/losses.txt | jq -c "select(.[5] == $1) | .[:5]" > .runs/part.txt
+            echo
+            echo "$2: $(wc -l < .runs/part.txt), as URL, assertion, occurrence, before and after."
+            echo
+            echo '```'
+            head -n 300 .runs/part.txt
+            echo '```'
+          }
+          {
+            echo "### $BEFORE to $AFTER, all of WPT"
+            echo
+            head -n 3 .runs/losses.txt
+            losses true "Losses that repeated"
+            losses false "Losses that did not repeat"
+            echo
+            echo "Up to 300 of each are shown. The servo-full-losses artifact has all of them."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: servo-full-losses
+          path: .runs/losses.txt
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 90

@@ -127,6 +127,13 @@ class RunInfoTest(unittest.TestCase):
         self.assertTrue(options[options.index("--binary") + 1].endswith("/base-libwebrtc"))
         self.assertEqual(options[options.index("--browser-version") + 1], "base")
 
+    def test_a_gstreamer_build_is_kept_apart(self):
+        info, _, options = self.start("--media-stack", "gstreamer", binary="base-gstreamer", built="libgstreamer-1.0")
+        self.assertEqual(info["media"], "gstreamer")
+        self.assertTrue(options[options.index("--binary") + 1].endswith("/base-gstreamer"))
+        self.assertNotIn("media", self.start()[0])
+        self.start(built="libgstreamer-1.0", error="base has gstreamer media, not dummy")
+
     def test_a_run_names_its_process_mode_if_the_build_can_change_it(self):
         self.assertNotIn("--binary-arg=--single-process", self.start()[2])
         options = self.start(script="echo --single-process")[2]

@@ -1,1 +1,0 @@
-**Leave hanging white space out of the scrollable overflow.** Preserved spaces at the end of a line made their container scroll, though they [hang](https://drafts.csswg.org/css-text-3/#hanging) and aren’t considered. White space at the end of a line now also has the direction of its paragraph. Drop when upstream does this.

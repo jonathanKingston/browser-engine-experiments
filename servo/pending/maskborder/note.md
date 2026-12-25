@@ -1,1 +1,0 @@
-**Paint `mask-border`.** The properties did not exist, and neither did the `-webkit-mask-box-image` names, which are now aliases. The border is painted with the code for `border-image`, and is composited with the other mask layers as `source-in`. The `mask` shorthand resets it. Drop when upstream supports `mask-border`.

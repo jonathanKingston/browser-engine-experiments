@@ -1,1 +1,0 @@
-**Select the source again when the width of an image with `sizes=auto` changes.** The width came from the first layout and stayed. If the image is the same, there is no `load` event, as in other browsers. Drop when upstream reacts to size changes.

@@ -1,1 +1,0 @@
-**Look at transforms and the scrolling area to decide what has painted.** An element that is moved out of the page, or seen edge-on, no longer counts for `first-contentful-paint`, and one that a reader can scroll to does. Send upstream.

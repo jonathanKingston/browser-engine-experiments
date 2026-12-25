@@ -1,0 +1,121 @@
+Subject: [PATCH] servo: Apply Trusted Types to javascript: URLs and parsed scripts once
+
+diff --git a/components/script/dom/html/scripting/htmlscriptelement.rs b/components/script/dom/html/scripting/htmlscriptelement.rs
+index 33279d2a89c877dfdc9cf20350203486daea566a..de1d6196b790fa043a23ff27c0560cbdda925cd1 100644
+--- a/components/script/dom/html/scripting/htmlscriptelement.rs
++++ b/components/script/dom/html/scripting/htmlscriptelement.rs
+@@ -115,6 +115,9 @@ pub(crate) struct ScriptElementData {
+     /// <https://w3c.github.io/trusted-types/dist/spec/#htmlscriptelement-script-text>
+     script_text: DomRefCell<TracedDOMString>,
+ 
++    /// The text that the parser inserted, until the end tag of the script.
++    parser_text: DomRefCell<String>,
++
+     /// <https://html.spec.whatwg.org/multipage/#concept-script-external>
+     from_an_external_file: Cell<bool>,
+ 
+@@ -176,6 +179,7 @@ impl ScriptElementData {
+             preparation_time_document: MutNullableDom::new(None),
+             line_number: creator.return_line_number(),
+             script_text: Default::default(),
++            parser_text: Default::default(),
+             from_an_external_file: Cell::new(false),
+             blocking: Default::default(),
+             marked_as_render_blocking: Default::default(),
+@@ -668,8 +672,15 @@ fn fetch_a_classic_script(
+ impl ScriptElement<'_> {
+     /// <https://w3c.github.io/trusted-types/dist/spec/#setting-slot-values-from-parser>
+     pub(crate) fn set_initial_script_text(&self) {
+-        *self.data.script_text.borrow_mut() =
+-            self.element.upcast::<Node>().child_text_content().traced();
++        // Scripts can have changed the text since the parser inserted it, so this is only what the
++        // parser inserted.
++        let parser_text = std::mem::take(&mut *self.data.parser_text.borrow_mut());
++        *self.data.script_text.borrow_mut() = DOMString::from(parser_text).traced();
++    }
++
++    /// Remember text that the parser inserts, for [`Self::set_initial_script_text`].
++    pub(crate) fn append_parser_text(&self, text: &str) {
++        self.data.parser_text.borrow_mut().push_str(text);
+     }
+ 
+     /// <https://w3c.github.io/trusted-types/dist/spec/#prepare-script-text>
+diff --git a/components/script/dom/security/csp.rs b/components/script/dom/security/csp.rs
+index 0b6608196eeec7792de9ca10db1282983b7c9650..62eacaf61ca6f1562056e9dd1e7883d976fc06d4 100644
+--- a/components/script/dom/security/csp.rs
++++ b/components/script/dom/security/csp.rs
+@@ -193,10 +193,18 @@ impl CspReporting for Option<CspList> {
+         } else {
+             NavigationCheckType::Other
+         };
+-        let (result, violations) = csp_list.should_navigation_request_be_blocked(
++        // Each policy that requires trusted types asks for the conversion, but the default policy
++        // only runs once.
++        let mut converted_script_source: Option<(String, Option<String>)> = None;
++        let (result, mut violations) = csp_list.should_navigation_request_be_blocked(
+             &mut request,
+             navigation_check_type,
+             |script_source| {
++                if let Some((source, converted)) = &converted_script_source &&
++                    (source == script_source || converted.as_deref() == Some(script_source))
++                {
++                    return converted.clone();
++                }
+                 // Step 4. Let convertedScriptSource be the result of executing
+                 // Process value with a default policy algorithm, with the following arguments:
+                 let result = TrustedScript::get_trusted_type_compliant_string(
+@@ -205,10 +213,17 @@ impl CspReporting for Option<CspList> {
+                     TrustedScriptOrString::String(script_source.into()),
+                     LOCATION_HREF_SINK,
+                 );
+-                // The default policy threw. This is a violation, which the script that navigates
+-                // must not see as an exception.
+-                if let Err(Error::JSFailed) = result {
+-                    unsafe { JS_ClearPendingException(cx) };
++                // The default policy threw, or returned something that is not a URL. This is a
++                // violation, which the script that navigates must not see as an exception.
++                let is_violation = match &result {
++                    Err(Error::JSFailed) => {
++                        unsafe { JS_ClearPendingException(cx) };
++                        true
++                    },
++                    Err(_) => false,
++                    Ok(converted) => Url::parse(&format!("javascript:{converted}")).is_err(),
++                };
++                if is_violation {
+                     self.should_sink_type_mismatch_violation_be_blocked_by_csp(
+                         cx,
+                         global,
+@@ -217,9 +232,16 @@ impl CspReporting for Option<CspList> {
+                         script_source,
+                     );
+                 }
+-                result.ok().map(|s| s.into())
++                let converted: Option<String> = result
++                    .ok()
++                    .filter(|_| !is_violation)
++                    .map(|converted| converted.into());
++                converted_script_source = Some((script_source.to_owned(), converted.clone()));
++                converted
+             },
+         );
++        // The conversion already reported these, as a mismatch of the sink.
++        violations.retain(|violation| violation.directive.name != "require-trusted-types-for");
+ 
+         // In case trusted types processing has changed the Javascript contents
+         load_data.url = request.url.into();
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 7cb86eb626fedd87115ea21f4148c0fafbe7da0e..ffbbc610847ce1598d4144de0ffb3aa6a84f5e7e 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -2275,6 +2275,10 @@ fn insert(
+                 return;
+             }
+ 
++            if let Some(script) = parent.downcast::<Element>().and_then(Element::as_script) {
++                script.append_parser_text(&t);
++            }
++
+             // https://html.spec.whatwg.org/multipage/#flush-pending-text
+             // Step 5. Only look at the last child when appending.
+             let text = reference_child

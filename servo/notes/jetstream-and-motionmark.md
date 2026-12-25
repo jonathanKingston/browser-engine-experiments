@@ -25,13 +25,13 @@ The machine's own speed changes during the day. Two later rounds of the series, 
 | Build | Test | How often | Cause |
 |---|---|---|---|
 | Unpatched | `transformersjs-bert-wasm` | In the one full run, and when run alone in the nightly build of 22 December | `LinkError: shared memory is disabled`. Servo turns shared WebAssembly memory off. The series turns it on: see [the atomics note](atomics.md) |
-| Both | `bomb-workers` | Run alone, once in 20 in each build. In whole runs, once in unpatched Servo | `too much recursion`. Cause not found. It isn't the series |
+| Both | `bomb-workers` | Run alone, once in 20 in each build. In whole runs, once in unpatched Servo | `too much recursion`. It isn't the series, but [a race in SpiderMonkey](javascript-speed.md#a-race-that-looks-like-too-much-recursion) |
 
 JetStream stops at the first test that fails, so the first failure ends an unpatched run after 7 of the 77 tests. The five unpatched rounds leave that test out. The series finished all five of its rounds, but `bomb-workers` can end a run of either build.
 
 ### Where the time goes
 
-Chrome is faster on 75 of the 77 tests. Its largest leads are `doxbee-async` (15.6 times), `doxbee-promise` (11.5), `async-fs` (8.0), `WSL` (4.2) and `espree-wtb` (3.6). The first three make heavy use of promises. Servo is faster on `js-tokens` and `gaussian-blur`.
+Chrome is faster on 75 of the 77 tests. Its largest leads are `doxbee-async` (15.6 times), `doxbee-promise` (11.5), `async-fs` (8.0), `WSL` (4.2) and `espree-wtb` (3.6). The first three make heavy use of promises, where [Firefox is far behind Chrome too](javascript-speed.md). Servo is faster on `js-tokens` and `gaussian-blur`.
 
 No slowdown from the series has been traced. Two tests are worth a look:
 
@@ -108,7 +108,7 @@ Compare these scores with each other, not with scores from other machines.
 
 ## Not checked
 
-* Firefox and Safari.
+* Safari. [The note on JavaScript speed](javascript-speed.md) compares Firefox.
 * A machine with a GPU, and any system but Linux.
-* Why Chrome is so far ahead on promises, or why Servo's canvas tests miss 120 frames per second.
+* Why Servo's canvas tests miss 120 frames per second.
 * The build from `download.servo.org`, which the proxy refuses. The nightly build came from GitHub.

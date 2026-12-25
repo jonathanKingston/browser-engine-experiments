@@ -1,1 +1,0 @@
-**Accept unitless zero in `calc()` in `sizes`, and reject what others reject.** The parser of `sizes` differs from CSS in all browsers. `compat_legacy_image_sizes_enabled` controls it. Drop when the specification and browsers agree.

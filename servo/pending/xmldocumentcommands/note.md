@@ -1,1 +1,0 @@
-**Throw for editing commands in XML documents.** The specification does not say so, but every browser throws an `InvalidStateError`. Turn off `compat_xml_document_commands_enabled` for the specified behaviour.

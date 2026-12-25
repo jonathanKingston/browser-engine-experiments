@@ -1,1 +1,0 @@
-**Restyle `:has(:lang())` when `lang` changes.** The language is inherited, so the selector in `:has()` can match a descendant of the element whose attribute changed. Servo only tested the element itself. The descendants that such a selector was tested against are now invalidated. Drop when upstream invalidates `:lang()` in `:has()`.

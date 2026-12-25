@@ -1,1 +1,0 @@
-**Add the fullscreen and minimize commands of WebDriver.** Pages in a minimized window are hidden. This also adds `document.webkitIsFullScreen`, unless `compat_webkit_is_full_screen_enabled` is off. Send upstream.

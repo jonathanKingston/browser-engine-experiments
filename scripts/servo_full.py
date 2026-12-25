@@ -4,10 +4,14 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
+import subprocess
 
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
-from servo_score import FULL, PINS, check_inventory, full_sources, local_runs, machine, reference, targets
+from servo_score import (
+    FULL, PINS, ROOT, SETUP, check_inventory, check_processes, follows, full_sources, local_runs, machine,
+    reference, run_name, targets,
+)
 
 
 def record(stage, paths, directory=FULL):
@@ -25,12 +29,17 @@ def record(stage, paths, directory=FULL):
             history.append(entry)
     if not history and stage != "base":
         raise ValueError("Record the base run first")
-    if history and list(sources).index(stage) <= list(sources).index(history[-1]["stage"]):
-        raise ValueError(f"Out-of-order full run {stage}")
-
     current, host = read(paths, stage)
     check_inventory(current)
+    entry = {"stage": stage}
     if history:
+        # A repeat of a stage with another setup shows what the setup changes, on the same patches.
+        new = [key if host[key] is True else host[key] for key in SETUP if key in host and host[key] != platform.get(key)]
+        if stage == history[-1]["stage"] and new:
+            entry["build"] = "-".join(new)
+        if not follows(list(sources), entry, host, history[-1], platform):
+            raise ValueError(f"Out-of-order full run {stage}")
+        check_processes(list(sources), entry, host, history[-1], platform)
         if machine(platform) != machine(host):
             raise ValueError("Different platforms in full runs")
         same_urls(previous, current)
@@ -39,11 +48,55 @@ def record(stage, paths, directory=FULL):
         "wpt": PINS["wpt"], "platform": host, "stage": stage, "sources": sources[stage],
         "parent": history[-1] if history else None, "rows": delta,
     })
-    history.append({"stage": stage, "sha256": hashlib.sha256(raw).hexdigest()})
+    history.append({**entry, "sha256": hashlib.sha256(raw).hexdigest()})
     directory.mkdir(exist_ok=True)
-    with (directory / (stage + ".json.xz")).open("xb") as stream:
+    with (directory / (run_name(entry) + ".json.xz")).open("xb") as stream:
         stream.write(lzma.compress(raw, preset=3))
     index.write_text(json.dumps(history, indent=2) + "\n")
+
+
+def since(old, new=PINS):
+    """Return the last stage of an earlier series that the current one still has, and the newest."""
+    names = {stage["name"] for stage in new["patches"]}
+    kept = [stage["name"] for stage in old["patches"] if stage["name"] in names]
+    return kept[-1] if kept else "base", new["patches"][-1]["name"]
+
+
+def losses(before, after):
+    """Yield lost passes, and pages that now crash, time out or stop with an error."""
+    for change in changes(before, after):
+        _, _, occurrence, old, new = change
+        if old == "PASS" or not occurrence and new in ("CRASH", "TIMEOUT", "ERROR"):
+            yield change
+
+
+def shards(paths, stages):
+    """Read the same shards of two builds."""
+    before, platform = read(paths[0], stages[0])
+    after, other = read(paths[1], stages[1])
+    if platform != other:
+        raise ValueError("Different platforms in a full comparison")
+    same_urls(before, after)
+    return before, after, platform
+
+
+def compare(stages, directory):
+    """Compare two builds on every page, and check each loss against the repeats of its page."""
+    before, after, platform = shards([sorted(directory.glob(f"{s}-[1-6].json")) for s in stages], stages)
+    check_inventory(before)
+    again = [sorted(directory.glob(f"{s}-[1-6]-again.json")) for s in stages]
+    repeated = set()
+    pages = set()
+    if any(again):
+        first, second, host = shards(again, stages)
+        if host != platform:
+            raise ValueError("Repeats on another platform")
+        pages = set(first)
+        repeated = {change[:3] for change in losses(first, second)}
+    found = list(losses(before, after))
+    if {change[0] for change in found} != pages:
+        raise ValueError("The repeats don't hold the pages with losses")
+    return before, after, [(*change, change[:3] in repeated) for change in found]
 
 
 def main():
@@ -52,19 +105,46 @@ def main():
     group.add_argument("--save", metavar="STAGE")
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--summary", action="store_true")
+    group.add_argument("--since", metavar="REVISION",
+                       help="print the last stage at an earlier commit and the newest one")
+    group.add_argument("--lost", nargs=2, metavar=("BEFORE", "AFTER"),
+                       help="print the pages to repeat, from a report of one shard for each stage")
+    group.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"),
+                       help="compare STAGE-N.json and STAGE-N-again.json in a folder, without saving")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
+    if args.since:
+        shown = subprocess.check_output(["git", "show", f"{args.since}:servo/pins.json"], cwd=ROOT)
+        print(*since(json.loads(shown)))
+        return
+    if args.lost:
+        if len(args.reports) != 2:
+            parser.error("Pass one report for each stage")
+        before, after, _ = shards([[path] for path in args.reports], args.lost)
+        for test in sorted({change[0] for change in losses(before, after)}):
+            print("/" + test)
+        return
+    if args.compare:
+        if len(args.reports) != 1:
+            parser.error("Pass the folder that holds the reports")
+        before, after, found = compare(args.compare, args.reports[0])
+        priority, _ = targets(reference()[1])
+        print(*HEADER, sep="\n")
+        print(summary(" to ".join(args.compare), before, after, priority))
+        for change in found:
+            print(json.dumps(change, ensure_ascii=False))
+        return
     if args.save:
         record(args.save, args.reports)
         return
     if args.reports:
-        parser.error("Pass reports with --save")
+        parser.error("Pass reports with --save, --lost or --compare")
     if args.summary:
         priority, _ = targets(reference()[1])
         print(*HEADER, sep="\n")
     previous = None
     for entry, _, rows in local_runs():
-        stage = entry["stage"]
+        stage = run_name(entry)
         if previous is not None:
             if args.summary:
                 print(summary(stage, previous, rows, priority))

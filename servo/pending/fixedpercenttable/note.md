@@ -1,1 +1,0 @@
-**Let a fixed table with a percentage width fill a shrink-to-fit container.** Its max-content size is now practically unlimited, like in other browsers. This isn't in CSS Tables, so `compat_fixed_percentage_table_enabled` turns it off. Drop when CSS Tables says otherwise.

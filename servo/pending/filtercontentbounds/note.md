@@ -1,0 +1,1 @@
+**Include descendants in the box that filter regions are relative to.** With `objectBoundingBox` units, the region of `filter: url()` only depended on the element’s own border box. Blink, Gecko and WebKit also include the boxes of its descendants, with their transforms. Filter Effects does not define the bounding box of a CSS box. Drop when upstream paints these filters.

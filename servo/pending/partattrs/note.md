@@ -1,0 +1,1 @@
+**Use the attributes of the originating element for `attr()` in `::part()` and pseudo-element rules.** They came from the element in the shadow tree. A change to such an attribute on the host now restyles the element. Drop when upstream Stylo and Servo do this.

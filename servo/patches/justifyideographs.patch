@@ -1,0 +1,735 @@
+Subject: [PATCH] servo: Justify Chinese and Japanese text
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 7c18e6a9ff41a886ad74784000d58c0c27126b40..ea945e53cf4dba691be0644d7fbe70546e141853 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -1528,6 +1528,10 @@ fn synthesize_vertical_metric_from_horizontal(
+ bitflags! {
+     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+     pub struct ShapingFlags: u8 {
++        /// A justified line can have more space next to Chinese and Japanese characters.
++        const JUSTIFY_IDEOGRAPHS = 1 << 0;
++        /// A justified line can have more space between all characters.
++        const JUSTIFY_CHARACTERS = 1 << 1;
+         /// Set if we are to disable kerning.
+         const DISABLE_KERNING_SHAPING_FLAG = 1 << 3;
+         /// Text direction is right-to-left.
+diff --git a/components/fonts/glyph.rs b/components/fonts/glyph.rs
+index 200d3861b9f4f634bcdedf2279249c917873f612..15cc08b79850cc1aa886605b394a98cee508192a 100644
+--- a/components/fonts/glyph.rs
++++ b/components/fonts/glyph.rs
+@@ -10,14 +10,15 @@ use std::vec::Vec;
+ use app_units::Au;
+ use euclid::default::Point2D;
+ use euclid::num::Zero;
++use icu_properties::props::{EastAsianWidth, EnumeratedProperty, Script};
+ use icu_segmenter::GraphemeClusterSegmenter;
+ use itertools::Either;
+ use log::{debug, error};
+ use malloc_size_of_derive::MallocSizeOf;
+-use servo_base::text::Utf32CodeUnits;
++use servo_base::text::{Utf32CodeUnits, is_bidi_control};
+ 
+ use crate::math::MathShape;
+-use crate::{GlyphShapingResult, MathGlyph, ShapedGlyph, ShapingOptions};
++use crate::{GlyphShapingResult, MathGlyph, ShapedGlyph, ShapingFlags, ShapingOptions};
+ 
+ /// GlyphEntry is a port of Gecko's CompressedGlyph scheme for storing glyph data compactly.
+ ///
+@@ -59,7 +60,7 @@ pub(crate) type GlyphId = u32;
+ 
+ // TODO: make this more type-safe.
+ 
+-const FLAG_CHAR_IS_WORD_SEPARATOR: u32 = 0x40000000;
++const FLAG_IS_JUSTIFICATION_OPPORTUNITY: u32 = 0x40000000;
+ const FLAG_IS_SIMPLE_GLYPH: u32 = 0x80000000;
+ 
+ // glyph advance; in Au's.
+@@ -97,19 +98,21 @@ impl GlyphEntry {
+         self.value & GLYPH_ID_MASK
+     }
+ 
+-    /// True if the original character was a word separator. These include spaces
++    /// True if a justified line can have more space after this glyph. That is the case for word
++    /// separators and, depending on `text-justify`, next to other characters. Word separators
++    /// include spaces
+     /// (U+0020), non-breaking spaces (U+00A0), and a few other characters
+     /// non-exhaustively listed in the specification. Other characters may map to the same
+     /// glyphs, but this function does not take mapping into account.
+     ///
+     /// See <https://drafts.csswg.org/css-text/#word-separator>.
+-    fn char_is_word_separator(&self) -> bool {
+-        self.has_flag(FLAG_CHAR_IS_WORD_SEPARATOR)
++    fn is_justification_opportunity(&self) -> bool {
++        self.has_flag(FLAG_IS_JUSTIFICATION_OPPORTUNITY)
+     }
+ 
+     #[inline(always)]
+-    fn set_char_is_word_separator(&mut self) {
+-        self.value |= FLAG_CHAR_IS_WORD_SEPARATOR;
++    fn set_is_justification_opportunity(&mut self) {
++        self.value |= FLAG_IS_JUSTIFICATION_OPPORTUNITY;
+     }
+ 
+     fn detailed_glyph_index(&self) -> usize {
+@@ -139,8 +142,8 @@ pub struct DetailedGlyphEntry {
+     /// The number of character this glyph corresponds to in the original string.
+     /// This might be zero and this might be more than one.
+     character_count: Utf32CodeUnits,
+-    /// Whether or not the originating character for this glyph was a word separator
+-    is_word_separator: bool,
++    /// Whether or not a justified line can have more space after this glyph.
++    is_justification_opportunity: bool,
+ }
+ 
+ // This enum is a proxy that's provided to ShapedText clients when iterating
+@@ -176,10 +179,10 @@ impl GlyphInfo<'_> {
+     }
+ 
+     #[inline]
+-    pub fn char_is_word_separator(self) -> bool {
++    pub fn is_justification_opportunity(self) -> bool {
+         match self {
+-            GlyphInfo::Simple(entry) => entry.char_is_word_separator(),
+-            GlyphInfo::Detail(entry) => entry.is_word_separator,
++            GlyphInfo::Simple(entry) => entry.is_justification_opportunity(),
++            GlyphInfo::Detail(entry) => entry.is_justification_opportunity,
+         }
+     }
+ 
+@@ -232,9 +235,9 @@ pub struct ShapedText {
+     /// The number of characters that correspond to the glyphs in this [`ShapedText`]
+     character_count: Utf32CodeUnits,
+ 
+-    /// A cache of the number of word separators in the entire glyph store.
++    /// A cache of the number of justification opportunities in the entire glyph store.
+     /// See <https://drafts.csswg.org/css-text/#word-separator>.
+-    total_word_separators: usize,
++    justification_opportunities: usize,
+ 
+     /// Whether or not this [`ShapedText`] has right-to-left text, which has implications
+     /// about the order of the glyphs in the store.
+@@ -259,7 +262,7 @@ impl ShapedText {
+             detailed_glyphs: Default::default(),
+             total_advance: Au::zero(),
+             character_count: Utf32CodeUnits(0),
+-            total_word_separators: 0,
++            justification_opportunities: 0,
+             is_rtl,
+             half_width_punctuation: Vec::new(),
+         }
+@@ -293,11 +296,38 @@ impl ShapedText {
+         };
+ 
+         // Letter spacing separates grapheme clusters, not the glyphs or characters inside of them.
+-        // It is added to the last glyph of a cluster in visual order.
+-        let grapheme_boundaries: Vec<usize> = if options.letter_spacing == Au::zero() {
+-            Vec::new()
+-        } else {
+-            GraphemeClusterSegmenter::new().segment_str(text).collect()
++        // It is added to the last glyph of a cluster in visual order. The same applies to the space
++        // that justification adds.
++        let justifies_characters = options.flags.contains(ShapingFlags::JUSTIFY_CHARACTERS);
++        let justifies_ideographs = options.flags.contains(ShapingFlags::JUSTIFY_IDEOGRAPHS) &&
++            text.chars().any(is_justified_ideograph);
++        let is_justified_in_graphemes = justifies_characters || justifies_ideographs;
++        let grapheme_boundaries: Vec<usize> =
++            if options.letter_spacing == Au::zero() && !is_justified_in_graphemes {
++                Vec::new()
++            } else {
++                GraphemeClusterSegmenter::new().segment_str(text).collect()
++            };
++        let is_opportunity = |offset: usize, character: char| {
++            // These are not visible, so the space goes next to the characters around them.
++            if is_bidi_control(character) {
++                return false;
++            }
++            if justifies_characters || character_is_word_separator(character) {
++                return true;
++            }
++            justifies_ideographs &&
++                (is_justified_ideograph(character) || {
++                    let index = grapheme_boundaries.partition_point(|boundary| *boundary <= offset);
++                    grapheme_boundaries
++                        .get(index)
++                        .and_then(|boundary| {
++                            text[*boundary..]
++                                .chars()
++                                .find(|character| !is_bidi_control(*character))
++                        })
++                        .is_some_and(is_justified_ideograph)
++                })
+         };
+         let starts_grapheme = |offset: usize| grapheme_boundaries.binary_search(&offset).is_ok();
+         let mut previous_letter_spacing = Au::zero();
+@@ -319,9 +349,10 @@ impl ShapedText {
+             {
+                 glyph_store.remove_letter_spacing_from_last_glyph(previous_letter_spacing);
+                 shaped_glyph.advance += previous_letter_spacing;
++                let is_opportunity = glyph_store.take_opportunity_from_last_glyph();
+                 // Add a detailed glyph entry for this new glyph, but it corresponds to a character
+                 // we have already started processing. It should not contribute any character count.
+-                glyph_store.add_detailed_glyph(&shaped_glyph, None, Utf32CodeUnits(0));
++                glyph_store.add_detailed_glyph(&shaped_glyph, is_opportunity, Utf32CodeUnits(0));
+                 continue;
+             }
+ 
+@@ -353,12 +384,17 @@ impl ShapedText {
+                 shaped_glyph.advance += letter_spacing;
+                 previous_letter_spacing = letter_spacing;
+             }
++            let is_opportunity = if is_justified_in_graphemes && !starts_grapheme(glyph_cluster) {
++                !shaped_run_is_rtl && glyph_store.take_opportunity_from_last_glyph()
++            } else {
++                is_opportunity(glyph_cluster, character)
++            };
+ 
+             // If the we are working from the end of the string to the start and
+             // characters were skipped to produce this glyph, they belong to this
+             // glyph.
+             if shaped_run_is_rtl {
+-                glyph_store.add_glyph(character, &shaped_glyph);
++                glyph_store.add_glyph(is_opportunity, &shaped_glyph);
+             }
+ 
+             for _ in 0..characters_skipped {
+@@ -369,7 +405,7 @@ impl ShapedText {
+             // characters were skipped to produce this glyph, they belong to the
+             // previous glyph.
+             if !shaped_run_is_rtl {
+-                glyph_store.add_glyph(character, &shaped_glyph);
++                glyph_store.add_glyph(is_opportunity, &shaped_glyph);
+             }
+         }
+ 
+@@ -394,16 +430,16 @@ impl ShapedText {
+ 
+     /// Adds glyph that corresponds to a single character (as far we know) in the originating string.
+     #[inline]
+-    pub(crate) fn add_glyph(&mut self, character: char, glyph: &ShapedGlyph) {
++    pub(crate) fn add_glyph(&mut self, is_opportunity: bool, glyph: &ShapedGlyph) {
+         if !glyph.can_be_simple_glyph() {
+-            self.add_detailed_glyph(glyph, Some(character), Utf32CodeUnits(1));
++            self.add_detailed_glyph(glyph, is_opportunity, Utf32CodeUnits(1));
+             return;
+         }
+ 
+         let mut simple_glyph_entry = GlyphEntry::simple(glyph.glyph_id, glyph.advance);
+-        if character_is_word_separator(character) {
+-            self.total_word_separators += 1;
+-            simple_glyph_entry.set_char_is_word_separator();
++        if is_opportunity {
++            self.justification_opportunities += 1;
++            simple_glyph_entry.set_is_justification_opportunity();
+         }
+ 
+         self.character_count += Utf32CodeUnits(1);
+@@ -414,12 +450,11 @@ impl ShapedText {
+     fn add_detailed_glyph(
+         &mut self,
+         shaped_glyph: &ShapedGlyph,
+-        character: Option<char>,
++        is_justification_opportunity: bool,
+         character_count: Utf32CodeUnits,
+     ) {
+-        let is_word_separator = character.is_some_and(character_is_word_separator);
+-        if is_word_separator {
+-            self.total_word_separators += 1;
++        if is_justification_opportunity {
++            self.justification_opportunities += 1;
+         }
+ 
+         self.character_count += character_count;
+@@ -429,7 +464,7 @@ impl ShapedText {
+             advance: shaped_glyph.advance,
+             offset: shaped_glyph.offset,
+             character_count,
+-            is_word_separator,
++            is_justification_opportunity,
+         });
+         self.glyphs
+             .push(GlyphEntry::complex(self.detailed_glyphs.len() - 1));
+@@ -459,6 +494,25 @@ impl ShapedText {
+         self.total_advance -= letter_spacing;
+     }
+ 
++    /// Move the justification opportunity to the next glyph, if the last one has it.
++    fn take_opportunity_from_last_glyph(&mut self) -> bool {
++        let Some(last_glyph) = self.glyphs.last_mut() else {
++            return false;
++        };
++        let was_opportunity = if last_glyph.is_simple() {
++            let was_opportunity = last_glyph.is_justification_opportunity();
++            last_glyph.value &= !FLAG_IS_JUSTIFICATION_OPPORTUNITY;
++            was_opportunity
++        } else {
++            let detailed_glyph = &mut self.detailed_glyphs[last_glyph.detailed_glyph_index()];
++            std::mem::take(&mut detailed_glyph.is_justification_opportunity)
++        };
++        if was_opportunity {
++            self.justification_opportunities -= 1;
++        }
++        was_opportunity
++    }
++
+     /// If the last glyph added to this [`ShapedText`] was a simple glyph, convert it to a
+     /// detailed one. In either case, return the index into [`Self::detailed_glyphs`] for
+     /// the most recently added glyph.
+@@ -476,7 +530,7 @@ impl ShapedText {
+             advance: last_glyph.advance(),
+             offset: Default::default(),
+             character_count: Utf32CodeUnits(1),
+-            is_word_separator: last_glyph.char_is_word_separator(),
++            is_justification_opportunity: last_glyph.is_justification_opportunity(),
+         });
+ 
+         let detailed_glyph_index = self.detailed_glyphs.len() - 1;
+@@ -528,6 +582,19 @@ impl ShapedGlyph {
+     }
+ }
+ 
++/// Whether a justified line can have more space on either side of this character by default. These
++/// are Chinese and Japanese characters. Korean separates words with spaces.
++///
++/// <https://drafts.csswg.org/css-text/#valdef-text-justify-auto>
++fn is_justified_ideograph(character: char) -> bool {
++    character >= '\u{2E80}' &&
++        matches!(
++            EastAsianWidth::for_char(character),
++            EastAsianWidth::Wide | EastAsianWidth::Fullwidth
++        ) &&
++        Script::for_char(character) != Script::Hangul
++}
++
+ fn character_is_word_separator(character: char) -> bool {
+     // This list is taken from the non-exhaustive list of word separator characters in
+     // the CSS Text Module Level 3 Spec:
+@@ -612,9 +679,9 @@ pub struct ShapedTextSlice {
+     /// The number of characters that correspond to the glyphs in this [`ShapedTextSlice`]
+     character_count: Utf32CodeUnits,
+ 
+-    /// A precomputed count of the number of word separators in the entire [`ShapedTextSlice`]. See
++    /// A precomputed count of the number of justification opportunities in the entire [`ShapedTextSlice`]. See
+     /// <https://drafts.csswg.org/css-text/#word-separator>.
+-    total_word_separators: usize,
++    justification_opportunities: usize,
+ 
+     /// The number of glyphs and their advance of the trailing white space portion of this
+     /// slice during inline line layout.
+@@ -637,7 +704,7 @@ impl ShapedTextSlice {
+         match &glyph.shape {
+             MathShape::Single(id) => {
+                 text.add_glyph(
+-                    character,
++                    character_is_word_separator(character),
+                     &ShapedGlyph {
+                         glyph_id: *id,
+                         string_byte_offset: 0,
+@@ -666,9 +733,9 @@ impl ShapedTextSlice {
+                         )),
+                     };
+                     if last {
+-                        text.add_glyph(character, &shaped);
++                        text.add_glyph(character_is_word_separator(character), &shaped);
+                     } else {
+-                        text.add_detailed_glyph(&shaped, None, Utf32CodeUnits(0));
++                        text.add_detailed_glyph(&shaped, false, Utf32CodeUnits(0));
+                     }
+                 }
+             },
+@@ -714,10 +781,10 @@ impl ShapedTextSlice {
+         self.total_advance
+     }
+ 
+-    /// The number of word separators in this [`ShapedTextSlice`].
++    /// The number of justification opportunities in this [`ShapedTextSlice`].
+     #[inline]
+-    pub fn total_word_separators(&self) -> usize {
+-        self.total_word_separators
++    pub fn justification_opportunities(&self) -> usize {
++        self.justification_opportunities
+     }
+ 
+     /// Whether or not this [`ShapedTextSlice`] has right-to-left text, which has implications about
+@@ -726,8 +793,8 @@ impl ShapedTextSlice {
+         self.shaped_text.is_rtl
+     }
+ 
+-    /// The number of word separators in the hanging and removable portion of this [`ShapedTextSlice`].
+-    pub fn hanging_and_removable_word_separators(&self) -> usize {
++    /// The number of justification opportunities in the hanging and removable portion of this [`ShapedTextSlice`].
++    pub fn hanging_and_removable_justification_opportunities(&self) -> usize {
+         let discard_glyph_count =
+             self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count;
+         let iterator = if self.shaped_text.is_rtl {
+@@ -738,7 +805,13 @@ impl ShapedTextSlice {
+                 .glyph_slice(self.glyph_range.end - discard_glyph_count..self.glyph_range.end)
+         };
+         iterator
+-            .map(|glyph| if glyph.char_is_word_separator() { 1 } else { 0 })
++            .map(|glyph| {
++                if glyph.is_justification_opportunity() {
++                    1
++                } else {
++                    0
++                }
++            })
+             .sum()
+     }
+ 
+@@ -803,7 +876,7 @@ impl ShapedTextSlice {
+                 current_character_offset..current_character_offset + character_count
+             };
+             let mut advance = glyph.advance();
+-            if glyph.char_is_word_separator() {
++            if glyph.is_justification_opportunity() {
+                 advance += justification_adjustment;
+             }
+             (character_range, advance)
+@@ -834,18 +907,18 @@ impl ShapedTextSlice {
+         };
+ 
+         let mut trimmed_characters = Utf32CodeUnits(0);
+-        let mut trimmed_word_separators = 0;
++        let mut trimmed_opportunities = 0;
+         let iterator = self.shaped_text.glyph_slice(split_glyph_range.clone());
+         for glyph in iterator {
+             trimmed_characters += glyph.character_count();
+-            if glyph.char_is_word_separator() {
+-                trimmed_word_separators += 1;
++            if glyph.is_justification_opportunity() {
++                trimmed_opportunities += 1;
+             }
+         }
+ 
+         self.glyph_range = glyph_range;
+         self.character_count -= trimmed_characters;
+-        self.total_word_separators -= trimmed_word_separators;
++        self.justification_opportunities -= trimmed_opportunities;
+         self.total_advance -= trimmed_advance;
+ 
+         Self {
+@@ -853,7 +926,7 @@ impl ShapedTextSlice {
+             glyph_range: split_glyph_range,
+             total_advance: trimmed_advance,
+             character_count: trimmed_characters,
+-            total_word_separators: trimmed_word_separators,
++            justification_opportunities: trimmed_opportunities,
+             trailing_white_space: TrailingWhiteSpace {
+                 hangable,
+                 removable,
+@@ -876,6 +949,59 @@ impl ShapedTextSlice {
+         Some((Arc::new(content), Arc::new(spaces)))
+     }
+ 
++    /// Whether a justified line can have more space right after the content of this slice.
++    pub fn has_opportunity_after_content(&self) -> bool {
++        self.last_content_glyphs()
++            .next()
++            .is_some_and(|glyph| glyph.is_justification_opportunity())
++    }
++
++    /// The glyphs before any trailing white space, from the logical end to the start.
++    fn last_content_glyphs(&self) -> impl Iterator<Item = GlyphInfo<'_>> {
++        let skipped =
++            self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count;
++        if self.shaped_text.is_rtl {
++            Either::Left(
++                self.shaped_text
++                    .glyph_slice(self.glyph_range.start + skipped..self.glyph_range.end),
++            )
++        } else {
++            Either::Right(
++                self.shaped_text
++                    .glyph_slice(self.glyph_range.start..self.glyph_range.end - skipped)
++                    .rev(),
++            )
++        }
++    }
++
++    /// Separate the text after the last justification opportunity inside of this content, which has
++    /// none after it. Return [`None`] if there is no other opportunity.
++    pub fn split_last_opportunity(&self) -> Option<(Arc<Self>, Arc<Self>)> {
++        let mut last_glyphs = self.last_content_glyphs();
++        last_glyphs.next()?;
++        let content_characters = last_glyphs
++            .skip_while(|glyph| !glyph.is_justification_opportunity())
++            .map(|glyph| glyph.character_count())
++            .fold(Utf32CodeUnits(0), |sum, count| sum + count);
++        if content_characters.0 == 0 {
++            return None;
++        }
++        let mut slicer = ShapedTextSlicer {
++            current_glyph_offset: if self.shaped_text.is_rtl {
++                self.glyph_range.end
++            } else {
++                self.glyph_range.start
++            },
++            current_character_offset: Utf32CodeUnits(0),
++            shaped_text: self.shaped_text.clone(),
++        };
++        let content =
++            slicer.slice_until_character_offset(content_characters, Default::default(), false)?;
++        let rest =
++            slicer.slice_until_character_offset(self.character_count, Default::default(), false)?;
++        Some((content, rest))
++    }
++
+     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
+     /// does except for the removable portion of the slice.
+     pub fn without_removable_white_space(&self) -> Arc<Self> {
+@@ -947,7 +1073,7 @@ impl ShapedTextSlicer {
+         all_white_space: bool,
+     ) -> Option<Arc<ShapedTextSlice>> {
+         let mut glyph_count = 0;
+-        let mut total_word_separators = 0;
++        let mut justification_opportunities = 0;
+         let mut total_advance = Au::zero();
+         let original_character_offset = self.current_character_offset;
+ 
+@@ -982,8 +1108,8 @@ impl ShapedTextSlicer {
+             glyph_count += 1;
+             self.current_character_offset += glyph.character_count();
+             total_advance += glyph.advance();
+-            if glyph.char_is_word_separator() {
+-                total_word_separators += 1;
++            if glyph.is_justification_opportunity() {
++                justification_opportunities += 1;
+             }
+         }
+ 
+@@ -1012,7 +1138,7 @@ impl ShapedTextSlicer {
+             glyph_range,
+             total_advance,
+             character_count: self.current_character_offset - original_character_offset,
+-            total_word_separators,
++            justification_opportunities,
+             trailing_white_space: TrailingWhiteSpace {
+                 hangable: GlyphCountAndAdvance::new(hangable_glyph_count, hangable_advance),
+                 removable: GlyphCountAndAdvance::new(removable_glyph_count, removable_advance),
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index b29715f67e553af40956096de2b466552c9601f4..66c0541faaad71e909cbba90ad5364cbe6af9de6 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -3752,7 +3752,7 @@ fn append_glyphs<'a>(
+         };
+ 
+         let mut advance = glyph.advance();
+-        if glyph.char_is_word_separator() {
++        if glyph.is_justification_opportunity() {
+             advance += justification_adjustment;
+         }
+         let end = position + advance;
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index 244c17195f3222d4fb31168fbccb6afb12a4ce72..dde9cb5e4ce6d6ca4c9ddec2e84b3b361e4b51fe 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -1029,7 +1029,7 @@ impl LineItemLayout<'_, '_> {
+             .shaped_text_slice
+             .as_ref()
+             .map_or(0, |shaped_text_slice| {
+-                shaped_text_slice.total_word_separators()
++                shaped_text_slice.justification_opportunities()
+             });
+ 
+         let justification_adjustment =
+@@ -1378,11 +1378,47 @@ impl LineItem {
+                 run.shaped_text_slice = Some(content);
+                 items.insert(index + 1, Self::TextRun(parent, suffix));
+             }
++            if justify && Self::separate_last_opportunity(items, index) {
++                return index + 2;
++            }
+             return index + 1;
+         }
+         0
+     }
+ 
++    /// If a justified line could have more space after the last text, which has no white space at its
++    /// end, leave that space out. Return whether this needed to split the text.
++    fn separate_last_opportunity(items: &mut Vec<Self>, index: usize) -> bool {
++        let Self::TextRun(parent, run) = &mut items[index] else {
++            return false;
++        };
++        let Some(slice) = run
++            .shaped_text_slice
++            .as_ref()
++            .filter(|slice| slice.has_opportunity_after_content())
++        else {
++            return false;
++        };
++        let Some((content, rest)) = slice.split_last_opportunity() else {
++            run.skip_justification = true;
++            return false;
++        };
++        let split = run.character_range_in_dom_node.start + content.character_count();
++        let suffix = Self::TextRun(
++            *parent,
++            TextRunLineItem {
++                character_range_in_dom_node: split..split + rest.character_count(),
++                shaped_text_slice: Some(rest),
++                skip_justification: true,
++                ..run.clone()
++            },
++        );
++        run.character_range_in_dom_node.end = split;
++        run.shaped_text_slice = Some(content);
++        items.insert(index + 1, suffix);
++        true
++    }
++
+     pub(crate) fn is_in_flow_content(&self) -> bool {
+         matches!(
+             self,
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 7697f0c064636403c6f8988e208c45a8a92efa02..75ab785554531239293f18173da6812f151686cf 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -772,13 +772,19 @@ impl LineUnderConstruction {
+                 LineItem::TextRun(_, text_run) => Some(text_run.shaped_text_slice.as_ref().map_or(
+                     0,
+                     |shaped_text_slice| {
+-                        let mut word_separators = shaped_text_slice.total_word_separators();
++                        let mut opportunities = shaped_text_slice.justification_opportunities();
+                         if !saw_content {
+-                            word_separators -=
+-                                shaped_text_slice.hanging_and_removable_word_separators();
++                            opportunities -= shaped_text_slice
++                                .hanging_and_removable_justification_opportunities();
++                            // There is no space to add between the content and the edge of the line.
++                            if shaped_text_slice.has_non_hangable_non_removable_content() &&
++                                shaped_text_slice.has_opportunity_after_content()
++                            {
++                                opportunities -= 1;
++                            }
+                         }
+                         saw_content |= shaped_text_slice.has_non_hangable_non_removable_content();
+-                        word_separators
++                        opportunities
+                     },
+                 )),
+                 LineItem::Atomic(..) | LineItem::Tab { .. } => {
+@@ -2303,7 +2309,7 @@ impl InlineFormattingContextLayout<'_> {
+             block_contribution.max_assign(&font_block_conribution);
+         }
+ 
+-        self.ruby_advance.opportunities += slice.total_word_separators();
++        self.ruby_advance.opportunities += slice.justification_opportunities();
+ 
+         let mut segment_flags = SegmentContentFlags::empty();
+         if slice.has_non_hangable_non_removable_content() {
+diff --git a/components/layout/flow/inline/text_combine.rs b/components/layout/flow/inline/text_combine.rs
+index e9142cf6acdbf9e99553c15fe01c11b91243b860..beca6b7a163ef50700adfbdf80edf3c7b2634713 100644
+--- a/components/layout/flow/inline/text_combine.rs
++++ b/components/layout/flow/inline/text_combine.rs
+@@ -232,7 +232,7 @@ fn use_narrow_glyphs(
+                 .glyphs()
+                 .zip(normal.glyphs())
+                 .all(|(narrow, normal)| {
+-                    narrow.id() != normal.id() || narrow.char_is_word_separator()
++                    narrow.id() != normal.id() || narrow.is_justification_opportunity()
+                 })
+         {
+             return false;
+diff --git a/components/layout/flow/inline/text_overflow.rs b/components/layout/flow/inline/text_overflow.rs
+index e1a893aad4ae7baa51f712bfe21c8c85d3405f02..d84de1d98009a0e4bce9455eefae34c9e23ee9dd 100644
+--- a/components/layout/flow/inline/text_overflow.rs
++++ b/components/layout/flow/inline/text_overflow.rs
+@@ -174,7 +174,7 @@ impl TextOverflow {
+         })
+         .peekable();
+         let advance_of = |glyph: &GlyphInfo| {
+-            if glyph.char_is_word_separator() {
++            if glyph.is_justification_opportunity() {
+                 glyph.advance() + justification_adjustment
+             } else {
+                 glyph.advance()
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index 7c7cb91f7e4fdcd13e122169c4db9517b5e29eea..70ca5e8af5ffb9c46c94569c5f4c343638b12ba6 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -32,6 +32,7 @@ use style::font_face::FontLanguageOverride;
+ use style::properties::ComputedValues;
+ use style::values::computed::{
+     FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
++    TextJustify,
+ };
+ use style::{Atom, Zero};
+ use stylo_atoms::atom;
+@@ -143,6 +144,8 @@ pub(crate) struct FontInfo {
+     pub alternates: ResolvedFontVariantAlternates,
+     /// Whether fullwidth punctuation loses its built-in space next to other punctuation.
+     pub trims_punctuation: bool,
++    /// Where a justified line can have more space.
++    pub text_justify: TextJustify,
+ }
+ 
+ impl FontInfo {
+@@ -163,6 +166,7 @@ impl FontInfo {
+             position: FontVariantPosition::Normal,
+             alternates: Default::default(),
+             trims_punctuation: false,
++            text_justify: TextJustify::None,
+         }
+     }
+ }
+@@ -178,6 +182,14 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
+             flags.insert(ShapingFlags::TOP_TO_BOTTOM);
+         }
+ 
++        match info.font_info.text_justify {
++            TextJustify::Auto => flags.insert(ShapingFlags::JUSTIFY_IDEOGRAPHS),
++            TextJustify::InterCharacter if !is_cursive_script(info.script) => {
++                flags.insert(ShapingFlags::JUSTIFY_CHARACTERS)
++            },
++            TextJustify::InterCharacter | TextJustify::InterWord | TextJustify::None => {},
++        }
++
+         // From https://www.w3.org/TR/css-text-3/#cursive-script:
+         // Cursive scripts do not admit gaps between their letters for either
+         // justification or letter-spacing.
+@@ -829,6 +841,11 @@ impl TextRun {
+         let inherited_text_style = parent_style.get_inherited_text();
+         // A composition is treated like a single character that isn't text.
+         let combine_upright = self.combination_start.is_some();
++        let text_justify = if combine_upright {
++            TextJustify::None
++        } else {
++            *parent_style.get_text_justify()
++        };
+         if combine_upright {
+             spacing.reset();
+         }
+@@ -998,6 +1015,7 @@ impl TextRun {
+                     alternates,
+                     position,
+                     trims_punctuation,
++                    text_justify,
+                 }),
+             };
+ 
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 6104a5ab47d531ea04c5ef4c71f2063a96e1a76a..2282f044d0ec58713e360397bb0314e8944692ad 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1620,6 +1620,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWeight);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWidth);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantAlternates);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantLigatures);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::TextJustify);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantNumeric);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantEastAsian);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::LengthPercentage);
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index 91da3d20b14e86e78d27ef729034fc9d138c800e..b373b02d17a49164e46785a6315b87b19262fa63 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -791,6 +791,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+                 old_text.text_spacing_trim != new_text.text_spacing_trim ||
+                 (new.writing_mode.is_text_vertical() &&
+                     old_text.text_combine_upright != new_text.text_combine_upright) ||
++                old_text.text_justify != new_text.text_justify ||
+                 old_text.word_break != new_text.word_break ||
+                 old_text.line_break != new_text.line_break ||
+                 old_text.hyphens != new_text.hyphens ||

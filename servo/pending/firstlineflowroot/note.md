@@ -1,1 +1,0 @@
-**Apply `::first-line` and `::first-letter` to the first line of an in-flow block with its own formatting context.** `display: flow-root`, `overflow: hidden` or a container in the first block hid the first formatted line from its ancestors. Drop when upstream Servo passes both pseudo-elements to these blocks.

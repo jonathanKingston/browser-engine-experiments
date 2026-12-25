@@ -1,0 +1,1 @@
+**Say that `@swash` and the other `@font-feature-values` blocks are supported.** `CSS.supports("at-rule(@swash)")` was false, although the parser accepts these blocks. Drop when upstream Stylo does this for Servo.

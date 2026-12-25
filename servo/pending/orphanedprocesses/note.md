@@ -1,1 +1,0 @@
-**End content processes with the browser.** If the browser was killed or crashed, its content processes kept running, at about 100 MB each. Each one now watches a channel that the browser holds open, and exits when it closes. Drop when upstream Servo does the same.

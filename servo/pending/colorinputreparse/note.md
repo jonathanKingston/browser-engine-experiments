@@ -1,1 +1,0 @@
-**Sanitize a color input again when `alpha` or `colorspace` changes.** A default value lost its alpha channel for good if `alpha` was added later. Missing components become zero. Drop when upstream does this.

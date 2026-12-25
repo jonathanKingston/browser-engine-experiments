@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import http.client
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import platform
@@ -76,43 +77,73 @@ def recording(folder, url):
     return folder / f"{urlsplit(url).hostname}.har"
 
 
-def record(chrome, urls, folder, limit):
-    """Load each site in Chrome and keep every answer as a HAR file."""
+def capture(chrome, url, folder, limit, found):
+    """Load one site in a new Chrome and keep every answer as a HAR file. Put how the load went in a queue."""
+    # Its own group, so that stopping this process stops the ones it starts.
+    os.setsid()
     from playwright.sync_api import Error, sync_playwright
 
-    folder.mkdir(parents=True, exist_ok=True)
-    index = {}
     with sync_playwright() as playwright:
         # Sites treat a headless browser differently, so use a window when there is a display.
         browser = playwright.chromium.launch(executable_path=str(chrome), headless=not os.environ.get("DISPLAY"))
-        for number, url in enumerate(urls, 1):
-            # A service worker would answer requests before the recorder sees them.
-            context = browser.new_context(record_har_path=recording(folder, url), record_har_content="embed",
-                                          service_workers="block", viewport=dict(zip(("width", "height"), SIZE)))
-            answers = []
-            context.on("response", answers.append)
-            entry = {"status": None}
-            try:
-                page = context.new_page()
-                response = page.goto(url, wait_until="load", timeout=limit * 1000)
-                entry["status"] = response and response.status
-                # Pages go on asking for more after they load.
-                page.wait_for_timeout(3000)
-            except Error as error:
-                entry["error"] = error.message.split("\n")[0][:80]
-            context.close()
-            index[url] = {**entry, "answers": len(answers)}
-            print(f"{number}/{len(urls)}", url, *index[url].values(), flush=True)
+        # A service worker would answer requests before the recorder sees them.
+        context = browser.new_context(record_har_path=recording(folder, url), record_har_content="embed",
+                                      service_workers="block", viewport=dict(zip(("width", "height"), SIZE)))
+        answers = []
+        context.on("response", answers.append)
+        entry = {"status": None}
+        try:
+            page = context.new_page()
+            response = page.goto(url, wait_until="load", timeout=limit * 1000)
+            entry["status"] = response and response.status
+            # Pages go on asking for more after they load.
+            page.wait_for_timeout(3000)
+        except Error as error:
+            entry["error"] = error.message.split("\n")[0][:80]
+        context.close()
         browser.close()
+    found.put({**entry, "answers": len(answers)})
+
+
+def record(chrome, urls, folder, limit, capture=capture):
+    """Record each site in Chrome.
+
+    Now and then the recorder hangs on a site, whatever limit the page has. So each site has its own process, which is
+    stopped after four times the limit and tried once more. A site that hangs twice is kept without answers.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    index = {}
+    processes = multiprocessing.get_context("spawn")
+    for number, url in enumerate(urls, 1):
+        for _ in range(2):
+            found = processes.Queue()
+            process = processes.Process(target=capture, args=(chrome, url, folder, limit, found))
+            process.start()
+            process.join(limit * 4)
+            if process.exitcode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    process.kill()
+                process.join()
+            elif process.exitcode:
+                raise RuntimeError(f"Chrome can't record {url}")
+            else:
+                index[url] = found.get(timeout=10)
+                break
+        else:
+            recording(folder, url).write_text('{"log": {"entries": []}}')
+            index[url] = {"status": None, "error": "The recorder hung", "answers": 0}
+        print(f"{number}/{len(urls)}", url, *index[url].values(), flush=True)
     (folder / "index.json").write_text(json.dumps(index, indent=1) + "\n")
 
 
-def replay(folder, url, temp):
+def replay(folder, url, temp, **extra):
     """Start a proxy that answers from a site's recording. Return it with its port and certificate."""
     port = free_port()
     settings = {"recording": recording(folder, url), "tally": f"{temp}/tally.json", "confdir": folder / "mitmproxy",
                 # Make certificates from the host a browser asks for, without asking the real site.
-                "connection_strategy": "lazy", "upstream_cert": "false"}
+                "connection_strategy": "lazy", "upstream_cert": "false", **extra}
     # mitmdump is often installed beside this interpreter, in a virtual environment.
     mitmdump = shutil.which("mitmdump", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
     tally = Path(settings["tally"])

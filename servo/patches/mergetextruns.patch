@@ -1,0 +1,190 @@
+Subject: [PATCH] layout: join adjacent text runs of a line into one fragment
+
+diff --git a/components/fonts/glyph.rs b/components/fonts/glyph.rs
+index 15cc08b79850cc1aa886605b394a98cee508192a..e4a23e49cab3ea88e188ae54d02bde95a9125cdd 100644
+--- a/components/fonts/glyph.rs
++++ b/components/fonts/glyph.rs
+@@ -1002,6 +1002,56 @@ impl ShapedTextSlice {
+         Some((content, rest))
+     }
+ 
++    /// Produce a [`ShapedTextSlice`] that covers this one and `following`, the slice that
++    /// comes right after it in logical order in the same [`ShapedText`]. Returns `None`
++    /// when the two are not adjacent, or when their trailing white space cannot be
++    /// described as one hangable part before one removable part.
++    pub fn joined_with_following(&self, following: &Self) -> Option<Self> {
++        if !Arc::ptr_eq(&self.shaped_text, &following.shaped_text) {
++            return None;
++        }
++        // Right-to-left glyphs are stored in visual order, so later text comes first.
++        let (first, second) = if self.shaped_text.is_rtl {
++            (&following.glyph_range, &self.glyph_range)
++        } else {
++            (&self.glyph_range, &following.glyph_range)
++        };
++        if first.end != second.start {
++            return None;
++        }
++
++        let trailing_white_space = if following.has_non_hangable_non_removable_content() {
++            following.trailing_white_space.clone()
++        } else {
++            let earlier = &self.trailing_white_space;
++            let later = &following.trailing_white_space;
++            if earlier.removable.count != 0 && later.hangable.count != 0 {
++                return None;
++            }
++            TrailingWhiteSpace {
++                hangable: GlyphCountAndAdvance::new(
++                    earlier.hangable.count + later.hangable.count,
++                    earlier.hangable.advance + later.hangable.advance,
++                ),
++                removable: GlyphCountAndAdvance::new(
++                    earlier.removable.count + later.removable.count,
++                    earlier.removable.advance + later.removable.advance,
++                ),
++            }
++        };
++
++        Some(Self {
++            shaped_text: self.shaped_text.clone(),
++            glyph_range: first.start..second.end,
++            total_advance: self.total_advance + following.total_advance,
++            character_count: self.character_count + following.character_count,
++            justification_opportunities: self.justification_opportunities +
++                following.justification_opportunities,
++            trailing_white_space,
++            all_white_space: self.all_white_space && following.all_white_space,
++        })
++    }
++
+     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
+     /// does except for the removable portion of the slice.
+     pub fn without_removable_white_space(&self) -> Arc<Self> {
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index b7cbdafa3124b692d2e416c9be3406d091369a6b..c4d1fd7e3488eb0e2636267c7e96f46dc96cdb79 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -702,8 +702,23 @@ impl LineItemLayout<'_, '_> {
+         mut line_items: Vec<LineItem>,
+     ) -> (Vec<FragmentAndLogicalRect>, Option<Range<Au>>) {
+         self.find_reversed_text_at_line_edges(&mut line_items);
+-        let line_item_iterator = self.reorder_line_items_for_bidi(line_items);
+-        for item in line_item_iterator.into_iter().by_ref() {
++        let mut line_item_iterator = self.reorder_line_items_for_bidi(line_items).peekable();
++        // `text-overflow` decides what to hide for each item of the line.
++        let merge_text_runs = self.text_overflow.is_none();
++        let line_is_ltr = self.containing_block().style.writing_mode.is_bidi_ltr();
++        while let Some(mut item) = line_item_iterator.next() {
++            if merge_text_runs && let LineItem::TextRun(parent, text_run) = &mut item {
++                while line_item_iterator
++                    .next_if(|next| match next {
++                        LineItem::TextRun(next_parent, next_text_run) => {
++                            next_parent == parent && text_run.merge(next_text_run, line_is_ltr)
++                        },
++                        _ => false,
++                    })
++                    .is_some()
++                {}
++            }
++
+             // When preparing to lay out a new line item, start and end inline boxes, so that the current
+             // inline box state reflects the item's parent. Items in the line are not necessarily in tree
+             // order due to BiDi and other reordering so the inline box of the item could potentially be
+@@ -1581,6 +1596,65 @@ pub(super) struct TextRunLineItem {
+ }
+ 
+ impl TextRunLineItem {
++    /// Take `next`, the item after this one on the line, into this item if one
++    /// [`TextFragment`] can stand for both. Text breaks into an item for each word, each
++    /// space and sometimes each character, but those are slices of one shaped run. A
++    /// fragment for each costs time in every later pass over the fragment tree.
++    fn merge(&mut self, next: &Self, line_is_ltr: bool) -> bool {
++        if self.is_empty_for_text_cursor ||
++            next.is_empty_for_text_cursor ||
++            self.skip_justification != next.skip_justification ||
++            self.emphasis_mark.is_some() ||
++            next.emphasis_mark.is_some() ||
++            self.combination.is_some() ||
++            next.combination.is_some() ||
++            self.base_fragment_info.tag != next.base_fragment_info.tag ||
++            self.base_fragment_info.flags.bits() != next.base_fragment_info.flags.bits() ||
++            !Arc::ptr_eq(&self.text_fragment_run_data, &next.text_fragment_run_data) ||
++            !Arc::ptr_eq(&self.info.font_info, &next.info.font_info) ||
++            self.info.orientation != next.info.orientation ||
++            self.info.script != next.info.script
++        {
++            return false;
++        }
++        let (Some(slice), Some(next_slice)) =
++            (&mut self.shaped_text_slice, &next.shaped_text_slice)
++        else {
++            return false;
++        };
++
++        // The line is in order from its start to its end. Text that runs the other way
++        // has its later characters first.
++        let characters = &self.character_range_in_dom_node;
++        let next_characters = &next.character_range_in_dom_node;
++        let (joined, characters) = if slice.is_rtl() != line_is_ltr {
++            if characters.end != next_characters.start {
++                return false;
++            }
++            (
++                slice.joined_with_following(next_slice),
++                characters.start..next_characters.end,
++            )
++        } else {
++            if next_characters.end != characters.start {
++                return false;
++            }
++            (
++                next_slice.joined_with_following(slice),
++                next_characters.start..characters.end,
++            )
++        };
++        let Some(joined) = joined else {
++            return false;
++        };
++        match Arc::get_mut(slice) {
++            Some(slice) => *slice = joined,
++            None => *slice = Arc::new(joined),
++        }
++        self.character_range_in_dom_node = characters;
++        true
++    }
++
+     pub(super) fn advance(&self) -> Au {
+         match (&self.combination, &self.shaped_text_slice) {
+             (Some(combination), _) => combination.advance(),
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index f895ac803e95ee0886a3b533bd771ecb7101d5bd..36603961b8bc4929f5f187399cb2aa97dcb98939 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -574,8 +574,8 @@ impl TextFragment {
+     ///
+     /// Note that the given point may be outside the [`TextFragment`]'s content rect:
+     ///
+-    /// - If the point comes before the block-start of the [`TextFragment`] the first offset will be
+-    ///   returned.
++    /// - If the point comes before the block-start of the [`TextFragment`] the offset at its inline
++    ///   position will be returned.
+     /// - If the point comes after the block-end of the [`TextFragment`], `None` will be returned.
+     pub(crate) fn character_offset(
+         &self,
+@@ -614,12 +614,10 @@ impl TextFragment {
+             self.base.rect().size.to_untyped(),
+         );
+ 
+-        // If the click was far enough before the block-start of the fragment, then pick the first
+-        // index.
++        // A click before the block-start of the fragment picks the offset at its inline position,
++        // as one on the line does. A fragment can hold all the text of a line, so its first index
++        // is no longer the start of the nearest word.
+         let max_block_offset = size.block.scale_by(0.25);
+-        if logical_point.b < -max_block_offset {
+-            return Some(self.character_range_in_dom_node.start);
+-        }
+         // If the click was after the block-end the fragment, return `None`, which will cause the
+         // caller to move the cursor to the end.
+         //

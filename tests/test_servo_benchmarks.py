@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_benchmarks import SAVED, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
+from servo_benchmarks import HISTORIES, SAVED, SOURCES, add_run, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
 
 
 def result(status, *events):
@@ -47,6 +47,56 @@ class Benchmarks(unittest.TestCase):
 
     def test_crash_between_tests_names_no_test(self):
         self.assertIsNone(reduce(result("exit 1", start("A"), score("A", 4)))["stopped"])
+
+    def test_speedometer_times_become_scores(self):
+        data = {"A": {"mean": 50}, "A/Adding": {"mean": 30}, "Iteration-0-Total": {"mean": 9}, "Geomean": {"mean": 50},
+                "Score": {"mean": 20.1}}
+        found = reduce(result("ok", {"kind": "done", "data": data}))
+        self.assertEqual((found["score"], found["scores"], found["ms"]), (20.1, {"A": 20}, {"A": 50}))
+
+    def test_history_has_one_run_for_each_stage(self):
+        def entry(value, **more):
+            records = [{**sample("series", number, {}, ms={"A": value + number}, score=value), "report": "x"} for number in (0, 1)]
+            records[1].update(more)
+            return {"setup": {"suite": "speedometer", "source": SOURCES["speedometer"], "date": "2026-12-25", "machine": {}, "browsers": {"series": "Servo"}},
+                    "records": records}
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "speedometer.json"
+            for stage, value in (("flowedges", 5), ("builtin", 4), ("flowedges", 6)):
+                add_run(entry(value), stage, path)
+            add_run(entry(7, status="timeout"), "tryorder", path)
+            runs = json.loads(path.read_text())["runs"]
+            self.assertEqual([run["stage"] for run in runs], ["builtin", "flowedges", "tryorder"])
+            self.assertEqual(runs[1]["results"]["series"], {"scores": [6, 6], "ms": {"A": [6, 7]}})
+            self.assertEqual(runs[2]["results"]["series"], {"scores": [7, None], "ms": {"A": [7, None]}})
+            for bad in ({"alone": True}, {"skipped": ["B"]}):
+                with self.assertRaises(ValueError):
+                    add_run(entry(7, **bad), "tryorder", path)
+            other = entry(7)
+            other["setup"]["source"] = "abc"
+            with self.assertRaises(ValueError):
+                add_run(other, "tryorder", path)
+
+    def test_jetstream_history_has_times_and_the_tests_left_out(self):
+        records = [{**sample("series", 0, {"A": 50, "B": 100}, score=70), "report": "x"},
+                   {**sample("base", 0, {"A": 25}, score=25), "skipped": ["B"], "report": "x"}]
+        setup = {"suite": "jetstream", "source": SOURCES["jetstream"], "date": "2026-12-25", "machine": {},
+                 "browsers": {"series": "Servo", "base": "Servo"}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "jetstream.json"
+            add_run({"setup": setup, "records": records}, "builtin", path)
+            results = json.loads(path.read_text())["runs"][0]["results"]
+        self.assertEqual(results["series"], {"scores": [70], "ms": {"A": [100], "B": [50]}})
+        self.assertEqual(results["base"], {"scores": [25], "ms": {"A": [200]}, "skipped": ["B"]})
+
+    def test_saved_histories_have_the_browsers_they_need(self):
+        for run in [run for path in HISTORIES.values() if path.exists() for run in json.loads(path.read_text())["runs"]]:
+            self.assertLessEqual({"series", "base"}, set(run["results"]))
+            self.assertLessEqual(set(run["results"]), {"series", "base", "safari", "chrome", "firefox"})
+            for result in run["results"].values():
+                self.assertTrue(any(result["scores"]))
+                self.assertEqual({len(times) for times in result["ms"].values()}, {len(result["scores"])})
 
     def test_waiting_ends_at_a_failure(self):
         self.assertFalse(ended([start("A"), {"kind": "log", "msg": "ERROR"}], {}))

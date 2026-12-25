@@ -1,1 +1,0 @@
-**Don’t scroll a text field when all of its text gets selected.** The field went to the end of its text, where the caret is. No browser does that for `select()`, so the start of a long value stays visible. Drop with `scrolltocaret`.

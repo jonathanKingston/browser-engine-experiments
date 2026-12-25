@@ -19,6 +19,7 @@ from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
 WEBRTC = ("rtc", "libwebrtc")
+MEDIA = ("dummy", "gstreamer")
 # Completes the libwebrtc backend, which builds have used by default since.
 LIBWEBRTC_STAGE = "rtclibnotices"
 HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
@@ -83,6 +84,14 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "http": Crate("https://github.com/hyperium/http.git", "http", "1.5.0",
+                  "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"),
+    "httparse": Crate("https://github.com/seanmonstar/httparse.git", "httparse", "1.10.1",
+                      "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"),
+    "hyper": Crate("https://github.com/hyperium/hyper.git", "hyper", "1.13.0",
+                   "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"),
+    "url": Crate("https://github.com/servo/rust-url.git", "url", "2.5.9",
+                 "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a", "url"),
     "kurbo": Crate("https://github.com/linebender/kurbo.git", "kurbo", "0.13.1",
                    "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2", "kurbo"),
     "mozjs": Crate("https://github.com/servo/mozjs.git", "mozjs_sys", "153.8.0-0",
@@ -98,6 +107,8 @@ CRATES = {
                        "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"),
     "tiny-skia-path": Crate("https://github.com/linebender/tiny-skia.git", "tiny-skia-path", "0.12.0",
                             "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9", "path"),
+    "gif": Crate("https://github.com/image-rs/image-gif.git", "gif", "0.14.2",
+                 "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"),
 }
 
 
@@ -172,6 +183,8 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         repo = out / name
         if not repo.exists():
             checkout(repo, sources / name if sources else url, pins[name])
+            # Each stage writes the index twice. Its checksum takes longer than the patch.
+            git(repo, "config", "index.skipHash", "true")
         trees[name] = git(repo, "write-tree")
 
     base = {name: git(out / name, "rev-parse", "HEAD^{tree}") for name in repos}
@@ -184,15 +197,14 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         verify(out / name, pins[name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
         # apply --index updates only the named repositories. Check this patch's
-        # whitespace against its parent and the complete set of tree IDs at
-        # every step, without rescanning all the other working directories.
+        # whitespace and the complete set of tree IDs at every step, without
+        # rescanning all the working directories.
         for name, patch in stage["files"].items():
             if patch in historical:
                 subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
                                cwd=out / name, input=historical[patch], check=True)
             else:
                 git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
-            git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
             raise ValueError(f"Wrong staged tree after {stage['name']}")
@@ -224,6 +236,24 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
+def newest_clang():
+    """Return the suffix of the newest clang that can compile SpiderMonkey, or an empty one."""
+    versions = (f"-{number}" for number in range(40, 18, -1))
+    return next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+
+
+def engine_compilers():
+    """Name clang for a build of SpiderMonkey, unless the caller chose a compiler.
+
+    GCC, the default on Linux, leaves out an instruction that much of SpiderMonkey's speed depends on.
+    See servo/notes/javascript-speed.md.
+    """
+    suffix = newest_clang()
+    if platform.system() != "Linux" or not suffix or "CC" in os.environ or "CXX" in os.environ:
+        return {}
+    return {"CC": f"clang{suffix}", "CXX": f"clang++{suffix}"}
+
+
 def sanitizer_compilers(out, triple):
     """Write compilers that leave build scripts alone, and return the variables that name them.
 
@@ -231,8 +261,7 @@ def sanitizer_compilers(out, triple):
     them without the sanitizer's runtime. Their files are outside the target's own directory.
     A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
     """
-    versions = (f"-{number}" for number in range(40, 18, -1))
-    suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
+    suffix = newest_clang()
     # bindgen must read the headers of the libclang that it loads.
     resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
     found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
@@ -271,6 +300,27 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
+@contextmanager
+def local_gstreamer(engine, root):
+    """Point mach at a copy of the GStreamer framework for a while.
+
+    On macOS it only looks where the installer puts it, which takes an administrator."""
+    if not root:
+        yield
+        return
+    path = engine / "python/servo/platform/macos.py"
+    original = path.read_text()
+    text, count = re.subn(r'^GSTREAMER_ROOT = ".*"$', lambda _: f"GSTREAMER_ROOT = {json.dumps(str(root))}",
+                          original, flags=re.MULTILINE)
+    if count != 1:
+        raise ValueError(f"Unexpected GStreamer path in {path}")
+    try:
+        path.write_text(text)
+        yield
+    finally:
+        path.write_text(original)
+
+
 def default_webrtc(stage, pins=PINS, sanitizer=None):
     names = ["base", *(item["name"] for item in pins["patches"])]
     # Sanitizers can't check a prebuilt library.
@@ -287,7 +337,7 @@ def engine_variables(out, crates):
     library = json.loads(record.read_text()) if record.exists() else {}
     if (library.get("tree") != git(out / "mozjs", "write-tree")
             or library["system"] != f"{platform.machine()}-{platform.system()}"):
-        return {"MOZJS_FROM_SOURCE": "1"}
+        return {"MOZJS_FROM_SOURCE": "1", **engine_compilers()}
     archive = out / "mozjs-library" / f"{library['sha256']}.tar.gz"
     if not archive.exists():
         archive.parent.mkdir(exist_ok=True)
@@ -301,16 +351,23 @@ def engine_variables(out, crates):
     return {"MOZJS_ARCHIVE": str(archive)}
 
 
-def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None):
-    """Name a build after its stage, and after its WebRTC backend if that is not the default."""
+def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None, media_stack="dummy"):
+    """Name a build after its stage, and after its WebRTC and media backends if they are not the defaults."""
     backend = "" if webrtc in (None, default_webrtc(stage, pins, sanitizer)) else f"-{webrtc}"
-    return stage + backend + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else "")
+    media = "" if media_stack == "dummy" else f"-{media_stack}"
+    return stage + backend + media + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else "")
 
 
 def built_webrtc(binary):
     """Read the backend from a build. Only libwebrtc has the names of its field trials."""
     with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
+
+
+def built_media(binary):
+    """Read the media backend from a build. Only GStreamer builds name its library."""
+    with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return "gstreamer" if data.find(b"libgstreamer-1.0") >= 0 else "dummy"
 
 
 @functools.cache
@@ -343,7 +400,8 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
                         *webrtc_features(webrtc), "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None,
+          gstreamer=None):
     engine = out / "servo"
     webrtc = webrtc or default_webrtc(name, pins, sanitizer)
     active = source_pins(pins)[name]
@@ -359,7 +417,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
         quick.update(sanitizer_compilers(out, triple))
     # A sanitizer also has to see the code of SpiderMonkey, so mach compiles it.
     env = dict(os.environ, **quick, **({} if sanitizer else engine_variables(out, crates)))
-    with local_sources(out, crates, pins) as config:
+    with local_sources(out, crates, pins) as config, local_gstreamer(engine, gstreamer):
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, *webrtc_features(webrtc), "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
@@ -368,7 +426,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
     if sanitizer:
         # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
         built = engine / "target" / triple / "release"
-    binary = target / binary_name(name, webrtc, pins, optimized, sanitizer)
+    binary = target / binary_name(name, webrtc, pins, optimized, sanitizer, media_stack)
     shutil.copy2(built / "servoshell", binary)
     print(binary)
 
@@ -394,14 +452,18 @@ def main():
     parser.add_argument("--sanitizer", choices=["asan", "tsan"],
                         help="build with AddressSanitizer or ThreadSanitizer, and save STAGE-asan or STAGE-tsan")
     parser.add_argument("--jobs", type=int, default=12)
-    parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
-                        help="media backend to build")
+    parser.add_argument("--media-stack", choices=MEDIA, default="dummy",
+                        help="media backend to build. Full runs use gstreamer, which is saved as STAGE-gstreamer")
+    parser.add_argument("--gstreamer", type=Path, metavar="DIR",
+                        help="GStreamer.framework/Versions/1.0 to build with on macOS, if it is not installed")
     parser.add_argument("--webrtc", choices=WEBRTC,
                         help=f"WebRTC backend to build, by default libwebrtc from {LIBWEBRTC_STAGE} on and rtc "
                              "before it. The other one is saved as STAGE-rtc or STAGE-libwebrtc")
     args = parser.parse_args()
     if args.sanitizer and args.optimized:
         parser.error("--sanitizer has its own build settings")
+    if args.gstreamer and args.media_stack != "gstreamer":
+        parser.error("--gstreamer needs --media-stack gstreamer")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     data = args.series and args.series.resolve()
@@ -417,7 +479,7 @@ def main():
         lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack, args.webrtc or "rtc")
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer,
-              webrtc=args.webrtc)
+              webrtc=args.webrtc, gstreamer=args.gstreamer and args.gstreamer.resolve())
 
 
 if __name__ == "__main__":

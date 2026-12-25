@@ -1,0 +1,736 @@
+Subject: [PATCH] servo: Support -webkit-text-stroke
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 2c64c0de357fecaee2905766180b59044394c11c..e17652a76da7a62b2193d11eefef5613d92a6e0d 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -263,6 +263,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.webkit-text-fill-color.enabled",
+         preferences.layout_css_webkit_text_fill_color_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.webkit-text-stroke.enabled",
++        preferences.layout_css_webkit_text_stroke_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.text-combine-upright.enabled",
+         preferences.layout_css_writing_mode_enabled
+@@ -674,6 +678,8 @@ pub struct Preferences {
+     /// Enable the `view-transition-name` property without view transitions.
+     pub layout_css_view_transitions_enabled: bool,
+     pub layout_css_webkit_text_fill_color_enabled: bool,
++    /// Enable `-webkit-text-stroke` and its longhands.
++    pub layout_css_webkit_text_stroke_enabled: bool,
+     /// Enable the `white-space-trim` CSS property, also as a part of `white-space`.
+     pub layout_css_white_space_trim_enabled: bool,
+     pub layout_css_word_break_break_word_enabled: bool,
+@@ -1009,6 +1015,7 @@ impl Preferences {
+             layout_css_view_transition_class_enabled: false,
+             layout_css_view_transitions_enabled: false,
+             layout_css_webkit_text_fill_color_enabled: false,
++            layout_css_webkit_text_stroke_enabled: false,
+             layout_css_white_space_trim_enabled: false,
+             layout_css_word_break_break_word_enabled: false,
+             layout_css_wrap_inside_enabled: false,
+diff --git a/components/fonts/color_glyph_painter.rs b/components/fonts/color_glyph_painter.rs
+index 5dfda51eec60063481e1d0e8f2ca343ffa64249c..464d869bf6530d356e361b7e69ca11870e911df5 100644
+--- a/components/fonts/color_glyph_painter.rs
++++ b/components/fonts/color_glyph_painter.rs
+@@ -188,14 +188,7 @@ impl<'a> GraphState<'a> {
+         let outlines = &self.outlines;
+         self.outline_cache
+             .entry(glyph)
+-            .or_insert_with(|| {
+-                let mut path = OutlinePath(BezPath::new());
+-                outlines
+-                    .get(glyph)?
+-                    .draw(&DrawOptions::new(), Default::default(), &mut path)
+-                    .ok()?;
+-                Some(Rc::new(path.0))
+-            })
++            .or_insert_with(|| draw_outline(outlines, glyph).map(Rc::new))
+             .clone()
+     }
+ 
+@@ -741,6 +734,16 @@ fn color_at(stops: &[peniko::ColorStop], offset: f32) -> Option<Color> {
+     )
+ }
+ 
++/// The outline of a glyph in font units, if it has one.
++pub(crate) fn draw_outline(outlines: &OutlineGlyphs, glyph: GlyphId) -> Option<BezPath> {
++    let mut path = OutlinePath(BezPath::new());
++    outlines
++        .get(glyph)?
++        .draw(&DrawOptions::new(), Default::default(), &mut path)
++        .ok()?;
++    Some(path.0)
++}
++
+ /// Collects an outline as a path.
+ struct OutlinePath(BezPath);
+ 
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index d9adf384849c45f163cf64e8d5d4611d1c15d82b..cfba342ba531a334f59deb37b382335144b5f605 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -17,6 +17,7 @@ mod math;
+ pub mod platform; // Public because integration tests need this
+ mod shapers;
+ mod spacing_trim;
++mod stroked_glyph;
+ mod system_font_service;
+ mod system_font_service_proxy;
+ 
+@@ -43,6 +44,7 @@ pub use platform::font_list::fallback_font_families;
+ pub use read_fonts::tables::math::StretchAxis as MathStretchAxis;
+ pub(crate) use shapers::*;
+ pub use spacing_trim::PunctuationClass;
++pub use stroked_glyph::StrokedGlyph;
+ pub use system_font_service::SystemFontService;
+ pub use system_font_service_proxy::SystemFontServiceProxy;
+ use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
+diff --git a/components/fonts/stroked_glyph.rs b/components/fonts/stroked_glyph.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c30ca3ca368e9ed23c3712f044fca02ff5fa7099
+--- /dev/null
++++ b/components/fonts/stroked_glyph.rs
+@@ -0,0 +1,81 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The strokes of glyphs, which WebRender cannot paint.
++
++use kurbo::{Affine, BezPath, Join, Rect, Shape, Stroke, StrokeOpts};
++use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources, kurbo, peniko};
++
++use crate::GlyphId;
++use crate::color_glyph_painter::draw_outline;
++use crate::font::Font;
++
++/// How far the edges of a stroke can be from their exact place, in pixels.
++const TOLERANCE: f64 = 0.05;
++
++/// Coordinates beyond this are not painted. The rasterizer uses single precision.
++const MAX_COORDINATE: f64 = (1 << 16) as f64;
++
++/// The stroke along the outline of a glyph, in pixels with a downward y axis.
++pub struct StrokedGlyph {
++    path: BezPath,
++    bounds: Rect,
++}
++
++impl StrokedGlyph {
++    /// The smallest rectangle around the stroke.
++    pub fn bounds(&self) -> Rect {
++        self.bounds
++    }
++
++    /// Paint the stroke in white to an image with the given width and height. The result has
++    /// premultiplied RGBA pixels.
++    pub fn paint(&self, transform: Affine, (width, height): (u16, u16)) -> Vec<u8> {
++        let settings = RenderSettings {
++            num_threads: 0,
++            ..Default::default()
++        };
++        let mut context = RenderContext::new_with(width, height, settings);
++        context.set_transform(transform);
++        context.set_paint(peniko::Color::WHITE);
++        context.fill_path(&self.path);
++        let mut pixmap = Pixmap::new(width, height);
++        context.render(&mut pixmap, &mut Resources::default());
++        pixmap.data_as_u8_slice().to_vec()
++    }
++}
++
++impl Font {
++    /// The stroke of a glyph, or `None` if it has no outline. The transform converts from an
++    /// upward y axis and a font size of one to pixels with a downward y axis. The width is in
++    /// pixels.
++    ///
++    /// TODO: This uses the outline without synthetic bold.
++    pub fn stroked_glyph(
++        &self,
++        glyph_id: GlyphId,
++        transform: Affine,
++        width: f64,
++    ) -> Option<StrokedGlyph> {
++        let font = self.skrifa_font();
++        let scale = f64::from(font.units_per_em()).recip();
++        let path = transform *
++            Affine::scale(scale) *
++            draw_outline(&font.outline_glyphs(), glyph_id.into())?;
++        let is_paintable = |bounds: Rect| {
++            // Comparisons with NaN are false.
++            bounds.x0 >= -MAX_COORDINATE &&
++                bounds.y0 >= -MAX_COORDINATE &&
++                bounds.x1 <= MAX_COORDINATE &&
++                bounds.y1 <= MAX_COORDINATE
++        };
++        if path.is_empty() || !is_paintable(path.control_box().inflate(width, width)) {
++            return None;
++        }
++        let stroke = Stroke::new(width).with_join(Join::Miter);
++        let path = kurbo::stroke(path, &stroke, &StrokeOpts::default(), TOLERANCE);
++        let bounds = path.bounding_box();
++        is_paintable(bounds).then_some(StrokedGlyph { path, bounds })
++    }
++}
+diff --git a/components/layout/display_list/color_glyph_images.rs b/components/layout/display_list/color_glyph_images.rs
+index 8f529ec344194819390781c818941d335d036746..e7b2417fa4f744e54a1e9c0bd03830eb129a608f 100644
+--- a/components/layout/display_list/color_glyph_images.rs
++++ b/components/layout/display_list/color_glyph_images.rs
+@@ -22,12 +22,14 @@ use style::color::AbsoluteColor;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D};
+ use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
+ 
++use super::stroked_glyph_images::StrokedGlyphImages;
++
+ /// The largest width and height of an image. Larger glyphs are scaled up.
+-const MAX_IMAGE_SIZE: f64 = 2048.0;
++pub(super) const MAX_IMAGE_SIZE: f64 = 2048.0;
+ 
+ /// The largest number of pixels in the images of a display list, which take up 128 MiB. If the
+ /// images are larger than that, all of them get a lower resolution.
+-const MAX_PIXELS: f64 = (1 << 25) as f64;
++pub(super) const MAX_PIXELS: f64 = (1 << 25) as f64;
+ 
+ /// The largest number of pixels that all paint operations of the images of a display list cover.
+ /// A single glyph can cover its area thousands of times. This also lowers the resolution.
+@@ -153,6 +155,8 @@ pub(crate) struct ColorGlyphImages {
+     /// The number of operations for all glyphs and images of the current display list. This
+     /// includes those that are cached, so that the result does not depend on earlier ones.
+     operations: usize,
++    /// The images for the strokes of ordinary glyphs.
++    pub(super) strokes: StrokedGlyphImages,
+ }
+ 
+ impl ColorGlyphImages {
+@@ -161,10 +165,11 @@ impl ColorGlyphImages {
+         self.display_list += 1;
+         self.operations = 0;
+         self.current_palettes.clear();
++        self.strokes.begin();
+     }
+ 
+     pub(crate) fn is_empty(&self) -> bool {
+-        self.images.is_empty()
++        self.images.is_empty() && self.strokes.is_empty()
+     }
+ 
+     /// Find or create the image of a glyph with its origin at the given point.
+@@ -399,32 +404,23 @@ impl ColorGlyphImages {
+                     pixel.fill(pixel[3]);
+                 }
+             }
+-            let descriptor = ImageDescriptor::new(
+-                i32::from(size.0),
+-                i32::from(size.1),
+-                ImageFormat::RGBA8,
+-                ImageDescriptorFlags::empty(),
+-            );
+-            let data = SerializableImageData::Raw(GenericSharedMemory::from_vec(data));
+-            if is_new {
+-                ImageUpdate::AddImage(image.key, descriptor, data, false)
+-            } else {
+-                ImageUpdate::UpdateImage(image.key, descriptor, data, None)
+-            }
++            image_update(image.key, size, data, is_new)
+         };
+-        match thread_pool {
++        let mut updates: Vec<_> = match thread_pool {
+             Some(thread_pool) if images.len() > 1 => {
+                 thread_pool.install(|| images.into_par_iter().map(paint).collect())
+             },
+             _ => images.into_iter().map(paint).collect(),
+-        }
++        };
++        updates.extend(self.strokes.paint(thread_pool));
++        updates
+     }
+ 
+     /// Forget what neither the current display list nor the previous one uses. The previous one
+     /// can still be on the screen.
+     pub(crate) fn remove_unused(&mut self) -> Vec<ImageUpdate> {
+         let is_used = |last_used: usize| last_used + 1 >= self.display_list;
+-        let unused = self
++        let mut unused: Vec<_> = self
+             .images
+             .extract_if(|_, image| !is_used(image.last_used))
+             .map(|(_, image)| ImageUpdate::DeleteImage(image.key))
+@@ -432,22 +428,46 @@ impl ColorGlyphImages {
+         self.fonts.retain(|_, font| is_used(font.last_used));
+         self.palettes
+             .retain(|_, (_, last_used)| is_used(*last_used));
++        unused.extend(self.strokes.remove_unused());
+         unused
+     }
+ 
+     /// Forget everything.
+     pub(crate) fn remove_all(&mut self) -> Vec<ImageUpdate> {
++        let strokes = self.strokes.remove_all();
+         std::mem::take(self)
+             .images
+             .into_values()
+             .map(|image| ImageUpdate::DeleteImage(image.key))
++            .chain(strokes)
+             .collect()
+     }
+ }
+ 
++/// Add or replace an image that has premultiplied RGBA pixels.
++pub(super) fn image_update(
++    key: ImageKey,
++    (width, height): (u16, u16),
++    pixels: Vec<u8>,
++    is_new: bool,
++) -> ImageUpdate {
++    let descriptor = ImageDescriptor::new(
++        i32::from(width),
++        i32::from(height),
++        ImageFormat::RGBA8,
++        ImageDescriptorFlags::empty(),
++    );
++    let data = SerializableImageData::Raw(GenericSharedMemory::from_vec(pixels));
++    if is_new {
++        ImageUpdate::AddImage(key, descriptor, data, false)
++    } else {
++        ImageUpdate::UpdateImage(key, descriptor, data, None)
++    }
++}
++
+ /// How much larger than usual the images have to be for text with the given transform. This is
+ /// rounded up, except that there is no difference if the transform does not scale.
+-fn raster_scale(transform: &LayoutTransform) -> f32 {
++pub(super) fn raster_scale(transform: &LayoutTransform) -> f32 {
+     let scale =
+         f32::hypot(transform.m11, transform.m12).max(f32::hypot(transform.m21, transform.m22));
+     if !scale.is_finite() {
+diff --git a/components/layout/display_list/custom_highlight.rs b/components/layout/display_list/custom_highlight.rs
+index deee61b9f60e1f76c355779b8ba0d1d5d673ec40..6b78346d81cf306fd382d4e92d0bf5672f125d39 100644
+--- a/components/layout/display_list/custom_highlight.rs
++++ b/components/layout/display_list/custom_highlight.rs
+@@ -389,6 +389,27 @@ impl TextFragment {
+             .collect()
+     }
+ 
++    /// The glyphs to stroke in each color. The text of a highlight with a style of its own has the
++    /// stroke of that style, which is always the initial value of `-webkit-text-stroke-width`, as
++    /// highlights don't support it.
++    pub(super) fn highlighted_glyphs_with_stroke(
++        &self,
++        parts: &[HighlightedPart],
++        glyphs: &[GlyphInstance],
++        stroke_color: AbsoluteColor,
++    ) -> Vec<(Vec<GlyphInstance>, AbsoluteColor)> {
++        let get_color = |part: &HighlightedPart| {
++            let mut highlights = part.layers.iter().flatten();
++            highlights
++                .all(|(highlight, _)| highlight.has_default_colors)
++                .then(|| part.color.unwrap_or(stroke_color))
++        };
++        merge_parts(parts, get_color)
++            .into_iter()
++            .map(|(characters, _, color)| (self.glyphs_for_characters(glyphs, &characters), color))
++            .collect()
++    }
++
+     fn baseline_part(
+         &self,
+         baseline: &Box2D<Au, StyloCSSPixel>,
+@@ -581,6 +602,7 @@ impl TextFragment {
+             push_shadows(builder, common.spatial_id, self.horizontal_scale());
+         }
+         builder.push_glyphs(state, common, glyph_bounds, glyphs, self, None);
++        builder.push_glyph_strokes(state, common, glyphs, self, None);
+         builder.wr().pop_all_shadows();
+     }
+ }
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index d372de34aaf2d717c67c7639df4291cfdd344d5b..7a9adb2171afc467e3fb219df1e49a2c4e61102b 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -54,6 +54,7 @@ use style::values::computed::{
+ use style::values::generics::NonNegative;
+ use style::values::generics::color::ColorOrAuto;
+ use style::values::generics::rect::Rect as StyleRect;
++use style::values::specified::svg::{PAINT_ORDER_COUNT, PaintOrder};
+ use style::values::specified::text::TextDecorationLine;
+ use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
+ use webrender_api::units::{
+@@ -112,6 +113,7 @@ mod scroll_snap;
+ mod snapshot;
+ mod stacking_context;
+ mod sticky;
++mod stroked_glyph_images;
+ 
+ pub(crate) use color_glyph_images::ColorGlyphImages;
+ use color_glyph_images::{ColorGlyphImage, ColorGlyphRun};
+@@ -124,6 +126,7 @@ pub(crate) use paint_timing_handler::{
+ pub(crate) use scroll_snap::ScrollSnapState;
+ pub(crate) use snapshot::{CapturedNodes, SnapshotAreaCollector};
+ pub(crate) use stacking_context::*;
++use stroked_glyph_images::StrokedGlyphRun;
+ 
+ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
+ 
+@@ -2021,6 +2024,69 @@ impl DisplayListBuilder<'_> {
+         self.push_glyph_layers(common, bounds, font_key, &mut layers);
+     }
+ 
++    /// Push the strokes of `-webkit-text-stroke`, which are centered on the outlines of the glyphs.
++    /// Color glyphs have none. Without a color, this only pushes something that casts shadows.
++    ///
++    /// <https://compat.spec.whatwg.org/#the-webkit-text-stroke>
++    fn push_glyph_strokes(
++        &mut self,
++        state: &TraversalState,
++        common: &CommonItemProperties,
++        glyphs: &[GlyphInstance],
++        fragment: &TextFragment,
++        stroke_color: Option<ColorF>,
++    ) {
++        let width = fragment
++            .style()
++            .get_inherited_text()
++            ._webkit_text_stroke_width;
++        if width <= Au::zero() || stroke_color.is_some_and(|color| color.a == 0.0) {
++            return;
++        }
++        let run = StrokedGlyphRun {
++            font: &fragment.font,
++            width: width.to_f32_px(),
++            orientation: fragment.color_glyph_orientation(),
++            transform: self
++                .paint_info
++                .scroll_tree
++                .cumulative_node_to_root_transform(state.spatial_id)
++                .to_transform()
++                .into_owned(),
++            device_pixel_ratio: self.device_pixel_ratio.get(),
++        };
++        let color_glyphs = fragment.font.color_glyphs();
++        for glyph in glyphs {
++            let is_color_glyph = color_glyphs.as_ref().is_some_and(|color_glyphs| {
++                color_glyphs.is_painted(glyph.index) ||
++                    color_glyphs.layer_count(glyph.index).is_some()
++            });
++            if is_color_glyph {
++                continue;
++            }
++            let Some((key, rect)) = self.color_glyph_images.strokes.get(
++                &run,
++                glyph.index,
++                glyph.point,
++                &*self.image_resolver.image_cache,
++            ) else {
++                continue;
++            };
++            let common = CommonItemProperties {
++                clip_rect: rect,
++                ..*common
++            };
++            self.wr().push_image(
++                &common,
++                rect,
++                wr::ImageRendering::Auto,
++                wr::AlphaType::PremultipliedAlpha,
++                key,
++                stroke_color.unwrap_or(ColorF::TRANSPARENT),
++            );
++        }
++    }
++
+     /// Push glyphs that each have a color, and remove them from the vector.
+     fn push_glyph_layers(
+         &mut self,
+@@ -2067,6 +2133,15 @@ impl TextFragment {
+     }
+ }
+ 
++/// <https://svgwg.org/svg2-draft/painting.html#PaintOrder>
++fn paints_stroke_before_fill(style: &ComputedValues) -> bool {
++    let order = style.get_inherited_svg().paint_order;
++    (0..PAINT_ORDER_COUNT)
++        .map(|position| order.order_at(position))
++        .find(|paint| matches!(paint, PaintOrder::Fill | PaintOrder::Stroke)) ==
++        Some(PaintOrder::Stroke)
++}
++
+ impl InspectorHighlight {
+     fn register_fragment_of_highlighted_dom_node(
+         &mut self,
+@@ -2363,6 +2438,36 @@ impl Fragment {
+         let glyph_fill_color =
+             parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
+ 
++        let inherited_text = parent_style.get_inherited_text();
++        let has_stroke = inherited_text._webkit_text_stroke_width > Au::zero();
++        let build_strokes = |builder: &mut DisplayListBuilder| {
++            let color = parent_style.resolve_color(&inherited_text._webkit_text_stroke_color);
++            let glyphs = std::mem::take(&mut builder.glyph_buffer);
++            let push = |builder: &mut DisplayListBuilder, glyphs: &[GlyphInstance], color| {
++                builder.push_glyph_strokes(
++                    state,
++                    &glyph_common,
++                    glyphs,
++                    fragment,
++                    Some(rgba(color)),
++                )
++            };
++            if is_highlighted {
++                for (glyphs, color) in
++                    fragment.highlighted_glyphs_with_stroke(&highlighted_parts, &glyphs, color)
++                {
++                    push(builder, &glyphs, color);
++                }
++            } else {
++                push(builder, &glyphs, color);
++            }
++            builder.glyph_buffer = glyphs;
++        };
++        let strokes_first = has_stroke && paints_stroke_before_fill(&parent_style);
++        if strokes_first {
++            build_strokes(builder);
++        }
++
+         if is_highlighted {
+             for (glyphs, color) in fragment.highlighted_glyphs(
+                 &highlighted_parts,
+@@ -2390,6 +2495,9 @@ impl Fragment {
+             );
+             builder.glyph_buffer = glyphs;
+         }
++        if has_stroke && !strokes_first {
++            build_strokes(builder);
++        }
+ 
+         fragment.build_emphasis_marks(
+             builder,
+diff --git a/components/layout/display_list/stroked_glyph_images.rs b/components/layout/display_list/stroked_glyph_images.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd7da1443084307de5f04656bbc823fd7641a11e
+--- /dev/null
++++ b/components/layout/display_list/stroked_glyph_images.rs
+@@ -0,0 +1,209 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Images for `-webkit-text-stroke`, since WebRender can only fill glyphs. The images are white,
++//! and WebRender multiplies them with the color of the stroke or of a shadow.
++
++use fonts::{Font, FontRef, StrokedGlyph};
++use kurbo::{Affine, Rect};
++use net_traits::image_cache::ImageCache;
++use paint_api::ImageUpdate;
++use rayon::iter::{IntoParallelIterator, ParallelIterator};
++use rustc_hash::FxHashMap;
++use webrender_api::ImageKey;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D};
++
++use super::color_glyph_images::{MAX_IMAGE_SIZE, MAX_PIXELS, image_update, raster_scale};
++
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++struct ImageId {
++    /// The font, which the image keeps alive.
++    font: *const Font,
++    glyph_id: u32,
++    /// The bits of the transform from a font size of one to pixels, which has no translation.
++    transform: [u64; 4],
++    /// The bits of the width in pixels.
++    width: u64,
++}
++
++struct CachedImage {
++    _font: FontRef,
++    last_used: usize,
++    /// This is `None` if the glyph has no outline.
++    image: Option<StrokeImage>,
++}
++
++struct StrokeImage {
++    key: ImageKey,
++    /// The place of the image relative to the origin of the glyph, in pixels.
++    bounds: Rect,
++    /// What is still to be painted.
++    glyph: Option<StrokedGlyph>,
++}
++
++impl StrokeImage {
++    fn delete(self) -> Option<ImageUpdate> {
++        self.glyph
++            .is_none()
++            .then_some(ImageUpdate::DeleteImage(self.key))
++    }
++}
++
++/// How to paint the strokes of some glyphs that have the same font and style.
++pub(super) struct StrokedGlyphRun<'a> {
++    pub font: &'a FontRef,
++    /// The width of the stroke in CSS pixels.
++    pub width: f32,
++    /// The transform from upright glyphs to glyphs in the orientation of the text, both with an
++    /// upward y axis.
++    pub orientation: Affine,
++    /// The transform from the text to the root of the document.
++    pub transform: LayoutTransform,
++    pub device_pixel_ratio: f32,
++}
++
++/// The images of the strokes in a document. They are kept for as long as consecutive display lists
++/// use them.
++#[derive(Default)]
++pub(super) struct StrokedGlyphImages {
++    /// The number of display lists so far.
++    display_list: usize,
++    images: FxHashMap<ImageId, CachedImage>,
++    /// The number of pixels in all images of the current display list.
++    pixels: f64,
++}
++
++impl StrokedGlyphImages {
++    /// Prepare for a new display list.
++    pub(super) fn begin(&mut self) {
++        self.display_list += 1;
++        self.pixels = 0.0;
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.images.is_empty()
++    }
++
++    /// Find or create the image for the stroke of a glyph with its origin at the given point.
++    pub(super) fn get(
++        &mut self,
++        run: &StrokedGlyphRun,
++        glyph_id: u32,
++        origin: LayoutPoint,
++        image_cache: &dyn ImageCache,
++    ) -> Option<(ImageKey, LayoutRect)> {
++        let pixels_per_layout_pixel = run.device_pixel_ratio * raster_scale(&run.transform);
++        let scale = f64::from(pixels_per_layout_pixel);
++        let font_size = f64::from(run.font.descriptor.pt_size.to_f32_px()) * scale;
++        let width = f64::from(run.width) * scale;
++        let transform = Affine::scale_non_uniform(font_size, -font_size) * run.orientation;
++        let coefficients = transform.as_coeffs();
++        let id = ImageId {
++            font: &***run.font,
++            glyph_id,
++            transform: [0, 1, 2, 3].map(|index| coefficients[index].to_bits()),
++            width: width.to_bits(),
++        };
++
++        let cached = self.images.entry(id).or_insert_with(|| {
++            let image = run
++                .font
++                .stroked_glyph(glyph_id, transform, width)
++                .and_then(|glyph| {
++                    Some(StrokeImage {
++                        key: image_cache.get_image_key()?,
++                        // Ordinary glyphs are at whole pixels as well.
++                        bounds: glyph.bounds().expand(),
++                        glyph: Some(glyph),
++                    })
++                });
++            CachedImage {
++                _font: run.font.clone(),
++                last_used: 0,
++                image,
++            }
++        });
++        if cached.last_used != self.display_list {
++            if let Some(image) = &cached.image {
++                let (width, height) = image_size(image.bounds);
++                let pixels = self.pixels + f64::from(width) * f64::from(height);
++                // Leave out strokes that need too much memory.
++                if pixels > MAX_PIXELS {
++                    return None;
++                }
++                self.pixels = pixels;
++            }
++            cached.last_used = self.display_list;
++        }
++        let image = cached.image.as_ref()?;
++
++        let offset = LayoutVector2D::new(image.bounds.x0 as f32, image.bounds.y0 as f32);
++        let size = LayoutSize::new(image.bounds.width() as f32, image.bounds.height() as f32);
++        Some((
++            image.key,
++            LayoutRect::from_origin_and_size(
++                origin + offset / pixels_per_layout_pixel,
++                size / pixels_per_layout_pixel,
++            ),
++        ))
++    }
++
++    /// Paint the images that have not been painted yet.
++    pub(super) fn paint(&mut self, thread_pool: Option<&rayon::ThreadPool>) -> Vec<ImageUpdate> {
++        let images: Vec<_> = self
++            .images
++            .values_mut()
++            .filter(|image| image.last_used == self.display_list)
++            .filter_map(|image| {
++                let image = image.image.as_mut()?;
++                Some((image.key, image.bounds, image.glyph.take()?))
++            })
++            .collect();
++        let paint = |(key, bounds, glyph): (ImageKey, Rect, StrokedGlyph)| {
++            let size = image_size(bounds);
++            let scale = Affine::scale_non_uniform(
++                f64::from(size.0) / bounds.width(),
++                f64::from(size.1) / bounds.height(),
++            );
++            let transform = scale * Affine::translate(-bounds.origin().to_vec2());
++            image_update(
++                key,
++                size,
++                glyph.paint(transform, size),
++                true, /* is_new */
++            )
++        };
++        match thread_pool {
++            Some(thread_pool) if images.len() > 1 => {
++                thread_pool.install(|| images.into_par_iter().map(paint).collect())
++            },
++            _ => images.into_iter().map(paint).collect(),
++        }
++    }
++
++    /// Forget what neither the current display list nor the previous one uses. The previous one
++    /// can still be on the screen.
++    pub(super) fn remove_unused(&mut self) -> Vec<ImageUpdate> {
++        self.images
++            .extract_if(|_, image| image.last_used + 1 < self.display_list)
++            .filter_map(|(_, image)| image.image?.delete())
++            .collect()
++    }
++
++    /// Forget everything.
++    pub(super) fn remove_all(&mut self) -> Vec<ImageUpdate> {
++        std::mem::take(self)
++            .images
++            .into_values()
++            .filter_map(|image| image.image?.delete())
++            .collect()
++    }
++}
++
++/// The width and height of an image. Larger glyphs are scaled up.
++fn image_size(bounds: Rect) -> (u16, u16) {
++    let scale = (MAX_IMAGE_SIZE / bounds.width().max(bounds.height())).min(1.0);
++    let size = |length: f64| (length * scale).ceil().clamp(1.0, MAX_IMAGE_SIZE) as u16;
++    (size(bounds.width()), size(bounds.height()))
++}
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index e55be3cbed8768c14e94a31b568e1a26e0ef7106..b66ae90e360ffc0c2a24a112d3534fc228c48ac3 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -118,6 +118,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_view_transition_class_enabled",
+     "layout_css_view_transitions_enabled",
+     "layout_css_webkit_text_fill_color_enabled",
++    "layout_css_webkit_text_stroke_enabled",
+     "layout_css_white_space_trim_enabled",
+     "layout_css_word_break_break_word_enabled",
+     "layout_css_wrap_inside_enabled",

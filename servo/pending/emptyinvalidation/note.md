@@ -1,1 +1,0 @@
-**Restyle siblings when `:empty` changes.** Adding the first child to an element, or removing its last, restyled that element only. `:empty + p` kept the old style. The siblings that follow are now restyled when a selector used `:empty` for the element. Drop when upstream invalidates siblings for `:empty`.

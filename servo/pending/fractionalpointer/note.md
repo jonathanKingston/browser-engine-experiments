@@ -1,1 +1,0 @@
-**Report fractional positions in pointer events.** Mouse events keep whole pixels, as in other browsers. Turn off `compat_whole_mouse_coordinates_enabled` for fractions in all of them, as specified. Send upstream.

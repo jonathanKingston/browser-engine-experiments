@@ -1,0 +1,417 @@
+Subject: [PATCH] servo: Start animations in a use copy from its own styles
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 8448c4c0e2fbb40ee01fc53acb2f9180db9acd7e..21efefbc369f7e0e6a6e26a57ce28c69ed8db62a 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -66,11 +66,11 @@ use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::pref;
+ use servo_url::ServoUrl;
+-use style::animation::{AnimationCommit, DocumentAnimationSet};
++use style::animation::{AnimationCommit, AnimationSetKey, DocumentAnimationSet};
+ use style::computed_value_flags::ComputedValueFlags;
+ use style::context::{
+-    BeforeQueryStyles, QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters,
+-    SharedStyleContext,
++    BeforeQueryStyles, CascadeInputs, QuirksMode, RegisteredSpeculativePainter,
++    RegisteredSpeculativePainters, SharedStyleContext,
+ };
+ use style::data::ElementStyles;
+ use style::device::Device;
+@@ -87,15 +87,18 @@ use style::invalidation::viewport_units;
+ use style::media_queries::{MediaList, MediaType};
+ use style::properties::style_structs::Font;
+ use style::properties::{
+-    ComputedValues, LonghandId, NonCustomPropertyId, PropertyDeclaration, PropertyId, ShorthandId,
++    CascadeReparenting, ComputedValues, LonghandId, NonCustomPropertyId, PropertyDeclaration,
++    PropertyId, ShorthandId,
+ };
+ use style::queries::values::{
+     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+ };
++use style::rule_tree::{CascadeLevel, CascadeOrigin};
+ use style::selector_parser::{PseudoElement, Snapshot, SnapshotMap};
+ use style::servo::media_features::PointerCapabilities;
+ use style::shared_lock::{SharedRwLock, StylesheetGuards};
+ use style::stylesheets::container_rule::ContainerConditions;
++use style::stylesheets::layer_rule::LayerOrder;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+ use style::stylesheets::{
+     CssRule, DocumentStyleSheet, LockedFontFaceRule, NavigationType, Origin, Stylesheet,
+@@ -1117,6 +1120,77 @@ impl Layout for LayoutThread {
+         )
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_copied_element_style(
++        &self,
++        node: TrustedNodeAddress,
++        parent: &ComputedValues,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++    ) -> Option<ServoArc<ComputedValues>> {
++        self.with_style_query(
++            node,
++            animations,
++            animation_timeline_value,
++            |context, node| {
++                let element = node.as_element()?;
++                element.style_data()?;
++                let style = element.style(context);
++                // SAFETY: See `query_animation_commit_styles`.
++                let element = unsafe { element.dangerous_style_element() };
++                let cascade = |inputs: &CascadeInputs| {
++                    context.stylist.cascade_style_and_visited(
++                        Some(element),
++                        None, /* pseudo */
++                        inputs,
++                        &context.guards,
++                        Some(parent),
++                        Some(parent),
++                        CascadeReparenting::No,
++                        &Default::default(),
++                        None, /* rule_cache */
++                        &mut Default::default(),
++                        &mut Default::default(),
++                    )
++                };
++                let mut inputs = CascadeInputs::new_from_style(&style);
++                let rule_tree = context.stylist.rule_tree();
++                let Some(rules) = rule_tree.remove_animation_rules(style.rules()) else {
++                    return Some(cascade(&inputs));
++                };
++                inputs.rules = Some(rules.clone());
++                let base = cascade(&inputs);
++                let key = AnimationSetKey::new_for_non_pseudo(node.opaque());
++                let document = element.as_node().owner_doc();
++                let lock = document.shared_lock();
++                let time = context.current_time_for_animations;
++                let animations = &context.animations;
++                let mut rules = rules;
++                for (origin, declarations) in [
++                    (
++                        CascadeOrigin::Animations,
++                        animations.get_animation_declarations_for_copy(&key, time, &base, lock),
++                    ),
++                    (
++                        CascadeOrigin::Transitions,
++                        animations.get_transition_declarations(&key, time, lock),
++                    ),
++                ] {
++                    if let Some(declarations) = declarations {
++                        rule_tree.replace_single_rule_at_level(
++                            CascadeLevel::new(origin),
++                            LayerOrder::root(),
++                            Some(declarations.borrow_arc()),
++                            &mut rules,
++                        );
++                    }
++                }
++                inputs.rules = Some(rules);
++                Some(cascade(&inputs))
++            },
++        )
++    }
++
+     fn query_accesskit_node(&self, node: TrustedNodeAddress) -> Option<Node> {
+         with_layout_state(|| {
+             let node = unsafe { ServoLayoutNode::new(&node) };
+@@ -2214,6 +2288,13 @@ impl LayoutThread {
+                 std::mem::take(&mut *image_resolver.restyled_svg_elements.lock());
+             let svg_references = std::mem::take(&mut *image_resolver.svg_references.lock());
+ 
++            let svg_path_references = self
++                .stacking_context_tree
++                .borrow_mut()
++                .as_mut()
++                .map(|tree| std::mem::take(&mut tree.svg_path_references))
++                .unwrap_or_default();
++
+             let lcp_candidate = self
+                 .paint_timing_handler
+                 .borrow()
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 927e159255c1735cf54e9085272b8208a11be116..848ddabc82cb319f6b93b2cec487d637a9759786 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::cell::Cell;
+ use std::fmt::Write as _;
++use std::iter;
+ use std::rc::Rc;
+ 
+ use app_units::Au;
+@@ -20,10 +21,13 @@ use js::rust::HandleObject;
+ use kurbo::{Affine, Rect};
+ use layout_api::{BoxAreaType, SVGElementData, SVGImageLayer, SVGIntrinsicSize, SVGStyleChange};
+ use percent_encoding::percent_decode_str;
++use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::dom::UnrootedDom;
++use servo_arc::Arc as ServoArc;
+ use servo_config::pref;
+ use servo_url::ServoUrl;
++use style::animation::AnimationSetKey;
+ use style::attr::{AttrValue, parse_double};
+ use style::parser::ParserContext;
+ use style::properties::{
+@@ -78,7 +82,7 @@ use crate::dom::nodelist::NodeList;
+ use crate::dom::svg::animation::{
+     AnimationSet, override_image_style, override_image_transform, set_image_transform,
+ };
+-use crate::dom::svg::drawnstyle::{apply_drawn_style, apply_relative_lengths};
++use crate::dom::svg::drawnstyle::{apply_drawn_style, apply_relative_lengths, drawn_declarations};
+ use crate::dom::svg::geometry::{Overlap, layout_view_box};
+ use crate::dom::svg::layers::Layer;
+ use crate::dom::svg::outline::Outline;
+@@ -95,6 +99,7 @@ use crate::dom::svg::svglength::{RelativeLengthBasis, SVGLength};
+ use crate::dom::svg::svgnumber::SVGNumber;
+ use crate::dom::svg::svgtextelement::SVGTextElement;
+ use crate::dom::svg::svgtransform::{SVGTransform, Transform};
++use crate::dom::svg::svguseelement::SVGUseElement;
+ use crate::dom::text::Text;
+ use crate::dom::xmlserialization::serialize_node;
+ 
+@@ -565,6 +570,7 @@ impl SVGSVGElement {
+                     )
+                 });
+         let mut outlines = Vec::new();
++        let mut use_styles = Vec::new();
+         // The detached image sees its own stylesheets, but not rules from
+         // the surrounding document. Read the already computed styles in
+         // tree order, without forcing another style flush.
+@@ -599,6 +605,11 @@ impl SVGSVGElement {
+             } else if let Some(image) = original.downcast::<SVGFEImageElement>() {
+                 image.embed_image(cx, element);
+             }
++            if original.is::<SVGUseElement>() &&
++                let Some(style) = &style
++            {
++                use_styles.push((DomRoot::from_ref(element), style.clone()));
++            }
+             let has_motion = animated &&
+                 original
+                     .downcast::<SVGElement>()
+@@ -758,13 +769,25 @@ impl SVGSVGElement {
+                 clones.extend(self.process_external_attributes(cx, element, &mut referenced));
+                 match *element.local_name() {
+                     local_name!("use") => {
+-                        match self.process_external_use_element(cx, element, &mut referenced) {
+-                            Some(copies) => clones.extend(copies),
+-                            None => clones.extend(self.process_single_use_element(
+-                                cx,
+-                                element,
+-                                &mut referenced,
+-                            )),
++                        if let Some(copies) =
++                            self.process_external_use_element(cx, element, &mut referenced)
++                        {
++                            clones.extend(copies);
++                            continue;
++                        }
++                        clones.extend(self.process_single_use_element(
++                            cx,
++                            element,
++                            &mut referenced,
++                        ));
++                        // The other elements are in copies already. A limit for those keeps
++                        // references to each other from going on forever.
++                        if let Some((_, style)) =
++                            use_styles.iter().find(|(other, _)| **other == *element)
++                        {
++                            let copy =
++                                self.copy_animated_target(cx, element, style, root_node, &clones);
++                            clones.extend(copy);
+                         }
+                     },
+                     local_name!("text") => self.serialized_subtree_has_text.set(true),
+@@ -943,6 +966,140 @@ impl SVGSVGElement {
+         Some((DomRoot::from_ref(copy.upcast()), element))
+     }
+ 
++    /// The target of a `use` element inherits from that element, so its animations can start from
++    /// other values there. If they do, return a copy of the target with those values, which the
++    /// `use` element then refers to.
++    /// <https://svgwg.org/svg2-draft/struct.html#UseAnimations>
++    fn copy_animated_target(
++        &self,
++        cx: &mut JSContext,
++        use_element: &Element,
++        use_style: &ServoArc<ComputedValues>,
++        root_node: &Node,
++        clones: &[DomRoot<Node>],
++    ) -> Option<DomRoot<Node>> {
++        let href = use_element.get_string_attribute(&local_name!("href"));
++        let id = percent_decode_str(href.str().strip_prefix('#')?)
++            .decode_utf8_lossy()
++            .into_owned();
++        let document = self.upcast::<Node>().owner_doc();
++        let target = document.GetElementById(cx, DOMString::from(id.as_str()))?;
++        let originals = || {
++            target
++                .upcast::<Node>()
++                .traverse_preorder(ShadowIncluding::No)
++        };
++        let animations = document.animation_manager().sets();
++        if !target.is_svg_element() ||
++            !originals().any(|node| {
++                animations.has_active_animations_or_transitions(
++                    &AnimationSetKey::new_for_non_pseudo(node.to_opaque()),
++                )
++            })
++        {
++            return None;
++        }
++
++        // The image has a copy of the target already, unless that contains the `use` element.
++        let id_attribute = local_name!("id");
++        let drawn = iter::once(root_node)
++            .chain(clones.iter().map(|clone| &**clone))
++            .flat_map(|node| node.traverse_preorder(ShadowIncluding::No))
++            .filter_map(DomRoot::downcast::<Element>)
++            .find(|element| *element.get_string_attribute(&id_attribute).str() == *id)?;
++        if use_element
++            .upcast::<Node>()
++            .inclusive_ancestors(ShadowIncluding::No)
++            .any(|ancestor| *ancestor == *drawn.upcast())
++        {
++            return None;
++        }
++
++        // Compute the styles below the `use` element.
++        let window = document.window();
++        let mut styles = FxHashMap::default();
++        let mut changes = false;
++        for node in originals() {
++            let Some(element) = node.downcast::<Element>() else {
++                continue;
++            };
++            let Some(style) = element
++                .is_svg_element()
++                .then(|| element.style_without_reflow())
++                .flatten()
++            else {
++                continue;
++            };
++            let parent = if *element == *target {
++                use_style
++            } else if let Some(parent) = node
++                .GetParentNode()
++                .and_then(|parent| styles.get(&parent.to_opaque()))
++            {
++                parent
++            } else {
++                continue;
++            };
++            let copied =
++                window.query_copied_element_style(node.to_trusted_node_address(), parent)?;
++            let declarations = |style: &ComputedValues| {
++                drawn_declarations(element, style, false, None, |_| false, |_| {})
++            };
++            changes |= declarations(&style) != declarations(&copied);
++            styles.insert(node.to_opaque(), copied);
++        }
++        if !changes {
++            return None;
++        }
++
++        let copy = Node::clone(
++            cx,
++            drawn.upcast(),
++            None,
++            CloneChildrenFlag::CloneChildren,
++            None,
++        );
++        let animating_root = target
++            .downcast::<SVGElement>()
++            .and_then(SVGElement::outermost_svg)
++            .filter(|root| root.animations.borrow().is_some());
++        // The image can have elements for outlines that the page does not have.
++        let copies: Vec<_> = copy.traverse_preorder(ShadowIncluding::No).collect();
++        let originals: Vec<_> = originals().collect();
++        if copies.len() != originals.len() ||
++            originals
++                .iter()
++                .zip(&copies)
++                .any(|(original, copy)| original.type_id() != copy.type_id())
++        {
++            return None;
++        }
++        for (original, copy) in originals.iter().zip(&copies) {
++            let (Some(original), Some(copy)) =
++                (original.downcast::<Element>(), copy.downcast::<Element>())
++            else {
++                continue;
++            };
++            // References find the first copy.
++            copy.remove_attribute(cx, &ns!(), &id_attribute);
++            let Some(style) = styles.get(&original.upcast::<Node>().to_opaque()) else {
++                continue;
++            };
++            let animated = original
++                .downcast::<SVGElement>()
++                .zip(animating_root.as_ref());
++            apply_drawn_style(cx, original, copy, style, false, None, |id| {
++                animated.is_some_and(|(original, root)| root.is_animated_property(original, id))
++            });
++        }
++        // The markup of the page can't guess this.
++        let id = format!("servo-{}", Uuid::new_v4().simple());
++        use_element.set_attribute(cx, &local_name!("href"), format!("#{id}").into());
++        copy.downcast::<Element>()?
++            .set_attribute(cx, &id_attribute, AttrValue::from_atomic(id));
++        Some(copy)
++    }
++
+     fn process_single_use_element(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index b973a1df1af7f7d64bfab342b8c49d7708d1fb63..7e7d06b14dfc8ea475dc3fe3075c024babc10d01 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -4234,6 +4234,22 @@ impl Window {
+         )
+     }
+ 
++    /// The style of a copy of an element that inherits from `parent` instead.
++    /// This does not force a reflow.
++    pub(crate) fn query_copied_element_style(
++        &self,
++        element: TrustedNodeAddress,
++        parent: &ComputedValues,
++    ) -> Option<ServoArc<ComputedValues>> {
++        let document = self.Document();
++        self.layout.borrow().query_copied_element_style(
++            element,
++            parent,
++            document.animation_manager().sets(),
++            document.current_animation_timeline_value(),
++        )
++    }
++
+     pub(crate) fn anchored_style_query(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 68805f94944832961f159163b55289f51232ddf3..97ad486dca27f3278dcd097a52676fce94a9c2f2 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -771,6 +771,15 @@ pub trait Layout {
+         animations: DocumentAnimationSet,
+         animation_timeline_value: f64,
+     ) -> Option<ServoArc<ComputedValues>>;
++    /// The style of a copy of an element that inherits from `parent` instead. Its animations
++    /// start from that style too. Requires a clean style.
++    fn query_copied_element_style(
++        &self,
++        node: TrustedNodeAddress,
++        parent: &ComputedValues,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++    ) -> Option<ServoArc<ComputedValues>>;
+ 
+     /// The style that layout has used for a positioned box, after resolving its
+     /// anchors and position options. `None` for boxes that use neither.

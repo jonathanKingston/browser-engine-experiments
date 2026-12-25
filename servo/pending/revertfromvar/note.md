@@ -1,1 +1,0 @@
-**Honor `revert` that comes from `var()`.** A custom property whose value became `revert`, `revert-layer` or `revert-rule` after substitution, for example from a fallback, was treated as `unset`. It now rolls back to the declaration that the keyword asks for. Drop when upstream applies these keywords after substitution.

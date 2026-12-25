@@ -1,1 +1,0 @@
-**Let script set `@font-face` descriptors.** The `style` of a `CSSFontFaceRule` was read-only. Its attributes, `setProperty()`, `removeProperty()` and `cssText` now change the rule, and a change loads the font again. Drop when upstream makes `CSSFontFaceDescriptors` writable.

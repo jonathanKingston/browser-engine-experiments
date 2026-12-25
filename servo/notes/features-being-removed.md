@@ -16,7 +16,7 @@ Some WPT tests cover features that a browser plans to remove. This list shows wh
 
 Leaving all 121 out would move Servo's pass rate in that run from 81.44% to 81.47%. On the pages that Chrome and Firefox both pass, it would stay at 92.78%.
 
-Servo has no XSLT. The 14 tests it passes only check for a crash.
+Servo has no XSLT, and it is left out on purpose: this project will not add it. The 14 tests it passes only check for a crash.
 
 ## What this means for our patches
 

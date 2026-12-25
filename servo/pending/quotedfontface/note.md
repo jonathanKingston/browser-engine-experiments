@@ -1,1 +1,0 @@
-**Accept invalid family names in `new FontFace()`.** A name such as `sans-serif`, `Font 2` or `a  b` isn’t valid without quotes, so the font failed to load. Firefox and Safari take it as if it was quoted, and so does Servo now. The [draft](https://drafts.csswg.org/css-font-loading/#font-face-constructor) still says that it fails. Drop when upstream does this.

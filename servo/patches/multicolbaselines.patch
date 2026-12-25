@@ -1,0 +1,341 @@
+Subject: [PATCH] servo: Give multi-column containers baselines
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 895703e756bbaac5bde7e04ecf1cab4f381f8aee..de553f0ce22f8d69fda8b4989bc4853849a60d94 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -25,7 +25,8 @@ use crate::containing_block::ContainingBlock;
+ use crate::context::LayoutContext;
+ use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
+ use crate::fragment_tree::{
+-    BoxFragment, CollapsedBlockMargins, FragmentChildren, FragmentFlags, WithLogicalRect,
++    BoxFragment, CollapsedBlockMargins, FragmentAndLogicalRect, FragmentChildren, FragmentFlags,
++    WithLogicalRect,
+ };
+ use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+@@ -560,14 +561,14 @@ impl Columns {
+                 child
+             })
+             .collect();
+-        let locate = |baseline: Option<Au>| {
+-            baseline.map(|baseline| {
+-                let (column, offset) = tree.locate(column_height, &[], baseline);
+-                offset + self.offset(column, height).block
+-            })
+-        };
+-        layout.baselines.first = locate(layout.baselines.first);
+-        layout.baselines.last = locate(layout.baselines.last);
++        layout.baselines = column_baselines(
++            &tree,
++            &fragments,
++            layout.baselines,
++            column_height,
++            &[],
++            |column| self.offset(column, height).block,
++        );
+         if !self.wrap {
+             self.flows.push(Arc::new(ColumnFlow {
+                 start: Au::zero(),
+@@ -690,14 +691,14 @@ impl Columns {
+                 child
+             })
+             .collect();
+-        let find = |baseline: Option<Au>| {
+-            baseline.map(|baseline| {
+-                let (column, offset) = tree.locate(height, &bands, baseline);
+-                offset + locate(column).2.block
+-            })
+-        };
+-        layout.baselines.first = find(layout.baselines.first);
+-        layout.baselines.last = find(layout.baselines.last);
++        layout.baselines = column_baselines(
++            &tree,
++            &fragments,
++            layout.baselines,
++            height,
++            &bands,
++            |column| locate(column).2.block,
++        );
+         for (row, gaps) in gaps.into_iter().enumerate() {
+             let last = last && row + 1 == bands.len();
+             self.record_rows(used + positions[row].0, bands[row].height, gaps, last);
+@@ -705,3 +706,33 @@ impl Columns {
+         offset
+     }
+ }
++
++/// <https://drafts.csswg.org/css-align-3/#baseline-export>
++/// The baselines of a multicol container are the highest first baseline and
++/// the lowest last baseline of its columns and spanners.
++fn column_baselines(
++    tree: &BreakTree,
++    fragments: &[FragmentAndLogicalRect],
++    unbroken: Baselines,
++    height: Au,
++    bands: &[Band],
++    column_offset: impl Fn(i32) -> Au,
++) -> Baselines {
++    let (Some(first), Some(last)) = (unbroken.first, unbroken.last) else {
++        return unbroken;
++    };
++    let mut result = Baselines::default();
++    for (column, baselines) in tree.baselines(fragments, height, bands, first..=last) {
++        let baselines = baselines.offset(column_offset(column));
++        result.first = result.first.into_iter().chain(baselines.first).min();
++        result.last = result.last.max(baselines.last);
++    }
++    // A line without fragments is not in the tree.
++    let locate = |baseline| {
++        let (column, offset) = tree.locate(height, bands, baseline);
++        offset + column_offset(column)
++    };
++    result.first.get_or_insert_with(|| locate(first));
++    result.last.get_or_insert_with(|| locate(last));
++    result
++}
+diff --git a/components/layout/flow/fragmentation.rs b/components/layout/flow/fragmentation.rs
+index 4960eeff19686694f681d4e1393924b06cc86ed7..3886dfeed863f4395cec23ce40b3ce47aa50d72a 100644
+--- a/components/layout/flow/fragmentation.rs
++++ b/components/layout/flow/fragmentation.rs
+@@ -17,7 +17,7 @@
+ //!
+ //! <https://drafts.csswg.org/css-break-3/>
+ 
+-use std::ops::Range;
++use std::ops::{Range, RangeInclusive};
+ use std::ptr;
+ use std::sync::Arc;
+ 
+@@ -48,6 +48,7 @@ use taffy::{AbsoluteAxis, DetailedGridLanesInfo, DetailedGridTracksInfo};
+ use super::columns::{ColumnRow, inline_offset};
+ use crate::cell::ArcRefCell;
+ use crate::flexbox::{FlexLine, FlexLines};
++use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::{
+     BackgroundMode, BoxFragment, Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags,
+     HoistedSharedFragment, PhysicalBoxSides, PositioningFragment, SpecificLayoutInfo,
+@@ -4615,6 +4616,95 @@ fn spanner_column(node: &Node, placed: &Placed, index: &mut usize) -> Option<i32
+     None
+ }
+ 
++/// Finds the first and last baselines in each column.
++struct ColumnBaselines {
++    range: RangeInclusive<Au>,
++    columns: Vec<(i32, Baselines)>,
++}
++
++impl ColumnBaselines {
++    /// Add the baselines of a box or line that is at `start` in the unbroken flow. The
++    /// placement is that of the closest ancestor in one piece, if there is one.
++    fn add(&mut self, fragment: &Fragment, node: &Node, start: Au, placed: &Placed) {
++        if !node.in_flow() {
++            return;
++        }
++        if let Fragment::Positioning(fragment) = fragment {
++            // A line that wraps a block has the baselines of that block.
++            match fragment.line.as_ref().and_then(|line| line.baseline) {
++                Some(baseline) => self.locate(node, start, placed, node.start + baseline),
++                None => self.add_children(&fragment.children, node, start, placed),
++            }
++            return;
++        }
++        let Some(fragment) = fragment.retrieve_box_fragment() else {
++            return;
++        };
++        let baselines = fragment.baselines().offset(node.content_start());
++        let (Some(first), Some(last)) = (baselines.first, baselines.last) else {
++            return;
++        };
++        let is_flow = matches!(
++            fragment.style().get_box().display.inside(),
++            DisplayInside::Flow | DisplayInside::FlowRoot
++        );
++        if is_flow &&
++            !node.clips &&
++            !placed.children.is_empty() &&
++            matches!(node.arrangement, Arrangement::Lanes(1))
++        {
++            self.add_children(&fragment.children, node, start, placed);
++        } else {
++            self.locate(node, start, placed, first);
++            self.locate(node, start, placed, last);
++        }
++    }
++
++    fn add_children(&mut self, children: &[Fragment], node: &Node, start: Au, placed: &Placed) {
++        for (index, node) in node.children.iter().enumerate() {
++            let (start, placed) = match placed.children.get(index) {
++                Some(placed) => (node.start, placed),
++                None => (start, placed),
++            };
++            self.add(&children[node.index], node, start, placed);
++        }
++    }
++
++    fn locate(&mut self, node: &Node, start: Au, placed: &Placed, position: Au) {
++        if self.range.contains(&position) {
++            let (column, offset) = locate(&node.children, placed, start, position);
++            self.push(column, offset);
++        }
++    }
++
++    fn push(&mut self, column: i32, offset: Au) {
++        let index = self.columns.iter().rposition(|(other, _)| *other == column);
++        let index = index.unwrap_or_else(|| {
++            self.columns.push((column, Baselines::default()));
++            self.columns.len() - 1
++        });
++        let baselines = &mut self.columns[index].1;
++        baselines.first.get_or_insert(offset);
++        baselines.last = Some(offset);
++    }
++}
++
++/// Where a block position in the unbroken flow ends up. It is in a box that
++/// starts at `start`, or in one of the boxes inside.
++fn locate(mut nodes: &[Node], mut placed: &Placed, start: Au, position: Au) -> (i32, Au) {
++    let mut found = (start, placed.start);
++    while !placed.children.is_empty() &&
++        let Some(index) = nodes
++            .iter()
++            .rposition(|node| node.in_flow() && node.start <= position)
++    {
++        placed = &placed.children[index];
++        found = (nodes[index].start, placed.start);
++        nodes = &nodes[index].children;
++    }
++    (found.1.column, found.1.offset + position - found.0)
++}
++
+ impl BreakTree {
+     /// A single box or line that cannot break stays where it is.
+     pub(super) fn can_break(&self) -> bool {
+@@ -4867,26 +4957,29 @@ impl BreakTree {
+         }
+     }
+ 
++    /// The baselines of each column box and spanner with any, out of those in a range
++    /// of block positions in the unbroken flow. They are relative to their column.
++    pub(super) fn baselines(
++        &self,
++        fragments: &[FragmentAndLogicalRect],
++        height: Au,
++        bands: &[Band],
++        range: RangeInclusive<Au>,
++    ) -> Vec<(i32, Baselines)> {
++        let (_, placed) = self.place_final(height, bands);
++        let mut baselines = ColumnBaselines {
++            range,
++            columns: Vec::new(),
++        };
++        for (node, placed) in self.root.children.iter().zip(&placed.children) {
++            baselines.add(&fragments[node.index].fragment, node, node.start, placed);
++        }
++        baselines.columns
++    }
++
+     /// Where a block position in the unbroken flow ends up.
+     pub(super) fn locate(&self, height: Au, bands: &[Band], position: Au) -> (i32, Au) {
+         let (_, placed) = self.place_final(height, bands);
+-        let mut nodes = &self.root.children;
+-        let mut children = &placed.children;
+-        let mut found = (Au::zero(), placed.start);
+-        loop {
+-            let Some(index) = nodes
+-                .iter()
+-                .rposition(|node| node.in_flow() && node.start <= position)
+-            else {
+-                break;
+-            };
+-            found = (nodes[index].start, children[index].start);
+-            nodes = &nodes[index].children;
+-            children = &children[index].children;
+-            if children.is_empty() {
+-                break;
+-            }
+-        }
+-        (found.1.column, found.1.offset + position - found.0)
++        locate(&self.root.children, &placed, Au::zero(), position)
+     }
+ }
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index 55dbb64d786ad4ddf80afdd55e046cbbceabf3c1..8f6881739777a4346c93295830cb7aa1d54ada9a 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -49,7 +49,7 @@ use crate::flow::{
+ };
+ use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
+ use crate::fragment_tree::{
+-    CollapsedBlockMargins, Fragment, FragmentChildren, FragmentFlags, MathRadical,
++    CollapsedBlockMargins, Fragment, FragmentChildren, FragmentFlags, LineBoxInfo, MathRadical,
+     PositioningFragment, SpecificLayoutInfo, WithLogicalRect,
+ };
+ use crate::geom::{LogicalRect, LogicalVec2};
+@@ -967,7 +967,10 @@ impl<'a> MathRow<'a> {
+             style.to_arc(),
+             size,
+             FragmentChildren(fragments),
+-            Some(Default::default()),
++            Some(LineBoxInfo {
++                baseline: Some(ascent),
++                ..Default::default()
++            }),
+         );
+         let rect = LogicalRect {
+             start_corner: LogicalVec2::zero(),
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 1ca35e214e2418ea81630baf1a1c9aa709d7c514..b17ae7ce08de8c4b23f8a68d3181611c18161006 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -1927,6 +1927,7 @@ impl InlineFormattingContextLayout<'_> {
+                 line_end_position,
+             )
+         };
++        let for_block_level = line_to_layout.for_block_level;
+         let (fragments, text_range) = LineItemLayout::layout_line_items(
+             self,
+             line_to_layout.line_items,
+@@ -1935,14 +1936,15 @@ impl InlineFormattingContextLayout<'_> {
+             justification_adjustment,
+             text_overflow,
+             is_phantom_line,
+-            line_to_layout.for_block_level,
++            for_block_level,
+             ruby_segments,
+             ruby_box_spacing,
+             effective_block_advance.aligned_subtrees,
+         );
+ 
+-        if !is_phantom_line {
+-            let baseline_in_ifc = line_metrics.flow_relative_baseline_in_ifc();
++        let baseline_in_ifc =
++            (!is_phantom_line).then(|| line_metrics.flow_relative_baseline_in_ifc());
++        if let Some(baseline_in_ifc) = baseline_in_ifc {
+             self.placement_state
+                 .inflow_baselines
+                 .first
+@@ -1989,6 +1991,9 @@ impl InlineFormattingContextLayout<'_> {
+             FragmentChildren(fragments),
+             Some(LineBoxInfo {
+                 trim: column_trim,
++                baseline: baseline_in_ifc
++                    .filter(|_| !for_block_level)
++                    .map(|baseline| baseline - block_start_position),
+                 root_inline_box: Some(DecoratingBox {
+                     baseline_offset: Au::zero(),
+                     font_metrics: self.root_nesting_level.font_metrics.clone(),
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index 2c3957e1efa8dbaed441cfa7c372afc40f12cc48..bfc14fd0f1996a2bf7d8d7c36b495c7bd3d05186 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -24,6 +24,9 @@ use crate::motion::ContainingBoxes;
+ pub(crate) struct LineBoxInfo {
+     /// The leading still available to trim at column boundaries.
+     pub trim: LogicalSides1D<Au>,
++    /// The position of the baseline, relative to the block start of the line. A line
++    /// without content or one that wraps a block has none.
++    pub baseline: Option<Au>,
+     /// The root inline box, which draws the underlines and overlines of its ancestors. Rows of
+     /// MathML don't have one.
+     pub root_inline_box: Option<DecoratingBox>,

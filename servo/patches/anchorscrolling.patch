@@ -1,0 +1,361 @@
+Subject: [PATCH] paint: Combine scroll anchoring with scrolling by the user
+
+diff --git a/components/layout/display_list/scroll_anchoring.rs b/components/layout/display_list/scroll_anchoring.rs
+index 3f72f58b9b32fa3237da7f00f99424464f5a82b1..273b77e5372fa3f31193c2f005660b76f5e37c54 100644
+--- a/components/layout/display_list/scroll_anchoring.rs
++++ b/components/layout/display_list/scroll_anchoring.rs
+@@ -17,6 +17,7 @@ use parking_lot::Mutex;
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
++use servo_base::Epoch;
+ use servo_base::id::ScrollTreeNodeId;
+ use servo_config::compat;
+ use style::computed_values::position::T as Position;
+@@ -58,6 +59,12 @@ pub(crate) struct ScrollAnchoringState {
+     /// they had before. Script can cause several adjustments that cancel each other out.
+     #[ignore_malloc_size_of = "Keyed by a foreign type"]
+     adjusted: FxHashMap<ExternalScrollId, LayoutVector2D>,
++    /// The sum of the adjustments of each container that `Paint` doesn't know about.
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    unsent_adjustments: FxHashMap<ExternalScrollId, LayoutVector2D>,
++    /// The adjustments that `Paint` may not know about, with the epoch of their display list.
++    #[ignore_malloc_size_of = "Keyed by a foreign type"]
++    sent_adjustments: Vec<(Epoch, Vec<(ExternalScrollId, LayoutVector2D)>)>,
+     /// The priority candidate that the anchors were selected with.
+     #[ignore_malloc_size_of = "Contains a foreign type"]
+     priority_candidate: Option<OpaqueNode>,
+@@ -120,6 +127,49 @@ impl ScrollAnchoringState {
+         self.anchors.clear();
+     }
+ 
++    /// Take what `Paint` should add to its own offsets when it gets the display list for `epoch`.
++    /// The user can have scrolled since it last sent these.
++    pub(crate) fn take_adjustments_for_paint(
++        &mut self,
++        epoch: Epoch,
++    ) -> Vec<(ExternalScrollId, LayoutVector2D)> {
++        let adjustments: Vec<_> = self.unsent_adjustments.drain().collect();
++        if !adjustments.is_empty() {
++            self.sent_adjustments.push((epoch, adjustments.clone()));
++        }
++        adjustments
++    }
++
++    /// `Paint` receives an offset for this container instead. Returns whether there was an
++    /// adjustment that it hasn't received.
++    pub(crate) fn forget_unsent_adjustment(&mut self, id: ExternalScrollId) -> bool {
++        self.unsent_adjustments.remove(&id).is_some()
++    }
++
++    /// Add the adjustments to `offsets` that `Paint` didn't know about yet when it sent them.
++    /// `epoch` is the one of its display list at that time.
++    pub(crate) fn add_unknown_adjustments(
++        &mut self,
++        offsets: &mut FxHashMap<ExternalScrollId, LayoutVector2D>,
++        epoch: Epoch,
++    ) {
++        self.sent_adjustments
++            .retain(|(sent_epoch, _)| *sent_epoch > epoch);
++        let sent = self
++            .sent_adjustments
++            .iter()
++            .flat_map(|(_, adjustments)| adjustments.iter().copied());
++        let unsent = self
++            .unsent_adjustments
++            .iter()
++            .map(|(id, adjustment)| (*id, *adjustment));
++        for (id, adjustment) in sent.chain(unsent) {
++            if let Some(offset) = offsets.get_mut(&id) {
++                *offset += adjustment;
++            }
++        }
++    }
++
+     /// Take the containers out of `moved_scroll_nodes` that script should hear about now.
+     /// Adjustments wait for a rendering update, and don't matter if they had no effect by then.
+     pub(crate) fn take_moved_scroll_nodes(
+@@ -280,14 +330,13 @@ impl ScrollAnchoringState {
+         }
+ 
+         let scroll_tree = &mut stacking_context_tree.paint_info.scroll_tree;
+-        let moved: Vec<_> = scroll_tree
+-            .set_all_scroll_offsets(&offsets)
+-            .into_keys()
+-            .collect();
+-        for id in &moved {
+-            self.adjusted.entry(*id).or_insert(old_offsets[id]);
++        let moved = scroll_tree.set_all_scroll_offsets(&offsets);
++        for (id, offset) in &moved {
++            let old_offset = old_offsets[id];
++            self.adjusted.entry(*id).or_insert(old_offset);
++            *self.unsent_adjustments.entry(*id).or_default() += *offset - old_offset;
+         }
+-        moved
++        moved.into_keys().collect()
+     }
+ }
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 8613f6f2282ddb82b97b88b23c6f683dd86da986..76cb1cc26b0e0a0213459ed8e0bcba0d909b7a54 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -433,9 +433,9 @@ pub struct LayoutThread {
+     /// scroll anchor. Script doesn't know about these yet.
+     moved_scroll_nodes: RefCell<Vec<ExternalScrollId>>,
+ 
+-    /// Scroll containers that a layout moved since `Paint` received a display list. It
++    /// Scroll containers that were snapped again since `Paint` received a display list. It
+     /// applies its own scroll offsets to that, so it needs to hear about the new ones.
+-    moved_scroll_nodes_for_paint: RefCell<Vec<ExternalScrollId>>,
++    resnapped_scroll_nodes_for_paint: RefCell<Vec<ExternalScrollId>>,
+ 
+     // A cache that maps image resources specified in CSS (e.g as the `url()` value
+     // for `background-image` or `content` properties) to either the final resolved
+@@ -1400,7 +1400,8 @@ impl Layout for LayoutThread {
+ 
+     fn set_scroll_offsets_from_renderer(
+         &mut self,
+-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
++        mut scroll_states: FxHashMap<ExternalScrollId, LayoutVector2D>,
++        epoch: Epoch,
+     ) {
+         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+@@ -1408,10 +1409,13 @@ impl Layout for LayoutThread {
+             return;
+         };
+ 
++        self.scroll_anchoring_state
++            .borrow_mut()
++            .add_unknown_adjustments(&mut scroll_states, epoch);
+         let offsets = stacking_context_tree
+             .paint_info
+             .scroll_tree
+-            .set_all_scroll_offsets(scroll_states);
++            .set_all_scroll_offsets(&scroll_states);
+         for id in offsets.keys() {
+             self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
+         }
+@@ -1753,7 +1757,7 @@ impl LayoutThread {
+             scroll_snap_state: Default::default(),
+             scroll_anchoring_state: Default::default(),
+             moved_scroll_nodes: Default::default(),
+-            moved_scroll_nodes_for_paint: Default::default(),
++            resnapped_scroll_nodes_for_paint: Default::default(),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+@@ -3004,16 +3008,18 @@ impl LayoutThread {
+             scroll_snap_preferences,
+         );
+         for id in &moved_scroll_nodes {
+-            self.scroll_anchoring_state.borrow_mut().note_scroll(*id);
++            let mut scroll_anchoring_state = self.scroll_anchoring_state.borrow_mut();
++            scroll_anchoring_state.note_scroll(*id);
++            scroll_anchoring_state.forget_unsent_adjustment(*id);
+         }
++        self.resnapped_scroll_nodes_for_paint
++            .borrow_mut()
++            .extend(&moved_scroll_nodes);
+         for id in anchored_scroll_nodes {
+             if !moved_scroll_nodes.contains(&id) {
+                 moved_scroll_nodes.push(id);
+             }
+         }
+-        self.moved_scroll_nodes_for_paint
+-            .borrow_mut()
+-            .extend(&moved_scroll_nodes);
+         self.moved_scroll_nodes
+             .borrow_mut()
+             .extend(moved_scroll_nodes);
+@@ -3182,12 +3188,17 @@ impl LayoutThread {
+             .collect();
+         *self.pending_container_timing_records.borrow_mut() = container_timing_records;
+ 
++        stacking_context_tree.paint_info.scroll_adjustments = self
++            .scroll_anchoring_state
++            .borrow_mut()
++            .take_adjustments_for_paint(reflow_request.epoch);
+         self.paint_api.send_display_list(
+             self.webview_id,
+             &stacking_context_tree.paint_info,
+             built_display_list,
+         );
+-        for id in self.moved_scroll_nodes_for_paint.take() {
++        stacking_context_tree.paint_info.scroll_adjustments.clear();
++        for id in self.resnapped_scroll_nodes_for_paint.take() {
+             if let Some(offset) = stacking_context_tree
+                 .paint_info
+                 .scroll_tree
+@@ -3231,9 +3242,14 @@ impl LayoutThread {
+                 ScrollType::Script,
+             )
+         {
+-            self.scroll_anchoring_state
+-                .borrow_mut()
+-                .note_scroll(external_scroll_id);
++            let mut scroll_anchoring_state = self.scroll_anchoring_state.borrow_mut();
++            scroll_anchoring_state.note_scroll(external_scroll_id);
++            if scroll_anchoring_state.forget_unsent_adjustment(external_scroll_id) {
++                // The scrollable area that `Paint` has can still be too small for this offset.
++                self.resnapped_scroll_nodes_for_paint
++                    .borrow_mut()
++                    .push(external_scroll_id);
++            }
+             self.paint_api.scroll_node_by_delta(
+                 self.webview_id,
+                 self.id.into(),
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index d2584f748340c87d5405c31e33e9a6eaa2a080a2..4f504d50b447a998a372d96f659f592b5b0fd1bf 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -1199,7 +1199,9 @@ impl Painter {
+ 
+         details.install_new_scroll_tree_and_iframes(
+             display_list_info.scroll_tree,
++            display_list_info.epoch,
+             display_list_info.iframes,
++            display_list_info.scroll_adjustments,
+         );
+         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
+ 
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index 6987dd209b86867fcf96c33775fb891e2f7063c8..f56013a090d4e2d5197470cff06a7cdbb036540d 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -11,8 +11,10 @@ use rustc_hash::FxHashMap;
+ use servo_base::Epoch;
+ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
+ use style_traits::CSSPixel;
+-use webrender_api::units::{DevicePixel, LayoutRect};
+-use webrender_api::{BuiltDisplayList, Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
++use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
++use webrender_api::{
++    BuiltDisplayList, Epoch as WebRenderEpoch, ExternalScrollId, PipelineId as WebRenderPipelineId,
++};
+ 
+ use crate::painter::PaintMetricState;
+ use crate::web_content_animation::PipelineAnimations;
+@@ -45,6 +47,9 @@ pub(crate) struct PipelineDetails {
+     /// nodes in `Paint` before forwarding new offsets to WebRender.
+     pub scroll_tree: ScrollTree,
+ 
++    /// The [`Epoch`] of the display list that the [`ScrollTree`] came with.
++    pub scroll_tree_epoch: Epoch,
++
+     /// The paint metric status of the first paint.
+     pub first_paint_metric: PaintMetricState,
+ 
+@@ -108,6 +113,7 @@ impl PipelineDetails {
+             first_contentful_paint_metric: PaintMetricState::Waiting,
+             lcp_candidates: VecDeque::new(),
+             container_timing_candidates: VecDeque::new(),
++            scroll_tree_epoch: Epoch::default(),
+             exited: PipelineExitSource::empty(),
+             display_list_epoch: None,
+             display_list: None,
+@@ -118,10 +124,16 @@ impl PipelineDetails {
+     pub(crate) fn install_new_scroll_tree_and_iframes(
+         &mut self,
+         new_scroll_tree: ScrollTree,
++        epoch: Epoch,
+         iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect, f32, bool)>,
++        scroll_adjustments: Vec<(ExternalScrollId, LayoutVector2D)>,
+     ) {
+-        let old_scroll_offsets = self.scroll_tree.scroll_offsets();
++        let mut old_scroll_offsets = self.scroll_tree.scroll_offsets();
++        for (id, adjustment) in scroll_adjustments {
++            *old_scroll_offsets.entry(id).or_default() += adjustment;
++        }
+         self.scroll_tree = new_scroll_tree;
++        self.scroll_tree_epoch = epoch;
+         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
+         self.iframes = iframes;
+     }
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+index b83a713bb62dc788ceb035239e89f655e579d205..58c42cc2d3681057a0dc5a93a8c9a7e75083c9c9 100644
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -319,6 +319,7 @@ impl WebViewRenderer {
+                 ScrollStateUpdate {
+                     scrolled_node,
+                     offsets,
++                    epoch: details.scroll_tree_epoch,
+                 },
+             ),
+         );
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index c9ed79b0506a8ccb2aa31c68a20355b91214cf04..4874eeb1df0bdfddec7a8c10827b68209813b5e7 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2581,7 +2581,7 @@ impl ScriptThread {
+             || {
+                 window
+                     .layout_mut()
+-                    .set_scroll_offsets_from_renderer(&scroll_states.offsets);
++                    .set_scroll_offsets_from_renderer(scroll_states.offsets, scroll_states.epoch);
+             },
+         );
+ 
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index 320f2ba504e388b28b06e9e186907ada93b5235c..dcad0c561dcf4c173c5eabcaf25a68b5f2c4a692 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -33,6 +33,7 @@ use paint_api::display_list::PaintTimingInfo;
+ use profile_traits::mem::MemoryReportResult;
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
++use servo_base::Epoch;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::{
+@@ -384,4 +385,6 @@ pub struct ScrollStateUpdate {
+     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
+     /// because scroll events can cause other nodes to scroll due to sticky positioning.
+     pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
++    /// The epoch of the display list that was scrolled.
++    pub epoch: Epoch,
+ }
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index e6fbd247b99ebe17cf7e10d198f65898f3a22988..d3d38aaea6a48b51913380017b9ae3f9afbc6d9f 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -524,10 +524,12 @@ pub trait Layout {
+         painter: Box<dyn Painter>,
+     );
+ 
+-    /// Set the scroll states of this layout after a `Paint` scroll.
++    /// Set the scroll states of this layout after a `Paint` scroll. `epoch` is the one of the
++    /// display list that `Paint` had then.
+     fn set_scroll_offsets_from_renderer(
+         &mut self,
+-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
++        scroll_states: FxHashMap<ExternalScrollId, LayoutVector2D>,
++        epoch: Epoch,
+     );
+ 
+     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index aec8de1ef8bacc2c7406ec31ece38919f40f6d0a..ddd98db46fb67eada93d099e281b85ed0da154ea 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -1182,6 +1182,10 @@ pub struct PaintDisplayListInfo {
+     /// display list.
+     pub scroll_tree: ScrollTree,
+ 
++    /// What `Paint` should add to its scroll offsets when it receives this display list, because
++    /// of scroll anchoring.
++    pub scroll_adjustments: Vec<(ExternalScrollId, LayoutVector2D)>,
++
+     /// The `ScrollTreeNodeId` of the root reference frame of this info's scroll
+     /// tree.
+     pub root_reference_frame_id: ScrollTreeNodeId,
+@@ -1270,6 +1274,7 @@ impl PaintDisplayListInfo {
+             is_view_transition_capture: false,
+             lcp_candidate: None,
+             container_timing_candidates: Vec::new(),
++            scroll_adjustments: Vec::new(),
+             paint_timing_report: PaintTimingReport::default(),
+             paint_timing_info: PaintTimingInfo::now(),
+             caret_property_binding: Default::default(),

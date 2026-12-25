@@ -9,11 +9,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, build, burndown,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, browser_name, build, burndown,
     by_age, by_removal, devtools_measure, estimate,
-    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
-    multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
-    site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
+    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness, safari_sites,
+    multiprocess_measure, paired, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
+    site_report_measure, speed, speed_changes, tls_measure, webgl_measure, webgl_suite, write,
 )
 from servo_dashboard import TEMPLATE
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference, settled
@@ -52,10 +52,29 @@ class DashboardTests(unittest.TestCase):
         results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
         measured = [{"from": n, "to": n} for n in (1, 2, 3, 4)]
         # The full run already covers the first pair, and the last is beyond the estimate.
-        statuses = [{"d": "PASS"}, {"a": "PASS", "b": "CRASH"}, {"a": "PASS", "b": "PASS"}, {"c": "FAIL"}]
+        statuses = [{"d": ("FAIL", "PASS")}, {"a": ("FAIL", "PASS"), "b": ("PASS", "CRASH")},
+                    {"a": ("FAIL", "PASS"), "b": ("CRASH", "PASS")}, {"c": ("PASS", "FAIL")}]
         self.assertEqual(estimate(results, 1, 3, measured, statuses),
                          {"a": "PASS", "b": "PASS", "c": "PASS", "d": "FAIL"})
         self.assertEqual(results["a"], "FAIL")
+        # A pair on a backend that never passes the page can't take a pass away.
+        self.assertEqual(estimate(results, 1, 2, measured, [{}, {"a": ("FAIL", "TIMEOUT"), "b": ("FAIL", "TIMEOUT")}]),
+                         {**results, "a": "TIMEOUT"})
+
+    def test_paired_times_use_the_rounds_both_have(self):
+        found = paired([2, None, 2.2, 1.8], [1, 5, 1, 1])
+        self.assertAlmostEqual(found["ratio"], (2 * 2.2 * 1.8) ** (1 / 3))
+        self.assertTrue(found["low"] < 1.8 and found["high"] > 2.2)
+
+    def test_speed_changes_need_rounds_that_do_not_overlap(self):
+        def run(**ms):
+            return {"results": {"series": {"ms": ms}}}
+
+        before = run(A=[100, 101], B=[100, 130], C=[100, 101], D=[100, 101])
+        after = run(A=[110, None], B=[125, 126], C=[103, 104], D=[80, 81], E=[5, 5])
+        found = speed_changes(after, before)
+        self.assertEqual([row["name"] for row in found["slower"]], ["A"])
+        self.assertEqual([row["name"] for row in found["faster"]], ["D"])
 
     def test_equal_gains_and_losses_keep_their_own_urls(self):
         priority = {"fixed", "lost", "stable"}
@@ -131,6 +150,22 @@ class DashboardTests(unittest.TestCase):
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
+
+    def test_safari_sites_sums_up_only_sites_that_both_builds_laid_out(self):
+        def visit(boxes, height):
+            return {"status": "load", "boxes": boxes, "height": [height, 1000], "pixels": .01}
+        sites = [{"url": "https://a.example/", "recorded": 200, "before": visit(.5, 1100), "after": visit(.95, 1010), "again": 1},
+                 {"url": "https://b.example/", "recorded": 200, "before": visit(.7, 1000), "after": visit(.75, 1011), "again": .9},
+                 {"url": "https://c.example/", "recorded": 200, "before": {"status": "timeout"}, "after": visit(1, 1000), "again": 1},
+                 {"url": "https://d.example/", "recorded": None}]
+        found = safari_sites({"date": "2026-12-25", "webkit": "Safari 27", "sites": sites})
+        self.assertEqual(found["compared"], 2)
+        self.assertAlmostEqual(found["again"], .95)
+        for run, boxes, close, heights in (("before", .6, 0, 1), ("after", .85, 1, 1)):
+            self.assertAlmostEqual(found[run]["boxes"], boxes)
+            self.assertEqual((found[run]["close"], found[run]["heights"]), (close, heights))
+        self.assertNotIn("before", found["sites"][2])
+        self.assertEqual(found["sites"][3], {"url": "https://d.example/", "answered": None})
 
     def test_advisory_check_counts_only_vulnerabilities(self):
         found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
@@ -323,6 +358,36 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("svgroot", TEMPLATE.read_text().split('<details id="recurring">')[1].split("</details>")[0])
         self.assertNotRegex(TEMPLATE.read_text(), r"r\.svgroot")
 
+    def check_speed(self, speed):
+        ratios = [row["ratio"] for row in speed["suites"]]
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        # The time of all suites is the geometric mean of their own ratios.
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["runs"][-1]["against"]["ratio"], places=3)
+        for run in speed["runs"]:
+            self.assertEqual(PINS["patches"][run["number"] - 1]["name"], run["stage"])
+        for row in [*speed["suites"], *(run["against"] for run in speed["runs"])]:
+            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
+        self.assertFalse(set(speed["left_out"]) & {row["name"] for row in speed["suites"]})
+
+    def test_browser_versions_are_short(self):
+        self.assertEqual(browser_name("chrome", "Google Chrome 159.0.8154.112"), "Chrome 159")
+        self.assertEqual(browser_name("firefox", "Mozilla Firefox 153.0.1"), "Firefox 153.0.1")
+        self.assertEqual(browser_name("safari", "unknown"), "Safari")
+
+    def test_speed_leaves_out_a_score_without_every_test(self):
+        def result(scores, **times):
+            return {"scores": scores, "ms": times}
+
+        run = {"stage": "builtin", "date": "2026-12-25", "machine": {}, "browsers": {"series": "Servo", "base": "Servo", "chrome": "159.0"},
+               "results": {"series": result([10, 12], A=[4, 4], B=[2, 2]), "base": {**result([9, 9], A=[2, 2]), "skipped": ["B"]},
+                           "chrome": result([20, None], A=[1, None], B=[1, None])}}
+        found = speed("jetstream", {"runs": [run]}, {"builtin": 1})
+        self.assertNotIn("base", found["runs"][0])
+        self.assertEqual((found["runs"][0]["series"]["score"], found["runs"][0]["chrome"]["rounds"]), (11, 1))
+        self.assertAlmostEqual(found["runs"][0]["against"]["ratio"], 2)
+        self.assertEqual((found["left_out"], [row["name"] for row in found["suites"]]), (["B"], ["A"]))
+        self.assertEqual(found["suites"][0]["ms"], {"series": 4, "base": 2, "chrome": 1})
+
     def test_saved_results_add_up(self):
         data = build()
         everything = build(tentative=True)
@@ -378,6 +443,8 @@ class DashboardTests(unittest.TestCase):
         for check in checks:
             self.assertTrue(check["others"])
             self.assertIn(check.get("state"), (None, "running", "absent"))
+            if "expected" in check:
+                self.assertTrue(0 <= check["expected"] <= check["urls"])
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):
@@ -408,6 +475,12 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        self.assertEqual(checks[0]["expected"], waiting["priority"])
+        self.assertEqual([named["Interop focus areas"][key] for key in ("passed", "expected")],
+                         [data["focus"]["totals"][0][key] for key in ("passed", "expected")])
+        self.assertTrue(0 < history["ahead"] < history["urls"])
+        for found in data["interop_scores"]["years"].values():
+            self.assertTrue(0 <= found["scores"]["ahead"] <= 1000)
         ages = [row[side] for row in data["ages"]["rows"] for side in ("css", "other")]
         self.assertEqual(sum(row["urls"] for row in ages), totals["priority"])
         self.assertEqual(sum(row["misses"] for row in ages), totals["priority"] - latest["priority"])
@@ -449,16 +522,9 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
-        speed = data["speed"]
-        ratios = [row["ratio"] for row in speed["suites"]]
-        self.assertEqual(ratios, sorted(ratios, reverse=True))
-        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["total"]["ratio"], places=3)
-        self.assertEqual(speed["total"]["name"], "Geometric mean of 31")
-        self.assertEqual(PINS["patches"][speed["number"] - 1]["name"], speed["stage"])
-        self.assertFalse(set(speed["unfinished"]) & {row["name"] for row in speed["suites"]})
-        for row in [*speed["suites"], speed["total"]]:
-            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
-            self.assertLessEqual(row["slower"], row["low"] > 1)
+        for benchmark in data["speed"]:
+            with self.subTest(benchmark["key"]):
+                self.check_speed(benchmark)
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))

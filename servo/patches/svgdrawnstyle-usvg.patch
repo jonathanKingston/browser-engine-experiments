@@ -1,0 +1,926 @@
+Subject: [PATCH] usvg: Draw SVG with the rest of the page's styles
+
+diff --git a/crates/usvg/src/parser/converter.rs b/crates/usvg/src/parser/converter.rs
+index e466ebcd8d976e4df7c2555c346b418252ca3ada..c968e652690df2924014170eb303dbec9ce97f97 100644
+--- a/crates/usvg/src/parser/converter.rs
++++ b/crates/usvg/src/parser/converter.rs
+@@ -23,12 +23,19 @@ pub struct State<'a> {
+     /// Stores the resolved fill and stroke of a use node
+     /// or a path element (for markers)
+     pub(crate) context_element: Option<(Option<Fill>, Option<Stroke>)>,
++    /// Whether the fill and stroke of the context element are `currentColor`, which refers to
++    /// the color of the element that uses them.
++    pub(crate) context_current_color: (bool, bool),
+     /// The transform and bounding box of the path element whose markers
+     /// are being converted.
+     pub(crate) context_path: Option<(Transform, Option<NonZeroRect>)>,
+     pub(crate) fe_image_link: bool,
+     /// A viewBox of the parent SVG element.
+     pub(crate) view_box: NonZeroRect,
++    /// The viewport of the document, which viewport units refer to.
++    pub(crate) viewport: Size,
++    /// Whether the document is shown in a viewport that something else provides.
++    pub(crate) is_embedded: bool,
+     /// Track percentage lengths while resolving the drawing, excluding
+     /// the root dimensions and object bounding box coordinates.
+     pub(crate) relative_width: &'a Cell<bool>,
+@@ -177,13 +184,8 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         state: &State,
+         def: Length,
+     ) -> f32 {
+-        units::convert_length(
+-            self.attribute(aid).unwrap_or(def),
+-            *self,
+-            aid,
+-            object_units,
+-            state,
+-        )
++        self.try_convert_length(aid, object_units, state)
++            .unwrap_or_else(|| units::convert_length(def, *self, aid, object_units, state))
+     }
+ 
+     pub fn convert_user_length(&self, aid: AId, state: &State, def: Length) -> f32 {
+@@ -195,6 +197,13 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         NonZeroRect::from_xywh(vb.x as f32, vb.y as f32, vb.w as f32, vb.h as f32)
+     }
+ 
++    /// Whether a `viewBox` with a width or height of zero disables rendering of the element.
++    pub(crate) fn has_empty_viewbox(&self) -> bool {
++        self.attribute::<&str>(AId::ViewBox)
++            .and_then(super::view::parse_view_box)
++            .is_some_and(|rect| rect.width() == 0.0 || rect.height() == 0.0)
++    }
++
+     pub fn resolve_length(&self, aid: AId, state: &State, def: f32) -> f32 {
+         debug_assert!(
+             !matches!(aid, AId::BaselineShift | AId::FontSize),
+@@ -203,8 +212,8 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         );
+ 
+         if let Some(n) = self.ancestors().find(|n| n.has_attribute(aid)) {
+-            if let Some(length) = n.attribute(aid) {
+-                return units::convert_user_length(length, n, aid, state);
++            if let Some(length) = n.try_convert_length(aid, Units::UserSpaceOnUse, state) {
++                return length;
+             }
+         }
+ 
+@@ -227,13 +236,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         object_units: Units,
+         state: &State,
+     ) -> Option<f32> {
+-        Some(units::convert_length(
+-            self.attribute(aid)?,
+-            *self,
+-            aid,
+-            object_units,
+-            state,
+-        ))
++        units::convert_value(self.attribute(aid)?, *self, aid, object_units, state)
+     }
+ 
+     pub fn has_valid_transform(&self, aid: AId) -> bool {
+@@ -338,10 +341,32 @@ pub(super) fn convert_doc(
+     let state = State {
+         parent_clip_path: None,
+         context_element: None,
++        context_current_color: (false, false),
+         context_path: None,
+         inside_marker: false,
+         fe_image_link: false,
+         view_box: view_box.rect,
++        viewport: fallback.map_or(size, |fallback| {
++            // A relative size is only a part of the viewport, or the size of the view box.
++            let is_relative = |aid| {
++                svg.attribute::<Length>(aid)
++                    .is_none_or(|length| length.unit == Unit::Percent)
++            };
++            let width = if is_relative(AId::Width) {
++                fallback
++            } else {
++                size
++            }
++            .width();
++            let height = if is_relative(AId::Height) {
++                fallback
++            } else {
++                size
++            }
++            .height();
++            Size::from_wh(width, height).unwrap_or(size)
++        }),
++        is_embedded: fallback.is_some(),
+         relative_width: &Cell::new(false),
+         relative_height: &Cell::new(false),
+         use_size: (None, None),
+@@ -447,10 +472,13 @@ fn resolve_svg_size(
+     let mut state = State {
+         parent_clip_path: None,
+         context_element: None,
++        context_current_color: (false, false),
+         context_path: None,
+         inside_marker: false,
+         fe_image_link: false,
+         view_box: NonZeroRect::from_xywh(0.0, 0.0, 100.0, 100.0).unwrap(),
++        viewport: fallback.unwrap_or(opt.default_size),
++        is_embedded: fallback.is_some(),
+         relative_width: &Cell::new(false),
+         relative_height: &Cell::new(false),
+         use_size: (None, None),
+@@ -897,6 +925,16 @@ fn has_geometry_transform_box(node: SvgNode) -> bool {
+     node.tag_name().is_some_and(|tag| tag.is_shape()) && geometry_transform_box(node).is_some()
+ }
+ 
++/// <https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects>
++pub(super) fn has_non_scaling_stroke(node: SvgNode) -> bool {
++    node.attribute::<&str>(AId::VectorEffect)
++        .is_some_and(|value| {
++            value
++                .split_ascii_whitespace()
++                .any(|effect| effect.eq_ignore_ascii_case("non-scaling-stroke"))
++        })
++}
++
+ fn convert_path(
+     node: SvgNode,
+     tiny_skia_path: Arc<tiny_skia_path::Path>,
+@@ -917,13 +955,16 @@ fn convert_path(
+     let has_bbox = tiny_skia_path.bounds().width() > 0.0 && tiny_skia_path.bounds().height() > 0.0;
+     let mut fill = super::style::resolve_fill(node, has_bbox, state, cache);
+     let mut stroke = super::style::resolve_stroke(node, has_bbox, state, cache);
++    if let Some(stroke) = &mut stroke {
++        stroke.non_scaling = has_non_scaling_stroke(node);
++    }
+     if has_geometry_transform_box(node) && node.has_attribute(AId::Transform) {
+         // Reuse the same, untransformed path as painting. Only stroke-box
+         // needs the more expensive stroked outline.
+         let reference = match node.attribute(AId::TransformBox) {
+             Some("fill-box" | "content-box") => tiny_skia_path.compute_tight_bounds(),
+             Some("stroke-box" | "border-box") => {
+-                Path::calculate_stroke_bbox(stroke.as_ref(), &tiny_skia_path)
++                Path::calculate_stroke_bbox(stroke.as_ref(), &tiny_skia_path, parent.abs_transform)
+                     .or_else(|| tiny_skia_path.compute_tight_bounds())
+             }
+             _ => None,
+@@ -1008,6 +1049,7 @@ fn convert_path(
+         });
+ 
+         marker_state.context_element = Some((fill, stroke));
++        marker_state.context_current_color = super::style::paints_current_color(node);
+         marker_state.context_path = Some((path_transform, bbox));
+ 
+         marker::convert(
+diff --git a/crates/usvg/src/parser/filter.rs b/crates/usvg/src/parser/filter.rs
+index ac7601e92fbda06b0f430625073febca2eef06b1..9bf087307365873ad79ab0f1e14a25f0baf0041d 100644
+--- a/crates/usvg/src/parser/filter.rs
++++ b/crates/usvg/src/parser/filter.rs
+@@ -98,9 +98,8 @@ pub(crate) fn convert(
+                     } else {
+                         has_invalid_urls = true;
+                     }
+-                } else {
+-                    has_invalid_urls = true;
+                 }
++                // A reference to nothing is ignored.
+ 
+                 continue;
+             }
+@@ -135,7 +134,7 @@ pub(crate) fn convert(
+         }));
+     }
+ 
+-    // If a `filter` attribute had urls pointing to a missing elements
++    // If a `filter` attribute had urls pointing to invalid filters
+     // and there are no valid filters at all - this is an error.
+     //
+     // Note that an invalid url is not an error in general.
+@@ -216,18 +215,7 @@ fn convert_url(
+         }
+     }
+ 
+-    let node_with_primitives = match find_filter_with_primitives(node) {
+-        Some(v) => v,
+-        None => return Err(()),
+-    };
+-    let filter = collect_children(
+-        &node_with_primitives,
+-        primitive_units,
+-        state,
+-        object_bbox,
+-        rect,
+-        cache,
+-    );
++    let filter = collect_children(&node, primitive_units, state, object_bbox, rect, cache);
+     if filter.nodes().is_empty() {
+         return Err(());
+     }
+@@ -246,25 +234,6 @@ fn convert_url(
+     Ok(Some(filter))
+ }
+ 
+-fn find_filter_with_primitives<'a>(node: SvgNode<'a, 'a>) -> Option<SvgNode<'a, 'a>> {
+-    for link in node.href_iter() {
+-        if link.tag_name() != Some(EId::Filter) {
+-            log::warn!(
+-                "Filter '{}' cannot reference '{}' via 'xlink:href'.",
+-                node.element_id(),
+-                link.tag_name().unwrap()
+-            );
+-            return None;
+-        }
+-
+-        if link.has_children() {
+-            return Some(link);
+-        }
+-    }
+-
+-    None
+-}
+-
+ fn collect_children(
+     filter: &SvgNode,
+     units: Units,
+diff --git a/crates/usvg/src/parser/marker.rs b/crates/usvg/src/parser/marker.rs
+index 7097938a83f442c0d033bbe731744885eea0a380..e6cec30d131993cb6d3152ea091291cd78dfd075 100644
+--- a/crates/usvg/src/parser/marker.rs
++++ b/crates/usvg/src/parser/marker.rs
+@@ -245,7 +245,20 @@ fn resolve(
+     cache: &mut converter::Cache,
+     parent: &mut Group,
+ ) -> Option<()> {
+-    let stroke_scale = stroke_scale(shape_node, marker_node, state)?.get();
++    if marker_node.has_empty_viewbox() {
++        return None;
++    }
++
++    let mut stroke_scale = stroke_scale(shape_node, marker_node, state)?.get();
++    if marker_node.attribute(AId::MarkerUnits) != Some("userSpaceOnUse")
++        && converter::has_non_scaling_stroke(shape_node)
++    {
++        let ts = parent.abs_transform;
++        stroke_scale /= (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
++        if !stroke_scale.is_finite() {
++            return None;
++        }
++    }
+ 
+     let r = convert_rect(marker_node, state)?;
+ 
+diff --git a/crates/usvg/src/parser/paint_server.rs b/crates/usvg/src/parser/paint_server.rs
+index c3fee5367216989d1b52ec8c0034f45f023f8f9c..ed93470e3e1911706cb354ab21cdfe6aa07533da 100644
+--- a/crates/usvg/src/parser/paint_server.rs
++++ b/crates/usvg/src/parser/paint_server.rs
+@@ -53,8 +53,7 @@ fn convert_linear(node: SvgNode, state: &converter::State) -> Option<ServerOrCol
+     }
+ 
+     let units = convert_units(node, AId::GradientUnits, Units::ObjectBoundingBox);
+-    let transform = resolve_attr::<Transform>(node, AId::GradientTransform)
+-        .resolve_transform(AId::GradientTransform, state);
++    let transform = resolve_server_transform(node, AId::GradientTransform, state)?;
+ 
+     let gradient = LinearGradient {
+         x1: resolve_number(node, AId::X1, units, state, Length::zero()),
+@@ -124,8 +123,7 @@ fn convert_radial(node: SvgNode, state: &converter::State) -> Option<ServerOrCol
+     );
+     let fx = resolve_number(node, AId::Fx, units, state, Length::new_number(cx as f64));
+     let fy = resolve_number(node, AId::Fy, units, state, Length::new_number(cy as f64));
+-    let transform = resolve_attr::<Transform>(node, AId::GradientTransform)
+-        .resolve_transform(AId::GradientTransform, state);
++    let transform = resolve_server_transform(node, AId::GradientTransform, state)?;
+ 
+     let gradient = RadialGradient {
+         cx,
+@@ -161,6 +159,9 @@ fn convert_pattern(
+ 
+     let view_box = {
+         let n1 = resolve_attr::<svgtypes::ViewBox>(node, AId::ViewBox);
++        if n1.has_empty_viewbox() {
++            return None;
++        }
+         let n2 = resolve_attr::<svgtypes::AspectRatio>(node, AId::PreserveAspectRatio);
+         n1.parse_viewbox().map(|vb| ViewBox {
+             rect: vb,
+@@ -171,8 +172,7 @@ fn convert_pattern(
+     let units = convert_units(node, AId::PatternUnits, Units::ObjectBoundingBox);
+     let content_units = convert_units(node, AId::PatternContentUnits, Units::UserSpaceOnUse);
+ 
+-    let transform = resolve_attr::<Transform>(node, AId::PatternTransform)
+-        .resolve_transform(AId::PatternTransform, state);
++    let transform = resolve_server_transform(node, AId::PatternTransform, state)?;
+ 
+     let rect = NonZeroRect::from_xywh(
+         resolve_number(node, AId::X, units, state, Length::zero()),
+@@ -226,12 +226,24 @@ fn convert_pattern(
+ }
+ 
+ pub(crate) fn convert_color_interpolation(node: SvgNode) -> ColorInterpolation {
+-    match node.find_attribute(AId::ColorInterpolation) {
+-        Some("linearRGB") => ColorInterpolation::LinearRGB,
++    match node.find_attribute::<&str>(AId::ColorInterpolation) {
++        Some(value) if value.eq_ignore_ascii_case("linearRGB") => ColorInterpolation::LinearRGB,
+         _ => ColorInterpolation::SRGB,
+     }
+ }
+ 
++/// A paint server with a transform that cannot be inverted is not drawn, so the fallback
++/// color is used instead.
++fn resolve_server_transform(
++    node: SvgNode,
++    aid: AId,
++    state: &converter::State,
++) -> Option<Transform> {
++    let node = resolve_attr::<Transform>(node, aid);
++    node.has_valid_transform(aid)
++        .then(|| node.resolve_transform(aid, state))
++}
++
+ fn convert_spread_method(node: SvgNode) -> SpreadMethod {
+     let node = resolve_attr::<SpreadMethod>(node, AId::SpreadMethod);
+     node.attribute(AId::SpreadMethod).unwrap_or_default()
+@@ -427,7 +439,6 @@ fn resolve_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+         EId::LinearGradient => resolve_lg_attr::<T>(node, name),
+         EId::RadialGradient => resolve_rg_attr::<T>(node, name),
+         EId::Pattern => resolve_pattern_attr::<T>(node, name),
+-        EId::Filter => resolve_filter_attr::<T>(node, name),
+         _ => node,
+     }
+ }
+@@ -528,28 +539,6 @@ fn resolve_pattern_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+     node
+ }
+ 
+-fn resolve_filter_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+-    node: SvgNode<'a, 'input>,
+-    aid: AId,
+-) -> SvgNode<'a, 'input> {
+-    for link in node.href_iter() {
+-        let tag_name = match link.tag_name() {
+-            Some(v) => v,
+-            None => return node,
+-        };
+-
+-        if tag_name != EId::Filter {
+-            break;
+-        }
+-
+-        if link.try_attribute::<T>(aid).is_some() {
+-            return link;
+-        }
+-    }
+-
+-    node
+-}
+-
+ fn stops_to_color(stops: &[Stop]) -> Option<ServerOrColor> {
+     if stops.is_empty() {
+         None
+diff --git a/crates/usvg/src/parser/shapes.rs b/crates/usvg/src/parser/shapes.rs
+index db5fc7b8c79f16af3f09439d71a61c1b702ac6b1..66d5362b152bb1d64bfdf96cf83c998c3aeb959c 100644
+--- a/crates/usvg/src/parser/shapes.rs
++++ b/crates/usvg/src/parser/shapes.rs
+@@ -7,9 +7,9 @@ use kurbo::{ParamCurve, ParamCurveArclen};
+ use svgtypes::Length;
+ use tiny_skia_path::Path;
+ 
++use super::converter;
+ use super::svgtree::{AId, EId, SvgNode};
+-use super::{converter, units};
+-use crate::{ApproxEqUlps, IsValidLength, Rect};
++use crate::{ApproxEqUlps, IsValidLength, Rect, Units};
+ 
+ pub(crate) fn convert(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
+     match node.tag_name()? {
+@@ -192,38 +192,13 @@ fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
+ }
+ 
+ fn resolve_rx_ry(node: SvgNode, state: &converter::State) -> (f32, f32) {
+-    let mut rx_opt = node.attribute::<Length>(AId::Rx);
+-    let mut ry_opt = node.attribute::<Length>(AId::Ry);
+-
+-    // Remove negative values first.
+-    if let Some(v) = rx_opt {
+-        if v.number.is_sign_negative() {
+-            rx_opt = None;
+-        }
+-    }
+-    if let Some(v) = ry_opt {
+-        if v.number.is_sign_negative() {
+-            ry_opt = None;
+-        }
+-    }
+-
+-    // Resolve.
+-    match (rx_opt, ry_opt) {
+-        (None, None) => (0.0, 0.0),
+-        (Some(rx), None) => {
+-            let rx = units::convert_user_length(rx, node, AId::Rx, state);
+-            (rx, rx)
+-        }
+-        (None, Some(ry)) => {
+-            let ry = units::convert_user_length(ry, node, AId::Ry, state);
+-            (ry, ry)
+-        }
+-        (Some(rx), Some(ry)) => {
+-            let rx = units::convert_user_length(rx, node, AId::Rx, state);
+-            let ry = units::convert_user_length(ry, node, AId::Ry, state);
+-            (rx, ry)
+-        }
+-    }
++    // Negative values are ignored.
++    let radius = |aid| {
++        node.try_convert_length(aid, Units::UserSpaceOnUse, state)
++            .filter(|radius| !radius.is_sign_negative())
++    };
++    let (rx, ry) = (radius(AId::Rx), radius(AId::Ry));
++    (rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0))
+ }
+ 
+ fn convert_line(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
+diff --git a/crates/usvg/src/parser/style.rs b/crates/usvg/src/parser/style.rs
+index 7b54608699c5d05c9205f18bbe4c8be621be682d..3f4d4a616bc05a873a518fb188656befa74b37c9 100644
+--- a/crates/usvg/src/parser/style.rs
++++ b/crates/usvg/src/parser/style.rs
+@@ -131,6 +131,7 @@ pub(crate) fn resolve_stroke(
+         width,
+         linecap: node.find_attribute(AId::StrokeLinecap).unwrap_or_default(),
+         linejoin: node.find_attribute(AId::StrokeLinejoin).unwrap_or_default(),
++        non_scaling: false,
+         context_element,
+     };
+ 
+@@ -176,6 +177,15 @@ pub(crate) fn calibrate_path_dashes(
+     stroke.dashoffset = (f64::from(stroke.dashoffset) * scale) as f32;
+ }
+ 
++/// Whether the fill and the stroke of a node are `currentColor`.
++pub(crate) fn paints_current_color(node: SvgNode) -> (bool, bool) {
++    let is_current_color = |aid| {
++        node.find_attribute::<&str>(aid)
++            .is_some_and(|value| value.trim().eq_ignore_ascii_case("currentColor"))
++    };
++    (is_current_color(AId::Fill), is_current_color(AId::Stroke))
++}
++
+ fn convert_paint(
+     node: SvgNode,
+     value: &str,
+@@ -206,6 +216,16 @@ fn convert_paint(
+         }
+     };
+ 
++    let paint = match paint {
++        svgtypes::Paint::ContextFill if state.context_current_color.0 => {
++            svgtypes::Paint::CurrentColor
++        }
++        svgtypes::Paint::ContextStroke if state.context_current_color.1 => {
++            svgtypes::Paint::CurrentColor
++        }
++        _ => paint,
++    };
++
+     match paint {
+         svgtypes::Paint::None => None,
+         svgtypes::Paint::Inherit => None, // already resolved by svgtree
+diff --git a/crates/usvg/src/parser/svgtree/mod.rs b/crates/usvg/src/parser/svgtree/mod.rs
+index 9b826f087358c96e2c6a88440fea6d90880b0951..9926cf3ac1c191fc14ebc1d6ef788066c58905d4 100644
+--- a/crates/usvg/src/parser/svgtree/mod.rs
++++ b/crates/usvg/src/parser/svgtree/mod.rs
+@@ -37,6 +37,26 @@ pub struct Document<'input> {
+     color_space: ColorSpace,
+ }
+ 
++/// Decodes the ID in a URL, or returns `None` if it isn't UTF-8.
++pub(crate) fn percent_decode(text: &str) -> Option<String> {
++    let mut bytes = Vec::with_capacity(text.len());
++    let mut rest = text.as_bytes();
++    while let [byte, tail @ ..] = rest {
++        let escape = match (byte, tail) {
++            (b'%', [high, low, ..]) => {
++                let digit = |byte: u8| char::from(byte).to_digit(16);
++                digit(*high)
++                    .zip(digit(*low))
++                    .map(|(high, low)| (high * 16 + low) as u8)
++            }
++            _ => None,
++        };
++        bytes.push(escape.unwrap_or(*byte));
++        rest = &tail[if escape.is_some() { 2 } else { 0 }..];
++    }
++    String::from_utf8(bytes).ok()
++}
++
+ impl<'input> Document<'input> {
+     /// Returns the color space that colors are converted to.
+     #[inline]
+@@ -75,7 +95,10 @@ impl<'input> Document<'input> {
+     /// Meaning it's way faster.
+     #[inline]
+     pub fn element_by_id<'a>(&'a self, id: &str) -> Option<SvgNode<'a, 'input>> {
+-        let node_id = self.links.get(id)?;
++        let node_id = self
++            .links
++            .get(id)
++            .or_else(|| self.links.get(&percent_decode(id)?))?;
+         Some(self.get(*node_id))
+     }
+ 
+@@ -1124,10 +1147,11 @@ impl<'a, 'input: 'a> FromValue<'a, 'input> for SpreadMethod {
+ 
+ impl<'a, 'input: 'a> FromValue<'a, 'input> for ShapeRendering {
+     fn parse(_: SvgNode, _: AId, value: &str) -> Option<Self> {
+-        match value {
+-            "optimizeSpeed" => Some(ShapeRendering::OptimizeSpeed),
+-            "crispEdges" => Some(ShapeRendering::CrispEdges),
+-            "auto" | "geometricPrecision" => Some(ShapeRendering::GeometricPrecision),
++        // CSS keywords are case-insensitive, and CSSOM serializes them in lowercase.
++        match value.to_ascii_lowercase().as_str() {
++            "optimizespeed" => Some(ShapeRendering::OptimizeSpeed),
++            "crispedges" => Some(ShapeRendering::CrispEdges),
++            "auto" | "geometricprecision" => Some(ShapeRendering::GeometricPrecision),
+             _ => None,
+         }
+     }
+diff --git a/crates/usvg/src/parser/svgtree/parse.rs b/crates/usvg/src/parser/svgtree/parse.rs
+index 055e8b4c1cf760a59f4a85077eaf32c9d669b7e7..c2f569282389e6e2e30604c43ff9d2985b8d5bd2 100644
+--- a/crates/usvg/src/parser/svgtree/parse.rs
++++ b/crates/usvg/src/parser/svgtree/parse.rs
+@@ -345,7 +345,23 @@ pub(crate) fn parse_svg_element<'input>(
+     }
+ 
+     let has_injected_css = doc.has_injected_css;
++    // An embedder can have applied the geometry properties to the attributes already.
++    let has_resolved_geometry = xml_node
++        .document()
++        .root_element()
++        .has_attribute("data-resolved-geometry");
+     let mut insert_attribute = |aid, value: roxmltree::StringStorage<'input>, important: bool| {
++        let value = if is_geometry(aid) {
++            if has_resolved_geometry || !has_geometry(tag_name, aid) {
++                return;
++            }
++            let Some(value) = geometry_value(aid, value) else {
++                return;
++            };
++            value
++        } else {
++            value
++        };
+         // Check that attribute already exists.
+         let idx = doc.attrs[attrs_start_idx..]
+             .iter_mut()
+@@ -436,6 +452,55 @@ pub(crate) fn parse_svg_element<'input>(
+     Ok(node_id)
+ }
+ 
++/// Whether CSS can set the geometry in this attribute.
++///
++/// <https://www.w3.org/TR/SVG2/geometry.html>
++fn is_geometry(aid: AId) -> bool {
++    matches!(
++        aid,
++        AId::Cx
++            | AId::Cy
++            | AId::D
++            | AId::Height
++            | AId::R
++            | AId::Rx
++            | AId::Ry
++            | AId::Width
++            | AId::X
++            | AId::Y
++    )
++}
++
++fn has_geometry(tag_name: EId, aid: AId) -> bool {
++    match aid {
++        AId::Cx | AId::Cy => matches!(tag_name, EId::Circle | EId::Ellipse),
++        AId::D => tag_name == EId::Path,
++        AId::R => tag_name == EId::Circle,
++        AId::Rx | AId::Ry => matches!(tag_name, EId::Ellipse | EId::Rect),
++        AId::Width | AId::Height => matches!(tag_name, EId::Image | EId::Rect),
++        AId::X | AId::Y => matches!(tag_name, EId::Image | EId::Rect | EId::Svg | EId::Use),
++        _ => false,
++    }
++}
++
++/// Converts the value of a geometry property to the one of its attribute.
++fn geometry_value(aid: AId, value: roxmltree::StringStorage) -> Option<roxmltree::StringStorage> {
++    if aid == AId::D {
++        let data = value.trim();
++        if data == "none" {
++            return Some(roxmltree::StringStorage::new_owned(""));
++        }
++        let data = data.strip_prefix("path(")?.strip_suffix(')')?.trim();
++        let quote = data.chars().next().filter(|c| matches!(c, '"' | '\''))?;
++        let data = data.strip_prefix(quote)?.strip_suffix(quote)?;
++        return Some(roxmltree::StringStorage::new_owned(data));
++    }
++    let is_length = value
++        .trim_start()
++        .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
++    (is_length || value.trim_start().starts_with("calc(")).then_some(value)
++}
++
+ fn write_style_attribute<'input>(
+     style: &roxmltree::Attribute<'_, 'input>,
+     insert: &mut impl FnMut(AId, roxmltree::StringStorage<'input>, bool),
+@@ -523,12 +588,35 @@ fn write_declaration<'a, 'input>(
+         }
+     } else if let Some(aid) = AId::from_str(declaration.name) {
+         // Parse only the presentation attributes.
+-        if aid.is_presentation() {
++        if aid.is_presentation() || is_geometry(aid) {
+             insert(aid, storage(val), imp);
+         }
+     }
+ }
+ 
++/// Replaces each `env()` with its fallback, because no environment variable is defined.
++/// Returns `None` if one has no fallback, which makes the value invalid.
++fn substitute_env(value: &str) -> Option<String> {
++    let mut value = value.to_owned();
++    // A nested fallback becomes shorter with every step.
++    while let Some(start) = value.find("env(") {
++        let arguments = start + "env(".len();
++        let mut depth = 0;
++        let end = value[arguments..].find(|c| {
++            match c {
++                '(' => depth += 1,
++                ')' if depth == 0 => return true,
++                ')' => depth -= 1,
++                _ => {}
++            }
++            false
++        })? + arguments;
++        let fallback = value[arguments..end].split_once(',')?.1.trim().to_owned();
++        value.replace_range(start..=end, &fallback);
++    }
++    Some(value)
++}
++
+ /// The color in a `background` shorthand. Images are not supported.
+ fn background_shorthand_color(value: &str) -> Option<&str> {
+     let mut depth = 0;
+@@ -561,6 +649,15 @@ fn append_attribute<'input>(
+         _ => {}
+     }
+ 
++    let value = if aid.is_presentation() && value.contains("env(") {
++        match substitute_env(&value) {
++            Some(value) => roxmltree::StringStorage::new_owned(&value),
++            None => return false,
++        }
++    } else {
++        value
++    };
++
+     // Ignore `xlink:href` on `tspan` (which was originally `tref` or `a`),
+     // because we will convert `tref` into `tspan` anyway.
+     if tag_name == EId::Tspan && aid == AId::Href {
+@@ -691,7 +788,10 @@ fn resolve_href<'a, 'input: 'a>(
+ 
+     let link_id = svgtypes::IRI::from_str(link_value).ok()?.0;
+ 
+-    id_map.get(link_id).copied()
++    id_map
++        .get(link_id)
++        .or_else(|| id_map.get(&*super::percent_decode(link_id)?))
++        .copied()
+ }
+ 
+ fn parse_svg_use_element<'input>(
+diff --git a/crates/usvg/src/parser/units.rs b/crates/usvg/src/parser/units.rs
+index 12f37d36ea07c4c72a41c9d963d92e1461e0338f..ac2a996ec537bd8db64b3f20d90ed1ed8457846c 100644
+--- a/crates/usvg/src/parser/units.rs
++++ b/crates/usvg/src/parser/units.rs
+@@ -1,12 +1,80 @@
+ // Copyright 2019 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use std::str::FromStr;
++
+ use svgtypes::{Length, LengthUnit as Unit};
+ 
+ use super::converter;
+ use super::svgtree::{AId, SvgNode};
+ use crate::Units;
+ 
++/// Splits `calc(10% + 5px)` into its percentage and pixels. A computed sum always has this
++/// form, so other units and functions are not supported.
++pub(crate) fn parse_calc(value: &str) -> Option<(Length, f32)> {
++    let sum = value.trim().strip_prefix("calc(")?.strip_suffix(')')?;
++    let (mut percentage, mut pixels, mut sign) = (0.0, 0.0, 1.0);
++    for token in sum.split_ascii_whitespace() {
++        match token {
++            "+" => sign = 1.0,
++            "-" => sign = -1.0,
++            _ => {
++                let length = Length::from_str(token).ok()?;
++                match length.unit {
++                    Unit::Percent => percentage += sign * length.number,
++                    Unit::None | Unit::Px => pixels += sign * length.number,
++                    _ => return None,
++                }
++            }
++        }
++    }
++    Some((Length::new(percentage, Unit::Percent), pixels as f32))
++}
++
++/// Resolves a length in units of the viewport of the document, such as `50vw`.
++fn parse_viewport_length(value: &str, state: &converter::State) -> Option<f32> {
++    let value = value.trim();
++    let split = value.len().checked_sub(match value.as_bytes() {
++        [.., b'm', b'i', b'n'] | [.., b'm', b'a', b'x'] => 4,
++        _ => 2,
++    })?;
++    let (mut number, unit) = (value.get(..split)?, value.get(split..)?);
++    let (width, height) = (state.viewport.width(), state.viewport.height());
++    let base = match unit {
++        "vw" | "vi" => width,
++        "vh" | "vb" => height,
++        "vmin" => width.min(height),
++        "vmax" => width.max(height),
++        _ => return None,
++    };
++    // The small, large and dynamic viewports of an image are the same.
++    if let Some(rest) = number.strip_suffix(['s', 'l', 'd']) {
++        number = rest;
++    }
++    let number: f32 = number.parse().ok().filter(|n: &f32| n.is_finite())?;
++    state.relative_width.set(true);
++    state.relative_height.set(true);
++    Some(number * base / 100.0)
++}
++
++/// Converts a length, a percentage or a computed sum of them.
++pub(crate) fn convert_value(
++    value: &str,
++    node: SvgNode,
++    aid: AId,
++    object_units: Units,
++    state: &converter::State,
++) -> Option<f32> {
++    let convert = |length| convert_length(length, node, aid, object_units, state);
++    if let Some((percentage, pixels)) = parse_calc(value) {
++        return Some(convert(percentage) + pixels);
++    }
++    if let Ok(length) = Length::from_str(value) {
++        return Some(convert(length));
++    }
++    parse_viewport_length(value, state)
++}
++
+ #[inline(never)]
+ pub(crate) fn convert_length(
+     length: Length,
+@@ -84,12 +152,19 @@ pub(crate) fn convert_user_length(
+ #[inline(never)]
+ pub(crate) fn convert_list(node: SvgNode, aid: AId, state: &converter::State) -> Option<Vec<f32>> {
+     if let Some(text) = node.attribute::<&str>(aid) {
+-        let mut num_list = Vec::new();
+-        for length in svgtypes::LengthListParser::from(text).flatten() {
+-            num_list.push(convert_user_length(length, node, aid, state));
+-        }
+-
+-        Some(num_list)
++        // The spaces in `calc()` don't separate values.
++        let mut depth = 0;
++        let values = text.split(|c: char| {
++            match c {
++                '(' => depth += 1,
++                ')' => depth -= 1,
++                _ => {}
++            }
++            depth <= 0 && (c == ',' || c.is_ascii_whitespace())
++        });
++        let values = values.filter(|value| !value.is_empty());
++        let convert = |value| convert_value(value, node, aid, Units::UserSpaceOnUse, state);
++        Some(values.filter_map(convert).collect())
+     } else {
+         None
+     }
+diff --git a/crates/usvg/src/parser/use_node.rs b/crates/usvg/src/parser/use_node.rs
+index b1dee23b3846e5e430fe4d6d832d3730c99bb434..4b0af55e55203627678d927b9682c6ee7591c4c4 100644
+--- a/crates/usvg/src/parser/use_node.rs
++++ b/crates/usvg/src/parser/use_node.rs
+@@ -28,6 +28,12 @@ pub(crate) fn convert(
+         return;
+     }
+ 
++    if child.tag_name() == Some(EId::Symbol)
++        && (child.has_empty_viewbox() || child.attribute(AId::Display) == Some("none"))
++    {
++        return;
++    }
++
+     let mut use_state = state.clone();
+     use_state.context_element = Some((
+         style::resolve_fill(node, true, state, cache).map(|mut f| {
+@@ -40,6 +46,8 @@ pub(crate) fn convert(
+         }),
+     ));
+ 
++    use_state.context_current_color = style::paints_current_color(node);
++
+     // We require an original transformation to setup 'clipPath'.
+     let mut orig_ts = node.resolve_transform(AId::Transform, state);
+ 
+@@ -158,6 +166,10 @@ pub(crate) fn convert_svg(
+     cache: &mut converter::Cache,
+     parent: &mut Group,
+ ) {
++    if node.has_empty_viewbox() {
++        return;
++    }
++
+     // We require original transformation to setup 'clipPath'.
+     let mut orig_ts = node.resolve_transform(AId::Transform, state);
+ 
+diff --git a/crates/usvg/src/tree/mod.rs b/crates/usvg/src/tree/mod.rs
+index 9972d186c7e01c8fc71c485d2a0159e56c026403..dba105376891fb42aa4265f98ddd1ba353257bc1 100644
+--- a/crates/usvg/src/tree/mod.rs
++++ b/crates/usvg/src/tree/mod.rs
+@@ -608,6 +608,7 @@ pub struct Stroke {
+     pub(crate) width: StrokeWidth,
+     pub(crate) linecap: LineCap,
+     pub(crate) linejoin: LineJoin,
++    pub(crate) non_scaling: bool,
+     // Whether the current stroke needs to be resolved relative
+     // to a context element.
+     pub(crate) context_element: Option<ContextElement>,
+@@ -654,6 +655,14 @@ impl Stroke {
+         self.linejoin
+     }
+ 
++    /// Whether the stroke is drawn in the coordinate system of the viewport of the image,
++    /// so transforms and view boxes don't change it.
++    ///
++    /// `vector-effect: non-scaling-stroke` in the SVG.
++    pub fn is_non_scaling(&self) -> bool {
++        self.non_scaling
++    }
++
+     /// Converts into a `tiny_skia_path::Stroke` type.
+     pub fn to_tiny_skia(&self) -> tiny_skia_path::Stroke {
+         let mut stroke = tiny_skia_path::Stroke {
+@@ -1497,7 +1506,7 @@ impl Path {
+     /// Will have the same value as `bounding_box` when path has no stroke.
+     pub fn stroke_bounding_box(&self) -> Option<Rect> {
+         *self.bounding_boxes().stroke_bounding_box.get_or_init(|| {
+-            Path::calculate_stroke_bbox(self.stroke.as_ref(), &self.data)
++            Path::calculate_stroke_bbox(self.stroke.as_ref(), &self.data, self.abs_transform)
+                 .or_else(|| self.bounding_box())
+         })
+     }
+@@ -1512,9 +1521,15 @@ impl Path {
+             .get_or_init(|| {
+                 if self.stroke.is_none() {
+                     self.abs_bounding_box()
+-                } else if self.abs_transform.has_skew() {
+-                    Path::calculate_stroke_bbox(self.stroke.as_ref(), &self.abs_data()?)
+-                        .or_else(|| self.abs_bounding_box())
++                } else if self.abs_transform.has_skew()
++                    || self.stroke.as_ref().is_some_and(|s| s.non_scaling)
++                {
++                    Path::calculate_stroke_bbox(
++                        self.stroke.as_ref(),
++                        &self.abs_data()?,
++                        Transform::identity(),
++                    )
++                    .or_else(|| self.abs_bounding_box())
+                 } else {
+                     self.stroke_bounding_box()?.transform(self.abs_transform)
+                 }
+@@ -1532,8 +1547,15 @@ impl Path {
+     pub(crate) fn calculate_stroke_bbox(
+         stroke: Option<&Stroke>,
+         path: &tiny_skia_path::Path,
++        abs_transform: Transform,
+     ) -> Option<Rect> {
+-        let mut stroke = stroke?.to_tiny_skia();
++        let stroke = stroke?;
++        if stroke.non_scaling && !abs_transform.is_identity() {
++            let path = path.clone().transform(abs_transform)?;
++            return Self::calculate_stroke_bbox(Some(stroke), &path, Transform::identity())?
++                .transform(abs_transform.invert()?);
++        }
++        let mut stroke = stroke.to_tiny_skia();
+         // According to the spec, dash should not be accounted during bbox calculation.
+         stroke.dash = None;
+ 
+diff --git a/crates/usvg/src/writer.rs b/crates/usvg/src/writer.rs
+index 964fd094c60b4a36c799667abb11b970cac8594b..55e36faad067ecbfa8b1c92fa58de5d24efc4ad3 100644
+--- a/crates/usvg/src/writer.rs
++++ b/crates/usvg/src/writer.rs
+@@ -1270,6 +1270,10 @@ fn write_stroke(stroke: &Option<Stroke>, opt: &WriteOptions, xml: &mut XmlWriter
+         if let Some(ref array) = stroke.dasharray {
+             xml.write_numbers(AId::StrokeDasharray, array);
+         }
++
++        if stroke.non_scaling {
++            xml.write_svg_attribute(AId::VectorEffect, "non-scaling-stroke");
++        }
+     } else {
+         // Always set `stroke` to `none` to override the parent value.
+         // In 99.9% of the cases it's redundant, but a group with `filter` with `StrokePaint`

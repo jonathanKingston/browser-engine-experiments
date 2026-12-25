@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,7 +12,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import CRATES, SOURCES, STYLO, build, engine_variables, local_lock, locked_crate, prepare, verify
+from replay_servo import (
+    CRATES, SOURCES, STYLO, build, engine_compilers, engine_variables, local_gstreamer, local_lock, locked_crate, prepare, verify,
+)
 from servo_results import HEADER, comparisons, encode, load_pair, main, read, render, save_pair, summary
 from servo_score import DATA, PINS, REBASES, RESULTS, archived_pins
 from setup import git
@@ -213,6 +216,18 @@ class ServoResultsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, crate.package):
                         local_lock(prefix + invalid, [key])
 
+    def test_engine_is_compiled_with_clang_on_linux(self):
+        with patch("replay_servo.newest_clang", return_value="-19") as clang, \
+                patch("replay_servo.platform.system", return_value="Linux") as system, \
+                patch.dict(os.environ, clear=True):
+            self.assertEqual(engine_compilers(), {"CC": "clang-19", "CXX": "clang++-19"})
+            with patch.dict(os.environ, CC="gcc"):
+                self.assertEqual(engine_compilers(), {})
+            system.return_value = "Darwin"
+            self.assertEqual(engine_compilers(), {})
+            system.return_value, clang.return_value = "Linux", ""
+            self.assertEqual(engine_compilers(), {})
+
     def test_engine_library_needs_the_same_patches_and_system(self):
         out = self.directory
         self.assertEqual(engine_variables(out, ["usvg"]), {})
@@ -222,6 +237,7 @@ class ServoResultsTests(unittest.TestCase):
         path = out / "mozjs-library" / f"{library['sha256']}.tar.gz"
         with patch("replay_servo.DATA", out), patch("replay_servo.git", return_value="patched") as tree, \
                 patch("replay_servo.platform.machine", return_value="x86_64"), \
+                patch("replay_servo.newest_clang", return_value=""), \
                 patch("replay_servo.platform.system", return_value="Linux") as system, \
                 patch("replay_servo.urlopen", side_effect=lambda url: io.BytesIO(raw)) as fetch:
             self.assertEqual(engine_variables(out, ["mozjs"]), {"MOZJS_FROM_SOURCE": "1"})
@@ -270,6 +286,20 @@ class ServoResultsTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stopped build"):
                     build(out, "nested", 1, optimized=optimized, webrtc=webrtc)
             self.assertEqual(lock.read_bytes(), original)
+
+    def test_a_gstreamer_copy_is_only_named_during_the_build(self):
+        path = self.directory / "python/servo/platform/macos.py"
+        path.parent.mkdir(parents=True)
+        original = 'GSTREAMER_ROOT = "/Library/Frameworks/GStreamer.framework/Versions/1.0"\nOTHER = 1\n'
+        path.write_text(original)
+        with local_gstreamer(self.directory, Path("/copy")):
+            self.assertEqual(path.read_text(), 'GSTREAMER_ROOT = "/copy"\nOTHER = 1\n')
+        self.assertEqual(path.read_text(), original)
+        with local_gstreamer(self.directory, None):
+            self.assertEqual(path.read_text(), original)
+        path.write_text("")
+        with self.assertRaisesRegex(ValueError, "GStreamer"), local_gstreamer(self.directory, Path("/copy")):
+            pass
 
     def test_resume_with_new_dependency(self):
         repo = self.directory / "sources"

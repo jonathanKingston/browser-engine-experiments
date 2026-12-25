@@ -1,1 +1,0 @@
-**Follow three newer line breaking rules.** The segmenter implements an older version of Unicode’s algorithm. Lines can now break next to quotation marks between East Asian characters (LB19a) and after a soft hyphen that follows a Hebrew letter (LB21a), and don’t break inside the conjuncts of Indic scripts (GB9c). Drop when upstream does this.

@@ -1,1 +1,0 @@
-**Turn on the legacy RegExp accessors.** `RegExp.$1`, `RegExp.input` and the others follow the [legacy RegExp features proposal](https://github.com/tc39/proposal-regexp-legacy-features), which throws for receivers other than `RegExp`. `js_legacy_regexp_accessors_enabled` turns this off.

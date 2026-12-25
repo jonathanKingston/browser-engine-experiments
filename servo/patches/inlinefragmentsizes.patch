@@ -1,0 +1,163 @@
+Subject: [PATCH] layout: count the decorations at line breaks in intrinsic inline sizes
+
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 075ba4ab0384a53550591fed680ec34372f543c6..1ca35e214e2418ea81630baf1a1c9aa709d7c514 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -130,6 +130,7 @@ use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits, is_bidi_control};
+ use servo_config::compat;
+ use spacing_trim::PunctuationEdges;
+ use style::Zero;
++use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
+ use style::computed_values::text_wrap_mode::T as TextWrapMode;
+ use style::computed_values::unicode_bidi::T as UnicodeBidi;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+@@ -4698,9 +4699,8 @@ struct ContentSizesComputation<'layout_data> {
+     /// Whether or not the current line has seen any content (excluding collapsed whitespace),
+     /// when sizing under a max-content constraint.
+     had_content_yet_for_max_content: bool,
+-    /// Stack of ending padding, margin, and border to add to the length
+-    /// when an inline box finishes.
+-    ending_inline_pbm_stack: Vec<Au>,
++    /// Stack of the ongoing inline boxes.
++    inline_box_stack: Vec<InlineBoxPbm>,
+     /// Stack of [`TextWrapMode`] of ongoing inline boxes.
+     text_wrap_mode_stack: Vec<TextWrapMode>,
+     /// The [`TextWrapMode`] of the nearest common ancestor of the last content and what comes next.
+@@ -4717,6 +4717,17 @@ struct ContentSizesComputation<'layout_data> {
+     ruby_advance: Au,
+ }
+ 
++/// The padding, border, and margin of an inline box along the inline axis.
++struct InlineBoxPbm {
++    start: Au,
++    /// This is added to the line when the box finishes.
++    end: Au,
++    /// Whether each fragment of the box has both sides, for `box-decoration-break: clone`.
++    is_cloned: bool,
++    /// Whether the start of the box has been committed to a line for min-content.
++    has_started: bool,
++}
++
+ /// The first line can have different contents for min-content and max-content, so each of these
+ /// needs to be tracked separately.
+ #[derive(Clone, Copy, Eq, PartialEq)]
+@@ -4754,6 +4765,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+         for inline_item in &inline_formatting_context.inline_items {
+             self.process_item(inline_item, inline_formatting_context);
+         }
++        // The line isn't there if it just has out-of-flow contents, so it has no indentation.
++        // <https://drafts.csswg.org/css-inline-3/#invisible-line-boxes>
++        if !self.had_content_yet_for_max_content &&
++            self.paragraph.max_content.is_zero() &&
++            self.current_line.max_content == self.indents.first
++        {
++            self.current_line = ContentSizes::zero();
++        }
+         self.forced_line_break();
+         self.flush_floats();
+ 
+@@ -4800,19 +4819,29 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+                 self.pending_opening_pbm_for_inline_boxes += pbm.inline_start;
+                 self.current_line.max_content += pbm.inline_start;
+                 self.ruby_advance += pbm.inline_start;
+-                self.ending_inline_pbm_stack.push(pbm.inline_end);
++                self.inline_box_stack.push(InlineBoxPbm {
++                    start: pbm.inline_start,
++                    end: pbm.inline_end,
++                    is_cloned: layout_style.style().get_border().box_decoration_break ==
++                        BoxDecorationBreak::Clone,
++                    has_started: false,
++                });
+ 
+                 self.text_wrap_mode_stack
+                     .push(layout_style.style().slow_clone_text_wrap_mode());
+             },
+             InlineItem::EndInlineBox(..) => {
+-                let length = self.ending_inline_pbm_stack.pop().unwrap_or_else(Au::zero);
++                let length = self
++                    .inline_box_stack
++                    .last()
++                    .map_or_else(Au::zero, |inline_box| inline_box.end);
+                 self.commit_pending_opening_pbm_for_inline_boxes();
+                 if !length.is_zero() {
+                     self.current_line += mem::take(&mut self.pending_punctuation);
+                 }
+                 self.add_inline_size(length);
+                 self.add_ruby_advance(length);
++                self.inline_box_stack.pop();
+                 self.text_wrap_mode_stack.pop();
+                 self.common_ancestor_wrap_mode = *self.text_wrap_mode();
+             },
+@@ -5040,6 +5069,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+             }
+             character_start += run.character_count();
+ 
++            // White space at the start of an inline box can hang from the line that the box
++            // starts in, so the box isn't moved to the next line.
++            if self.had_content_yet_for_min_content &&
++                hangable_advance + removable_advance > Au::zero()
++            {
++                self.commit_pending_opening_pbm_for_inline_boxes();
++            }
++
+             self.pending_whitespace.min_content += hangable_advance;
+             if hangable_characters_count_for_max_content {
+                 self.current_line.max_content += hangable_advance;
+@@ -5146,8 +5183,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+         // `commit_pending_whitespace()` should be called first.
+         self.pending_whitespace.min_content = self.indents.after_soft_wrap;
+         self.pending_punctuation.min_content = Au::zero();
+-        let current_min_content =
+-            mem::take(&mut self.current_line.min_content) + mem::take(&mut self.pending_hyphen);
++        let (cloned_start, cloned_end) = self.cloned_pbm(|inline_box| inline_box.has_started);
++        let current_min_content = mem::replace(&mut self.current_line.min_content, cloned_start) +
++            mem::take(&mut self.pending_hyphen) +
++            cloned_end;
+         if !self.had_content_yet_for_min_content ||
+             self.contributing_lines.finish_min_content_line()
+         {
+@@ -5168,7 +5207,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+         // Repeat the same logic as `line_break_opportunity()`, but now for max-content sizes.
+         self.pending_whitespace = self.indents.after_forced_break.into();
+         self.pending_punctuation = ContentSizes::zero();
+-        let current_max_content = mem::take(&mut self.current_line.max_content);
++        let (cloned_start, cloned_end) = self.cloned_pbm(|_| true);
++        let current_max_content =
++            mem::replace(&mut self.current_line.max_content, cloned_start) + cloned_end;
+         if !self.had_content_yet_for_max_content ||
+             self.contributing_lines.finish_max_content_line()
+         {
+@@ -5188,6 +5229,23 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+     fn commit_pending_opening_pbm_for_inline_boxes(&mut self) {
+         self.current_line.min_content +=
+             std::mem::take(&mut self.pending_opening_pbm_for_inline_boxes);
++        for inline_box in self.inline_box_stack.iter_mut().rev() {
++            if std::mem::replace(&mut inline_box.has_started, true) {
++                break;
++            }
++        }
++    }
++
++    /// The sizes that the ongoing inline boxes with `box-decoration-break: clone` add to the
++    /// start of the line after a line break, and to the end of the line before it.
++    /// <https://drafts.csswg.org/css-break-3/#break-decoration>
++    fn cloned_pbm(&self, is_fragmented: impl Fn(&InlineBoxPbm) -> bool) -> (Au, Au) {
++        self.inline_box_stack
++            .iter()
++            .filter(|inline_box| inline_box.is_cloned && is_fragmented(inline_box))
++            .fold((Au::zero(), Au::zero()), |(start, end), inline_box| {
++                (start + inline_box.start, end + inline_box.end)
++            })
+     }
+ 
+     fn outer_inline_content_sizes_of_float_or_atomic(
+@@ -5301,7 +5359,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+             cleared_floats: LogicalSides1D::default(),
+             had_content_yet_for_min_content: false,
+             had_content_yet_for_max_content: false,
+-            ending_inline_pbm_stack: Vec::new(),
++            inline_box_stack: Vec::new(),
+             text_wrap_mode_stack: Vec::new(),
+             common_ancestor_wrap_mode: constraint_space.style.slow_clone_text_wrap_mode(),
+             preceding_text: None,

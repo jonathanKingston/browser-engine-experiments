@@ -1,1 +1,0 @@
-**Turn a camera or microphone off once no enabled track uses it.** That happens two seconds after the last track is disabled. Enabling a track turns it on again, or mutes the track while its tab is in the background. servoshell shows the device as paused. See [the notes](notes/media-capture.md).

@@ -1,1 +1,0 @@
-**Give each clone of a captured track its own media with GStreamer.** A track and its clones shared one source, so a disabled track still carried sound or pictures while a clone was enabled. The device now runs once and feeds a source for each track. See [the notes](notes/media-capture.md).

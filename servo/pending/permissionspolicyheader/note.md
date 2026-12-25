@@ -1,1 +1,0 @@
-**Apply the `Permissions-Policy` header.** A document can turn `fullscreen`, `payment`, `web-share` and the digital credential features off for itself and its frames, or limit them to some origins. Wildcard subdomains and other features are missing. Send upstream.

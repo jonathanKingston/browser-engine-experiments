@@ -1,1 +1,0 @@
-**Evaluate container queries for elements without a box.** `getComputedStyle()` in a `display: none` subtree, or for a pseudo-element that doesn't exist, now finds the query containers around it. A change to `container-type` also restyles the elements that depend on it. Drop when upstream Servo resolves these styles with their containers.

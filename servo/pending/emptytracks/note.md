@@ -1,1 +1,0 @@
-**Give columns and row groups of an empty table a box.** Their elements had no box at all, so `getClientRects()` was empty and `offsetWidth` had no parent to measure from. They now have an empty fragment at the edge of the table. Drop when upstream lays these out.

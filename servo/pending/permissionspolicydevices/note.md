@@ -1,1 +1,0 @@
-**Apply the permissions policy to the camera, the microphone and geolocation.** An `<iframe>` can delegate them with its `allow` attribute, and the `Permissions-Policy` header can turn them off. Frames from other origins no longer get geolocation without that. Send upstream.

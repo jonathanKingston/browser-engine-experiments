@@ -1,1 +1,0 @@
-**Submit a form with Enter from checkboxes, radio buttons and sliders.** Only text fields did. Enter on a checkbox or radio button clicked it instead. Without a submit button, more than one text field still prevents it. Drop when upstream Servo does this.

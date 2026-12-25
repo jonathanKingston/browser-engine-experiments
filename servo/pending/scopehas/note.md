@@ -1,1 +1,0 @@
-**Restyle a scope when `:has()` in its `@scope` rule changes.** Only the scope root was restyled, so `@scope (.a:has(.c)) { .b { … } }` left `.b` as it was. The root now counts as an anchor outside the subject. Drop when upstream Servo restyles scopes for `:has()`.

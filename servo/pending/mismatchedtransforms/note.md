@@ -1,1 +1,0 @@
-**Resolve interpolations of transform lists that don't match.** A part of the list that can only be interpolated as a matrix became the identity until layout knew the size of the box, also when it has no percentages. Drop when upstream Stylo computes these matrices.

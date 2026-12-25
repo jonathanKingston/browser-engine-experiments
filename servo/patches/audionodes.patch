@@ -1,0 +1,2077 @@
+Subject: [PATCH] servo: Correct what Web Audio nodes compute
+
+diff --git a/components/config/compat/compat_audio_buffer_arrays_enabled.md b/components/config/compat/compat_audio_buffer_arrays_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..9461390838ca452091186c5ea0bda920899d271b
+--- /dev/null
++++ b/components/config/compat/compat_audio_buffer_arrays_enabled.md
+@@ -0,0 +1,3 @@
++Keep the arrays from `AudioBuffer.getChannelData()` attached when a node takes the contents of the
++buffer. The next call returns another array, as in the Web Audio specification, but that also
++detaches the arrays from earlier calls. Chrome and Safari never detach them.
+diff --git a/components/config/compat/compat_audio_context_page_cache_enabled.md b/components/config/compat/compat_audio_context_page_cache_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e810a2a74b374a0f7d400a40b0c5502d234059b
+--- /dev/null
++++ b/components/config/compat/compat_audio_context_page_cache_enabled.md
+@@ -0,0 +1,3 @@
++Keep the audio contexts of a page that goes into the back/forward cache, and stop their sound until
++the page is shown again. Web Audio closes them whenever a document is unloaded, but tests expect
++them to come back, and Safari keeps them.
+diff --git a/components/media/audio/analyser_node.rs b/components/media/audio/analyser_node.rs
+index c02c6b71f5810f73573337afdd2425a14dd3c560..cff402e59aaa06a387f17df6ef0d7a7f828e2db4 100644
+--- a/components/media/audio/analyser_node.rs
++++ b/components/media/audio/analyser_node.rs
+@@ -5,26 +5,69 @@
+ use std::any::Any;
+ use std::cmp;
+ use std::f32::consts::PI;
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, Mutex};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+-use servo_base::generic_channel::GenericCallback;
++use realfft::RealFftPlanner;
+ 
+ use crate::audio_node::{
+     AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo, ChannelInterpretation,
+ };
+ use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
+ 
++/// The last `MAX_FFT_SIZE` frames of the input of an `AnalyserNode`. The rendering thread writes this,
++/// so that script always sees the frames of the current render quantum.
++#[derive(MallocSizeOf)]
++pub struct AnalyserInput {
++    /// This is a ring buffer.
++    data: Box<[f32; MAX_FFT_SIZE]>,
++    /// The index of the current block
++    current_block: usize,
++    /// How many blocks there were until now.
++    block_count: u64,
++}
++
++impl Default for AnalyserInput {
++    fn default() -> Self {
++        Self {
++            data: Box::new([0.; MAX_FFT_SIZE]),
++            current_block: MAX_BLOCK_COUNT - 1,
++            block_count: 0,
++        }
++    }
++}
++
++impl AnalyserInput {
++    fn push(&mut self, mut block: Block) {
++        debug_assert!(block.chan_count() == 1);
++        self.current_block = (self.current_block + 1) % MAX_BLOCK_COUNT;
++        self.block_count += 1;
++        let start = FRAMES_PER_BLOCK_USIZE * self.current_block;
++        let destination = &mut self.data[start..start + FRAMES_PER_BLOCK_USIZE];
++        if block.is_silence() {
++            destination.fill(0.);
++        } else {
++            destination.copy_from_slice(block.data_mut());
++        }
++    }
++
++    /// The last `count` frames.
++    fn recent_frames(&self, count: usize) -> impl Iterator<Item = f32> + '_ {
++        let end = (self.current_block + 1) * FRAMES_PER_BLOCK_USIZE;
++        (0..count).map(move |index| self.data[(end + MAX_FFT_SIZE - count + index) % MAX_FFT_SIZE])
++    }
++}
++
+ #[derive(AudioNodeCommon)]
+ pub(crate) struct AnalyserNode {
+     channel_info: ChannelInfo,
+-    callback: Arc<OnceLock<GenericCallback<Block>>>,
++    input: Arc<Mutex<AnalyserInput>>,
+ }
+ 
+ impl AnalyserNode {
+-    pub fn new(callback: Arc<OnceLock<GenericCallback<Block>>>, channel_info: ChannelInfo) -> Self {
++    pub fn new(input: Arc<Mutex<AnalyserInput>>, channel_info: ChannelInfo) -> Self {
+         Self {
+-            callback,
++            input,
+             channel_info,
+         }
+     }
+@@ -41,9 +84,7 @@ impl AudioNodeEngine for AnalyserNode {
+         let mut push = inputs.blocks[0].clone();
+         push.mix(1, ChannelInterpretation::Speakers);
+ 
+-        if let Some(callback) = self.callback.get() {
+-            let _ = callback.send(push);
+-        }
++        self.input.lock().unwrap().push(push);
+ 
+         // analyser node doesn't modify the inputs
+         inputs
+@@ -68,13 +109,11 @@ pub struct AnalysisEngine {
+     smoothing_constant: f64,
+     min_decibels: f64,
+     max_decibels: f64,
+-    /// This is a ring buffer containing the last MAX_FFT_SIZE
+-    /// sample-frames
+-    data: Box<[f32; MAX_FFT_SIZE]>,
+-    /// The index of the current block
+-    current_block: usize,
+-    /// Have we computed the FFT already?
+-    fft_computed: bool,
++    #[conditional_malloc_size_of]
++    input: Arc<Mutex<AnalyserInput>>,
++    /// The number of blocks in the input when the FFT was computed, unless something
++    /// that it depends on has changed.
++    fft_computed: Option<u64>,
+     /// Cached blackman window data
+     blackman_windows: Vec<f32>,
+     /// The smoothed FFT data (in frequency domain)
+@@ -88,6 +127,7 @@ pub struct AnalysisEngine {
+ 
+ impl AnalysisEngine {
+     pub fn new(
++        input: Arc<Mutex<AnalyserInput>>,
+         fft_size: usize,
+         smoothing_constant: f64,
+         min_decibels: f64,
+@@ -103,9 +143,8 @@ impl AnalysisEngine {
+             smoothing_constant,
+             min_decibels,
+             max_decibels,
+-            data: Box::new([0.; MAX_FFT_SIZE]),
+-            current_block: MAX_BLOCK_COUNT - 1,
+-            fft_computed: false,
++            input,
++            fft_computed: None,
+             blackman_windows: Vec::with_capacity(fft_size),
+             computed_fft_data: Vec::with_capacity(fft_size / 2),
+             smoothed_fft_data: Vec::with_capacity(fft_size / 2),
+@@ -117,8 +156,13 @@ impl AnalysisEngine {
+         debug_assert!((32..=32768).contains(&fft_size));
+         // must be a power of two
+         debug_assert!(fft_size & (fft_size - 1) == 0);
++        if self.fft_size == fft_size {
++            return;
++        }
+         self.fft_size = fft_size;
+-        self.fft_computed = false;
++        self.fft_computed = None;
++        // The data for smoothing over time has the frequencies of the other size.
++        self.smoothed_fft_data.clear();
+     }
+ 
+     pub fn get_fft_size(&self) -> usize {
+@@ -128,7 +172,7 @@ impl AnalysisEngine {
+     pub fn set_smoothing_constant(&mut self, smoothing_constant: f64) {
+         debug_assert!((0. ..=1.).contains(&smoothing_constant));
+         self.smoothing_constant = smoothing_constant;
+-        self.fft_computed = false;
++        self.fft_computed = None;
+     }
+ 
+     pub fn get_smoothing_constant(&self) -> f64 {
+@@ -153,51 +197,6 @@ impl AnalysisEngine {
+         self.max_decibels
+     }
+ 
+-    fn advance(&mut self) {
+-        self.current_block += 1;
+-        if self.current_block >= MAX_BLOCK_COUNT {
+-            self.current_block = 0;
+-        }
+-    }
+-
+-    /// Get the data of the current block
+-    fn curent_block_mut(&mut self) -> &mut [f32] {
+-        let index = FRAMES_PER_BLOCK_USIZE * self.current_block;
+-        &mut self.data[index..(index + FRAMES_PER_BLOCK_USIZE)]
+-    }
+-
+-    /// Given an index from 0 to fft_size, convert it into an index into
+-    /// the backing array
+-    fn convert_index(&self, index: usize) -> usize {
+-        let offset = self.fft_size - index;
+-        let last_element = (1 + self.current_block) * FRAMES_PER_BLOCK_USIZE - 1;
+-        if offset > last_element {
+-            MAX_FFT_SIZE - offset + last_element
+-        } else {
+-            last_element - offset
+-        }
+-    }
+-
+-    /// Given an index into the backing array, increment it
+-    fn advance_index(&self, index: &mut usize) {
+-        *index += 1;
+-        if *index >= MAX_FFT_SIZE {
+-            *index = 0;
+-        }
+-    }
+-
+-    pub fn push(&mut self, mut block: Block) {
+-        debug_assert!(block.chan_count() == 1);
+-        self.advance();
+-        if block.is_silence() {
+-            // This slot of the ring buffer still holds an older block.
+-            self.curent_block_mut().fill(0.);
+-        } else {
+-            self.curent_block_mut().copy_from_slice(block.data_mut());
+-        }
+-        self.fft_computed = false;
+-    }
+-
+     /// <https://webaudio.github.io/web-audio-api/#blackman-window>
+     fn compute_blackman_windows(&mut self) {
+         if self.blackman_windows.len() == self.fft_size {
+@@ -215,72 +214,72 @@ impl AnalysisEngine {
+         }
+     }
+ 
+-    fn apply_blackman_window(&mut self) {
++    /// <https://webaudio.github.io/web-audio-api/#fft-windowing-and-smoothing-over-time>
++    fn compute_fft(&mut self) {
+         self.compute_blackman_windows();
+-        self.windowed.resize(self.fft_size, 0.);
+-
+-        let mut data_idx = self.convert_index(0);
+-        for n in 0..self.fft_size {
+-            self.windowed[n] = self.blackman_windows[n] * self.data[data_idx];
+-            self.advance_index(&mut data_idx);
++        {
++            let input = self.input.lock().unwrap();
++            // > If another call to getByteFrequencyData() or getFloatFrequencyData() is made
++            // > within the same render quantum as a previous call, the current frequency data is
++            // > not updated with the same data.
++            if self.fft_computed == Some(input.block_count) {
++                return;
++            }
++            self.fft_computed = Some(input.block_count);
++            self.windowed.clear();
++            self.windowed.extend(
++                input
++                    .recent_frames(self.fft_size)
++                    .zip(&self.blackman_windows)
++                    .map(|(sample, window)| sample * window),
++            );
+         }
+-    }
+ 
+-    fn compute_fft(&mut self) {
+-        if self.fft_computed {
+-            return;
+-        }
+-        self.fft_computed = true;
+-        self.apply_blackman_window();
+-        self.computed_fft_data.resize(self.fft_size / 2, 0.);
+-        self.smoothed_fft_data.resize(self.fft_size / 2, 0.);
+-
+-        for k in 0..(self.fft_size / 2) {
+-            let mut sum_real = 0.;
+-            let mut sum_imaginary = 0.;
+-            let factor = -2. * PI * k as f32 / self.fft_size as f32;
+-            for n in 0..(self.fft_size) {
+-                sum_real += self.windowed[n] * (factor * n as f32).cos();
+-                sum_imaginary += self.windowed[n] * (factor * n as f32).sin();
+-            }
+-            let sum_real = sum_real / self.fft_size as f32;
+-            let sum_imaginary = sum_imaginary / self.fft_size as f32;
+-            let magnitude = (sum_real * sum_real + sum_imaginary * sum_imaginary).sqrt();
+-            self.smoothed_fft_data[k] = (self.smoothing_constant * self.smoothed_fft_data[k] as f64 +
+-                (1. - self.smoothing_constant) * magnitude as f64)
+-                as f32;
+-            self.computed_fft_data[k] = 20. * self.smoothed_fft_data[k].log(10.);
++        let bins = self.fft_size / 2;
++        self.computed_fft_data.resize(bins, 0.);
++        self.smoothed_fft_data.resize(bins, 0.);
++        let fft = RealFftPlanner::<f32>::new().plan_fft_forward(self.fft_size);
++        let mut spectrum = fft.make_output_vec();
++        fft.process(&mut self.windowed, &mut spectrum)
++            .expect("Both buffers are as long as the FFT needs");
++
++        for (k, value) in spectrum.iter().take(bins).enumerate() {
++            let magnitude = value.norm() as f64 / self.fft_size as f64;
++            let smoothed = self.smoothing_constant * self.smoothed_fft_data[k] as f64 +
++                (1. - self.smoothing_constant) * magnitude;
++            // > If X^[k] is NaN, positive infinity or negative infinity, set X^[k] to 0.
++            self.smoothed_fft_data[k] = if smoothed.is_finite() {
++                smoothed as f32
++            } else {
++                0.
++            };
++            self.computed_fft_data[k] = 20. * self.smoothed_fft_data[k].log10();
+         }
+     }
+ 
+     pub fn fill_time_domain_data(&self, dest: &mut [f32]) {
+-        let mut data_idx = self.convert_index(0);
+-        let end = cmp::min(self.fft_size, dest.len());
+-        for entry in &mut dest[0..end] {
+-            *entry = self.data[data_idx];
+-            self.advance_index(&mut data_idx);
++        let input = self.input.lock().unwrap();
++        for (entry, sample) in dest.iter_mut().zip(input.recent_frames(self.fft_size)) {
++            *entry = sample;
+         }
+     }
+ 
+     pub fn fill_byte_time_domain_data(&self, dest: &mut [u8]) {
+-        let mut data_idx = self.convert_index(0);
+-        let end = cmp::min(self.fft_size, dest.len());
+-        for entry in &mut dest[0..end] {
+-            let result = 128. * (1. + self.data[data_idx]);
+-            *entry = clamp_255(result);
+-            self.advance_index(&mut data_idx)
++        let input = self.input.lock().unwrap();
++        for (entry, sample) in dest.iter_mut().zip(input.recent_frames(self.fft_size)) {
++            *entry = clamp_255(128. * (1. + sample));
+         }
+     }
+ 
+     pub fn fill_frequency_data(&mut self, dest: &mut [f32]) {
+         self.compute_fft();
+-        let len = cmp::min(dest.len(), self.computed_fft_data.len());
++        let len = cmp::min(dest.len(), self.fft_size / 2);
+         dest[0..len].copy_from_slice(&self.computed_fft_data[0..len]);
+     }
+ 
+     pub fn fill_byte_frequency_data(&mut self, dest: &mut [u8]) {
+         self.compute_fft();
+-        let len = cmp::min(dest.len(), self.computed_fft_data.len());
++        let len = cmp::min(dest.len(), self.fft_size / 2);
+         let ratio = 255. / (self.max_decibels - self.min_decibels);
+         for (index, freq) in dest[0..len].iter_mut().enumerate() {
+             let result = ratio * (self.computed_fft_data[index] as f64 - self.min_decibels);
+@@ -305,17 +304,19 @@ mod tests {
+ 
+     #[test]
+     fn silent_blocks_replace_older_samples() {
+-        let mut engine = AnalysisEngine::new(MAX_FFT_SIZE, 0., -100., -30.);
++        let input = Arc::<Mutex<AnalyserInput>>::default();
++        let engine = AnalysisEngine::new(input.clone(), MAX_FFT_SIZE, 0., -100., -30.);
+         let mut samples = vec![0.; MAX_FFT_SIZE];
+ 
+         for _ in 0..MAX_BLOCK_COUNT {
+-            engine.push(Block::for_vec(vec![1.; FRAMES_PER_BLOCK_USIZE]));
++            let block = Block::for_vec(vec![1.; FRAMES_PER_BLOCK_USIZE]);
++            input.lock().unwrap().push(block);
+         }
+         engine.fill_time_domain_data(&mut samples);
+         assert!(samples.iter().all(|sample| *sample == 1.));
+ 
+         for _ in 0..MAX_BLOCK_COUNT {
+-            engine.push(Block::default());
++            input.lock().unwrap().push(Block::default());
+         }
+         engine.fill_time_domain_data(&mut samples);
+         assert!(samples.iter().all(|sample| *sample == 0.));
+diff --git a/components/media/audio/audio_node.rs b/components/media/audio/audio_node.rs
+index ef9fe4427e2c615ff87269130cc8a233ebdfe34e..92ffbdd3c922c13f61f9acda2c0b8b9f4bc90ea1 100644
+--- a/components/media/audio/audio_node.rs
++++ b/components/media/audio/audio_node.rs
+@@ -5,12 +5,12 @@
+ use std::any::Any;
+ use std::cmp::min;
+ use std::sync::mpsc::Sender;
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, Mutex};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+-use servo_base::generic_channel::GenericCallback;
+ use servo_media_streams::{MediaSocket, MediaStreamId};
+ 
++use crate::analyser_node::AnalyserInput;
+ use crate::biquad_filter_node::{BiquadFilterNodeMessage, BiquadFilterNodeOptions};
+ use crate::block::{Block, Chunk, Tick};
+ use crate::buffer_source_node::{AudioBufferSourceNodeMessage, AudioBufferSourceNodeOptions};
+@@ -33,7 +33,7 @@ use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
+ /// Information required to construct an audio node
+ #[derive(MallocSizeOf)]
+ pub enum AudioNodeInit {
+-    AnalyserNode(#[conditional_malloc_size_of] Arc<OnceLock<GenericCallback<Block>>>),
++    AnalyserNode(#[conditional_malloc_size_of] Arc<Mutex<AnalyserInput>>),
+     BiquadFilterNode(BiquadFilterNodeOptions),
+     AudioBuffer,
+     AudioBufferSourceNode(AudioBufferSourceNodeOptions),
+@@ -229,6 +229,12 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
+         self.channel_info_mut().mode = m;
+     }
+ 
++    /// Whether this is an `AudioScheduledSourceNode` that was started, and still has to tell script
++    /// that it ended.
++    fn is_playing_source(&self) -> bool {
++        false
++    }
++
+     /// If we're the destination node, extract the contained data
+     fn destination_data(&mut self) -> Option<Chunk> {
+         None
+diff --git a/components/media/audio/biquad_filter_node.rs b/components/media/audio/biquad_filter_node.rs
+index b3cdf4a23ef75e4faf5e7807e6a0495911f1490b..34b96548bb7438f3ce542c672bf942812acc9d27 100644
+--- a/components/media/audio/biquad_filter_node.rs
++++ b/components/media/audio/biquad_filter_node.rs
+@@ -4,12 +4,14 @@
+ 
+ use std::any::Any;
+ use std::f64::consts::{PI, SQRT_2};
++use std::sync::mpsc::Sender;
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+ use smallvec::SmallVec;
+ 
+ use crate::audio_node::{AudioNodeEngine, AudioNodeMessage, AudioNodeType, BlockInfo, ChannelInfo};
+ use crate::block::{Chunk, Tick};
++use crate::iir_filter_node::IIRFilterNode;
+ use crate::param::{Param, ParamType};
+ 
+ #[derive(Copy, Clone, Debug, MallocSizeOf)]
+@@ -45,9 +47,11 @@ impl Default for BiquadFilterNodeOptions {
+     }
+ }
+ 
+-#[derive(Copy, Clone, Debug, MallocSizeOf)]
++#[derive(Clone, Debug, MallocSizeOf)]
+ pub enum BiquadFilterNodeMessage {
+     SetFilterType(FilterType),
++    /// Compute the magnitude and the phase of the response at each of the given frequencies.
++    GetFrequencyResponse(Vec<f32>, Sender<(Vec<f32>, Vec<f32>)>),
+ }
+ 
+ /// The last two input and output values, per-channel
+@@ -173,7 +177,8 @@ impl BiquadFilterNode {
+             f0
+         };
+ 
+-        let normalized = f0 / fs;
++        // The frequency relative to the Nyquist frequency.
++        let normalized = 2. * f0 / fs;
+         let a = 10.0_f64.powf(g / 40.);
+ 
+         // the boundary values sometimes need limits to
+@@ -253,7 +258,7 @@ impl BiquadFilterNode {
+             },
+         }
+ 
+-        let omega0 = 2. * PI * normalized;
++        let omega0 = PI * normalized;
+         let sin_omega = omega0.sin();
+         let cos_omega = omega0.cos();
+         let alpha_q = sin_omega / (2. * q);
+@@ -410,6 +415,19 @@ impl AudioNodeEngine for BiquadFilterNode {
+                     self.filter = f;
+                     self.update_coefficients(sample_rate);
+                 },
++                BiquadFilterNodeMessage::GetFrequencyResponse(frequencies, sender) => {
++                    self.update_coefficients(sample_rate);
++                    let mut magnitudes = vec![0.; frequencies.len()];
++                    let mut phases = vec![0.; frequencies.len()];
++                    IIRFilterNode::get_frequency_response(
++                        &[self.b0, self.b1, self.b2],
++                        &[1., self.a1, self.a2],
++                        &frequencies,
++                        &mut magnitudes,
++                        &mut phases,
++                    );
++                    let _ = sender.send((magnitudes, phases));
++                },
+             }
+         }
+     }
+diff --git a/components/media/audio/buffer_source_node.rs b/components/media/audio/buffer_source_node.rs
+index 3b4b9946ddd057c2ba35d08db3f378e091e5eaab..dc8e570089619f4343e17aa4b78c44b62b1a5c7b 100644
+--- a/components/media/audio/buffer_source_node.rs
++++ b/components/media/audio/buffer_source_node.rs
+@@ -77,6 +77,8 @@ pub(crate) struct AudioBufferSourceNode {
+     buffer_pos: f64,
+     /// AudioParam to modulate the speed at which is rendered the audio stream.
+     detune: Param,
++    /// Whether the playhead moved backward in the last block.
++    is_backward: bool,
+     /// Whether we need to compute offsets from scratch.
+     initialized_pos: bool,
+     /// Indicates if the region of audio data designated by loopStart and loopEnd
+@@ -114,6 +116,7 @@ impl AudioBufferSourceNode {
+             buffer: options.buffer,
+             buffer_pos: 0.,
+             detune: Param::new_krate(options.detune),
++            is_backward: false,
+             initialized_pos: false,
+             loop_enabled: options.loop_enabled,
+             loop_end: options.loop_end,
+@@ -129,6 +132,15 @@ impl AudioBufferSourceNode {
+         }
+     }
+ 
++    /// Whether the playhead left the buffer, or the duration given to `start()` is over.
++    fn is_finished(&self) -> bool {
++        let length = self.buffer.as_ref().map_or(0, |buffer| buffer.len()) as f64;
++        // A playhead that moves backward enters the buffer at its end.
++        self.buffer_duration <= 0. ||
++            (!self.loop_enabled &&
++                (self.buffer_pos < 0. || (!self.is_backward && self.buffer_pos >= length)))
++    }
++
+     pub fn handle_message(&mut self, message: AudioBufferSourceNodeMessage, _: f32) {
+         match message {
+             AudioBufferSourceNodeMessage::SetBuffer(buffer) => {
+@@ -180,6 +192,12 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+ 
+         let buffer = self.buffer.as_ref().unwrap();
+ 
++        // There is nothing left to play.
++        if self.initialized_pos && self.is_finished() {
++            inputs.blocks.push(Default::default());
++            return inputs;
++        }
++
+         let (mut actual_loop_start, mut actual_loop_end) = (0., buffer.len() as f64);
+         // https://webaudio.github.io/web-audio-api/#looping-AudioBufferSourceNode
+         // > The effective loop start and end points are required to lie within
+@@ -189,10 +207,10 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+         // > the loop is considered to include the entire buffer contents.
+         if self.loop_enabled {
+             let length = buffer.len() as f64;
+-            let loop_start = self.loop_start.unwrap_or(0.) * (buffer.sample_rate as f64);
+-            let loop_end = self.loop_end.unwrap_or(0.) * (buffer.sample_rate as f64);
++            let loop_start = self.loop_start.unwrap_or(0.).max(0.) * (buffer.sample_rate as f64);
++            let loop_end = (self.loop_end.unwrap_or(0.) * (buffer.sample_rate as f64)).min(length);
+ 
+-            if loop_start >= 0. && loop_end > 0. && loop_start < loop_end && loop_end <= length {
++            if loop_end > 0. && loop_start < loop_end {
+                 actual_loop_start = loop_start;
+                 actual_loop_end = loop_end;
+             }
+@@ -205,6 +223,7 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+         let computed_playback_rate =
+             self.playback_rate.value() as f64 * (2.0_f64).powf(self.detune.value() as f64 / 1200.);
+         let forward = computed_playback_rate >= 0.;
++        self.is_backward = !forward;
+ 
+         if !self.initialized_pos {
+             self.initialized_pos = true;
+@@ -227,7 +246,7 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+                 }
+                 // https://github.com/WebAudio/web-audio-api/issues/2031
+                 if !forward && self.buffer_pos < actual_loop_start {
+-                    self.buffer_pos = actual_loop_end;
++                    self.buffer_pos = actual_loop_start;
+                 }
+             }
+ 
+@@ -332,11 +351,13 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+                         } else if !forward && pos < actual_loop_start {
+                             pos += actual_loop_end - actual_loop_start;
+                         }
+-                    } else if pos < 0. || pos >= buffer.len() as f64 {
++                    } else if pos < 0. || (forward && pos >= buffer.len() as f64) {
+                         break;
+                     }
+ 
+-                    *sample = buffer.interpolate(chan, pos);
++                    if pos < buffer.len() as f64 {
++                        *sample = buffer.interpolate(chan, pos);
++                    }
+                     pos += buffer_offset_per_tick;
+                     duration -= buffer_offset_per_tick.abs();
+                 }
+@@ -351,9 +372,7 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+             inputs.blocks.push(block);
+         }
+ 
+-        if !self.loop_enabled && (self.buffer_pos < 0. || self.buffer_pos >= buffer.len() as f64) ||
+-            self.buffer_duration <= 0.
+-        {
++        if self.is_finished() {
+             self.maybe_trigger_onended_callback();
+         }
+ 
+@@ -368,6 +387,10 @@ impl AudioNodeEngine for AudioBufferSourceNode {
+         }
+     }
+ 
++    fn is_playing_source(&self) -> bool {
++        self.start_at.is_some() && self.onended_callback.is_some()
++    }
++
+     fn into_any(self: Box<Self>) -> Box<dyn Any> {
+         self
+     }
+diff --git a/components/media/audio/channel_node.rs b/components/media/audio/channel_node.rs
+index 5ee6453212cca0aa8bdf413c5d1b959ee2c27322..93b04889320903d353346292995e05f35357b7e2 100644
+--- a/components/media/audio/channel_node.rs
++++ b/components/media/audio/channel_node.rs
+@@ -39,6 +39,11 @@ impl AudioNodeEngine for ChannelMergerNode {
+     fn process(&mut self, mut inputs: Chunk, _: &BlockInfo) -> Chunk {
+         debug_assert!(inputs.len() == self.channels as usize);
+ 
++        // This only processes actively while something is connected that does.
++        if inputs.blocks.iter().all(Block::is_silence) {
++            return Chunk::new(Block::default());
++        }
++
+         let mut block = Block::default();
+         block.repeat(self.channels);
+         block.explicit_repeat();
+diff --git a/components/media/audio/constant_source_node.rs b/components/media/audio/constant_source_node.rs
+index 78c3916d0399b13839add1d85e547f590b800127..0b29822e7097be71d8f07504df30804753ae79a1 100644
+--- a/components/media/audio/constant_source_node.rs
++++ b/components/media/audio/constant_source_node.rs
+@@ -99,6 +99,10 @@ impl AudioNodeEngine for ConstantSourceNode {
+         }
+     }
+ 
++    fn is_playing_source(&self) -> bool {
++        self.start_at.is_some() && self.onended_callback.is_some()
++    }
++
+     fn into_any(self: Box<Self>) -> Box<dyn Any> {
+         self
+     }
+diff --git a/components/media/audio/context.rs b/components/media/audio/context.rs
+index 45a37476ad74628897cb804a7e59ef2d9139881d..cf4b67b1a2a787df5d87c1298aee265db3876fa5 100644
+--- a/components/media/audio/context.rs
++++ b/components/media/audio/context.rs
+@@ -3,11 +3,13 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::sync::atomic::AtomicU64;
+ use std::sync::mpsc::{self, Sender};
+ use std::sync::{Arc, Mutex};
+ use std::thread::Builder;
+ 
+ use malloc_size_of_derive::MallocSizeOf;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance, MediaInstanceError};
+ 
+ use crate::AudioBackend;
+@@ -16,7 +18,8 @@ use crate::block::Tick;
+ use crate::decoder::{AudioDecoder, AudioDecoderCallbacks, AudioDecoderOptions};
+ use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
+ use crate::render_thread::{
+-    AudioRenderThread, AudioRenderThreadMsg, OfflineChunkCallback, SinkEosCallback, SuspendCallback,
++    AudioRenderThread, AudioRenderThreadMsg, OfflineChunkCallback, OutputPosition, SinkEosCallback,
++    SuspendCallback,
+ };
+ use crate::sink::AudioSinkError;
+ 
+@@ -133,6 +136,11 @@ pub struct AudioContext {
+     /// The identifier of an AudioDestinationNode with a single input
+     /// representing the final destination for all audio.
+     dest_node: NodeId,
++    /// The current frame of the rendering thread.
++    #[ignore_malloc_size_of = "Only a number"]
++    frame_clock: Arc<AtomicU64>,
++    #[ignore_malloc_size_of = "Only two numbers"]
++    output_position: OutputPosition,
+     listener: NodeId,
+     #[ignore_malloc_size_of = "Fn"]
+     make_decoder: Arc<dyn Fn() -> Box<dyn AudioDecoder> + Sync + Send>,
+@@ -170,6 +178,10 @@ impl AudioContext {
+         let dest_node = graph.dest_id();
+         let listener = graph.listener_id();
+ 
++        let frame_clock = Arc::new(AtomicU64::new(0));
++        let render_frame_clock = frame_clock.clone();
++        let output_position = OutputPosition::default();
++        let render_output_position = output_position.clone();
+         let (init_sender, init_receiver) = mpsc::channel();
+         Builder::new()
+             .name("AudioRenderThread".to_owned())
+@@ -180,6 +192,8 @@ impl AudioContext {
+                     sample_rate,
+                     graph,
+                     options,
++                    render_frame_clock,
++                    render_output_position,
+                     init_sender,
+                 )
+             })
+@@ -197,6 +211,8 @@ impl AudioContext {
+             last_current_time: Cell::new(0.),
+             sample_rate,
+             dest_node,
++            frame_clock,
++            output_position,
+             listener,
+             make_decoder: Arc::new(|| B::make_decoder()),
+         })
+@@ -210,6 +226,16 @@ impl AudioContext {
+         self.dest_node
+     }
+ 
++    /// The frame at which the rendering thread is, which can be read from any thread.
++    pub fn frame_clock(&self) -> Arc<AtomicU64> {
++        self.frame_clock.clone()
++    }
++
++    /// The last time of the context that was output, and when that was.
++    pub fn output_position(&self) -> Option<(f64, CrossProcessInstant)> {
++        *self.output_position.lock().unwrap()
++    }
++
+     pub fn listener(&self) -> NodeId {
+         self.listener
+     }
+@@ -384,6 +410,10 @@ impl MediaInstance for AudioContext {
+     }
+ 
+     fn resume(&self) -> Result<(), MediaInstanceError> {
++        // Script can have suspended or closed it, or never started it.
++        if self.state.get() != ProcessingState::Running {
++            return Ok(());
++        }
+         let (tx, _) = mpsc::channel();
+         self.sender
+             .send(AudioRenderThreadMsg::Resume(tx))
+diff --git a/components/media/audio/convolver_node.rs b/components/media/audio/convolver_node.rs
+index 2c4c8de1da238869da11bbd99a60eef96ce1a13d..38fa45fc5ce796e3bdd6a136baf9b5b24447c6a3 100644
+--- a/components/media/audio/convolver_node.rs
++++ b/components/media/audio/convolver_node.rs
+@@ -33,8 +33,17 @@ pub(crate) struct ConvolverNode {
+     buffer: Option<Arc<AudioBuffer>>,
+     normalize: bool,
+     convolvers: Option<Vec<FFTConvolver<f32>>>,
++    /// The number of blocks for which there is output after the input went silent.
++    /// <https://webaudio.github.io/web-audio-api/#tail-time>
++    tail_blocks: usize,
++    /// The number of channels of the last input that wasn't silent.
++    input_channels: u8,
+ }
+ 
++/// The size of the blocks in which convolution is done. A bigger one isn't cheaper in the worst
++/// case, as all of its work is still done within one render quantum, and it loses precision.
++const CONVOLUTION_BLOCK_SIZE: usize = FRAMES_PER_BLOCK_USIZE;
++
+ // <https://webaudio.github.io/web-audio-api/#dom-convolvernode-normalize>
+ fn calculate_normalization_scale(buffer: &AudioBuffer) -> f64 {
+     let gain_calibration = 0.00125_f64;
+@@ -72,7 +81,7 @@ fn initialize_convolvers(buffer: Arc<AudioBuffer>) -> Option<Vec<FFTConvolver<f3
+     let initialize_convolver = |impulse_response: &Vec<f32>| {
+         let mut convolver = FFTConvolver::<f32>::default();
+         convolver
+-            .init(FRAMES_PER_BLOCK_USIZE * 8, impulse_response.as_slice())
++            .init(CONVOLUTION_BLOCK_SIZE, impulse_response.as_slice())
+             .inspect_err(|error| error!("Failed to initialize convolver {}", error))
+             .ok()?;
+         Some(convolver)
+@@ -148,6 +157,8 @@ impl ConvolverNode {
+             buffer,
+             normalize: options.normalize,
+             convolvers,
++            tail_blocks: 0,
++            input_channels: 1,
+         }
+     }
+ 
+@@ -184,13 +195,27 @@ impl AudioNodeEngine for ConvolverNode {
+         AudioNodeType::ConvolverNode
+     }
+ 
+-    fn process(&mut self, inputs: Chunk, _info: &BlockInfo) -> Chunk {
++    fn process(&mut self, mut inputs: Chunk, _info: &BlockInfo) -> Chunk {
+         debug_assert!(inputs.len() == 1);
+ 
+         let Some(buffer) = self.buffer.as_ref() else {
+-            return Chunk::explicit_silence();
++            return Chunk::new(Block::default());
+         };
+ 
++        let input = &mut inputs.blocks[0];
++        if !input.is_silence() {
++            // The convolvers hold on to the input for up to one more of their blocks, and silence
++            // has to go through all of them, so that the next sound doesn't start with an old one.
++            self.tail_blocks =
++                (buffer.len() + 2 * CONVOLUTION_BLOCK_SIZE).div_ceil(FRAMES_PER_BLOCK_USIZE);
++            self.input_channels = input.chan_count();
++        } else if self.tail_blocks > 0 {
++            self.tail_blocks -= 1;
++            *input = Block::for_channels_explicit(self.input_channels);
++        } else {
++            return Chunk::new(Block::default());
++        }
++
+         let Some(convolvers) = &mut self.convolvers else {
+             return inputs;
+         };
+diff --git a/components/media/audio/graph.rs b/components/media/audio/graph.rs
+index 532d3ee70fd718c079920fc1dd5ae9838010fa93..38357931c0e9401b480ad31ab51cb4f1b0db9324 100644
+--- a/components/media/audio/graph.rs
++++ b/components/media/audio/graph.rs
+@@ -366,6 +366,11 @@ impl AudioGraph {
+         self.dests.push(dest);
+     }
+ 
++    /// Only process a node if it is connected to a terminator node.
++    pub fn remove_extra_dest(&mut self, node: NodeId) {
++        self.dests.retain(|dest| *dest != node);
++    }
++
+     /// Get the id of the AudioListener in this graph
+     ///
+     /// All graphs have a single listener, with no ports (but nine AudioParams)
+diff --git a/components/media/audio/hrtf.rs b/components/media/audio/hrtf.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a965c19b2e762c4f7da3f56041954276a20b4140
+--- /dev/null
++++ b/components/media/audio/hrtf.rs
+@@ -0,0 +1,209 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! A head-related transfer function for the "HRTF" panning model.
++//!
++//! The specification leaves the responses to the implementation. Other browsers convolve with
++//! responses that were measured on people. This computes them from the model in "A structural model
++//! for binaural sound synthesis" by C. Phillip Brown and Richard O. Duda (1998) instead, which needs
++//! no recordings: a sphere that delays and shadows the sound at the far ear, and echoes of the outer
++//! ear that depend on the elevation.
++//!
++//! <https://webaudio.github.io/web-audio-api/#Spatialization-hrtf-panning>
++
++use std::f64::consts::{FRAC_PI_2, PI};
++
++use crate::block::FRAMES_PER_BLOCK_USIZE;
++
++/// Radius of the head in meters.
++const HEAD_RADIUS: f64 = 0.0875;
++/// Meters per second.
++const SPEED_OF_SOUND: f64 = 343.;
++/// The time that sound takes for a distance of the radius of the head.
++const HEAD_TIME: f64 = HEAD_RADIUS / SPEED_OF_SOUND;
++/// The angle from the ear at which its shadow is the deepest, and the gain of high frequencies there.
++const SHADOW_ANGLE: f64 = 150. * PI / 180.;
++const SHADOW_GAIN: f64 = 0.1;
++
++/// An echo of the outer ear. Its delay has a constant part, and one that depends on the direction.
++/// The delays are for `ECHO_SAMPLE_RATE`.
++struct Echo {
++    gain: f32,
++    amplitude: f64,
++    delay: f64,
++    elevation_scale: f64,
++}
++
++const ECHO_SAMPLE_RATE: f64 = 44100.;
++const ECHOES: [Echo; 5] = [
++    Echo::new(0.5, 1., 2., 1.),
++    Echo::new(-1., 5., 4., 0.5),
++    Echo::new(0.5, 5., 7., 0.5),
++    Echo::new(-0.25, 5., 11., 0.5),
++    Echo::new(0.25, 5., 13., 0.5),
++];
++/// The sound that arrives directly, and the echoes.
++const TAPS: usize = 1 + ECHOES.len();
++
++/// More than the longest delay at the highest sample rate, and a power of two.
++const HISTORY: usize = 1024;
++
++impl Echo {
++    const fn new(gain: f32, amplitude: f64, delay: f64, elevation_scale: f64) -> Self {
++        Self {
++            gain,
++            amplitude,
++            delay,
++            elevation_scale,
++        }
++    }
++}
++
++/// How the sound from one direction arrives at one ear.
++#[derive(Clone, Copy)]
++struct Response {
++    /// The gain of high frequencies, compared to low ones.
++    shadow: f64,
++    /// Delays in frames.
++    delays: [f64; TAPS],
++}
++
++impl Response {
++    /// `side` is -1 for the left ear and 1 for the right one, and the angles are in degrees.
++    fn new(side: f64, azimuth: f64, elevation: f64, sample_rate: f64) -> Self {
++        let (azimuth_radians, elevation_radians) = (azimuth.to_radians(), elevation.to_radians());
++        // The angle between the source and the axis through the ear.
++        let cosine = (side * azimuth_radians.sin() * elevation_radians.cos()).clamp(-1., 1.);
++        let angle = cosine.acos();
++
++        let head_delay = if angle < FRAC_PI_2 {
++            HEAD_TIME * (1. - cosine)
++        } else {
++            HEAD_TIME * (1. + angle - FRAC_PI_2)
++        };
++        let shadow =
++            (1. + SHADOW_GAIN / 2.) + (1. - SHADOW_GAIN / 2.) * (angle / SHADOW_ANGLE * PI).cos();
++
++        // The model has angles above 90 degrees behind the listener.
++        let elevation = if azimuth.abs() > 90. {
++            180. - elevation
++        } else {
++            elevation
++        };
++        let direct = head_delay * sample_rate;
++        let mut delays = [direct; TAPS];
++        for (delay, echo) in delays[1..].iter_mut().zip(&ECHOES) {
++            let direction = (azimuth_radians / 2.).cos() *
++                (echo.elevation_scale * (90. - elevation))
++                    .to_radians()
++                    .sin();
++            let echo_delay = echo.amplitude * direction + echo.delay;
++            *delay += echo_delay.max(0.) * sample_rate / ECHO_SAMPLE_RATE;
++        }
++        for delay in &mut delays {
++            *delay = delay.min((HISTORY - 2) as f64);
++        }
++        Self { shadow, delays }
++    }
++
++    fn interpolate(&self, other: &Self, position: f64) -> Self {
++        let mix = |from: f64, to: f64| from + (to - from) * position;
++        let mut result = *other;
++        result.shadow = mix(self.shadow, other.shadow);
++        for (index, delay) in result.delays.iter_mut().enumerate() {
++            *delay = mix(self.delays[index], other.delays[index]);
++        }
++        result
++    }
++}
++
++/// The state of one ear.
++struct Ear {
++    side: f64,
++    /// The response at the end of the last render quantum.
++    response: Option<Response>,
++    /// The sound with the shadow of the head, from which the taps read.
++    history: Box<[f32; HISTORY]>,
++    position: usize,
++    last_input: f64,
++    last_output: f64,
++}
++
++impl Ear {
++    fn new(side: f64) -> Self {
++        Self {
++            side,
++            response: None,
++            history: Box::new([0.; HISTORY]),
++            position: 0,
++            last_input: 0.,
++            last_output: 0.,
++        }
++    }
++
++    fn process(&mut self, samples: &mut [f32], azimuth: f64, elevation: f64, sample_rate: f64) {
++        let target = Response::new(self.side, azimuth, elevation, sample_rate);
++        // Move from one direction to another during the quantum, as a jump would be audible.
++        let previous = self.response.replace(target).unwrap_or(target);
++
++        // One pole and one zero, from the bilinear transform of the shadow filter of the model.
++        let ratio = 1. / (HEAD_TIME * sample_rate);
++        let pole = (1. - ratio) / (1. + ratio);
++
++        for (index, sample) in samples.iter_mut().enumerate() {
++            let response =
++                previous.interpolate(&target, (index + 1) as f64 / FRAMES_PER_BLOCK_USIZE as f64);
++            let input = *sample as f64;
++            let output = ((response.shadow + ratio) * input +
++                (ratio - response.shadow) * self.last_input) /
++                (1. + ratio) +
++                pole * self.last_output;
++            self.last_input = input;
++            self.last_output = output;
++
++            self.position = (self.position + 1) % HISTORY;
++            self.history[self.position] = output as f32;
++            *sample = self.read(response.delays[0]) +
++                ECHOES
++                    .iter()
++                    .zip(&response.delays[1..])
++                    .map(|(echo, delay)| echo.gain * self.read(*delay))
++                    .sum::<f32>();
++        }
++    }
++
++    /// The sound that was heard the given number of frames ago.
++    fn read(&self, delay: f64) -> f32 {
++        let whole = delay as usize;
++        let fraction = (delay - whole as f64) as f32;
++        let newer = self.history[(self.position + HISTORY - whole) % HISTORY];
++        let older = self.history[(self.position + HISTORY - whole - 1) % HISTORY];
++        newer + (older - newer) * fraction
++    }
++}
++
++pub(crate) struct HrtfPanner {
++    ears: [Ear; 2],
++}
++
++impl HrtfPanner {
++    pub(crate) fn new() -> Self {
++        Self {
++            ears: [Ear::new(-1.), Ear::new(1.)],
++        }
++    }
++
++    /// Filter a render quantum. Each channel is the input for its ear, and becomes the output.
++    pub(crate) fn process(
++        &mut self,
++        channels: [&mut [f32]; 2],
++        azimuth: f64,
++        elevation: f64,
++        sample_rate: f32,
++    ) {
++        for (ear, samples) in self.ears.iter_mut().zip(channels) {
++            ear.process(samples, azimuth, elevation, sample_rate as f64);
++        }
++    }
++}
+diff --git a/components/media/audio/iir_filter_node.rs b/components/media/audio/iir_filter_node.rs
+index 70129ff8539b25400a01de62b559202ff00bc209..232e2c1c30f5af6f8f00cb02a4ed8ba51b30559c 100644
+--- a/components/media/audio/iir_filter_node.rs
++++ b/components/media/audio/iir_filter_node.rs
+@@ -143,7 +143,7 @@ impl IIRFilterNode {
+         );
+ 
+         frequency_hz.iter().enumerate().for_each(|(idx, &f)| {
+-            if !(0.0..1.0).contains(&f) {
++            if !(0.0..=1.0).contains(&f) {
+                 mag_response[idx] = f32::NAN;
+                 phase_response[idx] = f32::NAN;
+             } else {
+@@ -160,9 +160,12 @@ impl IIRFilterNode {
+     }
+ 
+     fn sum(coeffs: &[f64], z: Complex64) -> Complex64 {
+-        coeffs.iter().fold(Complex64::new(0.0, 0.0), |acc, &coeff| {
+-            acc * z + Complex64::new(coeff, 0.0)
+-        })
++        coeffs
++            .iter()
++            .rev()
++            .fold(Complex64::new(0.0, 0.0), |acc, &coeff| {
++                acc * z + Complex64::new(coeff, 0.0)
++            })
+     }
+ }
+ 
+diff --git a/components/media/audio/lib.rs b/components/media/audio/lib.rs
+index e8efa808a1ccdf66a35830e830db8f38401c12bd..ff3976fbb3b1d4295dcf6e8ec395fa0cd6c57b8d 100644
+--- a/components/media/audio/lib.rs
++++ b/components/media/audio/lib.rs
+@@ -36,6 +36,7 @@ pub mod dynamics_compressor_node;
+ pub mod frame_stream_reader;
+ pub mod gain_node;
+ pub mod graph;
++mod hrtf;
+ pub mod iir_filter_node;
+ pub mod listener;
+ pub mod media_element_source_node;
+diff --git a/components/media/audio/media_element_source_node.rs b/components/media/audio/media_element_source_node.rs
+index 7c97f8d3422fcdb11f6270489010d6812aab596e..cdbb7a729b909ba82a507d408711a63ec419f542 100644
+--- a/components/media/audio/media_element_source_node.rs
++++ b/components/media/audio/media_element_source_node.rs
+@@ -117,6 +117,7 @@ struct MediaElementSourceNodeRenderer {
+     #[conditional_malloc_size_of]
+     buffers: Arc<Mutex<Vec<Vec<f32>>>>,
+     channels: HashMap<u32, usize>,
++    is_silent: bool,
+ }
+ 
+ impl MediaElementSourceNodeRenderer {
+@@ -124,6 +125,7 @@ impl MediaElementSourceNodeRenderer {
+         Self {
+             buffers,
+             channels: HashMap::new(),
++            is_silent: false,
+         }
+     }
+ }
+@@ -139,6 +141,16 @@ impl AudioRenderer for MediaElementSourceNodeRenderer {
+                 *entry.insert(buffers.len())
+             },
+         };
+-        self.buffers.lock().unwrap()[channel - 1].extend_from_slice((*sample).as_ref());
++        let samples = (*sample).as_ref();
++        let buffer = &mut self.buffers.lock().unwrap()[channel - 1];
++        if self.is_silent {
++            buffer.resize(buffer.len() + samples.len(), 0.);
++        } else {
++            buffer.extend_from_slice(samples);
++        }
++    }
++
++    fn set_silent(&mut self, silent: bool) {
++        self.is_silent = silent;
+     }
+ }
+diff --git a/components/media/audio/oscillator_node.rs b/components/media/audio/oscillator_node.rs
+index c501ada6f7166a2f5f09e48cd7e57aee13d663b4..41ec6b36f24ffa904969883f14e60cbe07627618 100644
+--- a/components/media/audio/oscillator_node.rs
++++ b/components/media/audio/oscillator_node.rs
+@@ -182,6 +182,10 @@ impl AudioNodeEngine for OscillatorNode {
+         }
+     }
+ 
++    fn is_playing_source(&self) -> bool {
++        self.start_at.is_some() && self.onended_callback.is_some()
++    }
++
+     fn into_any(self: Box<Self>) -> Box<dyn Any> {
+         self
+     }
+diff --git a/components/media/audio/panner_node.rs b/components/media/audio/panner_node.rs
+index 0fe90843facebcd96292142f8c4324e03339d673..f665db76a6f9fc6c366a89cd9a8f94929f797af8 100644
+--- a/components/media/audio/panner_node.rs
++++ b/components/media/audio/panner_node.rs
+@@ -12,6 +12,7 @@ use num_traits::{Float, Zero};
+ 
+ use crate::audio_node::{AudioNodeEngine, AudioNodeMessage, AudioNodeType, BlockInfo, ChannelInfo};
+ use crate::block::{Block, Chunk, FRAMES_PER_BLOCK, Tick};
++use crate::hrtf::HrtfPanner;
+ use crate::param::{Param, ParamDir, ParamType};
+ 
+ // .normalize(), but it takes into account zero vectors
+@@ -102,13 +103,12 @@ pub(crate) struct PannerNode {
+     cone_outer_angle: f64,
+     cone_outer_gain: f64,
+     listener_data: Option<Block>,
++    /// The state of the "HRTF" panning model, once it is used.
++    hrtf: Option<HrtfPanner>,
+ }
+ 
+ impl PannerNode {
+     pub fn new(options: PannerNodeOptions, channel_info: ChannelInfo) -> Self {
+-        if options.panning_model == PanningModel::HRTF {
+-            log::warn!("HRTF requested but not supported")
+-        }
+         Self {
+             channel_info,
+             panning_model: options.panning_model,
+@@ -126,6 +126,7 @@ impl PannerNode {
+             cone_outer_angle: options.cone_outer_angle,
+             cone_outer_gain: options.cone_outer_gain,
+             listener_data: None,
++            hrtf: None,
+         }
+     }
+ 
+@@ -183,7 +184,12 @@ impl PannerNode {
+ 
+         let up_projection = source_listener.dot(up);
+         let projected_source = normalize_zero(source_listener - up * up_projection);
+-        let mut azimuth = 180. * projected_source.dot(listener_right_norm).acos() / PI;
++        let mut azimuth = 180. *
++            projected_source
++                .dot(listener_right_norm)
++                .clamp(-1., 1.)
++                .acos() /
++            PI;
+ 
+         let front_back = projected_source.dot(listener_forward_norm);
+         if front_back < 0. {
+@@ -195,7 +201,7 @@ impl PannerNode {
+             azimuth = 450. - azimuth;
+         }
+ 
+-        let mut elevation = 90. - 180. * source_listener.dot(up).acos() / PI;
++        let mut elevation = 90. - 180. * source_listener.dot(up).clamp(-1., 1.).acos() / PI;
+ 
+         if elevation > 90. {
+             elevation = 180. - elevation;
+@@ -228,9 +234,14 @@ impl PannerNode {
+ 
+         let normalized_source_orientation = normalize_zero(source_orientation);
+ 
+-        let source_to_listener = normalize_zero(source_position - listener_position);
++        let source_to_listener = normalize_zero(listener_position - source_position);
+         // Angle between the source orientation vector and the source-listener vector
+-        let angle = 180. * source_to_listener.dot(normalized_source_orientation).acos() / PI32;
++        let angle = 180. *
++            source_to_listener
++                .dot(normalized_source_orientation)
++                .clamp(-1., 1.)
++                .acos() /
++            PI32;
+         let abs_angle = angle.abs() as f64;
+ 
+         // Divide by 2 here since API is entire angle (not half-angle)
+@@ -251,18 +262,24 @@ impl PannerNode {
+         }
+     }
+ 
+-    fn linear_distance(&self, mut distance: f64, rolloff_factor: f64) -> f64 {
+-        if distance > self.max_distance {
+-            distance = self.max_distance;
+-        }
+-        if distance < self.ref_distance {
+-            distance = self.ref_distance;
++    /// <https://webaudio.github.io/web-audio-api/#dom-distancemodeltype-linear>
++    fn linear_distance(&self, distance: f64, rolloff_factor: f64) -> f64 {
++        let nearest = self.ref_distance.min(self.max_distance);
++        let farthest = self.ref_distance.max(self.max_distance);
++        // > In the case where d'ref = d'max, the value of the linear model is taken to be 1 - f.
++        if nearest == farthest {
++            return 1. - rolloff_factor;
+         }
+-        let denom = self.max_distance - self.ref_distance;
+-        1. - rolloff_factor * (distance - self.ref_distance) / denom
++        let distance = distance.clamp(nearest, farthest);
++        1. - rolloff_factor * (distance - nearest) / (farthest - nearest)
+     }
+ 
++    /// <https://webaudio.github.io/web-audio-api/#dom-distancemodeltype-inverse>
+     fn inverse_distance(&self, mut distance: f64, rolloff_factor: f64) -> f64 {
++        // > In the case where dref = 0, the value of the inverse model is taken to be 0
++        if self.ref_distance == 0. {
++            return 0.;
++        }
+         if distance < self.ref_distance {
+             distance = self.ref_distance;
+         }
+@@ -270,7 +287,12 @@ impl PannerNode {
+         self.ref_distance / denom
+     }
+ 
++    /// <https://webaudio.github.io/web-audio-api/#dom-distancemodeltype-exponential>
+     fn exponential_distance(&self, mut distance: f64, rolloff_factor: f64) -> f64 {
++        // > In the case where dref = 0, the value of the exponential model is taken to be 0
++        if self.ref_distance == 0. {
++            return 0.;
++        }
+         if distance < self.ref_distance {
+             distance = self.ref_distance;
+         }
+@@ -378,6 +400,32 @@ impl AudioNodeEngine for PannerNode {
+                     l[index] = l[index] * distance_gain as f32 * cone_gain as f32;
+                     r[index] = r[index] * distance_gain as f32 * cone_gain as f32;
+                 }
++            } else {
++                let (l, r) = block.data_mut().split_at_mut(FRAMES_PER_BLOCK.0 as usize);
++                if mono {
++                    r.copy_from_slice(l);
++                }
++                self.update_parameters(info, Tick(0));
++                // The direction is that of the first frame. "HRTF" panning makes the params k-rate.
++                // <https://webaudio.github.io/web-audio-api/#panner-spatialization-section>
++                let (azimuth, elevation, _) =
++                    self.azimuth_elevation_distance(listener_data.listener_data(Tick(0)));
++                self.hrtf.get_or_insert_with(HrtfPanner::new).process(
++                    [&mut *l, &mut *r],
++                    azimuth,
++                    elevation,
++                    info.sample_rate,
++                );
++                for frame in 0..FRAMES_PER_BLOCK.0 {
++                    let frame = Tick(frame);
++                    self.update_parameters(info, frame);
++                    let data = listener_data.listener_data(frame);
++                    let (_, _, distance) = self.azimuth_elevation_distance(data);
++                    let gain =
++                        distance_gain_fn(self, distance, rolloff_factor) * self.cone_gain(data);
++                    l[frame.0 as usize] *= gain as f32;
++                    r[frame.0 as usize] *= gain as f32;
++                }
+             }
+         }
+ 
+@@ -408,9 +456,6 @@ impl AudioNodeEngine for PannerNode {
+         if let AudioNodeMessage::PannerNode(p) = message {
+             match p {
+                 PannerNodeMessage::SetPanningModel(p) => {
+-                    if p == PanningModel::HRTF {
+-                        log::warn!("HRTF requested but not supported");
+-                    }
+                     self.panning_model = p;
+                 },
+                 PannerNodeMessage::SetDistanceModel(d) => self.distance_model = d,
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 6ba4e0ce3be86339af31f4729960ac520a5cd11b..546a93b1c70089a64a96fcede890ba7da7a1738f 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -3,9 +3,12 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::mpsc::{Receiver, Sender};
++use std::sync::{Arc, Mutex};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_media_streams::{MediaSocket, MediaStreamId};
+ 
+ use crate::analyser_node::AnalyserNode;
+@@ -142,6 +145,9 @@ impl AudioSink for Sink {
+ pub type ReaderFactoryCallback =
+     dyn Fn(MediaStreamId, f32) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError>;
+ 
++/// The time of an audio context at an instant, once there is output.
++pub type OutputPosition = Arc<Mutex<Option<(f64, CrossProcessInstant)>>>;
++
+ pub struct AudioRenderThread {
+     pub graph: AudioGraph,
+     pub sink: Sink,
+@@ -151,9 +157,15 @@ pub struct AudioRenderThread {
+     pub sample_rate: f32,
+     pub current_time: f64,
+     pub current_frame: Tick,
++    /// A copy of `current_frame` that other threads can read.
++    pub frame_clock: Arc<AtomicU64>,
++    /// `current_time`, and when it was reached.
++    pub output_position: OutputPosition,
+     pub muted: bool,
+     /// Suspensions from `OfflineAudioContext.suspend()`, by frame.
+     pub scheduled_suspends: BTreeMap<Tick, SuspendCallback>,
++    /// The source nodes that play. These end at some time, even if nothing is connected to them.
++    playing_sources: Vec<NodeId>,
+ }
+ 
+ impl AudioRenderThread {
+@@ -165,6 +177,8 @@ impl AudioRenderThread {
+         sample_rate: f32,
+         graph: AudioGraph,
+         options: AudioContextOptions,
++        frame_clock: Arc<AtomicU64>,
++        output_position: OutputPosition,
+     ) -> Result<Self, AudioSinkError> {
+         let sink_factory = Box::new(|| B::make_sink().map(|s| Box::new(s) as Box<dyn AudioSink>));
+         let reader_factory = Box::new(|id, sample_rate| B::make_streamreader(id, sample_rate));
+@@ -186,8 +200,11 @@ impl AudioRenderThread {
+             sample_rate,
+             current_time: 0.,
+             current_frame: Tick(0),
++            frame_clock,
++            output_position,
+             muted: false,
+             scheduled_suspends: BTreeMap::new(),
++            playing_sources: Vec::new(),
+         })
+     }
+ 
+@@ -200,9 +217,18 @@ impl AudioRenderThread {
+         sample_rate: f32,
+         graph: AudioGraph,
+         options: AudioContextOptions,
++        frame_clock: Arc<AtomicU64>,
++        output_position: OutputPosition,
+         init_sender: Sender<Result<(), AudioSinkError>>,
+     ) {
+-        let mut thread = match Self::prepare_thread::<B>(sender, sample_rate, graph, options) {
++        let mut thread = match Self::prepare_thread::<B>(
++            sender,
++            sample_rate,
++            graph,
++            options,
++            frame_clock,
++            output_position,
++        ) {
+             Ok(thread) => {
+                 let _ = init_sender.send(Ok(()));
+                 thread
+@@ -224,7 +250,11 @@ impl AudioRenderThread {
+         let mut needs_listener = false;
+         let mut is_dest = false;
+         let node: Box<dyn AudioNodeEngine> = match node_type {
+-            AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
++            AudioNodeInit::AnalyserNode(input) => {
++                // > The output may be left unconnected.
++                is_dest = true;
++                Box::new(AnalyserNode::new(input, ch))
++            },
+             AudioNodeInit::AudioBufferSourceNode(options) => {
+                 Box::new(AudioBufferSourceNode::new(options, ch))
+             },
+@@ -295,7 +325,16 @@ impl AudioRenderThread {
+             frame: self.current_frame,
+             time: self.current_time,
+         };
+-        self.graph.process(&info)
++        let chunk = self.graph.process(&info);
++        let graph = &mut self.graph;
++        self.playing_sources.retain(|id| {
++            let is_playing = graph.node_mut(*id).is_playing_source();
++            if !is_playing {
++                graph.remove_extra_dest(*id);
++            }
++            is_playing
++        });
++        chunk
+     }
+ 
+     fn set_mute(&mut self, val: bool) {
+@@ -334,7 +373,13 @@ impl AudioRenderThread {
+                     context
+                         .graph
+                         .node_mut(id)
+-                        .message(msg, sample_rate, current_frame)
++                        .message(msg, sample_rate, current_frame);
++                    if context.graph.node_mut(id).is_playing_source() &&
++                        !context.playing_sources.contains(&id)
++                    {
++                        context.playing_sources.push(id);
++                        context.graph.add_extra_dest(id);
++                    }
+                 },
+                 AudioRenderThreadMsg::SinkNeedData => {
+                     // Do nothing. This will simply unblock the thread so we
+@@ -372,7 +417,7 @@ impl AudioRenderThread {
+             break_loop
+         };
+ 
+-        loop {
++        'event_loop: loop {
+             if self.sink.has_enough_data() || self.state == ProcessingState::Suspended {
+                 // If we are not processing audio or
+                 // if we have already pushed enough data into the audio sink
+@@ -384,12 +429,12 @@ impl AudioRenderThread {
+                 }
+             } else {
+                 // If we have not pushed enough data into the audio sink yet,
+-                // we process the control message queue
+-                if event_queue
+-                    .try_recv()
+-                    .is_ok_and(|msg| handle_msg(self, msg))
+-                {
+-                    break;
++                // we process the control message queue. Script can expect that
++                // all it did so far has an effect at the same time.
++                while let Ok(msg) = event_queue.try_recv() {
++                    if handle_msg(self, msg) {
++                        break 'event_loop;
++                    }
+                 }
+ 
+                 if self.state == ProcessingState::Suspended {
+@@ -413,7 +458,11 @@ impl AudioRenderThread {
+                 if self.sink.push_data(data).is_ok() {
+                     // increment current frame by the render quantum size.
+                     self.current_frame += FRAMES_PER_BLOCK;
++                    self.frame_clock
++                        .store(self.current_frame.0, Ordering::Release);
+                     self.current_time = self.current_frame / self.sample_rate as f64;
++                    *self.output_position.lock().unwrap() =
++                        Some((self.current_time, CrossProcessInstant::now()));
+                 } else {
+                     eprintln!("Could not push data to audio sink");
+                 }
+diff --git a/components/media/audio/stereo_panner.rs b/components/media/audio/stereo_panner.rs
+index 145ba75bb4191de646e083e417a29f7e43bc474d..8d5a796a4578c266b091cf5c858c1f330385b6b3 100644
+--- a/components/media/audio/stereo_panner.rs
++++ b/components/media/audio/stereo_panner.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::any::Any;
+-use std::f32::consts::PI;
++use std::f64::consts::PI;
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+ 
+@@ -75,12 +75,13 @@ impl AudioNodeEngine for StereoPannerNode {
+                 // clamp pan to [-1, 1]
+                 pan = pan.clamp(-1., 1.);
+ 
++                let position = pan as f64;
+                 let x = if mono {
+-                    (pan + 1.) / 2.
++                    (position + 1.) / 2.
+                 } else if pan <= 0. {
+-                    pan + 1.
++                    position + 1.
+                 } else {
+-                    pan
++                    position
+                 };
+                 let x = x * PI / 2.;
+ 
+@@ -97,14 +98,14 @@ impl AudioNodeEngine for StereoPannerNode {
+                 let index = frame.0 as usize;
+                 if mono {
+                     let input = l[index];
+-                    l[index] = input * gain_l;
+-                    r[index] = input * gain_r;
++                    l[index] = input * gain_l as f32;
++                    r[index] = input * gain_r as f32;
+                 } else if pan <= 0. {
+-                    l[index] += r[index] * gain_l;
+-                    r[index] *= gain_r;
++                    l[index] += r[index] * gain_l as f32;
++                    r[index] *= gain_r as f32;
+                 } else {
+-                    r[index] += l[index] * gain_r;
+-                    l[index] *= gain_l;
++                    r[index] += l[index] * gain_r as f32;
++                    l[index] *= gain_l as f32;
+                 }
+             }
+         }
+diff --git a/components/media/backends/gstreamer/audio_sink.rs b/components/media/backends/gstreamer/audio_sink.rs
+index 9668277b6e9bb914a9fbb5d535e968cfee03ffb6..34758d3a7ff8d0e3f4709cee7c14ff8e826fd238 100644
+--- a/components/media/backends/gstreamer/audio_sink.rs
++++ b/components/media/backends/gstreamer/audio_sink.rs
+@@ -169,6 +169,13 @@ impl AudioSink for GStreamerAudioSink {
+     }
+ 
+     fn play(&self) -> Result<(), AudioSinkError> {
++        // A quick `stop()` can leave the pipeline paused although it still says that it is about to
++        // play. GStreamer would then ignore this change.
++        if self.pipeline.current_state() == gstreamer::State::Paused &&
++            self.pipeline.pending_state() != gstreamer::State::VoidPending
++        {
++            self.pipeline.abort_state();
++        }
+         self.pipeline
+             .set_state(gstreamer::State::Playing)
+             .map(|_| ())
+diff --git a/components/media/player/audio.rs b/components/media/player/audio.rs
+index 004b03d6476d9d6b84463a8f52de312f291c34df..9f851539d4a664853e35df6ec1f1b23c867f7b0c 100644
+--- a/components/media/player/audio.rs
++++ b/components/media/player/audio.rs
+@@ -6,4 +6,6 @@ use malloc_size_of::MallocSizeOf;
+ 
+ pub trait AudioRenderer: Send + MallocSizeOf + 'static {
+     fn render(&mut self, sample: Box<dyn AsRef<[f32]>>, channel: u32);
++    /// Whether to render silence instead of the samples, because script must not read them.
++    fn set_silent(&mut self, silent: bool);
+ }
+diff --git a/components/script/dom/audio/analysernode.rs b/components/script/dom/audio/analysernode.rs
+index abacddaf9c149aad97c762cf27000d763d031ff4..8b18dcae1095b72848eb0d5e6c9e21ae34331d3e 100644
+--- a/components/script/dom/audio/analysernode.rs
++++ b/components/script/dom/audio/analysernode.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, Mutex};
+ 
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+@@ -10,10 +10,8 @@ use js::rust::{CustomAutoRooterGuard, HandleObject};
+ use js::typedarray::{Float32Array, Uint8Array};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+-use servo_base::generic_channel::GenericCallback;
+-use servo_media::audio::analyser_node::AnalysisEngine;
++use servo_media::audio::analyser_node::{AnalyserInput, AnalysisEngine};
+ use servo_media::audio::audio_node::AudioNodeInit;
+-use servo_media::audio::block::Block;
+ use servo_media::audio::graph::NodeId;
+ 
+ use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
+@@ -27,7 +25,6 @@ use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
+ };
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::num::Finite;
+-use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::window::Window;
+ 
+@@ -56,10 +53,6 @@ impl AnalyserNode {
+             engine: DomRefCell::new(engine),
+         }
+     }
+-
+-    pub(crate) fn push_block(&self, block: Block) {
+-        self.engine.borrow_mut().push(block)
+-    }
+ }
+ 
+ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
+@@ -101,18 +94,19 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
+                 "smoothingTimeConstant must be between 0 and 1".into(),
+             )));
+         }
+-        let callback_oncelock = Arc::new(OnceLock::new());
+-        let audio_node_init = AudioNodeInit::AnalyserNode(callback_oncelock.clone());
++        let input = Arc::new(Mutex::new(AnalyserInput::default()));
++        let audio_node_init = AudioNodeInit::AnalyserNode(input.clone());
+         let node_id =
+             AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
+ 
+         let engine = AnalysisEngine::new(
++            input,
+             options.fftSize as usize,
+             *options.smoothingTimeConstant,
+             *options.minDecibels,
+             *options.maxDecibels,
+         );
+-        let node = reflect_dom_object_with_proto(
++        Ok(reflect_dom_object_with_proto(
+             cx,
+             Box::new(AnalyserNode::new_inherited(
+                 node_id,
+@@ -122,26 +116,7 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
+             )),
+             window,
+             proto,
+-        );
+-        let task_source = window
+-            .as_global_scope()
+-            .task_manager()
+-            .dom_manipulation_task_source()
+-            .to_sendable();
+-        let this = Trusted::new(&*node);
+-
+-        let callback = GenericCallback::new(move |block| {
+-            let this = this.clone();
+-            task_source.queue(task!(append_analysis_block: move || {
+-                let this = this.root();
+-                this.push_block(block.unwrap())
+-            }));
+-        })
+-        .unwrap();
+-        if callback_oncelock.set(callback).is_err() {
+-            log::error!("AnalyzerNode callback is already set. Not setting it again");
+-        }
+-        Ok(node)
++        ))
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-getfloatfrequencydata>
+diff --git a/components/script/dom/audio/audiobuffer.rs b/components/script/dom/audio/audiobuffer.rs
+index 427f2a7e5b7176bb4e81b83fc86eae770bc1a74b..3e0884f83cdb7798a65abe089aa721a2bd3d9f06 100644
+--- a/components/script/dom/audio/audiobuffer.rs
++++ b/components/script/dom/audio/audiobuffer.rs
+@@ -12,6 +12,7 @@ use js::typedarray::{Float32, Float32Array, HeapFloat32Array};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use script_bindings::trace::RootedTraceableBox;
++use servo_config::compat;
+ use servo_media::audio::buffer_source_node::AudioBuffer as ServoMediaAudioBuffer;
+ 
+ use crate::dom::audio::audionode::MAX_CHANNEL_COUNT;
+@@ -25,9 +26,9 @@ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
+ 
+-// Spec mandates at least [8000, 96000], we use [8000, 192000] to match Firefox
++// Spec mandates at least [8000, 96000], we use [3000, 192000] to match Safari and Chrome
+ // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffer
+-pub(crate) const MIN_SAMPLE_RATE: f32 = 8000.;
++pub(crate) const MIN_SAMPLE_RATE: f32 = 3000.;
+ pub(crate) const MAX_SAMPLE_RATE: f32 = 192000.;
+ 
+ /// The AudioBuffer keeps its data either in js_channels
+@@ -198,7 +199,13 @@ impl AudioBuffer {
+                 ));
+             }
+             // Step 3.
+-            result.buffers[i] = channel.acquire_data(cx).ok()?;
++            result.buffers[i] = if compat!(compat_audio_buffer_arrays_enabled) {
++                let data = channel.get_typed_array().ok()?.to_vec()?;
++                channel.clear();
++                data
++            } else {
++                channel.acquire_data(cx).ok()?
++            };
+         }
+ 
+         Some(result)
+diff --git a/components/script/dom/audio/audiocontext.rs b/components/script/dom/audio/audiocontext.rs
+index e10ec85643ae5e7c86cfc244078dd40d191e8166..34a8fd3abfd017146984056c277f65c132f998c8 100644
+--- a/components/script/dom/audio/audiocontext.rs
++++ b/components/script/dom/audio/audiocontext.rs
+@@ -129,6 +129,13 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
+         proto: Option<HandleObject>,
+         options: &AudioContextOptions,
+     ) -> Fallible<DomRoot<AudioContext>> {
++        // > If the current settings object's relevant global object's associated Document is NOT
++        // > fully active, throw an "InvalidStateError" and abort these steps.
++        if !window.Document().is_fully_active() {
++            return Err(Error::InvalidState(Some(
++                "The document is not fully active".into(),
++            )));
++        }
+         AudioContext::new(cx, window, proto, options)
+     }
+ 
+@@ -142,12 +149,28 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
+         Finite::wrap(self.output_latency)
+     }
+ 
+-    /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-outputlatency>
+-    fn GetOutputTimestamp(&self) -> AudioTimestamp {
+-        // TODO
++    /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-getoutputtimestamp>
++    fn GetOutputTimestamp(&self, cx: &mut js::context::JSContext) -> AudioTimestamp {
++        // Nothing was output yet if there is no position.
++        let position = self
++            .context
++            .audio_context_impl()
++            .lock()
++            .unwrap()
++            .output_position();
++        let (context_time, performance_time) = position
++            .map(|(time, instant)| {
++                let window = self.global();
++                let performance = window.as_window().Performance(cx);
++                (
++                    Finite::wrap(time),
++                    performance.to_dom_high_res_time_stamp(instant),
++                )
++            })
++            .unwrap_or_default();
+         AudioTimestamp {
+-            contextTime: Some(Finite::wrap(0.)),
+-            performanceTime: Some(Finite::wrap(0.)),
++            contextTime: Some(context_time),
++            performanceTime: Some(performance_time),
+         }
+     }
+ 
+@@ -165,8 +188,10 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
+             return promise;
+         }
+ 
+-        // Step 3.
+-        if self.context.State() == AudioContextState::Suspended {
++        // Step 3. There is still something to do if the context was just told to start.
++        if self.context.State() == AudioContextState::Suspended &&
++            self.context.control_thread_state() == ProcessingState::Suspended
++        {
+             promise.resolve_native(cx, &());
+             return promise;
+         }
+diff --git a/components/script/dom/audio/audionode.rs b/components/script/dom/audio/audionode.rs
+index 506578e64d7b86195701d4c8448f15e65b444ac5..7f4535e306aaf91700cc2d056a659b61c7a172bf 100644
+--- a/components/script/dom/audio/audionode.rs
++++ b/components/script/dom/audio/audionode.rs
+@@ -339,7 +339,7 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+                     return Err(Error::InvalidState(Some(
+                         "Cannot change channel count".into(),
+                     )));
+-                } else if !(1..=MAX_CHANNEL_COUNT).contains(&value) {
++                } else if value > MAX_CHANNEL_COUNT {
+                     return Err(Error::IndexSize(Some(
+                         "Channel count is out of range".into(),
+                     )));
+@@ -357,12 +357,16 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+                     "StereoPannerNode channel count cannot be greater than 2".into(),
+                 )));
+             },
+-            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode) => {
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode)
++                if value != self.channel_count.get() =>
++            {
+                 return Err(Error::InvalidState(Some(
+                     "Cannot change channel count of a ChannelMergerNode".into(),
+                 )));
+             },
+-            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelSplitterNode) => {
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelSplitterNode)
++                if value != self.channel_count.get() =>
++            {
+                 return Err(Error::InvalidState(Some(
+                     "Cannot change channel count of a ChannelSplitterNode".into(),
+                 )));
+@@ -379,8 +383,9 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+             )));
+         }
+ 
+-        self.channel_count.set(value);
+-        self.message(AudioNodeMessage::SetChannelCount(value as u8));
++        if self.channel_count.replace(value) != value {
++            self.message(AudioNodeMessage::SetChannelCount(value as u8));
++        }
+         Ok(())
+     }
+ 
+@@ -418,12 +423,16 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+                     "StereoPannerNode channel count mode cannot be \"max\"".into(),
+                 )));
+             },
+-            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode) => {
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelMergerNode)
++                if value != self.channel_count_mode.get() =>
++            {
+                 return Err(Error::InvalidState(Some(
+                     "Cannot change channel count mode of a ChannelMergerNode".into(),
+                 )));
+             },
+-            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelSplitterNode) => {
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelSplitterNode)
++                if value != self.channel_count_mode.get() =>
++            {
+                 return Err(Error::InvalidState(Some(
+                     "Cannot change channel count mode of a ChannelSplitterNode".into(),
+                 )));
+@@ -434,8 +443,9 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+             _ => (),
+         };
+ 
+-        self.channel_count_mode.set(value);
+-        self.message(AudioNodeMessage::SetChannelMode(value.convert()));
++        if self.channel_count_mode.replace(value) != value {
++            self.message(AudioNodeMessage::SetChannelMode(value.convert()));
++        }
+         Ok(())
+     }
+ 
+@@ -452,15 +462,17 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+         }
+ 
+         if let EventTargetTypeId::AudioNode(AudioNodeTypeId::ChannelSplitterNode) =
+-            self.upcast::<EventTarget>().type_id()
++            self.upcast::<EventTarget>().type_id() &&
++            value != ChannelInterpretation::Discrete
+         {
+             return Err(Error::InvalidState(Some(
+                 "Cannot change channel interpretation of a ChannelSplitterNode".into(),
+             )));
+         };
+ 
+-        self.channel_interpretation.set(value);
+-        self.message(AudioNodeMessage::SetChannelInterpretation(value.convert()));
++        if self.channel_interpretation.replace(value) != value {
++            self.message(AudioNodeMessage::SetChannelInterpretation(value.convert()));
++        }
+         Ok(())
+     }
+ }
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index bdec29546050665a38671948312befa4933f5d42..6bb50288a52a2e3ae9e7bf37716b0d4fb7fb9b79 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -193,7 +193,8 @@ impl BaseAudioContext {
+ 
+     // https://webaudio.github.io/web-audio-api/#allowed-to-start
+     pub(crate) fn is_allowed_to_start(&self) -> bool {
+-        self.state.get() == AudioContextState::Suspended
++        // The state can still be "running" if the context was just told to stop.
++        self.state.get() != AudioContextState::Closed
+     }
+ 
+     fn push_pending_resume_promise(&self, no_gc: &NoGC, promise: &RootedPromise) {
+@@ -397,8 +398,10 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+             return promise;
+         }
+ 
+-        // Step 3.
+-        if self.state.get() == AudioContextState::Running {
++        // Step 3. There is still something to do if the context was just told to stop.
++        if self.state.get() == AudioContextState::Running &&
++            self.control_thread_state() == ProcessingState::Running
++        {
+             promise.resolve_native(cx, &());
+             return promise;
+         }
+diff --git a/components/script/dom/audio/biquadfilternode.rs b/components/script/dom/audio/biquadfilternode.rs
+index 1cd70d4acfcb7e1e6d6b54a8f330ef47b52bb6d9..f9ecf506c05f7a3f4a68d10d3bdd23123c603da4 100644
+--- a/components/script/dom/audio/biquadfilternode.rs
++++ b/components/script/dom/audio/biquadfilternode.rs
+@@ -3,10 +3,13 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::sync::mpsc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use js::gc::CustomAutoRooterGuard;
+ use js::rust::HandleObject;
++use js::typedarray::Float32Array;
+ use script_bindings::codegen::GenericBindings::BaseAudioContextBinding::BaseAudioContextMethods;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
+@@ -22,7 +25,7 @@ use crate::dom::audio::audioparam::AudioParam;
+ use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+ use crate::dom::audionode::UnwrappedAudioNodeOptions;
+ use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
+-    ChannelCountMode, ChannelInterpretation,
++    AudioNodeMethods, ChannelCountMode, ChannelInterpretation,
+ };
+ use crate::dom::bindings::codegen::Bindings::AudioParamBinding::AutomationRate;
+ use crate::dom::bindings::codegen::Bindings::BiquadFilterNodeBinding::{
+@@ -190,6 +193,39 @@ impl BiquadFilterNodeMethods<crate::DomTypeHolder> for BiquadFilterNode {
+             BiquadFilterNodeMessage::SetFilterType(filter.convert()),
+         ));
+     }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-biquadfilternode-getfrequencyresponse>
++    fn GetFrequencyResponse(
++        &self,
++        frequency_hz: CustomAutoRooterGuard<Float32Array>,
++        mut mag_response: CustomAutoRooterGuard<Float32Array>,
++        mut phase_response: CustomAutoRooterGuard<Float32Array>,
++    ) -> Fallible<()> {
++        if frequency_hz.len() != mag_response.len() || frequency_hz.len() != phase_response.len() {
++            return Err(Error::InvalidAccess(Some(
++                "Arrays must have the same length".into(),
++            )));
++        }
++
++        // The filter takes frequencies relative to the Nyquist frequency.
++        let nyquist = *self.node.Context().SampleRate() / 2.;
++        let frequencies = frequency_hz
++            .to_vec()
++            .unwrap_or_default()
++            .into_iter()
++            .map(|frequency| frequency / nyquist)
++            .collect();
++        let (sender, receiver) = mpsc::channel();
++        self.node.message(AudioNodeMessage::BiquadFilterNode(
++            BiquadFilterNodeMessage::GetFrequencyResponse(frequencies, sender),
++        ));
++        // The rendering thread is gone if the context was closed.
++        if let Ok((magnitudes, phases)) = receiver.recv() {
++            mag_response.update(&magnitudes);
++            phase_response.update(&phases);
++        }
++        Ok(())
++    }
+ }
+ 
+ impl Convert<BiquadFilterNodeOptions> for &BiquadFilterOptions {
+diff --git a/components/script/dom/audio/iirfilternode.rs b/components/script/dom/audio/iirfilternode.rs
+index 08787848b358efb622d47c91eef7d1110adf036b..ed956d03ea3456ad4469b33bb4597f02ccea97a6 100644
+--- a/components/script/dom/audio/iirfilternode.rs
++++ b/components/script/dom/audio/iirfilternode.rs
+@@ -20,12 +20,14 @@ use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
+ use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+ use crate::dom::audionode::UnwrappedAudioNodeOptions;
+ use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
+-    ChannelCountMode, ChannelInterpretation,
++    AudioNodeMethods, ChannelCountMode, ChannelInterpretation,
+ };
++use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContextMethods;
+ use crate::dom::bindings::codegen::Bindings::IIRFilterNodeBinding::{
+     IIRFilterNodeMethods, IIRFilterOptions,
+ };
+ use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::window::Window;
+@@ -119,7 +121,14 @@ impl IIRFilterNodeMethods<crate::DomTypeHolder> for IIRFilterNode {
+         mut mag_response: CustomAutoRooterGuard<Float32Array>,
+         mut phase_response: CustomAutoRooterGuard<Float32Array>,
+     ) -> Result<(), Error> {
+-        let frequency_hz_vec = frequency_hz.to_vec().unwrap_or(vec![]);
++        // The filter takes frequencies relative to the Nyquist frequency.
++        let nyquist = *self.upcast::<AudioNode>().Context().SampleRate() / 2.;
++        let frequency_hz_vec = frequency_hz
++            .to_vec()
++            .unwrap_or_default()
++            .into_iter()
++            .map(|frequency| frequency / nyquist)
++            .collect_vec();
+         let mut mag_response_vec = mag_response.to_vec().unwrap_or(vec![]);
+         let mut phase_response_vec = phase_response.to_vec().unwrap_or(vec![]);
+ 
+diff --git a/components/script/dom/audio/mediastreamaudiosourcenode.rs b/components/script/dom/audio/mediastreamaudiosourcenode.rs
+index e512992f5faa3a69e4ce1f6c29466cc0acff1b65..ba7168a321ce6f02ee2635b72222f5ef7d7553ae 100644
+--- a/components/script/dom/audio/mediastreamaudiosourcenode.rs
++++ b/components/script/dom/audio/mediastreamaudiosourcenode.rs
+@@ -17,6 +17,7 @@ use crate::dom::audionode::UnwrappedAudioNodeOptions;
+ use crate::dom::bindings::codegen::Bindings::MediaStreamAudioSourceNodeBinding::{
+     MediaStreamAudioSourceNodeMethods, MediaStreamAudioSourceOptions,
+ };
++use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+@@ -64,11 +65,13 @@ impl MediaStreamAudioSourceNodeMethods<crate::DomTypeHolder> for MediaStreamAudi
+                 "Channel count not supported",
+             ))));
+         }
++        // > Sort the elements in tracks based on their id attribute.
+         let track = options
+             .mediaStream
+             .get_tracks()
+             .iter()
+-            .find(|t| t.ty() == MediaStreamType::Audio)
++            .filter(|track| track.ty() == MediaStreamType::Audio)
++            .min_by_key(|track| track.Id().to_string())
+             .and_then(|track| track.source())
+             .ok_or(Error::InvalidState(Some(
+                 "MediaStream has no audio track".into(),
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 1abc14043704c380f03746f38c794d51562c4ede..00ddc6b9e204969c4d58ac5953626a8dd7ecb567 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1198,7 +1198,6 @@ impl Document {
+         }
+ 
+         self.clean_up_media_elements(cx.no_gc());
+-        self.clean_up_audio_contexts(cx);
+ 
+         // A document that has locks or lock requests, or whose workers do, is not salvageable,
+         // since others could wait for them while it is in the session history.
+@@ -1213,6 +1212,11 @@ impl Document {
+         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
+         self.window.as_global_scope().clean_up_web_transports();
+ 
++        // A page that goes into the back/forward cache gets its audio contexts back.
++        if !self.salvageable.get() || !compat!(compat_audio_context_page_cache_enabled) {
++            self.clean_up_audio_contexts(cx);
++        }
++
+         // Step 4. If document's salvageable state is false, then:
+         if !self.salvageable.get() && !self.window_detached() {
+             let global_scope = self.window.as_global_scope();
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 7252fdea0435885b944f8d1726e2e4d8e2fe945b..260bd6383ef0fc1e1699b2e22a9b7fa1a5989975 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -2612,6 +2612,7 @@ impl HTMLMediaElement {
+         };
+ 
+         *self.player.borrow_mut() = Some(player);
++        self.update_audio_renderer_silence();
+ 
+         let task_source = self
+             .owner_global()
+@@ -3522,6 +3523,14 @@ impl HTMLMediaElement {
+         }
+     }
+ 
++    /// Web Audio must not get the samples of a cross-origin resource.
++    fn update_audio_renderer_silence(&self) {
++        if let Some(audio_renderer) = &*self.audio_renderer.borrow() {
++            let is_silent = !self.origin_is_clean();
++            audio_renderer.lock().unwrap().set_silent(is_silent);
++        }
++    }
++
+     fn send_media_session_event(&self, cx: &mut JSContext, event: MediaSessionEvent) {
+         let global = self.global();
+         let media_session = global.as_window().Navigator(cx).MediaSession(cx);
+@@ -4783,6 +4792,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+             current_fetch_context.set_seekable(is_seekable);
+             current_fetch_context.set_origin_clean(cors_status == CorsStatus::Safe);
+         }
++        // <https://webaudio.github.io/web-audio-api/#MediaElementAudioSourceOptions-security>
++        element.update_audio_renderer_silence();
+ 
+         if let Some(metadata) = metadata.as_ref() &&
+             let Some(headers) = metadata.headers.as_ref()
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 1fa6d72a1e7b8991a6ed319b89245114ee65064c..02d198162b64df92b78fda71d4d54a6c85e22d62 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -63,7 +63,7 @@ DOMInterfaces = {
+ 
+ 'AudioContext': {
+     'realm': ['Close', 'Suspend'],
+-    'cx':['CreateMediaElementSource', 'CreateMediaStreamDestination', 'CreateMediaStreamSource', 'CreateMediaStreamTrackSource'],
++    'cx':['CreateMediaElementSource', 'CreateMediaStreamDestination', 'CreateMediaStreamSource', 'CreateMediaStreamTrackSource', 'GetOutputTimestamp'],
+ },
+ 
+ 'AudioData': {
+diff --git a/components/script_bindings/webidls/BiquadFilterNode.webidl b/components/script_bindings/webidls/BiquadFilterNode.webidl
+index d1b5450338c7ab43df44c8512852ced0199fa4aa..1f52c7b82f2c0717ed76b67623fa3fdf74c7c774 100644
+--- a/components/script_bindings/webidls/BiquadFilterNode.webidl
++++ b/components/script_bindings/webidls/BiquadFilterNode.webidl
+@@ -33,7 +33,9 @@ interface BiquadFilterNode : AudioNode {
+   readonly attribute AudioParam detune;
+   readonly attribute AudioParam Q;
+   readonly attribute AudioParam gain;
+-  // the AudioParam model of https://github.com/servo/servo/issues/21659 needs to
+-  // be implemented before we implement this
+-  // void getFrequencyResponse (Float32Array frequencyHz, Float32Array magResponse, Float32Array phaseResponse);
++  [Throws] undefined getFrequencyResponse (
++    Float32Array frequencyHz,
++    Float32Array magResponse,
++    Float32Array phaseResponse
++  );
+ };

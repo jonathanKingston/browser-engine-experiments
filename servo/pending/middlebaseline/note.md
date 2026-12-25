@@ -1,1 +1,0 @@
-**Use the x-middle baseline for `dominant-baseline: middle`.** Half of the x-height above the alphabetic baseline aligns the text, or the central baseline in upright vertical text. `vertical-align: middle` keeps its own meaning, the midpoint of the box. Drop when upstream does this.

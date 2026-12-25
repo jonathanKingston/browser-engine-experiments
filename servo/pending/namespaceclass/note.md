@@ -1,1 +1,0 @@
-**Name the class of namespace objects.** `String(CSS)` was `[object Object]`. Web IDL gives namespace objects a `Symbol.toStringTag` with their name, so it is now `[object CSS]`. Drop when upstream defines the property.

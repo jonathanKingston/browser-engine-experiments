@@ -1,1 +1,0 @@
-**Support `<input type=checkbox switch>`.** Added the [`switch`](https://html.spec.whatwg.org/multipage/#attr-input-switch) attribute and property, and a control that looks like a switch. A switch never matches `:indeterminate`. It uses `accent-color` when it is on. Drop when upstream supports the attribute.

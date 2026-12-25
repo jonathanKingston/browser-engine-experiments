@@ -1,0 +1,1277 @@
+Subject: [PATCH] servo: Paint ::selection like the other highlights
+
+diff --git a/components/layout/construct_modern.rs b/components/layout/construct_modern.rs
+index 041460b42a2c3cf7f39c75c73b5a4c1e60868970..b260dd8beb22d70c58b617e64c8e49b67437a067 100644
+--- a/components/layout/construct_modern.rs
++++ b/components/layout/construct_modern.rs
+@@ -58,7 +58,6 @@ impl<'dom> ModernContainerJob<'dom> {
+             ModernContainerJob::TextRuns(runs, box_slot) => {
+                 let mut inline_formatting_context_builder = InlineFormattingContextBuilder::new(
+                     builder.info,
+-                    builder.context,
+                     false, /* should_process_first_letter */
+                 );
+                 let mut last_style_from_display_contents: Option<SharedInlineStyles> = None;
+diff --git a/components/layout/display_list/custom_highlight.rs b/components/layout/display_list/custom_highlight.rs
+index 8dec4e6b3d69dde664a6947b338de38e38ddf489..deee61b9f60e1f76c355779b8ba0d1d5d673ec40 100644
+--- a/components/layout/display_list/custom_highlight.rs
++++ b/components/layout/display_list/custom_highlight.rs
+@@ -2,12 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! Painting of `::highlight()` and `::target-text` pseudo-elements.
++//! Painting of `::highlight()`, `::target-text` and `::selection` pseudo-elements.
+ //!
+ //! <https://drafts.csswg.org/css-highlight-api-1/#painting>
+ 
+ use std::ops::Range;
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock};
+ 
+ use app_units::Au;
+ use euclid::Box2D;
+@@ -35,15 +35,21 @@ use super::{
+ use crate::fragment_tree::TextFragment;
+ use crate::geom::PhysicalRect;
+ 
+-/// The highlights to paint, from bottom to top, for each text node that has any.
++/// The highlights to paint, from bottom to top, for each text node or replaced element that has any.
+ pub(crate) type HighlightedTextMap = FxHashMap<OpaqueNode, Vec<TextHighlight>>;
+ 
+-/// A highlight on a text node.
++/// The background of selected content that has no colors for `::selection`.
++pub(super) static SELECTION_COLOR: LazyLock<AbsoluteColor> =
++    LazyLock::new(|| AbsoluteColor::srgb_legacy(176, 214, 255, 1.0));
++
++/// A highlight on a text node or replaced element.
+ pub(crate) struct TextHighlight {
+     pub style: ServoArc<ComputedValues>,
+-    /// The highlighted characters of the text node. These are sorted and do not overlap.
++    pseudo_element: PseudoElement,
++    /// The highlighted characters of the text node. These are sorted and do not overlap. This is
++    /// empty for replaced elements, and for the selection, which changes without layout.
+     pub ranges: Arc<[Range<Utf32CodeUnits>]>,
+-    /// Whether to use the default colors of `::target-text`.
++    /// Whether to use the default colors of `::target-text` or `::selection`.
+     ///
+     /// <https://drafts.csswg.org/css-pseudo-4/#highlight-cascade>
+     has_default_colors: bool,
+@@ -52,7 +58,8 @@ pub(crate) struct TextHighlight {
+ /// Whether the two highlights paint the same way on text that has not changed itself.
+ impl PartialEq for TextHighlight {
+     fn eq(&self, other: &Self) -> bool {
+-        self.ranges == other.ranges &&
++        self.pseudo_element == other.pseudo_element &&
++            self.ranges == other.ranges &&
+             self.has_default_colors == other.has_default_colors &&
+             (ServoArc::ptr_eq(&self.style, &other.style) ||
+                 (self.color() == other.color() &&
+@@ -68,22 +75,40 @@ impl TextHighlight {
+         style: ServoArc<ComputedValues>,
+         ranges: Arc<[Range<Utf32CodeUnits>]>,
+     ) -> Self {
+-        let has_default_colors = pseudo_element.is_target_text() &&
++        let has_default_colors = !pseudo_element.is_highlight() &&
+             !style
+                 .flags
+                 .intersects(ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_COLORS);
+         Self {
+             style,
++            pseudo_element,
+             ranges,
+             has_default_colors,
+         }
+     }
+ 
++    /// The highlight to use for a selection that has no style of its own.
++    pub(super) fn default_selection(style: ServoArc<ComputedValues>) -> Self {
++        Self {
++            style: ComputedValues::initial_values_with_font_override(style.get_font().clone()),
++            pseudo_element: PseudoElement::Selection,
++            ranges: Default::default(),
++            has_default_colors: true,
++        }
++    }
++
++    pub(super) fn is_selection(&self) -> bool {
++        self.pseudo_element.is_selection()
++    }
++
+     /// The color of the text, unless that is the color of the layer below.
+     fn color(&self) -> Option<AbsoluteColor> {
+         if self.has_default_colors {
+-            // This is `MarkText`.
+-            return Some(AbsoluteColor::BLACK);
++            // This is `MarkText`. The selection has no color.
++            return self
++                .pseudo_element
++                .is_target_text()
++                .then_some(AbsoluteColor::BLACK);
+         }
+         self.style
+             .flags
+@@ -91,8 +116,11 @@ impl TextHighlight {
+             .then(|| *self.style.get_color())
+     }
+ 
+-    fn background_color(&self, current_color: &AbsoluteColor) -> AbsoluteColor {
++    pub(super) fn background_color(&self, current_color: &AbsoluteColor) -> AbsoluteColor {
+         if self.has_default_colors {
++            if self.is_selection() {
++                return *SELECTION_COLOR;
++            }
+             // This is `Mark`.
+             return AbsoluteColor::srgb_legacy(255, 255, 0, 1.0);
+         }
+@@ -205,18 +233,16 @@ impl TextFragment {
+     /// empty list if there are no highlights on it.
+     pub(super) fn highlighted_parts<'a>(
+         &self,
+-        highlights: &'a HighlightedTextMap,
++        highlights: &'a [TextHighlight],
++        selection: Option<&'a TextHighlight>,
+         inline_size: Au,
+     ) -> Vec<HighlightedPart<'a>> {
+         let run_data = &self.run_data;
+-        let (Some((node, offset_in_node)), Some(shaped_text_slice)) =
++        let (Some((_, offset_in_node)), Some(shaped_text_slice)) =
+             (run_data.dom_text, self.shaped_text_slice.as_ref())
+         else {
+             return Vec::new();
+         };
+-        let Some(highlights) = highlights.get(&node) else {
+-            return Vec::new();
+-        };
+ 
+         // Map DOM offsets to offsets in the text of this run. Offsets outside of the run end up
+         // at its edges.
+@@ -241,9 +267,19 @@ impl TextFragment {
+                 .filter(|range| range.start < range.end)
+                 .collect()
+         };
++        let selected_range = (*run_data.selection.borrow()).map(|selection| {
++            let range = run_data.map_dom_range_to_transformed_range(selection);
++            range.start.max(characters.start)..range.end.min(characters.end)
++        });
++        let selection = selection
++            .zip(selected_range)
++            .filter(|(_, range)| range.start < range.end)
++            .map(|(highlight, range)| (highlight, vec![range]));
+         let highlights = highlights
+             .iter()
++            .filter(|highlight| !highlight.is_selection())
+             .map(|highlight| (highlight, ranges_in_fragment(highlight)))
++            .chain(selection)
+             .filter(|(_, ranges)| !ranges.is_empty())
+             .collect_vec();
+         if highlights.is_empty() {
+@@ -262,6 +298,8 @@ impl TextFragment {
+             }
+         };
+ 
++        let style = self.style().clone();
++        let text_color = style.resolve_color(style.get__webkit_text_fill_color());
+         let mut boundaries = vec![characters.start, characters.end];
+         for (_, ranges) in &highlights {
+             boundaries.extend(ranges.iter().flat_map(|range| [range.start, range.end]));
+@@ -283,6 +321,13 @@ impl TextFragment {
+                             return None;
+                         }
+                         color = highlight.color().or(color);
++                        // The default selection must not hide what it covers.
++                        if highlight.has_default_colors &&
++                            highlight.is_selection() &&
++                            color.unwrap_or(text_color).is_transparent()
++                        {
++                            color = Some(AbsoluteColor::BLACK);
++                        }
+                         let current_color = color.unwrap_or_else(|| *self.style().get_color());
+                         Some((*highlight, current_color))
+                     })
+@@ -410,9 +455,12 @@ impl TextFragment {
+         baseline: &Box2D<Au, StyloCSSPixel>,
+         metrics: &FontMetrics,
+         fragment_rect: &PhysicalRect<Au>,
++        line_box_rect: &PhysicalRect<Au>,
+     ) {
+         let style = self.style().clone();
+         let glyphs = builder.glyph_buffer.clone();
++        // Cover the text, which can be taller than its line.
++        let selection_block_rect = line_box_rect.union(fragment_rect);
+         let decorations = [(*baseline, state.text_decorations.to_vec())];
+         self.build_text_shadows(
+             builder,
+@@ -437,7 +485,11 @@ impl TextFragment {
+                     state,
+                     stretch.inline_range.start,
+                     stretch.inline_range.end,
+-                    fragment_rect,
++                    if stretch.highlight.is_selection() {
++                        &selection_block_rect
++                    } else {
++                        fragment_rect
++                    },
+                 );
+                 let common = builder.common_properties(state, rect, &style);
+                 builder.wr().push_rect(&common, rect, rgba(color));
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 948b87ce07acc92697c9f5b68d7201faf6b214ea..54301f692149ba7bccffbf6b0f732426276106da 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -27,7 +27,6 @@ use net_traits::image_cache::{
+ use net_traits::request::InternalRequest;
+ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, TouchAction};
+ use rustc_hash::FxHashMap;
+-use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+ use servo_base::text::Utf32CodeUnits;
+@@ -116,6 +115,7 @@ mod sticky;
+ 
+ pub(crate) use color_glyph_images::ColorGlyphImages;
+ use color_glyph_images::{ColorGlyphImage, ColorGlyphRun};
++use custom_highlight::SELECTION_COLOR;
+ pub(crate) use custom_highlight::{HighlightedTextMap, TextHighlight};
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest, cursor};
+ pub(crate) use paint_timing_handler::{
+@@ -1546,25 +1546,34 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+             Fragment::build_display_list_for_broken_image_border(self, &containing_block, &common);
+         }
+ 
++        let highlights = fragment
++            .base
++            .tag
++            .and_then(|tag| self.highlighted_text.get(&tag.node))
++            .map_or(&[][..], Vec::as_slice);
++        for highlight in highlights
++            .iter()
++            .filter(|highlight| !highlight.is_selection())
++        {
++            self.push_image_highlight(
++                &common,
++                &containing_block,
++                highlight.background_color(style.get_color()),
++            );
++        }
+         if fragment.selected.load(Ordering::Relaxed) {
+-            // If there is no selected style, just fall back to using the unfocused selection color,
+-            // which is strictly better than not drawing a selection highlight.
+-            let selected_style = fragment.selected_style.borrow();
+-            let mut background_color =
+-                if self.frame_focused && !ServoArc::ptr_eq(&*selected_style, &*style) {
+-                    selected_style.resolve_color(&selected_style.get_background().background_color)
+-                } else {
+-                    *UNFOCUSED_SELECTION_COLOR
+-                };
+-
+-            if !background_color.is_transparent() {
+-                background_color.alpha *= 0.5;
+-                self.wr().push_rect(
+-                    &common,
+-                    containing_block.to_webrender(),
+-                    rgba(background_color),
+-                );
+-            }
++            let mut background_color = if !self.frame_focused {
++                *UNFOCUSED_SELECTION_COLOR
++            } else {
++                highlights
++                    .iter()
++                    .find(|highlight| highlight.is_selection())
++                    .map_or(*SELECTION_COLOR, |highlight| {
++                        highlight.background_color(style.get_color())
++                    })
++            };
++            background_color.alpha *= 0.5;
++            self.push_image_highlight(&common, &containing_block, background_color);
+         }
+     }
+ 
+@@ -1769,6 +1778,18 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+ }
+ 
+ impl DisplayListBuilder<'_> {
++    fn push_image_highlight(
++        &mut self,
++        common: &CommonItemProperties,
++        rect: &PhysicalRect<Au>,
++        color: AbsoluteColor,
++    ) {
++        if !color.is_transparent() {
++            self.wr()
++                .push_rect(common, rect.to_webrender(), rgba(color));
++        }
++    }
++
+     /// The colors that `font-palette` selects for a text fragment, or `None` for the default ones.
+     fn font_palette(
+         &mut self,
+@@ -2162,7 +2183,23 @@ impl Fragment {
+             ..common
+         };
+ 
+-        let highlighted_parts = fragment.highlighted_parts(builder.highlighted_text, inline_size);
++        let highlights = fragment
++            .run_data
++            .dom_text
++            .and_then(|(node, _)| builder.highlighted_text.get(&node))
++            .map_or(&[][..], Vec::as_slice);
++        let mut default_selection = None;
++        let selection = (builder.frame_focused && fragment.run_data.selection.borrow().is_some())
++            .then(|| {
++                highlights
++                    .iter()
++                    .find(|highlight| highlight.is_selection())
++                    .unwrap_or_else(|| {
++                        default_selection
++                            .insert(TextHighlight::default_selection(parent_style.clone()))
++                    })
++            });
++        let highlighted_parts = fragment.highlighted_parts(highlights, selection, inline_size);
+         let is_highlighted = !highlighted_parts.is_empty();
+         if is_highlighted {
+             fragment.build_highlight_layers(
+@@ -2174,6 +2211,7 @@ impl Fragment {
+                 &text_run_baseline,
+                 metrics,
+                 &rect,
++                line_box_rect,
+             );
+         }
+ 
+@@ -4173,7 +4211,8 @@ impl TextFragment {
+         selection_character_range: Range<Utf32CodeUnits>,
+         line_box_rect: &PhysicalRect<Au>,
+     ) {
+-        if self.shaped_text_slice.is_none() {
++        // The selection is a highlight like any other if the page has focus.
++        if self.shaped_text_slice.is_none() || builder.frame_focused {
+             return;
+         }
+ 
+@@ -4185,22 +4224,13 @@ impl TextFragment {
+             line_box_rect,
+         );
+ 
+-        let unfocused_color = *UNFOCUSED_SELECTION_COLOR;
+-        let selected_style = self.selected_style();
+-        let selection_color = if builder.frame_focused {
+-            selected_style
+-                .get_background_color()
+-                .as_absolute()
+-                .unwrap_or(&unfocused_color)
+-        } else {
+-            &unfocused_color
+-        };
+-
+         let style = &self.style();
+         let selection_common = builder.common_properties(state, selection_rect, style);
+-        builder
+-            .wr()
+-            .push_rect(&selection_common, selection_rect, rgba(*selection_color));
++        builder.wr().push_rect(
++            &selection_common,
++            selection_rect,
++            rgba(*UNFOCUSED_SELECTION_COLOR),
++        );
+     }
+ 
+     fn build_text_selection_caret(
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index db4bf0f72df3fb96a77205cacacbe75733dcf1bc..f1b6f9925a230903294b8e2737a473fcbd1f1142 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -275,7 +275,6 @@ impl LayoutBox {
+         match self {
+             LayoutBox::DisplayContents(inline_shared_styles) => {
+                 *inline_shared_styles.style.borrow_mut() = new_style.clone();
+-                *inline_shared_styles.selected.borrow_mut() = node.selected_style(context);
+             },
+             LayoutBox::BlockLevel(block_level_box) => {
+                 block_level_box
+diff --git a/components/layout/dom_traversal.rs b/components/layout/dom_traversal.rs
+index 174cb73b90fc25e2951a86690c497c64ee9fbcc9..dbe12fb3b4d44741222fd6a88050ece67e5b3a5e 100644
+--- a/components/layout/dom_traversal.rs
++++ b/components/layout/dom_traversal.rs
+@@ -269,7 +269,7 @@ fn traverse_element<'dom>(
+     match Display::from(info.style.get_box().display) {
+         Display::None => {},
+         Display::Contents => {
+-            let shared_inline_styles = SharedInlineStyles::from_info_and_context(&info, context);
++            let shared_inline_styles = SharedInlineStyles::from_info(&info);
+             element
+                 .box_slot()
+                 .set(LayoutBox::DisplayContents(shared_inline_styles.clone()));
+@@ -319,8 +319,7 @@ fn traverse_eager_pseudo_element<'dom>(
+         Display::Contents => {
+             let items = generate_pseudo_element_content(&pseudo_element_info, context);
+             let box_slot = pseudo_element_info.node.box_slot();
+-            let shared_inline_styles =
+-                SharedInlineStyles::from_info_and_context(&pseudo_element_info, context);
++            let shared_inline_styles = SharedInlineStyles::from_info(&pseudo_element_info);
+             box_slot.set(LayoutBox::DisplayContents(shared_inline_styles.clone()));
+ 
+             handler.enter_display_contents(shared_inline_styles);
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index 287f5b06f001279432e7aeeca309959707bb68e7..f0c9492c3d1f86fe7b2e73e9a1469f0268f1fba0 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -335,11 +335,8 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
+             .get_or_insert_with(|| {
+                 // ::first-letter must be on the first formatted line.
+                 let should_process_first_letter = !self.have_already_seen_first_formatted_line;
+-                let mut builder = InlineFormattingContextBuilder::new(
+-                    self.info,
+-                    self.context,
+-                    should_process_first_letter,
+-                );
++                let mut builder =
++                    InlineFormattingContextBuilder::new(self.info, should_process_first_letter);
+                 for shared_inline_styles in self.display_contents_shared_styles.iter() {
+                     builder.enter_display_contents(shared_inline_styles.clone());
+                 }
+@@ -773,7 +770,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+         let inline_builder = self.ensure_inline_formatting_context_builder();
+         let inline_item = inline_builder.start_inline_box(
+             || {
+-                let mut inline_box = InlineBox::new(info, context);
++                let mut inline_box = InlineBox::new(info);
+                 inline_box.base.base_fragment_info.flags.insert(flags);
+                 ArcRefCell::new(inline_box)
+             },
+diff --git a/components/layout/flow/inline/construct.rs b/components/layout/flow/inline/construct.rs
+index d8d6955269df952fc7ca2a364d4581b3e4183713..f5728b9679d97cdaedcb4b07689c7a956a36ab30 100644
+--- a/components/layout/flow/inline/construct.rs
++++ b/components/layout/flow/inline/construct.rs
+@@ -237,18 +237,12 @@ impl InlineFormattingContextBuilder {
+         matches!(character, ' ' | '\t' | '\n' | '\r')
+     }
+ 
+-    pub(crate) fn new(
+-        info: &NodeAndStyleInfo,
+-        context: &LayoutContext,
+-        should_process_first_letter: bool,
+-    ) -> Self {
++    pub(crate) fn new(info: &NodeAndStyleInfo, should_process_first_letter: bool) -> Self {
+         let has_right_to_left_content = info.style.get_inherited_box().direction == Direction::Rtl;
+         let mut builder = Self {
+             is_empty: true,
+             last_inline_box_ended_with_collapsible_white_space: true,
+-            shared_inline_styles_stack: vec![SharedInlineStyles::from_info_and_context(
+-                info, context,
+-            )],
++            shared_inline_styles_stack: vec![SharedInlineStyles::from_info(info)],
+             has_right_to_left_content,
+             is_mathml: info.is_mathml(),
+             should_process_first_letter,
+@@ -746,10 +740,8 @@ impl InlineFormattingContextBuilder {
+         }
+ 
+         // Push the first-letter text into an anonymous box with the `::first-letter` style.
+-        let inline_item = self.start_inline_box(
+-            || ArcRefCell::new(InlineBox::new(&first_letter_info, layout_context)),
+-            None,
+-        );
++        let inline_item =
++            self.start_inline_box(|| ArcRefCell::new(InlineBox::new(&first_letter_info)), None);
+         box_slot.set(LayoutBox::InlineLevel(inline_item));
+ 
+         let first_letter_text = Cow::Borrowed(&text[first_letter_range.clone()]);
+diff --git a/components/layout/flow/inline/first_line.rs b/components/layout/flow/inline/first_line.rs
+index c8256b61a31c4b12c2a95455738a487da4e92bee..2fc908dfa7a85de7ba4f54b677f86a1cbc0ffbc3 100644
+--- a/components/layout/flow/inline/first_line.rs
++++ b/components/layout/flow/inline/first_line.rs
+@@ -164,7 +164,6 @@ impl FirstLineContents {
+                         .1
+                         .clone(),
+                 ),
+-                selected: root_styles.selected.clone(),
+             },
+         };
+ 
+@@ -175,8 +174,7 @@ impl FirstLineContents {
+         // The original and the new styles of the open boxes.
+         let mut open_boxes = Vec::new();
+         for (base_fragment_info, style) in styles.pseudo_elements {
+-            let inline_box =
+-                InlineBox::new_for_first_line(base_fragment_info, style, root_styles, None);
++            let inline_box = InlineBox::new_for_first_line(base_fragment_info, style, None);
+             contents.start_inline_box(inline_box, root_styles, &mut open_boxes);
+         }
+         let first_line_box_count = open_boxes.len();
+@@ -201,7 +199,6 @@ impl FirstLineContents {
+                             &parent_style_for_boxes,
+                             CascadeReparenting::No,
+                         ),
+-                        &original_box.shared_inline_styles,
+                         Some(original.clone()),
+                     );
+                     contents.start_inline_box(
+@@ -226,7 +223,6 @@ impl FirstLineContents {
+                                 &parent_style_for_boxes,
+                                 CascadeReparenting::No,
+                             )),
+-                            selected: styles.selected.clone(),
+                         }
+                     };
+                     contents
+diff --git a/components/layout/flow/inline/inline_box.rs b/components/layout/flow/inline/inline_box.rs
+index f9544baba6f47ea3d7d90ef2f6527ee158a08135..a695032d19e68b326f7003dbcf7d65ed1b002b8b 100644
+--- a/components/layout/flow/inline/inline_box.rs
++++ b/components/layout/flow/inline/inline_box.rs
+@@ -8,16 +8,13 @@ use std::vec::IntoIter;
+ 
+ use app_units::Au;
+ use fonts::FontRef;
+-use layout_api::LayoutNode;
+ use malloc_size_of_derive::MallocSizeOf;
+-use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::text::Utf8CodeUnits;
+ use style::Zero;
+ use style::computed_values::alignment_baseline::T as AlignmentBaseline;
+ use style::computed_values::baseline_source::T as BaselineSource;
+ use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
+-use style::context::SharedStyleContext;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::{BaselineShift, LengthPercentage};
+@@ -74,12 +71,12 @@ impl InlineBox {
+         }
+     }
+ 
+-    pub(crate) fn new(info: &NodeAndStyleInfo, context: &LayoutContext) -> Self {
++    pub(crate) fn new(info: &NodeAndStyleInfo) -> Self {
+         let (breaks_shaping_at_start, breaks_shaping_at_end) =
+             inline_box_style_breaks_shaping(&info.style);
+         Self {
+             base: LayoutBoxBase::new(info.into(), info.style.clone()),
+-            shared_inline_styles: SharedInlineStyles::from_info_and_context(info, context),
++            shared_inline_styles: SharedInlineStyles::from_info(info),
+             // This will be assigned later, when the box is actually added to the IFC.
+             identifier: InlineBoxIdentifier::default(),
+             default_font: None,
+@@ -97,7 +94,6 @@ impl InlineBox {
+     pub(super) fn new_for_first_line(
+         base_fragment_info: BaseFragmentInfo,
+         style: ServoArc<ComputedValues>,
+-        original_styles: &SharedInlineStyles,
+         original: Option<ArcRefCell<InlineBox>>,
+     ) -> Self {
+         let (breaks_shaping_at_start, breaks_shaping_at_end) =
+@@ -106,7 +102,6 @@ impl InlineBox {
+             base: LayoutBoxBase::new(base_fragment_info, style.clone()),
+             shared_inline_styles: SharedInlineStyles {
+                 style: SharedStyle::new(style),
+-                selected: original_styles.selected.clone(),
+             },
+             identifier: InlineBoxIdentifier::default(),
+             default_font: None,
+@@ -135,18 +130,12 @@ impl InlineBox {
+         LayoutStyle::Default(&self.base.style)
+     }
+ 
+-    pub(crate) fn repair_style(
+-        &mut self,
+-        context: &SharedStyleContext,
+-        node: &ServoLayoutNode,
+-        new_style: &ServoArc<ComputedValues>,
+-    ) {
++    pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
+         (self.breaks_shaping_at_start, self.breaks_shaping_at_end) =
+             inline_box_style_breaks_shaping(new_style);
+ 
+         self.base.repair_style(new_style);
+         *self.shared_inline_styles.style.borrow_mut() = new_style.clone();
+-        *self.shared_inline_styles.selected.borrow_mut() = node.selected_style(context);
+     }
+ }
+ 
+diff --git a/components/layout/flow/inline/math/radical.rs b/components/layout/flow/inline/math/radical.rs
+index 0250e8b089f084b7c888f6480bf1cd9f357394c6..81a5e98aa699755eea1e811d5465faa2b639245e 100644
+--- a/components/layout/flow/inline/math/radical.rs
++++ b/components/layout/flow/inline/math/radical.rs
+@@ -26,9 +26,8 @@ impl InlineFormattingContext {
+         context: &LayoutContext,
+         info: &NodeAndStyleInfo<'_>,
+     ) -> Self {
+-        let builder = InlineFormattingContextBuilder::new(
+-            info, context, false, /* should_process_first_letter */
+-        );
++        let builder =
++            InlineFormattingContextBuilder::new(info, false /* should_process_first_letter */);
+         Self::new_with_builder(
+             builder,
+             context,
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 63997bd1cd0082037c9d38f43a5fb6b59ba02b5d..b2a6a041689437add019f60ece30a3ad0320e676 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -115,7 +115,6 @@ use hyphens::{Hyphen, HyphenKind};
+ use icu_locale_core::LanguageIdentifier;
+ use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
+ use inline_box::{InlineBox, InlineBoxContainerState, InlineBoxIdentifier, InlineBoxes};
+-use layout_api::LayoutNode;
+ use line::{
+     AbsolutelyPositionedLineItem, AtomicLineItem, BlockLevelLineItem, FloatLineItem, LineItem,
+     TextRunLineItem,
+@@ -257,18 +256,16 @@ pub(crate) struct InlineFormattingContext {
+ #[derive(Clone, Debug, MallocSizeOf)]
+ pub(crate) struct SharedInlineStyles {
+     pub style: SharedStyle,
+-    pub selected: SharedStyle,
+ }
+ 
+ impl SharedInlineStyles {
+     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+-        self.style.ptr_eq(&other.style) && self.selected.ptr_eq(&other.selected)
++        self.style.ptr_eq(&other.style)
+     }
+ 
+-    pub(crate) fn from_info_and_context(info: &NodeAndStyleInfo, context: &LayoutContext) -> Self {
++    pub(crate) fn from_info(info: &NodeAndStyleInfo) -> Self {
+         Self {
+             style: SharedStyle::new(info.style.clone()),
+-            selected: SharedStyle::new(info.node.selected_style(&context.style_context)),
+         }
+     }
+ }
+@@ -378,9 +375,7 @@ impl InlineItem {
+     ) {
+         match self {
+             InlineItem::StartInlineBox(inline_box) => {
+-                inline_box
+-                    .borrow_mut()
+-                    .repair_style(context, node, new_style);
++                inline_box.borrow_mut().repair_style(new_style);
+             },
+             InlineItem::EndInlineBox(..) => {},
+             // TextRun holds a handle the `InlineSharedStyles` which is updated when repairing inline box
+@@ -3048,14 +3043,8 @@ impl InlineFormattingContext {
+         self.text_content.get().map_or("", String::as_str)
+     }
+ 
+-    pub(crate) fn repair_style(
+-        &self,
+-        context: &SharedStyleContext,
+-        node: &ServoLayoutNode,
+-        new_style: &ServoArc<ComputedValues>,
+-    ) {
++    pub(crate) fn repair_style(&self, new_style: &ServoArc<ComputedValues>) {
+         *self.shared_inline_styles.style.borrow_mut() = new_style.clone();
+-        *self.shared_inline_styles.selected.borrow_mut() = node.selected_style(context);
+     }
+ 
+     fn line_indents(
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 5dd4c4a23290d0ef5c2c818ddf7a236a277a848a..b4e39ab408064ebeac821a5ca5a78280ef4ff4fa 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -178,16 +178,11 @@ impl BlockContainer {
+         }
+     }
+ 
+-    pub(crate) fn repair_style(
+-        &mut self,
+-        context: &SharedStyleContext,
+-        node: &ServoLayoutNode,
+-        new_style: &ServoArc<ComputedValues>,
+-    ) {
++    pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
+         match self {
+             BlockContainer::BlockLevelBoxes(..) => {},
+             BlockContainer::InlineFormattingContext(inline_formatting_context) => {
+-                inline_formatting_context.repair_style(context, node, new_style)
++                inline_formatting_context.repair_style(new_style)
+             },
+         }
+     }
+@@ -245,7 +240,7 @@ impl BlockLevelBox {
+                 outside_marker.repair_style(context, node, new_style)
+             },
+             BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
+-                same_formatting_context_block.repair_style(context, node, new_style)
++                same_formatting_context_block.repair_style(new_style)
+             },
+         }
+     }
+@@ -1123,13 +1118,8 @@ impl BlockFormattingContext {
+         LayoutStyle::Default(&base.style)
+     }
+ 
+-    pub(crate) fn repair_style(
+-        &mut self,
+-        context: &SharedStyleContext,
+-        node: &ServoLayoutNode,
+-        new_style: &ServoArc<ComputedValues>,
+-    ) {
+-        self.contents.repair_style(context, node, new_style);
++    pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
++        self.contents.repair_style(new_style);
+     }
+ 
+     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
+diff --git a/components/layout/flow/ruby.rs b/components/layout/flow/ruby.rs
+index 1a3c8b77bcd114c6af6513622c6e1b9bd9cf12b1..f1088ef684a3ab3d0a2c24f9cab26da475d87a6e 100644
+--- a/components/layout/flow/ruby.rs
++++ b/components/layout/flow/ruby.rs
+@@ -496,7 +496,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+         let info = info
+             .with_pseudo_element(self.context, PseudoElement::ServoAnonymousBox)
+             .unwrap_or_else(|| info.clone());
+-        let inline_box = ArcRefCell::new(InlineBox::new(&info, self.context));
++        let inline_box = ArcRefCell::new(InlineBox::new(&info));
+         info.node
+             .box_slot()
+             .set(LayoutBox::InlineLevel(InlineItem::StartInlineBox(
+@@ -599,19 +599,15 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+             for style in &styles {
+                 self.enter_display_contents(style.clone());
+             }
+-            let context = self.context;
+             let old_layout_box = box_slot.take_layout_box();
+             let inline_item = self
+                 .ensure_inline_formatting_context_builder()
+-                .start_inline_box(
+-                    || ArcRefCell::new(InlineBox::new(&info, context)),
+-                    old_layout_box,
+-                );
++                .start_inline_box(|| ArcRefCell::new(InlineBox::new(&info)), old_layout_box);
+             box_slot.set(LayoutBox::InlineLevel(inline_item));
+             let contents = contents
+                 .non_replaced_contents()
+                 .expect("Replaced should not have an internal ruby display type.");
+-            let items = RubyItemCollector::collect(context, &info, contents);
++            let items = RubyItemCollector::collect(self.context, &info, contents);
+             base_units = generate_units(items, RubyParent::BaseContainer);
+             base_style = info.style.clone();
+             container_styles = Some(styles);
+@@ -843,7 +839,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+         } = *element;
+         let container = match box_slot.take_layout_box() {
+             Some(LayoutBox::InlineLevel(InlineItem::StartInlineBox(inline_box))) => inline_box,
+-            _ => ArcRefCell::new(InlineBox::new(&info, self.context)),
++            _ => ArcRefCell::new(InlineBox::new(&info)),
+         };
+         box_slot.set(LayoutBox::InlineLevel(InlineItem::StartInlineBox(
+             container.clone(),
+@@ -925,7 +921,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
+                     let RubyElement { info, box_slot, .. } = *element;
+                     info.node.unset_all_boxes_of_descendants();
+                     box_slot.set(LayoutBox::InlineLevel(InlineItem::StartInlineBox(
+-                        ArcRefCell::new(InlineBox::new(&info, self.context)),
++                        ArcRefCell::new(InlineBox::new(&info)),
+                     )));
+                 },
+             }
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index 17e51a219cbcd8407f7d298dc65c56889f7ce387..a6da078eb2d9a6db160618c7f5e515c1433138a7 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -10,10 +10,8 @@ use std::sync::Arc;
+ 
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+-use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use style::Zero;
+-use style::context::SharedStyleContext;
+ use style::logical_geometry::LogicalAxis;
+ use style::properties::ComputedValues;
+ use style::servo::selector_parser::PseudoElement;
+@@ -62,14 +60,9 @@ impl SameFormattingContextBlock {
+         self.contents.layout_style(&self.base)
+     }
+ 
+-    pub(crate) fn repair_style(
+-        &mut self,
+-        context: &SharedStyleContext,
+-        node: &ServoLayoutNode,
+-        new_style: &ServoArc<ComputedValues>,
+-    ) {
++    pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
+         self.base.repair_style(new_style);
+-        self.contents.repair_style(context, node, new_style);
++        self.contents.repair_style(new_style);
+     }
+ 
+     pub(crate) fn inline_content_sizes(
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index 747e0b44d47f8b40d4fd971bd5e0fd196e400752..24288f1e42705c6d36b4abf82c396c08f46a3291 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -611,7 +611,6 @@ impl IndependentFormattingContext {
+         self.base.repair_style(new_style);
+         match &mut self.contents {
+             IndependentFormattingContextContents::Replaced(replaced, ..) => {
+-                *replaced.selected_style.borrow_mut() = node.selected_style(context);
+                 // The height attribute can use units that depend on the style or on a
+                 // query container, and a new size for either arrives as a new style.
+                 if let ReplacedContentKind::MathSpace { ascent } = &mut replaced.kind &&
+@@ -621,7 +620,7 @@ impl IndependentFormattingContext {
+                 }
+             },
+             IndependentFormattingContextContents::Flow(block_formatting_context) => {
+-                block_formatting_context.repair_style(context, node, new_style);
++                block_formatting_context.repair_style(new_style);
+             },
+             IndependentFormattingContextContents::Flex(flex_container) => {
+                 flex_container.repair_style(new_style)
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index f78ee7f9d9bab3620f57e04bb427d043e756f2db..f7a04b7f597eacc8510f5535592796ee605f7fd8 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -169,9 +169,6 @@ pub(crate) struct TextFragment {
+ pub(crate) struct ImageFragment {
+     pub base: BaseFragment,
+     pub style: SharedStyle,
+-    /// The style to use for the selection overlay if this [`ImageFragment`] is
+-    /// selected.
+-    pub selected_style: SharedStyle,
+     pub clip: PhysicalRect<Au>,
+     pub image_key: Option<ImageKey>,
+     pub showing_broken_image_icon: bool,
+@@ -510,10 +507,6 @@ impl TextFragment {
+         self.run_data.inline_styles.style.borrow()
+     }
+ 
+-    pub(crate) fn selected_style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
+-        self.run_data.inline_styles.selected.borrow()
+-    }
+-
+     pub fn print(&self, tree: &mut PrintTree) {
+         tree.add_item(format!(
+             "Text {:?} num_glyphs={}",
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 35f0ea6ac7367124e7ec502ec890d5f419ffdf64..0cba3936157eb5a2c3ab67287bf208ce54d2d37a 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1985,14 +1985,18 @@ impl LayoutThread {
+                     .iter()
+                     .filter_map(|text| {
+                         let node = unsafe { ServoLayoutNode::new(&text.node) };
+-                        let parent = unsafe { node.dangerous_style_node() }.traversal_parent()?;
++                        let element = match node.as_element() {
++                            Some(element) => element,
++                            None => unsafe { node.dangerous_style_node() }
++                                .traversal_parent()?
++                                .layout_element(),
++                        };
+                         let highlights: Vec<_> = text
+                             .highlights
+                             .iter()
+                             .filter_map(|(pseudo, ranges)| {
+-                                let style = parent
+-                                    .layout_element()
+-                                    .highlight_style(context, *pseudo, &mut cache)?;
++                                let style =
++                                    element.highlight_style(context, *pseudo, &mut cache)?;
+                                 Some(TextHighlight::new(*pseudo, style, ranges.clone()))
+                             })
+                             .collect();
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index feb97fc2b4003ac40a37c4b7cbb08f2f7b1633eb..6abdf062acd7ac494ab4dfd3627ae96e56b02675 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -36,7 +36,6 @@ use style::values::generics::counters::{GenericContentItem, GenericContentItems}
+ use web_atoms::local_name;
+ use webrender_api::ImageKey;
+ 
+-use crate::SharedStyle;
+ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+ use crate::context::{ImageResolver, LayoutContext, LayoutImageCacheResult};
+ use crate::dom::NodeExt;
+@@ -61,8 +60,6 @@ pub(crate) struct ReplacedContents {
+     /// Whether or not this replaced element is selected by the document selection.
+     #[conditional_malloc_size_of]
+     pub selected: Arc<AtomicBool>,
+-    /// The style to use for selection overlays on top of this replaced content.
+-    pub selected_style: SharedStyle,
+     /// The natural size of this replaced content.
+     natural_size: NaturalSizes,
+ }
+@@ -364,7 +361,6 @@ impl ReplacedContents {
+             kind,
+             is_content_replacement: false,
+             selected: Arc::new(AtomicBool::new(paint_selection_highlight)),
+-            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+             natural_size,
+         })
+     }
+@@ -461,7 +457,7 @@ impl ReplacedContents {
+         {
+             // Invalid images are treated as zero-sized.
+             let mut replaced_contents = Self::from_image(node, context, image)
+-                .unwrap_or_else(|| Self::zero_sized_invalid_image(node, context));
++                .unwrap_or_else(|| Self::zero_sized_invalid_image(node));
+ 
+             replaced_contents.is_content_replacement = true;
+             node.clear_fragments_and_dirty_fragment_caches_of_descendants();
+@@ -527,14 +523,10 @@ impl ReplacedContents {
+             }),
+             is_content_replacement: false,
+             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
+-            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+         })
+     }
+ 
+-    pub(crate) fn zero_sized_invalid_image(
+-        node: ServoLayoutNode<'_>,
+-        context: &LayoutContext,
+-    ) -> Self {
++    pub(crate) fn zero_sized_invalid_image(node: ServoLayoutNode<'_>) -> Self {
+         Self {
+             base_fragment_info: node.into(),
+             kind: ReplacedContentKind::Image(ImageInfo {
+@@ -545,7 +537,6 @@ impl ReplacedContents {
+             }),
+             is_content_replacement: false,
+             selected: Default::default(),
+-            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+             natural_size: NaturalSizes::from_width_and_height(0., 0.),
+         }
+     }
+@@ -709,7 +700,6 @@ impl ReplacedContents {
+                         Fragment::Image(Arc::new(ImageFragment {
+                             base,
+                             style: style.clone().into(),
+-                            selected_style: self.selected_style.clone(),
+                             clip,
+                             image_key: Some(image_key),
+                             showing_broken_image_icon: image_info.showing_broken_image_icon,
+@@ -730,7 +720,6 @@ impl ReplacedContents {
+                     Fragment::Image(Arc::new(ImageFragment {
+                         base,
+                         style: style.clone().into(),
+-                        selected_style: self.selected_style.clone(),
+                         clip,
+                         image_key: match &video_info.vector_poster {
+                             Some(poster) => image_key(poster),
+@@ -752,7 +741,6 @@ impl ReplacedContents {
+                     Fragment::Image(Arc::new(ImageFragment {
+                         base,
+                         style: style.clone().into(),
+-                        selected_style: self.selected_style.clone(),
+                         clip,
+                         image_key: Some(*image_key),
+                         showing_broken_image_icon: false,
+@@ -817,7 +805,6 @@ impl ReplacedContents {
+                     Fragment::Image(Arc::new(ImageFragment {
+                         base,
+                         style: style.clone().into(),
+-                        selected_style: self.selected_style.clone(),
+                         clip,
+                         image_key: Some(image_key),
+                         showing_broken_image_icon: false,
+@@ -877,7 +864,6 @@ impl ReplacedContents {
+                             Fragment::Image(Arc::new(ImageFragment {
+                                 base,
+                                 style: style.clone().into(),
+-                                selected_style: self.selected_style.clone(),
+                                 clip,
+                                 image_key: Some(image_key),
+                                 showing_broken_image_icon: false,
+diff --git a/components/layout/stylesheets/servo.css b/components/layout/stylesheets/servo.css
+index 2d03bffff131e99b027be5b1cc7df8a65209e6a4..76ad65079ff4f8f2bfe664f2970abdacdfc789a3 100644
+--- a/components/layout/stylesheets/servo.css
++++ b/components/layout/stylesheets/servo.css
+@@ -117,12 +117,6 @@ input::placeholder {
+   pointer-events: none !important;
+ }
+ 
+-input::selection,
+-textarea::selection {
+-  background: rgba(176, 214, 255, 1.0);
+-  color: black;
+-}
+-
+ /* Button type inputs */
+ button,
+ select,
+@@ -700,7 +694,3 @@ progress::-moz-progress-bar {
+ slot {
+   display: contents;
+ }
+-
+-*|*::selection {
+-  background: rgba(176, 214, 255, 1.0);
+-}
+diff --git a/components/script/dom/css/highlightregistry.rs b/components/script/dom/css/highlightregistry.rs
+index 96cac9c99676b6fe91b09583d66308037a93f8d4..047388c9cb310b0ff053ce038c3f60f62a2d9d99 100644
+--- a/components/script/dom/css/highlightregistry.rs
++++ b/components/script/dom/css/highlightregistry.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::cmp::Ordering;
+ use std::ops::Range;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use indexmap::IndexMap;
+@@ -30,9 +31,16 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::characterdata::CharacterData;
+ use crate::dom::css::highlight::Highlight;
+ use crate::dom::document::Document;
++use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
++use crate::dom::html::form_controls::htmltextareaelement::HTMLTextAreaElement;
++use crate::dom::html::htmlembedelement::HTMLEmbedElement;
++use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::html::htmlobjectelement::HTMLObjectElement;
++use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::Node;
+ use crate::dom::range::Range as DomRange;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::text::Text;
+ use crate::dom::window::Window;
+ 
+@@ -47,8 +55,11 @@ pub(crate) struct HighlightRegistry {
+     entry_ids: DomRefCell<EntryIds>,
+     /// The text that matches the text directives of the last navigation.
+     target_text: DomRefCell<Vec<Dom<DomRange>>>,
+-    /// Whether the registry, a highlight in it or one of their ranges changed since the last reflow.
++    /// Whether the registry, a highlight in it, one of their ranges or the selection changed since
++    /// the last reflow.
+     dirty: Cell<bool>,
++    /// Whether there was a selection in the last reflow.
++    has_selection: Cell<bool>,
+     /// The version of the document in the last reflow. Any change to the document can move the
+     /// ranges or the text in them.
+     last_document_version: Cell<u64>,
+@@ -65,6 +76,7 @@ impl HighlightRegistry {
+             entry_ids: Default::default(),
+             target_text: Default::default(),
+             dirty: Cell::new(false),
++            has_selection: Cell::new(false),
+             last_document_version: Cell::new(0),
+         }
+     }
+@@ -86,7 +98,9 @@ impl HighlightRegistry {
+     }
+ 
+     fn has_highlights(&self) -> bool {
+-        !self.highlights.borrow().is_empty() || !self.target_text.borrow().is_empty()
++        !self.highlights.borrow().is_empty() ||
++            !self.target_text.borrow().is_empty() ||
++            self.has_selection.get()
+     }
+ 
+     pub(crate) fn set_dirty(&self) {
+@@ -168,6 +182,21 @@ impl HighlightRegistry {
+             add_ranges_in_text_nodes(no_gc, document, range.upcast(), &mut target_text);
+         }
+         add_highlight(PseudoElement::TargetText, target_text);
++
++        // Layout already knows which characters are selected.
++        self.has_selection.set(false);
++        for node in selected_nodes(no_gc, document) {
++            self.has_selection.set(true);
++            let address = node.to_trusted_node_address();
++            highlighted_text
++                .entry(node)
++                .or_insert_with(|| HighlightedText {
++                    node: address,
++                    highlights: Vec::new(),
++                })
++                .highlights
++                .push((PseudoElement::Selection, Arc::default()));
++        }
+         Some(highlighted_text.into_values().collect())
+     }
+ 
+@@ -254,6 +283,35 @@ impl Maplike for HighlightRegistry {
+     }
+ }
+ 
++/// The text and the replaced elements in the selection of the document, and the text in the focused
++/// text control.
++fn selected_nodes<'a>(no_gc: &'a NoGC, document: &Document) -> Vec<UnrootedDom<'a, Node>> {
++    let mut nodes = document
++        .selection()
++        .map(|selection| selection.visibly_selected_nodes(no_gc))
++        .unwrap_or_default();
++    let focused_area = document.focus_handler().focused_area();
++    if let Some(element) = focused_area.element() &&
++        (element.is::<HTMLInputElement>() || element.is::<HTMLTextAreaElement>()) &&
++        let Some(shadow_root) = element.shadow_root_unrooted(no_gc)
++    {
++        nodes.extend(
++            shadow_root
++                .upcast::<Node>()
++                .traverse_preorder_unrooted(no_gc, ShadowIncluding::No),
++        );
++    }
++    nodes.retain(|node| {
++        node.is::<Text>() ||
++            node.is::<HTMLEmbedElement>() ||
++            node.is::<HTMLImageElement>() ||
++            node.is::<HTMLObjectElement>() ||
++            node.is::<HTMLVideoElement>() ||
++            node.is::<SVGSVGElement>()
++    });
++    nodes
++}
++
+ /// Add the parts of the text nodes in `document` that `range` contains.
+ fn add_ranges_in_text_nodes<'a>(
+     no_gc: &'a NoGC,
+diff --git a/components/script/dom/html/form_controls/htmlinputelement.rs b/components/script/dom/html/form_controls/htmlinputelement.rs
+index 039b41e5df4f472d3f23545f20a92720c7358689..a898456456d8ccfecb426b400b27c3a4bae972d0 100644
+--- a/components/script/dom/html/form_controls/htmlinputelement.rs
++++ b/components/script/dom/html/form_controls/htmlinputelement.rs
+@@ -1408,6 +1408,7 @@ impl TextControlElement for HTMLInputElement {
+             text_input.selection_for_layout = selection;
+             selection
+         };
++        self.owner_window().set_text_control_selection_changed();
+ 
+         // If an already laid out text run exists, we only need to repaint. If it doesn't
+         // exist (or the layout box is for different element type), it indicates that
+diff --git a/components/script/dom/html/form_controls/htmltextareaelement.rs b/components/script/dom/html/form_controls/htmltextareaelement.rs
+index 48c9ba92786331478f4749675041d81fc6039528..c7b5ed75f02555c9b42864554e0e44fe760161fe 100644
+--- a/components/script/dom/html/form_controls/htmltextareaelement.rs
++++ b/components/script/dom/html/form_controls/htmltextareaelement.rs
+@@ -363,6 +363,7 @@ impl TextControlElement for HTMLTextAreaElement {
+             text_input.selection_for_layout = selection;
+             selection
+         };
++        self.owner_window().set_text_control_selection_changed();
+ 
+         if self
+             .text_input_widget
+diff --git a/components/script/dom/selection.rs b/components/script/dom/selection.rs
+index 8d5665b18db97e431b727af8b0529043eb167b2d..29734b5d6f8413f7d3e9d7da9baa68f3a9d616be 100644
+--- a/components/script/dom/selection.rs
++++ b/components/script/dom/selection.rs
+@@ -347,6 +347,24 @@ impl Selection {
+         });
+     }
+ 
++    /// The nodes that at least partially are in the selection of the last reflow, if that is more
++    /// than a caret.
++    pub(crate) fn visibly_selected_nodes<'no_gc>(
++        &self,
++        no_gc: &'no_gc NoGC,
++    ) -> Vec<UnrootedDom<'no_gc, Node>> {
++        if self
++            .range
++            .borrow()
++            .as_ref()
++            .is_none_or(|range| range.collapsed())
++        {
++            return Vec::new();
++        }
++        self.iter_nodes_with_overlaps_document_selection_flag(no_gc)
++            .collect()
++    }
++
+     pub(crate) fn update_overlaps_document_selection_flags(&self, no_gc: &NoGC) {
+         if !self.visible_selection_dirty.take() {
+             return;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index ee32bf7ea219a292ba3717549af3d06c731f4d56..4feb44ad303ae5451e0db0c0e3a94e5eb4257606 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -511,6 +511,9 @@ pub(crate) struct Window {
+     /// <https://drafts.csswg.org/css-highlight-api-1/#highlight-registry>
+     highlight_registry: MutNullableDom<HighlightRegistry>,
+ 
++    /// Whether the selection in any text control changed since the last reflow.
++    text_control_selection_changed: Cell<bool>,
++
+     /// Flag to identify whether mutation observers are present(true)/absent(false)
+     exists_mut_observer: Cell<bool>,
+ 
+@@ -2997,6 +3000,10 @@ impl Window {
+             .or_init(|| HighlightRegistry::new(cx, self))
+     }
+ 
++    pub(crate) fn set_text_control_selection_changed(&self) {
++        self.text_control_selection_changed.set(true);
++    }
++
+     pub(crate) fn clear_target_text(&self) {
+         if let Some(registry) = self.highlight_registry.get() {
+             registry.set_target_text(&[]);
+@@ -3294,9 +3301,14 @@ impl Window {
+ 
+         document.update_form_controls_for_layout(cx);
+ 
++        let mut selection_changed = self.text_control_selection_changed.take();
+         if let Some(selection) = document.selection() {
++            selection_changed |= selection.visible_selection_dirty();
+             selection.update_overlaps_document_selection_flags(cx.no_gc());
+         }
++        if selection_changed {
++            self.highlight_registry(cx).set_dirty();
++        }
+ 
+         let restyle_reason = document.restyle_reason(cx.no_gc());
+         document.clear_restyle_reasons();
+@@ -5334,6 +5346,7 @@ impl Window {
+             test_worklet: Default::default(),
+             paint_worklet: Default::default(),
+             highlight_registry: Default::default(),
++            text_control_selection_changed: Default::default(),
+             exists_mut_observer: Cell::new(false),
+             paint_api,
+             user_scripts,
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+index ac606b78d00d1b2cfa3cae4b392122e95f6b8f98..a5cfc3e2f25b7059eb063922d6a45fb2ce352ef0 100644
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -211,31 +211,6 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
+         unsafe { self.dangerous_flat_tree_parent() }.map(|parent| parent.style(context))
+     }
+ 
+-    fn selected_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues> {
+-        // This is a workaround for handling the `::selection` pseudos where it would not
+-        // propagate to the children and Shadow DOM elements. For this case, UA widget
+-        // inner elements should follow the originating element in terms of selection.
+-        if self.node.is_in_ua_widget() &&
+-            let Some(shadow_root) = self.node.containing_shadow_root_for_layout()
+-        {
+-            return Self::from(shadow_root.get_host_for_layout().upcast()).selected_style(context);
+-        }
+-
+-        let Some(element) = self.as_element() else {
+-            return unsafe { self.dangerous_flat_tree_parent() }
+-                .expect("Non-element should always have parent")
+-                .selected_style(context);
+-        };
+-
+-        let selected_style = element
+-            .element_data()
+-            .styles
+-            .pseudos
+-            .get(&PseudoElement::Selection)
+-            .cloned();
+-        selected_style.unwrap_or_else(|| self.style(context))
+-    }
+-
+     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self) {
+         if self.node.layout_data().is_none() {
+             unsafe {
+diff --git a/components/shared/layout/layout_node.rs b/components/shared/layout/layout_node.rs
+index c7b76082203d392890b99dab86942f08632aac78..be318e9e4f0d628d0ec5f6054f79409bbbe5727d 100644
+--- a/components/shared/layout/layout_node.rs
++++ b/components/shared/layout/layout_node.rs
+@@ -192,17 +192,6 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
+     /// because styling has not run yet or was not run for this element.
+     fn parent_element_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>>;
+ 
+-    /// Returns the computed `:selected` style for the given node, properly handling
+-    /// pseudo-elements. For elements this returns their style and for other nodes, this
+-    /// returns the selected style of the parent element, if one exists.
+-    ///
+-    /// # Panics
+-    ///
+-    /// - Calling this method will panic it is an element has no style data, whether because
+-    ///   styling has not run yet or was not run for this element.
+-    /// - Calling this method will panic if it is a non-element node without a parent element.
+-    fn selected_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues>;
+-
+     /// Get the text content of this node, if it is a text node.
+     ///
+     /// # Panics

@@ -1,0 +1,674 @@
+diff --git a/components/media/audio/frame_stream_reader.rs b/components/media/audio/frame_stream_reader.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a683904e7de1c14abfaac8a3f6455a55f9b72fe
+--- /dev/null
++++ b/components/media/audio/frame_stream_reader.rs
+@@ -0,0 +1,246 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::collections::VecDeque;
++use std::ops::RangeInclusive;
++use std::sync::{Arc, Mutex};
++
++use servo_media_streams::MediaStream;
++use servo_media_streams::frames::{AudioFrame, Frame, Subscription};
++use speexdsp_resampler::State as SpeexResamplerState;
++
++use crate::AudioStreamReader;
++use crate::block::{Block, FRAMES_PER_BLOCK_USIZE};
++
++const RESAMPLING_QUALITY: usize = 4;
++
++/// Pages can ask for other rates, but resampling could panic or need a lot of memory.
++const SAMPLE_RATES: RangeInclusive<u32> = 3000..=768_000;
++
++/// How many seconds of sound to collect after there was none.
++const TARGET_DELAY: f32 = 0.02;
++
++/// More than this is dropped, as the clocks of the stream and the audio context can differ.
++const LONGEST_DELAY: f32 = 0.2;
++
++/// Reads the sound of a stream that provides frames.
++pub struct FrameStreamReader {
++    buffer: Arc<Mutex<Buffer>>,
++    _subscription: Subscription,
++}
++
++struct Buffer {
++    /// The rate of the audio context.
++    sample_rate: f32,
++    /// Has the rate of the last frame, if that is another one.
++    resampler: Option<(u32, SpeexResamplerState)>,
++    channels: Vec<VecDeque<f32>>,
++    is_waiting: bool,
++}
++
++impl FrameStreamReader {
++    /// Returns `None` if the stream doesn't provide frames.
++    pub fn new(stream: &mut dyn MediaStream, sample_rate: f32) -> Option<Self> {
++        let buffer = Arc::new(Mutex::new(Buffer {
++            sample_rate,
++            resampler: None,
++            channels: vec![],
++            is_waiting: true,
++        }));
++        let subscription = stream.subscribe({
++            let buffer = buffer.clone();
++            Box::new(move |frame| {
++                if let Frame::Audio(frame) = frame {
++                    buffer.lock().unwrap().push(&frame);
++                }
++            })
++        })?;
++        Some(Self {
++            buffer,
++            _subscription: subscription,
++        })
++    }
++}
++
++impl AudioStreamReader for FrameStreamReader {
++    fn pull(&self) -> Block {
++        self.buffer.lock().unwrap().pull()
++    }
++
++    fn start(&self) {}
++
++    fn stop(&self) {}
++}
++
++impl Buffer {
++    fn push(&mut self, frame: &AudioFrame) {
++        let channel_count = usize::from(frame.channels);
++        if channel_count == 0 || frame.samples.len() < channel_count {
++            return;
++        }
++        let sample_rate = self.sample_rate as u32;
++        if !SAMPLE_RATES.contains(&sample_rate) || !SAMPLE_RATES.contains(&frame.sample_rate) {
++            return;
++        }
++        if self.channels.len() != channel_count {
++            self.channels = vec![VecDeque::new(); channel_count];
++            self.resampler = None;
++            self.is_waiting = true;
++        }
++
++        if frame.sample_rate == sample_rate {
++            self.resampler = None;
++        } else if self
++            .resampler
++            .as_ref()
++            .is_none_or(|(rate, _)| *rate != frame.sample_rate)
++        {
++            self.resampler = SpeexResamplerState::new(
++                channel_count,
++                frame.sample_rate as usize,
++                sample_rate as usize,
++                RESAMPLING_QUALITY,
++            )
++            .ok()
++            .map(|resampler| (frame.sample_rate, resampler));
++            if self.resampler.is_none() {
++                return;
++            }
++        }
++
++        let longest = (self.sample_rate * LONGEST_DELAY) as usize;
++        let target = (self.sample_rate * TARGET_DELAY) as usize;
++        for (index, channel) in self.channels.iter_mut().enumerate() {
++            let samples: Vec<f32> = frame
++                .samples
++                .iter()
++                .skip(index)
++                .step_by(channel_count)
++                .map(|sample| f32::from(*sample) / -f32::from(i16::MIN))
++                .collect();
++            match &mut self.resampler {
++                Some((rate, resampler)) => {
++                    let length = samples.len() as u64 * u64::from(sample_rate) / u64::from(*rate);
++                    let mut output = vec![0.; length as usize + 1];
++                    if let Ok((_, length)) = resampler.process_float(index, &samples, &mut output) {
++                        channel.extend(&output[..length]);
++                    }
++                },
++                None => channel.extend(samples),
++            }
++            if channel.len() > longest {
++                channel.drain(..channel.len() - target);
++            }
++        }
++    }
++
++    fn pull(&mut self) -> Block {
++        let length = self.channels.first().map_or(0, VecDeque::len);
++        if length < FRAMES_PER_BLOCK_USIZE {
++            self.is_waiting = true;
++        } else if length as f32 >= self.sample_rate * TARGET_DELAY {
++            self.is_waiting = false;
++        }
++        if self.is_waiting {
++            return Block::default();
++        }
++        Block::for_vec(
++            self.channels
++                .iter_mut()
++                .flat_map(|channel| channel.drain(..FRAMES_PER_BLOCK_USIZE))
++                .collect(),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use servo_media_streams::MediaStreamType;
++    use servo_media_streams::frames::{FrameSource, FrameStream};
++
++    use super::*;
++
++    fn push(source: &FrameSource, sample_rate: u32, channels: u8, value: i16) {
++        let length = sample_rate as usize / 100 * usize::from(channels);
++        source.push(Frame::Audio(AudioFrame {
++            sample_rate,
++            channels,
++            samples: Arc::new(vec![value; length]),
++        }));
++    }
++
++    fn reader(source: &Arc<FrameSource>) -> FrameStreamReader {
++        let mut stream = FrameStream::new(MediaStreamType::Audio, source.clone());
++        FrameStreamReader::new(&mut stream, 48000.).expect("The stream should provide frames")
++    }
++
++    #[test]
++    fn waits_until_there_is_enough_sound() {
++        let source = Arc::new(FrameSource::default());
++        let reader = reader(&source);
++        assert!(reader.pull().is_silence());
++        push(&source, 48000, 2, 16384);
++        assert!(reader.pull().is_silence());
++        push(&source, 48000, 2, 16384);
++        // This is what 960 samples suffice for.
++        for _ in 0..7 {
++            let block = reader.pull();
++            assert_eq!(block.chan_count(), 2);
++            assert_eq!(block.data_chan(1)[0], 0.5);
++        }
++        assert!(reader.pull().is_silence());
++    }
++
++    #[test]
++    fn follows_the_rate_and_the_channels() {
++        let source = Arc::new(FrameSource::default());
++        let reader = reader(&source);
++        for _ in 0..5 {
++            push(&source, 48000, 2, 16384);
++        }
++        for _ in 0..5 {
++            push(&source, 16000, 1, 16384);
++        }
++        let mut block = reader.pull();
++        for _ in 0..10 {
++            block = reader.pull();
++        }
++        assert_eq!(block.chan_count(), 1);
++        assert!((block.data_chan(0)[0] - 0.5).abs() < 0.01);
++    }
++
++    #[test]
++    fn does_not_fall_behind() {
++        let source = Arc::new(FrameSource::default());
++        let reader = reader(&source);
++        for _ in 0..100 {
++            push(&source, 48000, 1, 1);
++        }
++        let length = reader.buffer.lock().unwrap().channels[0].len();
++        assert!(length <= (48000. * LONGEST_DELAY) as usize);
++    }
++
++    #[test]
++    fn ignores_empty_frames() {
++        let source = Arc::new(FrameSource::default());
++        let reader = reader(&source);
++        for (channels, sample_rate) in [(0, 48000), (1, 0), (2, 0)] {
++            push(&source, sample_rate, channels, 1);
++        }
++        assert!(reader.pull().is_silence());
++    }
++
++    #[test]
++    fn strange_rates_are_silent() {
++        let source = Arc::new(FrameSource::default());
++        let mut stream = FrameStream::new(MediaStreamType::Audio, source.clone());
++        for sample_rate in [-1., 0., 0.5, 1e9, f32::MAX] {
++            let reader = FrameStreamReader::new(&mut stream, sample_rate).unwrap();
++            for rate in [100, 48000, 1_000_000] {
++                push(&source, rate, 1, 16384);
++            }
++            assert!(reader.pull().is_silence());
++        }
++    }
++}
+diff --git a/components/media/audio/lib.rs b/components/media/audio/lib.rs
+index 21b0b51979b2d654db331ed1477647c680c7537a..e8efa808a1ccdf66a35830e830db8f38401c12bd 100644
+--- a/components/media/audio/lib.rs
++++ b/components/media/audio/lib.rs
+@@ -33,6 +33,7 @@ pub mod decoder;
+ pub mod delay_node;
+ pub mod destination_node;
+ pub mod dynamics_compressor_node;
++pub mod frame_stream_reader;
+ pub mod gain_node;
+ pub mod graph;
+ pub mod iir_filter_node;
+diff --git a/components/media/backends/dummy/lib.rs b/components/media/backends/dummy/lib.rs
+index a50bb56764e1498e3d6ad9c06fb224a78718d17c..c3fcbef9551bd94d21fd506c507879d80f0699da 100644
+--- a/components/media/backends/dummy/lib.rs
++++ b/components/media/backends/dummy/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ mod capture;
+ mod player;
++mod sink;
+ 
+ extern crate servo_media;
+ extern crate servo_media_audio;
+@@ -15,17 +16,16 @@ extern crate servo_media_webrtc;
+ use std::any::Any;
+ use std::ops::Range;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+-use std::sync::mpsc::{self, Sender};
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, mpsc};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::generic_channel::GenericCallback;
+ use servo_media::{Backend, BackendInit, MediaInstanceError, SupportsMediaType};
+-use servo_media_audio::block::{Block, Chunk};
++use servo_media_audio::block::Block;
+ use servo_media_audio::context::{AudioContext, AudioContextOptions};
+ use servo_media_audio::decoder::{AudioDecoder, AudioDecoderCallbacks, AudioDecoderOptions};
+-use servo_media_audio::render_thread::AudioRenderThreadMsg;
+-use servo_media_audio::sink::{AudioSink, AudioSinkError};
++use servo_media_audio::frame_stream_reader::FrameStreamReader;
++use servo_media_audio::sink::AudioSinkError;
+ use servo_media_audio::{AudioBackend, AudioStreamReader};
+ use servo_media_player::context::PlayerGLContext;
+ use servo_media_player::{Player, PlayerError, PlayerEvent, StreamType, audio, video};
+@@ -33,8 +33,10 @@ use servo_media_streams::capture::MediaTrackConstraintSet;
+ use servo_media_streams::device_monitor::{
+     FAKE_CAMERA, FAKE_MICROPHONE, FakeDeviceMonitor, MediaDeviceInfo, MediaDeviceMonitor,
+ };
+-use servo_media_streams::frames::{FrameCallback, FrameStream, Subscription};
+-use servo_media_streams::registry::{MediaStreamId, register_stream, unregister_stream};
++use servo_media_streams::frames::{FrameCallback, FrameSource, FrameStream, Subscription};
++use servo_media_streams::registry::{
++    MediaStreamId, get_stream, register_stream, unregister_stream,
++};
+ use servo_media_streams::settings::Settings;
+ use servo_media_streams::{MediaOutput, MediaSocket, MediaStream, MediaStreamType};
+ use servo_media_traits::{ClientContextId, MediaInstance};
+@@ -45,6 +47,7 @@ use servo_media_webrtc::{
+ 
+ use crate::capture::FakeDevice;
+ use crate::player::StreamPlayer;
++use crate::sink::{DummyAudioSink, DummySocket};
+ 
+ #[derive(Default)]
+ pub struct DummyBackend {
+@@ -82,7 +85,9 @@ impl Backend for DummyBackend {
+         &self,
+         ty: MediaStreamType,
+     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
+-        (Box::new(DummySocket), DummyMediaStream::register(ty, None))
++        let source = Arc::new(FrameSource::default());
++        let stream = FrameStream::new(ty, source.clone());
++        (Box::new(DummySocket(source)), stream.register())
+     }
+ 
+     fn create_videoinput_stream(&self, _: MediaTrackConstraintSet) -> Option<MediaStreamId> {
+@@ -170,13 +175,18 @@ impl AudioBackend for DummyBackend {
+     }
+ 
+     fn make_sink() -> Result<Self::Sink, AudioSinkError> {
+-        Ok(DummyAudioSink)
++        Ok(DummyAudioSink::default())
+     }
+     fn make_streamreader(
+-        _id: MediaStreamId,
+-        _sample_rate: f32,
++        id: MediaStreamId,
++        sample_rate: f32,
+     ) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError> {
+-        Ok(Box::new(DummyStreamReader))
++        let reader = get_stream(&id)
++            .and_then(|stream| FrameStreamReader::new(&mut *stream.lock().unwrap(), sample_rate));
++        Ok(match reader {
++            Some(reader) => Box::new(reader),
++            None => Box::new(DummyStreamReader),
++        })
+     }
+ }
+ 
+@@ -331,15 +341,6 @@ impl AudioDecoder for DummyAudioDecoder {
+     fn decode(&self, _: Vec<u8>, _: AudioDecoderCallbacks, _: Option<AudioDecoderOptions>) {}
+ }
+ 
+-#[derive(MallocSizeOf)]
+-pub struct DummySocket;
+-
+-impl MediaSocket for DummySocket {
+-    fn as_any(&self) -> &dyn Any {
+-        self
+-    }
+-}
+-
+ pub struct DummyMediaStream {
+     id: MediaStreamId,
+     ty: MediaStreamType,
+@@ -443,30 +444,6 @@ impl Drop for DummyMediaStream {
+     }
+ }
+ 
+-pub struct DummyAudioSink;
+-
+-impl AudioSink for DummyAudioSink {
+-    fn init(&self, _: f32, _: Sender<AudioRenderThreadMsg>) -> Result<(), AudioSinkError> {
+-        Ok(())
+-    }
+-    fn init_stream(&self, _: u8, _: f32, _: Box<dyn MediaSocket>) -> Result<(), AudioSinkError> {
+-        Ok(())
+-    }
+-    fn play(&self) -> Result<(), AudioSinkError> {
+-        Ok(())
+-    }
+-    fn stop(&self) -> Result<(), AudioSinkError> {
+-        Ok(())
+-    }
+-    fn has_enough_data(&self) -> bool {
+-        true
+-    }
+-    fn push_data(&self, _: Chunk) -> Result<(), AudioSinkError> {
+-        Ok(())
+-    }
+-    fn set_eos_callback(&self, _: Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>) {}
+-}
+-
+ pub struct DummyMediaOutput;
+ impl MediaOutput for DummyMediaOutput {
+     fn add_stream(&mut self, _stream: &MediaStreamId) {}
+diff --git a/components/media/backends/dummy/sink.rs b/components/media/backends/dummy/sink.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6683c74abfa54de978da53618fb4f209a5c2d786
+--- /dev/null
++++ b/components/media/backends/dummy/sink.rs
+@@ -0,0 +1,184 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::any::Any;
++use std::cell::{Cell, RefCell};
++use std::ops::RangeInclusive;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::Sender;
++use std::thread;
++use std::time::{Duration, Instant};
++
++use malloc_size_of_derive::MallocSizeOf;
++use servo_media_audio::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
++use servo_media_audio::render_thread::AudioRenderThreadMsg;
++use servo_media_audio::sink::{AudioSink, AudioSinkError};
++use servo_media_streams::MediaSocket;
++use servo_media_streams::frames::{AudioFrame, Frame, FrameSource};
++
++/// How much sound an output device would take at a time.
++const INTERVAL: Duration = Duration::from_millis(10);
++
++/// Pages can ask for any rate. The sink has to divide by it.
++const SAMPLE_RATES: RangeInclusive<f32> = 3000.0..=768000.0;
++
++/// If rendering is late by more than this, the sound has a gap instead of catching up.
++const LONGEST_LAG: Duration = Duration::from_millis(100);
++
++/// Where the sound for a stream goes.
++#[derive(MallocSizeOf)]
++pub struct DummySocket(
++    #[ignore_malloc_size_of = "Shared with the stream"] pub(crate) Arc<FrameSource>,
++);
++
++impl MediaSocket for DummySocket {
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++}
++
++/// Passes sound on to a stream, or drops it as fast as a device would play it.
++#[derive(Default)]
++pub struct DummyAudioSink {
++    sample_rate: Cell<f32>,
++    render_thread: RefCell<Option<Sender<AudioRenderThreadMsg>>>,
++    channels: Cell<u8>,
++    stream: RefCell<Option<Arc<FrameSource>>>,
++    /// Since when the sink plays, and how much sound it was given for that time.
++    playing: Cell<Option<(Instant, Duration)>>,
++    /// Tells the thread for that to continue.
++    is_playing: RefCell<Arc<AtomicBool>>,
++}
++
++impl DummyAudioSink {
++    fn set_sample_rate(&self, sample_rate: f32) {
++        self.sample_rate
++            .set(sample_rate.clamp(*SAMPLE_RATES.start(), *SAMPLE_RATES.end()));
++    }
++
++    fn lag(&self) -> Option<Duration> {
++        let (start, rendered) = self.playing.get()?;
++        (start.elapsed() + INTERVAL).checked_sub(rendered)
++    }
++}
++
++impl AudioSink for DummyAudioSink {
++    fn init(
++        &self,
++        sample_rate: f32,
++        sender: Sender<AudioRenderThreadMsg>,
++    ) -> Result<(), AudioSinkError> {
++        self.set_sample_rate(sample_rate);
++        *self.render_thread.borrow_mut() = Some(sender);
++        Ok(())
++    }
++
++    fn init_stream(
++        &self,
++        channels: u8,
++        sample_rate: f32,
++        socket: Box<dyn MediaSocket>,
++    ) -> Result<(), AudioSinkError> {
++        self.set_sample_rate(sample_rate);
++        self.channels.set(channels);
++        if let Some(socket) = socket.as_any().downcast_ref::<DummySocket>() {
++            *self.stream.borrow_mut() = Some(socket.0.clone());
++        }
++        Ok(())
++    }
++
++    fn play(&self) -> Result<(), AudioSinkError> {
++        let Some(sender) = self.render_thread.borrow().clone() else {
++            return Ok(());
++        };
++        if self.playing.get().is_some() {
++            return Ok(());
++        }
++        self.playing.set(Some((Instant::now(), Duration::ZERO)));
++        let is_playing = Arc::new(AtomicBool::new(true));
++        *self.is_playing.borrow_mut() = is_playing.clone();
++        thread::Builder::new()
++            .name("DummyAudioSink".to_owned())
++            .spawn(move || {
++                while is_playing.load(Ordering::Acquire) &&
++                    sender.send(AudioRenderThreadMsg::SinkNeedData).is_ok()
++                {
++                    thread::sleep(INTERVAL);
++                }
++            })
++            .map(|_| ())
++            .map_err(|error| AudioSinkError::Backend(error.to_string()))
++    }
++
++    fn stop(&self) -> Result<(), AudioSinkError> {
++        self.playing.set(None);
++        self.is_playing.borrow().store(false, Ordering::Release);
++        Ok(())
++    }
++
++    fn has_enough_data(&self) -> bool {
++        self.lag().is_none_or(|lag| lag.is_zero())
++    }
++
++    fn push_data(&self, mut chunk: Chunk) -> Result<(), AudioSinkError> {
++        if let Some((start, rendered)) = self.playing.get() {
++            let length = FRAMES_PER_BLOCK_USIZE as f64 / f64::from(self.sample_rate.get());
++            let gap = self.lag().filter(|lag| *lag > LONGEST_LAG);
++            let rendered = rendered + Duration::from_secs_f64(length) + gap.unwrap_or_default();
++            self.playing.set(Some((start, rendered)));
++        }
++
++        let stream = self.stream.borrow();
++        let Some(stream) = stream.as_ref().filter(|stream| stream.has_subscribers()) else {
++            return Ok(());
++        };
++        let mut block = match chunk.blocks.first_mut() {
++            Some(block) => block.take(),
++            // Without an input, there is nothing to render.
++            None => Block::for_channels_explicit(self.channels.get()),
++        };
++        let samples = block
++            .interleave()
++            .into_iter()
++            .map(|sample| (sample * f32::from(i16::MAX)).round() as i16)
++            .collect();
++        stream.push(Frame::Audio(AudioFrame {
++            sample_rate: self.sample_rate.get() as u32,
++            channels: block.chan_count(),
++            samples: Arc::new(samples),
++        }));
++        Ok(())
++    }
++
++    fn set_eos_callback(&self, _: Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>) {}
++}
++
++impl Drop for DummyAudioSink {
++    fn drop(&mut self) {
++        let _ = self.stop();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc::channel;
++
++    use super::*;
++
++    #[test]
++    fn any_sample_rate_is_harmless() {
++        for sample_rate in [f32::MIN, -1., 0., f32::MIN_POSITIVE, f32::MAX] {
++            let sink = DummyAudioSink::default();
++            sink.init(sample_rate, channel().0).unwrap();
++            sink.play().unwrap();
++            let mut blocks = 0;
++            while !sink.has_enough_data() {
++                sink.push_data(Chunk::default()).unwrap();
++                blocks += 1;
++            }
++            assert!((1..100_000).contains(&blocks), "{blocks} at {sample_rate}");
++        }
++    }
++}
+diff --git a/components/script/dom/media/mediastreamtrack.rs b/components/script/dom/media/mediastreamtrack.rs
+index 539b65010bba278c365471ec002456687a1ad975..b1c32c3d5e504a41622e7047283e9acaa853812c 100644
+--- a/components/script/dom/media/mediastreamtrack.rs
++++ b/components/script/dom/media/mediastreamtrack.rs
+@@ -48,6 +48,15 @@ use crate::event_loop::timers::OneshotTimerHandle;
+ #[derive(JSTraceable, MallocSizeOf)]
+ struct DroppableStream(#[no_trace] MediaStreamId);
+ 
++impl DroppableStream {
++    /// `None` if the media backend may share the stream between tracks.
++    fn new(id: MediaStreamId) -> Option<Self> {
++        let stream = get_stream(&id)?;
++        let is_own = stream.lock().unwrap().as_any().is::<FrameStream>();
++        is_own.then(|| Self(id))
++    }
++}
++
+ impl Drop for DroppableStream {
+     fn drop(&mut self) {
+         unregister_stream(&self.0);
+@@ -62,7 +71,7 @@ pub(crate) struct MediaStreamTrack {
+     /// The media backend's stream, which clones share unless the backend gives them their own.
+     #[no_trace]
+     source: Option<MediaStreamId>,
+-    /// The same stream, if no other track uses it and the source is not a capture device.
++    /// The same stream, if no other track uses it.
+     own_stream: Option<DroppableStream>,
+     #[no_trace]
+     ty: MediaStreamType,
+@@ -106,13 +115,12 @@ impl MediaStreamTrack {
+         label: String,
+         device_id: Option<String>,
+         capture: bool,
+-        owns_stream: bool,
+     ) -> MediaStreamTrack {
+         MediaStreamTrack {
+             eventtarget: EventTarget::new_inherited(),
+             id: Uuid::new_v4().to_string(),
+             source,
+-            own_stream: source.filter(|_| owns_stream).map(DroppableStream),
++            own_stream: source.and_then(DroppableStream::new),
+             ty,
+             label,
+             device_id,
+@@ -146,7 +154,6 @@ impl MediaStreamTrack {
+                 String::new(),
+                 None,
+                 false,
+-                false,
+             )),
+             global,
+         )
+@@ -184,7 +191,6 @@ impl MediaStreamTrack {
+                 label,
+                 Some(device_id),
+                 true,
+-                false,
+             )),
+             global,
+         );
+@@ -215,7 +221,6 @@ impl MediaStreamTrack {
+                 label.to_owned(),
+                 None,
+                 false,
+-                false,
+             )),
+             global,
+         );
+@@ -238,7 +243,6 @@ impl MediaStreamTrack {
+                 String::new(),
+                 None,
+                 false,
+-                true,
+             )),
+             &*canvas.global(),
+         );
+@@ -492,7 +496,6 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+                 self.label.clone(),
+                 self.device_id.clone(),
+                 self.capture,
+-                new_source.is_some() && !self.capture,
+             )),
+             &*global,
+         );

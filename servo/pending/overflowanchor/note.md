@@ -1,1 +1,0 @@
-**Parse `overflow-anchor`.** Stylo already has the property behind a preference. A Servo preference, `layout_css_scroll_anchoring_enabled`, now turns it on, along with the next four stages. It is off by default and on with the experimental features of servoshell. Drop when upstream Servo has the property.
