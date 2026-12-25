@@ -33,6 +33,59 @@ A box without an area can't be an anchor, because it doesn't show the reader any
 
 Paint scrolls without waiting for layout. A new position from layout would undo what the user has scrolled in the meantime, so layout sends the distance of each adjustment, and Paint adds it to its own position. In the other direction, Paint sends the epoch of its display list with each position, and layout adds the adjustments that this display list did not have.
 
+## Results
+
+The two saved comparisons have the same 6,624 pages: those that scroll, those that use the affected features, and every other page with a script that mentions scrolling or overflow.
+
+| Stages | Passing pages | `css-scroll-anchoring` pages |
+| --- | --- | --- |
+| `hiddenscroll` | 4,689 | 30 of 86 |
+| `movedoverflow` and `absoluteoverflow` | 4,689 | 29 |
+| `overflowanchor` |  | 32 |
+| `scrollanchor` |  | 74 |
+| `anchorsuppress` |  | 83 |
+| `anchorpriority` |  | 84 |
+| `anchorscrolling` | 4,746 | 84 |
+
+`after-scrollable-range-shrinkage-003.html` passed before `movedoverflow` because the old scroll height kept the position from being limited. It fails with the right height alone, and passes again with scroll anchoring.
+
+Two `css-scroll-anchoring` pages still fail, as before. `history-restore-anchors.html` needs the scroll position to be restored after a reload. `contenteditable-insert-line-at-top.tentative.html` times out, and the cause was not looked into.
+
+Three gains outside `css-scroll-anchoring` were repeated 12 times. They failed every time before and passed every time after: `instant-resnap-to-target.tentative.html`, `after-transition-reload.html` and `manual-scroll-reload.html`.
+
+### Results that vary
+
+These pages were lost in the saved comparisons, or varied in earlier ones. The table counts the passes of the assertion that varied most in 12 runs of each build:
+
+| Page | Before | After |
+| --- | --- | --- |
+| `iframe-document-preserve.window.html` | 9 | 6 |
+| `moveBefore-range-iframe-crash.html` | 9 | 11 |
+| `navigation-unload-same-origin-fragment.html` | 5 | 4 |
+| `history-interface/001.html` | 6 | 6 |
+| `pointerevent_pointercapture_in_frame.html?touch` | 10 | 10 |
+| `scroll-marker-in-display-none-column-crash.html` | 9 | 6 |
+
+The last page timed out in some of these runs, and in none of 40 more runs of each build with less running beside it.
+
+`embedded-svg-document-fragment-does-not-scroll-parent.tentative.html` fails for a reason that was there before. Servo scrolls the parent document to an embedded SVG document that has a fragment. A page that watches `scrollY` saw this in all three runs of both builds, for `object`, `embed` and `iframe`. The test then loads an HTML document that also scrolls the parent, and only notices the first scroll if a frame comes in between. In 40 runs, its three assertions passed this often:
+
+| Element | Before | Overflow fixes | All stages |
+| --- | --- | --- | --- |
+| `object` | 38 of 40 | 36 of 39 | 37 of 40 |
+| `embed` | 36 of 40 | 33 of 39 | 27 of 40 |
+| `iframe` | 29 of 40 | 33 of 39 | 30 of 40 |
+
+So `embed` fails more often with scroll anchoring. The extra scroll is the same on both builds, but what changes the timing was not found.
+
+`moveBefore-iframe-crash.html` timed out once with the overflow fixes and passed with all stages. `animated-opacity.html` ended in an error once with all stages, and once before any of them. Neither was repeated.
+
+### Relayout
+
+`scripts/servo_fuzz.py --relayout` ran 1,200 pages of the kinds `layout`, `mixed` and `dom` on each build. Scroll anchoring makes a scroll position depend on earlier changes, which a fresh layout can't repeat. The script scrolls everything back to its start before it compares, and anchoring does nothing there, so the comparison stays valid. It covers the positions of boxes, not scroll positions. `servo/bench/scroll-anchoring.html` checks those after each kind of change.
+
+`dom-54` and `dom-397` differ from a fresh layout on both builds. `dom-159` does so in some runs, with and without these stages.
+
 ## Differences
 
 - A smooth scroll clears the anchors for as long as it runs. A change before the visible content then moves that content.
