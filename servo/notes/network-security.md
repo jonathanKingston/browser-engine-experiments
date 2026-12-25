@@ -45,9 +45,22 @@ These pages passed before and fail now. None shows a mistake in the patches.
 * `html/syntax/charset/xhr.html` goes from 11 to 15 tests out of 22, but loses the ones with a `<meta charset>` in a script, a style sheet or a title. Other browsers skip these elements when they look for it.
 * `html/anonymous-iframe/embedding.tentative.https.window.html?3-3`, `5-5`, `7-7` and `9-9`, and `require-corp-embed-anonymous-iframe.tentative.https.window.html` passed because a page with an embedder policy did not check frames of its own origin. Now they need the `credentialless` attribute of frames. Firefox fails all of them. Safari passes `5-5` and `9-9`.
 * `fetch/h1-parsing/h1-parsing.tentative.html` and `lone-cr.window.html` want an error for lines that are not valid. Servo skips many of them now. Safari, Chrome and Firefox fail these pages too, most of them with fewer passes than Servo.
-* `html/webappapis/user-prompts/print-during-unload.html` calls `window.print()` in an `unload` listener, and Servo has no such function yet. The page sees the error now, because the event fires before the next document loads, as in the specification.
 * `mimesniff/mime-types/parsing.any.html` and its worker variant go from 942 to 1032 passes out of 1904, as many as Firefox, but lose one test each. It wants no space before the parameters of the type that a `Response` gives to its `Blob`.
 * `subresource-integrity/integrity-policy/tentative/signature.https.html` runs a script that has a signature instead of a hash. Servo doesn't check signatures, so `Integrity-Policy` blocks the script. Safari and Firefox fail the page too.
+
+## Saved comparison
+
+The comparison ran 23,005 pages, all from the directories that these patches can affect. The build before the batch passed 17,786 of them and the last one passes 18,397. The saved file leaves out the 1,206 pages under `encoding/legacy-mb-*`. All of them pass on both builds, and their 1.1 million tests would make the file five times as large.
+
+It also lists pages that changed for other reasons:
+
+* The names of the tests in `css/selectors/parsing/parse-is-where.html` and `location-protocol-setter.html` differ between runs, and all tests pass.
+* `user-timing/measure_associated_with_navigation_timing.html` compares sums of times, which rounding can make unequal.
+* `webauthn/getcredential-ui-mode-immediate.https.html` goes from 0 to 4 passes out of 6, then waits for a credential.
+* `webstorage/localstorage-about-blank-3P-iframe-opens-3P-window.partitioned.html` failed before too. A message and a load race there.
+* `link-error-handler-triggers-abort-crash.html` hangs on both builds in some loads. WebDriver reports that `about:blank` has loaded just before another document replaces it, so a script waits in the wrong document. With a small WebDriver client this happened for 5 of 24 browsers before the batch and 5 of 15 after it. In 20 WPT runs of the page it happened 0 and 3 times.
+* `preload/prefetch-document.html` navigates once the server has seen the prefetch, which can be before the response is in the cache. In a loop of that step, the page was requested twice in 3 of 25 cases before the batch and 7 of 25 after it. In 20 WPT runs the page failed 0 and 2 times.
+* These pages failed in the run after the batch, but did as well on both builds when repeated 5 to 15 times: `clear-site-data/clear-cache.https.html`, `moveBefore-range-iframe-crash.html`, `fetch/api/abort/general.any.html`, `redirect-keepalive.https.any.html`, `precommitHandler-redirect-throws.html` and `html/browsers/history/the-history-interface/001.html`.
 
 ## Pages that Servo doesn't follow
 
