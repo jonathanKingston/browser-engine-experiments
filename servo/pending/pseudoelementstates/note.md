@@ -1,0 +1,1 @@
+**Allow `:hover` after pseudo-elements that have an element.** `::file-selector-button:hover` and `::details-content:hover` were invalid, so their rules were dropped. The parts of sliders, meters, progress bars and color inputs, and `::placeholder`, accept states now too. These match the state of the element in the shadow tree. Send upstream to Stylo.

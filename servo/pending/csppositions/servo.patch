@@ -1,0 +1,140 @@
+Subject: [PATCH] servo: Report where a policy violation happened
+
+diff --git a/components/config/compat/compat_csp_frame_violation_origin_enabled.md b/components/config/compat/compat_csp_frame_violation_origin_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f99a0c94b7a735dc3523fc8d70090ddcfef92ed
+--- /dev/null
++++ b/components/config/compat/compat_csp_frame_violation_origin_enabled.md
+@@ -0,0 +1,3 @@
++Report only the origin of a cross-origin frame that a Content Security Policy blocks, and use the
++URL that was blocked after a redirect, as other browsers do. The specification reports the whole URL
++that the navigation started with.
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 038533fbc961108aa23207efa01ad86a6d8881b9..84050fa7339467a7b8a6af0e817dc96042bc8d48 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -397,8 +397,17 @@ pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::R
+         Origin::Origin(origin) => origin,
+     };
+ 
++    // Violations name this URL.
++    let url = match request.destination {
++        Destination::Frame | Destination::IFrame
++            if compat!(compat_csp_frame_violation_origin_enabled) =>
++        {
++            request.current_url()
++        },
++        _ => request.url(),
++    };
+     let csp_request = csp::Request {
+-        url: request.url().into_url(),
++        url: url.into_url(),
+         current_url: request.current_url().into_url(),
+         origin: origin.clone().into_url_origin(),
+         redirect_count: request.redirect_count,
+diff --git a/components/script/dom/element/style_element.rs b/components/script/dom/element/style_element.rs
+index abecd4cba4ca01ab06adb915118040ab43512f78..9c94433c00e72b1fa0333a2a313caa5a0b768981 100644
+--- a/components/script/dom/element/style_element.rs
++++ b/components/script/dom/element/style_element.rs
+@@ -45,6 +45,8 @@ pub(crate) struct StyleBlock {
+     cssom_stylesheet: MutNullableDom<CSSStyleSheet>,
+     /// <https://html.spec.whatwg.org/multipage/#a-style-sheet-that-is-blocking-scripts>
+     parser_inserted: Cell<bool>,
++    /// The line of the start tag.
++    line_number: u64,
+     in_stack_of_open_elements: Cell<bool>,
+     pending_loads: Cell<u32>,
+     any_failed_load: Cell<bool>,
+@@ -57,6 +59,7 @@ impl StyleBlock {
+             stylesheetcontents_cache_key: DomRefCell::new(None),
+             cssom_stylesheet: MutNullableDom::new(None),
+             parser_inserted: Cell::new(creator.is_parser_created()),
++            line_number: creator.return_line_number(),
+             in_stack_of_open_elements: Cell::new(creator.is_parser_created()),
+             pending_loads: Cell::new(0),
+             any_failed_load: Cell::new(false),
+@@ -117,7 +120,7 @@ pub(crate) trait StyleElement: DerivedFrom<Element> + DerivedFrom<Node> {
+                 element,
+                 InlineCheckType::Style,
+                 &data.str(),
+-                doc.get_current_parser_line(),
++                self.style_block().line_number as u32,
+             )
+         }) {
+             // The specification only returns here, but other browsers also fire an error event,
+diff --git a/components/script/dom/security/csp.rs b/components/script/dom/security/csp.rs
+index d51ea63c8dcc3b37f30f606d815142584aeef464..f4848744102c0057c67a9a34d4305de4e424053f 100644
+--- a/components/script/dom/security/csp.rs
++++ b/components/script/dom/security/csp.rs
+@@ -361,7 +361,13 @@ impl CspReporting for Option<CspList> {
+         let (result, violations) =
+             csp_list.should_elements_inline_type_behavior_be_blocked(&element, type_, source);
+ 
+-        let source_position = el.compute_source_position(current_line.saturating_sub(2).max(1));
++        // A script that adds the element or attribute is the source, and otherwise the document is.
++        let source_position =
++            scripted_caller_source_position(cx).unwrap_or_else(|| SourcePosition {
++                source_file: global.get_url().to_string(),
++                line_number: current_line.max(1),
++                column_number: 1,
++            });
+ 
+         global.report_csp_violations(cx, violations, Some(el), Some(source_position));
+ 
+@@ -513,19 +519,21 @@ pub(crate) trait GlobalCspReporting {
+     );
+ }
+ 
++fn scripted_caller_source_position(cx: &mut JSContext) -> Option<SourcePosition> {
++    let scripted_caller = describe_scripted_caller(cx).ok()?;
++    Some(SourcePosition {
++        source_file: scripted_caller.filename,
++        line_number: scripted_caller.line,
++        column_number: scripted_caller.col + 1,
++    })
++}
++
+ fn compute_scripted_caller_source_position(cx: &mut JSContext) -> SourcePosition {
+-    match describe_scripted_caller(cx) {
+-        Ok(scripted_caller) => SourcePosition {
+-            source_file: scripted_caller.filename,
+-            line_number: scripted_caller.line,
+-            column_number: scripted_caller.col + 1,
+-        },
+-        Err(()) => SourcePosition {
+-            source_file: String::new(),
+-            line_number: 0,
+-            column_number: 0,
+-        },
+-    }
++    scripted_caller_source_position(cx).unwrap_or_else(|| SourcePosition {
++        source_file: String::new(),
++        line_number: 0,
++        column_number: 0,
++    })
+ }
+ 
+ /// <https://www.w3.org/TR/CSP3/#obtain-violation-blocked-uri>
+@@ -573,8 +581,22 @@ fn csp_violation_report_tasks(
+     violations
+         .into_iter()
+         .map(|violation| {
++            // Like other browsers, only name the origin of a frame from elsewhere.
++            let frame_origin = match &violation.resource {
++                ViolationResource::Url(url)
++                    if compat!(compat_csp_frame_violation_origin_enabled) &&
++                        violation.directive.name == "frame-src" &&
++                        matches!(url.scheme(), "http" | "https") &&
++                        url.origin() !=
++                            global.origin().immutable().clone().into_url_origin() =>
++                {
++                    Some(url.origin().ascii_serialization())
++                },
++                _ => None,
++            };
+             let (sample, resource) =
+                 obtain_blocked_uri_for_violation_resource_with_sample(violation.resource);
++            let resource = frame_origin.unwrap_or(resource);
+             let report = CSPViolationReportBuilder::default()
+                 .resource(resource)
+                 .sample(sample)

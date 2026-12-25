@@ -1,0 +1,1 @@
+**Finish a pipe whose signal is aborted from outside script.** `AbortSignal.timeout()` runs its abort steps with no script on the stack, so aborting a pipe performed microtasks before the pipe had stored the promise it waits for. The page crashed. Store the promise first, and ignore reactions that come before it. Send upstream.

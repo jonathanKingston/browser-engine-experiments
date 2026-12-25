@@ -1,0 +1,1 @@
+**Give the page after `open('about:blank')` a new `Window`.** Properties that script had set on the opened window were still there after its first navigation. `compat_opened_blank_window_enabled` turns this off, since the specification keeps the window.

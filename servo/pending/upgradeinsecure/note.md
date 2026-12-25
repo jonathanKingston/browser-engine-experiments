@@ -1,0 +1,1 @@
+**Upgrade insecure navigations as specified.** A navigation used the hosts of the document that it replaces and not those of the document that started it. The `upgrade-insecure-requests` directive also applies to workers and to policies in a `meta` element now.

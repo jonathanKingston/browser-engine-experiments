@@ -1,0 +1,1 @@
+**Create the results of encoding streams in the right realm.** Chunks and errors of `TextEncoderStream` belonged to the current realm and not to that of the stream. The result of a read that ends with the stream has the realm of the method that closes it, as in other browsers. Reads that settle when a chunk of a response arrives no longer run a microtask checkpoint in between.

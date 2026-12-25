@@ -1,0 +1,1 @@
+**Add a switch for `:active` on the ancestors of a button that Space presses.** Stage 1468 left the ancestors out, as other browsers do, where Selectors says that they match too. Turn off `compat_space_active_target_only_enabled` and they match, as with a pointer.

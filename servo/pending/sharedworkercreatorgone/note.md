@@ -1,0 +1,1 @@
+**Keep what a shared worker needs after its creator is gone.** Messages on a `BroadcastChannel` from a shared worker were dropped once the page that started it had closed, because the worker’s creator was no longer known. It is now remembered as for service workers. Fixes both variants of `SharedWorker-creator-gone-broadcastchannel`. Send upstream.

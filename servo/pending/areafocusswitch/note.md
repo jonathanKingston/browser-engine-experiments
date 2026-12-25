@@ -1,0 +1,1 @@
+**Add a switch for focusing only the areas that are links.** Stage 945 left out an `area` without `href`, as other browsers do, where HTML makes every shape of a rendered image map focusable. Turn off `compat_area_focus_links_only_enabled` to include them. The `area` element still takes the focus where HTML names the image, which has no switch.

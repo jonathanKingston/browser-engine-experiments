@@ -1,0 +1,1 @@
+**Add a switch for the gaps of scripts on a stretched operator.** Stage 1128 uses the gap below the base for an underscript and the gap above it for an overscript, where the prose of MathML Core names them the other way round. Turn off `compat_math_stretch_stack_gap_enabled` to follow the prose.
