@@ -22,7 +22,7 @@ Stylo works out the style of each link twice, as unvisited and as visited, wheth
 
 ## Checks
 
-WPT can hardly test this, because a page may not find out how its links are painted. [`visited-links.py`](../bench/visited-links.py) drives a build on three sites, reads the links from screenshots, and compares 18 cases: other sites, other origins of one site, frames, sandboxed frames, other tabs, redirects, changes from script, and what script can see. All pass in one process and with `--multiprocess`. Eleven fail on `hyphensproperty`, the stage before.
+WPT can hardly test this, because a page may not find out how its links are painted. [`visited-links.py`](../bench/visited-links.py) drives a build on three sites, reads the links from screenshots, and compares 18 cases: other sites, other origins of one site, frames, sandboxed frames, other tabs, redirects, changes from script, and what script can see. All pass in one process and with `--multiprocess`. Eleven fail on `hyphensproperty`, the stage before. With `--multiprocess` a screenshot sometimes times out and stops the script, because the epoch of an update that draws nothing can reach the painter late. That happened in 1 of 43 runs on `hyphensproperty`, and more often with `visitedlinks`, which causes more such updates. The pending `lateepochs` fixes it. A build with a variant of that fix had no timeouts in 88 runs, against 9 in 29 without it.
 
 The same script ran against Chrome for Testing through ChromeDriver, before the case with other tabs was added. Chrome differs in these ways:
 
@@ -31,6 +31,8 @@ The same script ran against Chrome for Testing through ChromeDriver, before the 
 - It marks the address that a redirect led to, for the site that followed the link.
 
 WPT ran 1,732 pages on both builds: `css/selectors`, links, history, navigation, first paint, and each reference test with a link in it. Twelve more pages pass, Acid3 among them. Four history and navigation pages are unsteady on both builds. The saved comparison counts one of them, `iframe-src-204.html`, as a loss. In eight more runs of the four pages there were 12 failures on `hyphensproperty` and 8 on `visitedlinks`, out of 32.
+
+The patch was later refitted onto `firstletterfloat`. The 18 cases pass there, and 1,490 of the same pages pass, up from 1,486 before the refit, with none lost.
 
 On a page with 10,000 links, on 4 cores of Linux x86_64, the median of 7 in two runs of each build:
 
