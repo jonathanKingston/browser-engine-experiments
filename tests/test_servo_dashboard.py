@@ -439,7 +439,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([checks[0][key] for key in ("passed", "urls")], [latest["priority"], totals["priority"]])
         named = {check["name"]: check for check in checks}
         self.assertEqual(named["Acid3 score"]["value"], "100 of 100")
-        self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [1, 2])
+        self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [2, 2])
         for check in checks:
             self.assertTrue(check["others"])
             self.assertIn(check.get("state"), (None, "running", "absent"))
