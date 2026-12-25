@@ -1,0 +1,1 @@
+**Leave an empty SVG out of the first contentful paint.** An `<svg>` with nothing to draw counted as content, but the specification asks for rendered descendants. `fcp-svg.html` also needs the pending `drawndisplay`. Send upstream.

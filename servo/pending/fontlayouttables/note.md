@@ -1,0 +1,1 @@
+**Load fonts whose layout tables the sanitizer rejects.** The font sanitizer refused a whole font for one bad coverage table in `GDEF`, `GPOS` or `GSUB`. Chrome and Firefox pass these three tables on unchecked, because the shaper checks them itself, and so does this. Fixes `web-font-styled-text-resize-swap-smaller.html`. Send upstream.

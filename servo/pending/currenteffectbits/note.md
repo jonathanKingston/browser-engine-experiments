@@ -1,0 +1,1 @@
+**Force a stacking context for effects that are only current.** An animation of `opacity` or `transform` acts like `will-change`, but during a delay without a backwards fill it did not. The bits now also come from effects that are current and not in effect. This changes Servo and Stylo. Fixes `side-effects-of-animations-current.html`. Send upstream.
