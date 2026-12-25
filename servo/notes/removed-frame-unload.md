@@ -66,16 +66,30 @@ Eight entries gained, and all eight passed in six further runs:
 * `/html/syntax/parsing/adoption-agency-reparenting-pagehide.tentative.html`
 * `/html/semantics/embedded-content/the-object-element/object-image-style-recalc-fallback.html`
 
-One loss is real. `/html/syntax/parsing/crashtests/adoption-agency-pagehide-reentrant-write.html` was recorded as `CRASH` in every run with the patches. The browser does not crash. The test's handler expects to run while the parent is being parsed. Here it runs later, so its `document.write()` replaces the finished parent and never closes it. The driver appears to wait for that load, as in [WebDriver hangs reported as crashes](webdriver-hangs-reported-as-crashes.md).
+One loss was real, and `parserunload` [fixes it](#writing-to-a-page-that-is-still-being-parsed). `/html/syntax/parsing/crashtests/adoption-agency-pagehide-reentrant-write.html` was recorded as `CRASH` in every run with the patches. The browser does not crash. The test's handler expects to run while the parent is being parsed. Here it runs later, so its `document.write()` replaces the finished parent and never closes it. The driver appears to wait for that load, as in [WebDriver hangs reported as crashes](webdriver-hangs-reported-as-crashes.md).
 
 `no_window_open_when_term_nesting_level_nonzero.window.html` and `minimize.html` went from `OK` to `ERROR`. Both use `iframe.contentWindow` in a handler after removing the frame. Neither passed before.
 
 The other three losses in the saved pair come and go on both builds. `print-during-unload.html` passed 37 of 80 further runs before and 30 of 80 after. `multiple-pickers-crash.html` passed all 8 on both, and `resource-selection-source-media-env-change.html` failed all 8 on both.
 
+## Results of `parserunload`
+
+The saved pair compares `hyphensproperty` with `parserunload` on Linux x86_64. It covers 4,820 pages: the 2,272 above, and every page in `html/browsers`, `html/semantics/embedded-content`, `html/syntax`, `html/webappapis/dynamic-markup-insertion`, `navigation-api`, `page-visibility` and `dom/nodes`. Passing pages went from 3,843 to 3,844.
+
+`adoption-agency-pagehide-reentrant-write.html` is the only repeatable change. It was recorded as `CRASH` in all seven runs before, and passed all seven after. The eight pages that the first batch gained still pass, and so does `insertion-removing-steps-iframe.window.html`.
+
+Ten other pages changed. None is credited to the patch:
+
+* `document-write-iframe.html`, `multiple-pickers-crash.html` and `cross-realm-read.html` passed all 18 further runs on both builds.
+* `navigation-unload-same-origin-fragment.html`, `embedded-svg-document-fragment-does-not-scroll-parent.tentative.html`, `iframe-loading-lazy-reload-location-reload.html`, `iframe_005.html`, `unloading-documents/005.html` and `shared-workers.https.html` vary on both builds.
+* PAGEREVEAL
+
 ## Still timing out
+
+At `hyphensproperty` and at `parserunload`, `abort.sub.window.html` and `unload/006.html` pass. They used to be listed here. The rest give the same result on both builds, and also with both preferences off. So none of them shares the cause of the lost crash test.
 
 | Page | Cause |
 |---|---|
 | `ignore-opens-during-unload.window.html`, `bailout-side-effects-ignore-opens-during-unload.window.html`, `bailout-exception-vs-return-origin.sub.window.html`, `bailout-exception-vs-return-xml.window.html` | The `beforeunload` cases never finish when the parent navigates the frame. The `unload` cases fail as well. |
-| `abort.sub.window.html` | The requests that should survive `document.open()` never complete. |
-| `prompt/004.html`, `unload/006.html` | Both go back in history inside a frame and wait for the first document. No frame is removed. The exact cause was not traced. |
+| `prompt/004.html` | It goes back in history inside a frame and waits for the first document. No frame is removed. The exact cause was not traced. |
+| `multiple-append-mutated-in-unload.https.html` in `dom/nodes/crashtests`, recorded as `CRASH` | It removes and inserts a frame each time the frame loads, so it never stops loading. |

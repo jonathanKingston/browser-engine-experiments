@@ -3086,7 +3086,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
 | `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
 | `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
-| `visibilityhandler` | `adoption-agency-pagehide-reentrant-write`\* | See above. |
+| `frameunload` and `blankpagehide` together | `adoption-agency-pagehide-reentrant-write`\* | See above. `parserunload`, pending, [fixes it](notes/removed-frame-unload.md#writing-to-a-page-that-is-still-being-parsed). |
 | `emptyselect` | `contain-layout-select-001` | It hides the arrow with `appearance`, which Servo doesn't support. |
 | `locationhandling` | `scripted_click_location_assign_during_load` | It expects a scripted click to add a history entry, which the specification doesn't do. |
 | `forceloadattop` | `scrollIntoView-stuck` | Lost in that pair. The cause was not looked at. |
