@@ -1,0 +1,1 @@
+**Don’t use an italic face for `oblique` text if the family has an upright one.** Firefox and Safari slant the upright face instead, or leave it alone if `font-synthesis` says so. Drop when upstream does this.

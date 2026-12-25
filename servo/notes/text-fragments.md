@@ -38,7 +38,7 @@ The rule for the same document is one of three deliberate differences. The other
 
 ## What is missing
 
-- There is no `::target-text` styling. It can use the painting of the `highlightpaint` stage.
+- The pending entry `targettext` adds `::target-text`, which uses the painting of the `highlightpaint` stage.
 - Matching ignores case but not accents.
 - A navigation that a `navigate` listener intercepts only scrolls to the ordinary fragment.
 - A match across several blocks does not open the hidden ancestors of its end.

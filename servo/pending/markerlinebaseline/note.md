@@ -1,0 +1,1 @@
+**Put an outside list marker on the baseline of the first line.** It was aligned to the top of the list item, which was wrong for another font size or line height, or if the first line is in a nested block. If the marker is taller than the line, the contents move down. Drop when `markerbaseline` lands and does the same.

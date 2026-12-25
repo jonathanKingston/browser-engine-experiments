@@ -1,0 +1,1 @@
+**Keep NaN operands until the outermost math function.** `min()`, `max()`, `clamp()` and `round()` with a NaN operand give NaN whichever position it is in, and only the whole calculation turns it into zero. Drop when upstream Stylo handles NaN this way.

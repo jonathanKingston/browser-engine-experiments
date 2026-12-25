@@ -1,0 +1,1 @@
+**Style form controls only in the HTML namespace.** `servo.css` matched an `<input>` or `<button>` in any namespace, so an unknown XML element looked like a control, and `appearance` on it was `auto`. Drop when upstream limits these rules to HTML.

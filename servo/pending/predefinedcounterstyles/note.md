@@ -1,0 +1,1 @@
+**Treat a predefined counter style as the same in every tree.** Transitions from `disc` in a shadow tree to `disc` in the document started, although authors can’t replace such a style. Drop when upstream does this.

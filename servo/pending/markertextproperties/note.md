@@ -1,0 +1,1 @@
+**Allow the text properties of the specification in `::marker`.** `letter-spacing`, `word-spacing`, `line-break`, `overflow-wrap`, `tab-size`, `text-decoration-skip-ink` and `word-break` were dropped from its rules. Drop when upstream does this.

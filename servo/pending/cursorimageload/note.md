@@ -1,0 +1,1 @@
+**Load a `cursor` image before the pointer is over the element.** Layout asked for the image only when the pointer reached it, so it could be missing at first. Drop when upstream fetches cursor images with the style.

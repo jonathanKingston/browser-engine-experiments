@@ -47,6 +47,6 @@ The restyle works out two styles for each link. `pushState()` can change what re
 - The record is in memory only, so closing Servo clears it. `Clear-Site-Data` and clearing the data of a site don't.
 - A page that fails to load counts as visited.
 - If the page that opened a tab closes before the new one starts, its visit is not kept.
-- Text and shapes in an inline SVG keep their unvisited colours. They are painted from a separate copy of the SVG that doesn't get inherited colours.
+- Text and shapes in an inline SVG keep their unvisited colours without the pending `svgvisitedlinks`, because they are painted from a separate copy of the SVG.
 - `scope-visited.html` differs in one of nine cases, a visited link inside another one. `color: initial` ignores a dark `color-scheme` in `color-scheme-visited-link-initial.html`. Neither was traced further.
 - `row-rule-color` has no visited colour, because Servo has no row rules.

@@ -1,0 +1,1 @@
+**Parse `frameborder` as an integer.** A value that is zero or [not a number](https://html.spec.whatwg.org/multipage/#attributes-for-embedded-content-and-images) removes the border of an `<iframe>`. Only `0` and `no` did. Drop when upstream maps the attribute.
