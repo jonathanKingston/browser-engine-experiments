@@ -1,0 +1,531 @@
+Subject: [PATCH] servo: Draw SVG elements from other files
+
+diff --git a/components/script/dom/performance/performanceresourcetiming.rs b/components/script/dom/performance/performanceresourcetiming.rs
+index ebfed44f5089b5b2767d13ebba7256b89501d13b..707ab0a2f319670b747e04d9922c96e582893fdf 100644
+--- a/components/script/dom/performance/performanceresourcetiming.rs
++++ b/components/script/dom/performance/performanceresourcetiming.rs
+@@ -30,7 +30,7 @@ use crate::dom::globalscope::GlobalScope;
+ // https://w3c.github.io/resource-timing/#sec-cross-origin-resources
+ 
+ // TODO CSS
+-#[derive(Debug, JSTraceable, MallocSizeOf, PartialEq)]
++#[derive(Clone, Debug, JSTraceable, MallocSizeOf, PartialEq)]
+ pub(crate) enum InitiatorType {
+     Beacon,
+     Css,
+diff --git a/components/script/dom/svg/resourcedocument.rs b/components/script/dom/svg/resourcedocument.rs
+index 5d5eb9e717aeb1ce7790064364f9dba218e4ba50..4c0bb49078dae2e0d582004e14165034d4c9aad6 100644
+--- a/components/script/dom/svg/resourcedocument.rs
++++ b/components/script/dom/svg/resourcedocument.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! Other files that SVG `use` elements refer to.
++//! Other files that SVG elements refer to.
+ //!
+ //! <https://svgwg.org/svg2-draft/linking.html#processingURL>
+ 
+@@ -30,6 +30,7 @@ use crate::dom::bindings::weakref::WeakRef;
+ use crate::dom::csp::{GlobalCspReporting, Violation};
+ use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
+ use crate::dom::element::Element;
++use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::{CloneChildrenFlag, Node, NodeTraits};
+@@ -42,7 +43,7 @@ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTiming
+ use crate::mime::{APPLICATION, HTML, MimeExt, TEXT, XML};
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+-/// A file that one or more `use` elements refer to. The document that has the elements
++/// A file that one or more elements refer to. The document that has the elements
+ /// keeps one for each URL.
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+@@ -61,6 +62,7 @@ pub(crate) struct SVGResourceDocument {
+ 
+ struct ResourceDocumentContext {
+     document: Trusted<Document>,
++    initiator: InitiatorType,
+     /// The URL without its fragment.
+     url: ServoUrl,
+     metadata: Option<Metadata>,
+@@ -128,10 +130,7 @@ impl FetchResponseListener for ResourceDocumentContext {
+ 
+ impl ResourceTimingListener for ResourceDocumentContext {
+     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+-        (
+-            InitiatorType::LocalName(local_name!("use")),
+-            self.url.clone(),
+-        )
++        (self.initiator.clone(), self.url.clone())
+     }
+ }
+ 
+@@ -247,6 +246,59 @@ fn nested_references(no_gc: &NoGC, resource: &Document, fragment: &str) -> Vec<S
+         .filter(|element| element.is_svg_element() && element.local_name() == &local_name!("use"))
+         .filter_map(|element| href_value(&element))
+         .filter_map(|href| resource.base_url().join(&href).ok())
++        .filter(can_use)
++        .collect()
++}
++
++/// > this specification does not allow cross-origin and data URL resource
++/// > requests in ‘use’
++///
++/// <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
++fn can_use(url: &ServoUrl) -> bool {
++    url.scheme() != "data"
++}
++
++/// Replace what each `url()` in a CSS value refers to, if `replace` has something else for it.
++fn replace_urls(value: &str, mut replace: impl FnMut(&str) -> Option<String>) -> Option<String> {
++    let mut result = String::new();
++    let mut rest = value;
++    let mut replaced = false;
++    while let Some(start) = rest.find("url(") {
++        let (before, url) = rest.split_at(start + "url(".len());
++        result.push_str(before);
++        let trimmed = url.trim_start();
++        // A quoted URL can have a bracket.
++        let quoted = trimmed
++            .strip_prefix(['"', '\''])
++            .and_then(|quoted| quoted.split_once(&trimmed[..1]));
++        let (reference, after) = match quoted {
++            Some((reference, after)) => (reference, after.trim_start()),
++            None => {
++                let (reference, _) = url.split_once(')')?;
++                (reference.trim(), &url[reference.len()..])
++            },
++        };
++        match replace(reference) {
++            Some(reference) => {
++                replaced = true;
++                result.push_str(&reference);
++            },
++            None => result.push_str(&url[..url.len() - after.len()]),
++        }
++        rest = after;
++    }
++    result.push_str(rest);
++    replaced.then_some(result)
++}
++
++/// The attributes of an element that have a CSS value with a `url()`.
++pub(super) fn attributes_with_urls(element: &Element) -> Vec<(LocalName, String)> {
++    element
++        .attrs()
++        .borrow()
++        .iter()
++        .filter(|attr| can_have_url(attr))
++        .map(|attr| (attr.local_name().clone(), (**attr.value()).to_owned()))
+         .collect()
+ }
+ 
+@@ -255,23 +307,42 @@ impl Document {
+     pub(super) fn load_use_element_reference(&self, cx: &mut JSContext, use_element: &Element) {
+         if let Some(href) = href_value(use_element) &&
+             !href.starts_with('#') &&
+-            let Ok(url) = self.base_url().join(&href)
++            let Ok(url) = self.base_url().join(&href) &&
++            can_use(&url)
+         {
+-            self.load_svg_resource_document(cx, url);
++            let initiator = InitiatorType::LocalName(local_name!("use"));
++            self.load_svg_resource_document(cx, url, initiator);
++        }
++    }
++
++    /// Load the files that a CSS value in an attribute refers to.
++    pub(super) fn load_svg_attribute_references(&self, cx: &mut JSContext, value: &str) {
++        let base_url = self.base_url();
++        let mut urls = Vec::new();
++        replace_urls(value, |reference| {
++            if !reference.starts_with('#') {
++                urls.extend(base_url.join(reference).ok());
++            }
++            None
++        });
++        for url in urls {
++            self.load_svg_resource_document(cx, url, InitiatorType::Css);
+         }
+     }
+ 
+-    /// Load the file that a `use` element refers to, and those that its target refers to.
+-    fn load_svg_resource_document(&self, cx: &mut JSContext, url: ServoUrl) {
++    /// Load the file that an element refers to, and those that its target refers to.
++    fn load_svg_resource_document(
++        &self,
++        cx: &mut JSContext,
++        url: ServoUrl,
++        initiator: InitiatorType,
++    ) {
+         if !self.has_browsing_context() {
+             return;
+         }
+         let mut urls = vec![url];
+         while let Some(url) = urls.pop() {
+-            // <https://svgwg.org/svg2-draft/struct.html#UseElementHrefAttribute>
+-            // > this specification does not allow cross-origin and data URL resource
+-            // > requests in ‘use’
+-            if url.scheme() == "data" || same_document_fragment(self, &url).is_some() {
++            if same_document_fragment(self, &url).is_some() {
+                 continue;
+             }
+             let (url, fragment) = split_fragment(url);
+@@ -301,13 +372,13 @@ impl Document {
+                     urls.extend(nested_references(cx.no_gc(), &resource, &fragment));
+                 },
+                 Some(None) => {},
+-                None => self.fetch_svg_resource_document(url),
++                None => self.fetch_svg_resource_document(url, initiator.clone()),
+             }
+         }
+     }
+ 
+     /// <https://svgwg.org/svg2-draft/linking.html#processingURL-fetch>
+-    fn fetch_svg_resource_document(&self, url: ServoUrl) {
++    fn fetch_svg_resource_document(&self, url: ServoUrl, initiator: InitiatorType) {
+         let global = self.owner_global();
+         let request = RequestBuilder::new(
+             Some(self.webview_id()),
+@@ -319,6 +390,7 @@ impl Document {
+         .with_global_scope(&global);
+         let context = ResourceDocumentContext {
+             document: Trusted::new(self),
++            initiator,
+             url: url.clone(),
+             metadata: None,
+             data: Vec::new(),
+@@ -347,7 +419,8 @@ impl Document {
+         };
+         for fragment in fragments {
+             for url in nested_references(cx.no_gc(), document, &fragment) {
+-                self.load_svg_resource_document(cx, url);
++                let initiator = InitiatorType::LocalName(local_name!("use"));
++                self.load_svg_resource_document(cx, url, initiator);
+             }
+         }
+         for root in waiting.iter().filter_map(WeakRef::root) {
+@@ -376,8 +449,7 @@ impl Document {
+     }
+ }
+ 
+-/// Copies the targets of `use` elements in other files, and what those refer to, to the
+-/// image of an SVG fragment.
++/// Copies elements in other files, and what those refer to, to the image of an SVG fragment.
+ struct ResourceCopier {
+     /// Starts each ID that comes from this file.
+     prefix: String,
+@@ -386,6 +458,13 @@ struct ResourceCopier {
+     references: Vec<String>,
+ }
+ 
++/// An element in another file, and how to copy it.
++struct ResourceTarget {
++    element: DomRoot<Element>,
++    document: DomRoot<Document>,
++    copier: ResourceCopier,
++}
++
+ impl ResourceCopier {
+     /// The image has one tree, so give the IDs of each file their own names. The decoder
+     /// does not read a reference to an ID with a space or a bracket.
+@@ -403,31 +482,6 @@ impl ResourceCopier {
+         self.renamed(id)
+     }
+ 
+-    /// Rename each `url(#id)` in a CSS value.
+-    fn rename_urls(&mut self, value: &str) -> Option<String> {
+-        let mut result = String::new();
+-        let mut rest = value;
+-        while let Some(start) = rest.find("url(") {
+-            let (before, url) = rest.split_at(start + "url(".len());
+-            let end = url.find(')')?;
+-            result.push_str(before);
+-            let id = url[..end].trim().trim_matches(['"', '\'']).trim();
+-            match id.strip_prefix('#') {
+-                Some(id) => {
+-                    result.push('#');
+-                    result.push_str(&self.rename_reference(id));
+-                },
+-                None => result.push_str(&url[..end]),
+-            }
+-            rest = &url[end..];
+-        }
+-        if result.is_empty() {
+-            return None;
+-        }
+-        result.push_str(rest);
+-        Some(result)
+-    }
+-
+     fn rename_references(&mut self, cx: &mut JSContext, element: &Element) {
+         if let Some(id) = element.get_id() {
+             let id = Atom::from(self.renamed(&id));
+@@ -440,35 +494,36 @@ impl ResourceCopier {
+             };
+             set_reference(cx, element, href.unwrap_or_default());
+         }
+-        let values: Vec<_> = element
+-            .attrs()
+-            .borrow()
+-            .iter()
+-            .filter(|attr| attr.namespace() == &ns!() && can_refer_to_elements(attr.local_name()))
+-            .filter_map(|attr| {
+-                let value = self.rename_urls(&attr.value())?;
+-                Some((attr.local_name().clone(), value))
+-            })
+-            .collect();
+-        for (name, value) in values {
+-            element.set_attribute(cx, &name, value.into());
++        for (name, value) in attributes_with_urls(element) {
++            let value = replace_urls(&value, |reference| match reference.strip_prefix('#') {
++                Some(id) => Some(format!("#{}", self.rename_reference(id))),
++                None => {
++                    let url = self.base_url.join(reference).ok()?;
++                    Some(format!("\"{url}\""))
++                },
++            });
++            if let Some(value) = value {
++                element.set_attribute(cx, &name, value.into());
++            }
+         }
+     }
+ }
+ 
+-fn can_refer_to_elements(name: &LocalName) -> bool {
+-    matches!(
+-        *name,
+-        local_name!("clip-path") |
+-            local_name!("fill") |
+-            local_name!("filter") |
+-            local_name!("marker-end") |
+-            local_name!("marker-mid") |
+-            local_name!("marker-start") |
+-            local_name!("mask") |
+-            local_name!("stroke") |
+-            local_name!("style")
+-    )
++pub(super) fn can_have_url(attr: &AttrRef<'_>) -> bool {
++    attr.namespace() == &ns!() &&
++        matches!(
++            *attr.local_name(),
++            local_name!("clip-path") |
++                local_name!("fill") |
++                local_name!("filter") |
++                local_name!("marker-end") |
++                local_name!("marker-mid") |
++                local_name!("marker-start") |
++                local_name!("mask") |
++                local_name!("stroke") |
++                local_name!("style")
++        ) &&
++        attr.value().contains("url(")
+ }
+ 
+ impl SVGSVGElement {
+@@ -488,22 +543,94 @@ impl SVGSVGElement {
+             set_reference(cx, use_element, format!("#{fragment}"));
+             return None;
+         }
+-        document.load_svg_resource_document(cx, url.clone());
+-        let (url, fragment) = split_fragment(url);
+-        let (index, resource) = document.svg_resource_document(cx.no_gc(), &url, self)?;
+-        let target = target_element(cx.no_gc(), &resource, &fragment)?;
+-
+-        let mut copier = ResourceCopier {
+-            prefix: format!("{}-{index}-", self.uuid()),
+-            base_url: resource.base_url(),
+-            references: Vec::new(),
+-        };
++        if !can_use(&url) {
++            return None;
++        }
++        let initiator = InitiatorType::LocalName(local_name!("use"));
++        let mut target = self.external_target(cx, url, initiator)?;
+         // The root element can be a target without an ID.
+-        let id = copier.renamed(target.get_id().as_deref().unwrap_or_default());
++        let id = target
++            .copier
++            .renamed(target.element.get_id().as_deref().unwrap_or_default());
+         set_reference(cx, use_element, format!("#{id}"));
++        let copies = target.copy(cx, &use_element.owner_document(), referenced);
++        if let Some(element) = copies.first().and_then(|copy| copy.downcast::<Element>()) {
++            element.set_attribute(cx, &local_name!("id"), AttrValue::Atom(Atom::from(&*id)));
++        }
++        Some(copies)
++    }
++
++    /// The copies to draw for the markers, patterns and other elements in other files that
++    /// the attributes of an element refer to. This points the attributes to them in the image.
++    /// <https://svgwg.org/svg2-draft/linking.html#processingURL>
++    pub(super) fn process_external_attributes(
++        &self,
++        cx: &mut JSContext,
++        element: &Element,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Vec<DomRoot<Node>> {
++        let mut copies = Vec::new();
++        let document = self.owner_document();
++        for (name, value) in attributes_with_urls(element) {
++            let value = replace_urls(&value, |reference| {
++                if reference.starts_with('#') {
++                    return None;
++                }
++                let url = document.base_url().join(reference).ok()?;
++                if let Some(fragment) = same_document_fragment(&document, &url) {
++                    return Some(format!("#{fragment}"));
++                }
++                if let Some(mut target) = self.external_target(cx, url, InitiatorType::Css) &&
++                    let Some(id) = target.element.get_id()
++                {
++                    let id = target.copier.renamed(&id);
++                    copies.extend(target.copy(cx, &element.owner_document(), referenced));
++                    return Some(format!("#{id}"));
++                }
++                // The decoder only uses the fallback color for a missing element.
++                let has_fallback = matches!(name, local_name!("fill") | local_name!("stroke"));
++                has_fallback.then(|| format!("#{}", self.uuid()))
++            });
++            if let Some(value) = value {
++                element.set_attribute(cx, &name, value.into());
++            }
++        }
++        copies
++    }
++
++    /// The element that a URL refers to, or nothing if its file has not loaded.
++    fn external_target(
++        &self,
++        cx: &mut JSContext,
++        url: ServoUrl,
++        initiator: InitiatorType,
++    ) -> Option<ResourceTarget> {
++        let owner = self.owner_document();
++        owner.load_svg_resource_document(cx, url.clone(), initiator);
++        let (url, fragment) = split_fragment(url);
++        let (index, document) = owner.svg_resource_document(cx.no_gc(), &url, self)?;
++        Some(ResourceTarget {
++            element: target_element(cx.no_gc(), &document, &fragment)?,
++            copier: ResourceCopier {
++                prefix: format!("{}-{index}-", self.uuid()),
++                base_url: document.base_url(),
++                references: Vec::new(),
++            },
++            document,
++        })
++    }
++}
+ 
++impl ResourceTarget {
++    /// Copy the target and what it refers to, except for what the image has already.
++    fn copy(
++        &mut self,
++        cx: &mut JSContext,
++        owner: &Document,
++        referenced: &mut Vec<DomRoot<Element>>,
++    ) -> Vec<DomRoot<Node>> {
+         let mut copies = Vec::new();
+-        let mut targets = vec![target];
++        let mut targets = vec![self.element.clone()];
+         while let Some(target) = targets.pop() {
+             let node = target.upcast::<Node>();
+             if node
+@@ -516,30 +643,24 @@ impl SVGSVGElement {
+             let copy = Node::clone(
+                 cx,
+                 node,
+-                Some(&use_element.owner_document()),
++                Some(owner),
+                 CloneChildrenFlag::CloneChildren,
+                 None,
+             );
+             for node in copy.traverse_preorder(ShadowIncluding::No) {
+                 if let Some(element) = node.downcast::<Element>() {
+-                    copier.rename_references(cx, element);
++                    self.copier.rename_references(cx, element);
+                 }
+             }
+-            if copies.is_empty() &&
+-                let Some(element) = copy.downcast::<Element>()
+-            {
+-                element.set_attribute(cx, &local_name!("id"), AttrValue::Atom(Atom::from(&*id)));
+-            }
+             referenced.push(target);
+             copies.push(copy);
++            let references = self.copier.references.drain(..);
+             targets.extend(
+-                copier
+-                    .references
+-                    .drain(..)
+-                    .filter_map(|id| resource.get_element_by_id(cx.no_gc(), &Atom::from(id)))
++                references
++                    .filter_map(|id| self.document.get_element_by_id(cx.no_gc(), &Atom::from(id)))
+                     .filter(|element| element.is_svg_element()),
+             );
+         }
+-        Some(copies)
++        copies
+     }
+ }
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index 0186fafd4232e35f532d84061b32766939400ed6..673aac3df5eab180be5f8200ad5478ca14dd3505 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -29,9 +29,10 @@ use crate::dom::domstringmap::DOMStringMap;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::iterators::ShadowIncluding;
+-use crate::dom::node::Node;
+ use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, Node, NodeTraits};
++use crate::dom::svg::resourcedocument::{attributes_with_urls, can_have_url};
+ use crate::dom::svg::svganimatedstring::SVGAnimatedString;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+@@ -180,6 +181,13 @@ impl VirtualMethods for SVGElement {
+         self.super_type()
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
++        if matches!(mutation, AttributeMutation::Set(_)) &&
++            can_have_url(&attr) &&
++            self.upcast::<Node>().is_connected()
++        {
++            self.owner_document()
++                .load_svg_attribute_references(cx, &attr.value());
++        }
+         let element = self.as_element();
+         if matches!(
+             attr.local_name(),
+@@ -210,6 +218,16 @@ impl VirtualMethods for SVGElement {
+         }
+     }
+ 
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            for (_, value) in attributes_with_urls(self.as_element()) {
++                self.owner_document()
++                    .load_svg_attribute_references(cx, &value);
++            }
++        }
++    }
++
+     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+         (attr.namespace() == &ns!() &&
+             presentation_hint(self.element.local_name(), attr.local_name()).is_some()) ||
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 82d31d668104da170a7006a986c58ed7d53a66dc..2fd503fbf5f3825a645bd10caa3d83631d9348f5 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -507,6 +507,7 @@ impl SVGSVGElement {
+                 if !element.is_svg_element() {
+                     continue;
+                 }
++                clones.extend(self.process_external_attributes(cx, element, &mut referenced));
+                 match *element.local_name() {
+                     local_name!("use") => {
+                         match self.process_external_use_element(cx, element, &mut referenced) {
