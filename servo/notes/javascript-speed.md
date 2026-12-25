@@ -2,9 +2,23 @@
 
 Servo and Firefox 153.8 use the same SpiderMonkey, so Firefox shows what that engine can do. Of Servo's gap to Chrome in JetStream 3, about 40% is in how Servo builds and uses SpiderMonkey. The rest is SpiderMonkey itself.
 
-Three causes on Servo's side were found. Fixing all three in a trial build gained 12% in both rounds and closed about half of the gap to Firefox. The library this project publishes avoids the first, and the entries `nestedcheckpoint` and `backgroundsweep` fix the other two.
+Five causes on Servo's side were found. With all of them fixed, Servo scores 111 where Firefox scores 126. The library this project publishes avoids the first, and four entries fix the rest: `nestedcheckpoint`, `backgroundsweep`, `clientresults` and `microtaskbatches`.
 
 ## JetStream 3
+
+### With everything fixed
+
+Round seven of the series, with this project's SpiderMonkey library, a process per site and the four entries. The rounds ran in turn on one machine.
+
+| Browser | Round 1 | Round 2 | Round 3 | Mean |
+|---|---:|---:|---:|---:|
+| Without `clientresults` | 104.1 | failed | 101.5 | 102.8 |
+| With all four | 115.2 | 111.8 | 106.0 | 111.0 |
+| Firefox 153.8 | 127.6 | 125.3 | 124.3 | 125.7 |
+
+The failed run stopped with `too much recursion`. That is [a race in SpiderMonkey](#a-race-that-looks-like-too-much-recursion), and has nothing to do with the entries.
+
+### The first three causes
 
 Higher is better. The rounds of one table ran in turn on one machine, whose own speed moves by 10 to 20%. Compare only within a table.
 
@@ -70,9 +84,38 @@ It was checked in a build with AddressSanitizer and the debug assertions of Serv
 * [A page](../bench/collections.html) made elements, frames, workers and buffers for 40 and 70 seconds, dropped most of them, and checked that the rest hadn't changed. There was no error and no damaged object. SpiderMonkey's log has more than 300 incremental collections, and none of them stopped between the start of marking and the end of sweeping.
 * 1,199 WPT pages had no memory error. One failed an assertion in `selector_dependencies`, which reads the page for layout without saying so to the assertion. That is not related to collections, and an ordinary build has no such assertion.
 
+### 4. Closed documents are never freed
+
+The service worker manager keeps a callback for each client. That callback held a root for the document's `ServiceWorkerContainer`, and so for the whole window and everything its scripts had made. In upstream Servo that only happens to a page that uses the service worker API. In this series every document of a secure origin has a client from the start, since `clientids`, so no closed one was freed while its process ran.
+
+JetStream loads each test in a new frame. The heap grew from 84 to 800 MB over a run, and each collection had to mark all of it, which took up to 320 ms where Firefox needs about 35. `clientresults` drops the root when the document goes away. In a set of tests that ends with `splay`, the heap then stays at 335 MB, where it was 615 MB. The whole benchmark gains 8%.
+
+### 5. Every promise job enters the realm again
+
+For each job Servo entered the realm of the page and pushed the settings objects, which takes longer than many jobs do. Firefox runs the jobs that follow right away, as long as they need the same global objects. `microtaskbatches` does the same. A job that fails, one from user input, or one for another global still goes the long way. In four rounds `doxbee-async` went from 74.9 to 85.1 and `doxbee-promise` from 47.7 to 56.1. A plain chain of `then()` takes the same time as before.
+
+## Finished workers
+
+A page kept the handle of every worker thread it had started until it went away. The system keeps the stack of an ended thread until something takes the handle back. So each finished worker left two memory mappings and part of its stack behind. After about 32,000 workers the process reached the limit of 65,530 mappings, and scripts failed with `out of memory`. With `finishedworkers`, a page that had started more than 24,000 workers has about 330 mappings. JetStream's `bomb-workers` starts 2,080, so its score hardly depends on this.
+
+## A race that looks like too much recursion
+
+Now and then a JetStream run stops with `InternalError: too much recursion` in `bomb-workers` or `validatorjs`. A page that starts the workers of `bomb-workers` again and again fails once in about 200,000 workers. A debugger showed that nothing recurses: the regular expression engine gave up at a stack depth of 24 kB.
+
+The function `JSContext::resetJitStackLimit` writes the limit to one field, reads it back, and writes it to a second field. A helper thread that asks for an interrupt sets the first field to the highest number, to stop compiled code. If it does so in between, the second field gets that number too. Every regular expression then thinks that the stack is full, until the next interrupt. Firefox's newest code has a fix for exactly this, with a comment that names the race. SpiderMonkey 153.8, which Servo uses, doesn't have it. The fix is two lines, and needs a new build of the library. It is not in the series yet.
+
+## Servo's settings next to Firefox's
+
+SpiderMonkey has many settings, and Servo's were compared with those of Firefox's content processes. Batches of jobs were one difference. The others:
+
+* **Compiled code stays writable in Firefox.** SpiderMonkey can keep the memory of compiled code read-only, and make it writable only while it changes it. Firefox turns that off in content processes, and Servo leaves it on. Turning it off gained about 7% in one set of six rounds, on ten tests that compile a lot, and 3% in a shorter one. It isn't changed here, because it is a choice about security: a script that can already write to any memory could then replace compiled code directly. Firefox's content processes run in a sandbox. Servo's don't by default. `--sandbox` turns one on, but only on x86-64 Linux and on Intel Macs.
+* **Firefox collects single zones.** That gained 3% in the same tests, which is within the noise.
+
 ## WPT
 
-Both entries were compared on 7,665 pages that use promises, collections, workers, frames and the like. No page got worse because of them. With `nestedcheckpoint` 3 pages differed, and with `backgroundsweep` 4. All of them are pages whose result also changes between runs without the patch: `redirect-keepalive.https.any.html`, `clients-get.https.html` and `iframe-loading-lazy-reload-location-reload.html`, which the saved comparison lists as lost, each failed at least once in six runs without `backgroundsweep` too.
+`nestedcheckpoint` and `backgroundsweep` were compared on 7,665 pages that use promises, collections, workers, frames and the like. No page got worse because of them. With `nestedcheckpoint` 3 pages differed, and with `backgroundsweep` 4. All of them are pages whose result also changes between runs without the patch: `redirect-keepalive.https.any.html`, `clients-get.https.html` and `iframe-loading-lazy-reload-location-reload.html`, which the saved comparison lists as lost, each failed at least once in six runs without `backgroundsweep` too.
+
+`clientresults`, `microtaskbatches` and `finishedworkers` were compared on the same pages, one after the other. With all three, no page got worse than without them. In the runs in between, one page each time did: `shared-stylesheet-image-cache-bypass-strict-first.html` with `microtaskbatches`, and one subtest of `webtransport/close.https.any.html` with `clientresults`. Both also fail now and then without the patches: the first once in 7 runs, and a subtest of the second once in 24.
 
 ## What helped little or not at all
 
@@ -99,6 +142,6 @@ JetStream is in the first table and shows no loss. The links are medians of 100 
 
 ## Not checked
 
-* The speed of the published library, and of the two entries together with it.
+* The published library next to one compiled with GCC. Its machine code has the missing instruction in all the places that need it, and the whole benchmark ran with it.
 * An Arm processor, macOS, or an AMD processor. The first cause can't affect Arm.
 * Real sites over a network in both modes.
