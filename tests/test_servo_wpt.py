@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from replay_servo import LIBWEBRTC_STAGE, binary_name, default_webrtc
 from servo_score import PINS
 from servo_wpt import WPT_PREFS, content_processes, dual_stack, panics, stage_prefs
 
@@ -79,11 +80,11 @@ class ServoWptTest(unittest.TestCase):
 
 
 class RunInfoTest(unittest.TestCase):
-    def start(self, *extra, binary="base", ipv6=True, running=0, error=None):
+    def start(self, *extra, stage="base", binary="base", built="", ipv6=True, running=0, error=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
-                f"out/servo/target/release/{binary}": "#!/bin/sh\n", "urls.txt": "/a.html\n",
+                f"out/servo/target/release/{binary}": f"#!/bin/sh\n# {built}\n", "urls.txt": "/a.html\n",
                 "wpt/tools/localpaths.py": "", "wpt/wptrunner/__init__.py": "",
                 "wpt/tools/webtransport/h3/webtransport_h3_server.py":
                     "async def _connect_to_server(host, port):\n    pass\n",
@@ -105,10 +106,10 @@ class RunInfoTest(unittest.TestCase):
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
                  str(running),
                  "--out", root / "out", "--wpt", root / "wpt",
-                 "--stage", "base", "--urls", root / "urls.txt", "--report", root / "report.json", *extra],
+                 "--stage", stage, "--urls", root / "urls.txt", "--report", root / "report.json", *extra],
                 capture_output=True, text=True)
             if error:
-                self.assertEqual(done.returncode, 1)
+                self.assertNotEqual(done.returncode, 0)
                 self.assertIn(error, done.stderr)
                 return None
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -120,10 +121,31 @@ class RunInfoTest(unittest.TestCase):
         self.assertEqual(self.start("--harness", "h2flow")[0], {**expected, "harness": "h2flow"})
 
     def test_a_libwebrtc_build_is_kept_apart(self):
-        info, _, options = self.start("--webrtc", "libwebrtc", binary="base-libwebrtc")
+        info, _, options = self.start("--webrtc", "libwebrtc", binary="base-libwebrtc", built="WebRTC-Bwe-")
         self.assertEqual(info["webrtc"], "libwebrtc")
         self.assertTrue(options[options.index("--binary") + 1].endswith("/base-libwebrtc"))
         self.assertEqual(options[options.index("--browser-version") + 1], "base")
+
+    def test_libwebrtc_is_the_default_from_its_last_stage(self):
+        names = [item["name"] for item in PINS["patches"]]
+        before = names[names.index(LIBWEBRTC_STAGE) - 1]
+        for stage, default, other in (("base", "rtc", "libwebrtc"), (before, "rtc", "libwebrtc"),
+                                      (LIBWEBRTC_STAGE, "libwebrtc", "rtc"), (names[-1], "libwebrtc", "rtc")):
+            self.assertEqual(default_webrtc(stage), default)
+            self.assertEqual(binary_name(stage), stage)
+            self.assertEqual(binary_name(stage, default, optimized=True), f"{stage}-optimized")
+            self.assertEqual(binary_name(stage, other, optimized=True), f"{stage}-{other}-optimized")
+        self.assertEqual(binary_name(names[-1], sanitizer="asan"), f"{names[-1]}-asan")
+        self.assertEqual(default_webrtc(names[-1], sanitizer="asan"), "rtc")
+        # An archived or refreshed series can lack the backend.
+        self.assertEqual(default_webrtc("selectors", {"patches": [{"name": "selectors"}]}), "rtc")
+
+    def test_reports_name_the_backend_of_the_build(self):
+        last = PINS["patches"][-1]["name"]
+        self.assertEqual(self.start(stage=last, binary=last, built="WebRTC-Bwe-")[0]["webrtc"], "libwebrtc")
+        self.assertNotIn("webrtc", self.start("--webrtc", "rtc", stage=last, binary=f"{last}-rtc")[0])
+        self.start(stage=last, binary=last, error=f"{last} has rtc, not libwebrtc")
+        self.start(built="WebRTC-Bwe-", error="base has libwebrtc, not rtc")
 
     def test_a_multiprocess_run_needs_content_processes(self):
         self.assertTrue(self.start("--multiprocess", running=2)[0]["multiprocess"])
