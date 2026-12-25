@@ -54,7 +54,8 @@ def render(servo, browsers, runs):
         f"at least two stable browsers pass {len(agreed):,} URLs. "
         f"Servo at `{name}` misses **{len(missed):,}** of them. "
         f"All three browsers pass **{len(missed & everyone):,}** of those misses.", "",
-        "The [complete local runs](../full) use macOS arm64, experimental features and dummy media. "
+        "The [complete local runs](../full) use macOS arm64, and experimental features. "
+        "The [score table](../progress.md#local-runs) names the media and WebRTC backends. "
         "The public products use different hosts and builds. "
         "The full comparison stops at the last complete local build. "
         "[Focused tests](../focused.md) of later changes are reported separately.", "",

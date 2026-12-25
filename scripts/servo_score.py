@@ -470,7 +470,9 @@ def render(runs, browsers):
         *rebase_table(),
         *(line for rebase in REBASES for line in rebase_table(rebase)),
         "## Local runs", "",
-        "Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. "
+        "Local runs use macOS arm64 with Servo’s experimental WPT options. "
+        "They use dummy media and the `rtc` build for WebRTC, unless the run repeats a stage or comes after one that does. "
+        "A repeat is named after what it changed: `libwebrtc` can send audio and video, and `gstreamer` plays media. "
         "The full runs from base through tryorder use the original Servo revision. "
         "Later full runs include upstream changes. The public runs use "
         "different platforms and builds. The [run index](full/runs.json) pins each compressed report "
