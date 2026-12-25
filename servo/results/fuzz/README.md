@@ -21,6 +21,7 @@ The file names record the first result. Pages named `ours` passed on the unpatch
 | [base-document-open](base-document-open.html) | Document left empty | Reopening a script-created document marked its parser as aborted, so later writes returned early. | `reopendocument` |
 | [base-iframe-move](base-iframe-move.html) | Second iframe shrinks to 4 by 23 pixels | Layout ran before the second iframe had a browsing context, and nothing marked it for layout afterwards. | `iframeinsert` |
 | [ours-insert-rule](ours-insert-rule.html) | Stale layout | A change to `line-break` did not rebuild text. | `linechange`, stage 463 |
+| [ours-column-static](ours-column-static.html) | Stale layout | A box without insets lost its move to a later column when a cached layout was used again. [More about it](../../notes/column-static-positions.md#the-same-bug-in-mathml). | `columnstatic` |
 
 The series already fixed one crash the fuzzer found on the unpatched pin, a message port closed while it is being transferred.
 
@@ -49,7 +50,7 @@ A third run covered all nine page types with 250 new pages each. It used all 11 
 
 Each page comes from a page type and a seed, so the same pair always gives the same page. The generator writes random CSS rules, then a tree of up to about 60 elements, then a list of script steps that change them. Three quarters of the CSS declarations on a page come from 14 properties picked for that page, which makes features meet more often than an even spread would. Values include ordinary, empty, huge and invalid ones.
 
-A page fails if the browser panics, exits or hangs. With `--relayout` it also fails if any box moves by more than a pixel once the root element has been hidden and shown again. `--reduce` deletes lines while the page still fails in the same way. It reads the page saved in `--out` when there is one, and makes it from the seed otherwise.
+A page fails if the browser panics, exits or hangs. With `--relayout` it also fails if any box moves by more than a pixel once the root element has been hidden and shown again. A page's `ResizeObserver` stops changing sizes before this comparison, because hiding the root can call it for the first time. `--reduce` deletes lines while the page still fails in the same way. It reads the page saved in `--out` when there is one, and makes it from the seed otherwise.
 
 Failures are grouped by a signature: the place and message of a panic with its numbers removed, the first frame below the crash handler for a signal, or the name of the first element that moved for a stale layout. A reduced page keeps the signature of the page it started from.
 
