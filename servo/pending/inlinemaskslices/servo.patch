@@ -1,0 +1,165 @@
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -291,6 +291,17 @@ impl StackingContextTreeClipStore {
+             border_widths: masked.border().to_webrender(),
+             padding_rect: *fragment_builder.padding_rect(),
+             content_rect: *fragment_builder.content_rect(),
++            unbroken_rects: masked.unbroken().map(|unbroken| {
++                let sides = &unbroken.sides;
++                [
++                    unbroken.border_rect,
++                    unbroken.border_rect.inner_rect(sides.border),
++                    unbroken
++                        .border_rect
++                        .inner_rect(sides.border + sides.padding),
++                ]
++                .map(|rect| rect.to_webrender().translate(border_rect.min.to_vector()))
++            }),
+             unclipped: (clip.is_some() || MaskImage::has_unclipped_layer(style)).then(|| {
+                 MaskedContent {
+                     fragment: box_fragment.box_fragment.clone(),
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -54,6 +54,10 @@ pub(crate) struct MaskImage {
+     pub border_widths: LayoutSideOffsets,
+     pub padding_rect: LayoutRect,
+     pub content_rect: LayoutRect,
++    /// The border, padding and content boxes that the layers are positioned in, if this
++    /// is one piece of a split box.
++    #[ignore_malloc_size_of = "Has no data on the heap"]
++    pub unbroken_rects: Option<[LayoutRect; 3]>,
+     /// The content that a `no-clip` layer has to cover, if there is one. Display
+     /// list construction measures it, since repainting can change its extent.
+     pub unclipped: Option<MaskedContent>,
+@@ -188,10 +192,13 @@ impl MaskImage {
+     }
+ 
+     fn positioning_area(&self, layer_index: usize) -> LayoutRect {
++        let [border_rect, padding_rect, content_rect] =
++            self.unbroken_rects
++                .unwrap_or([self.border_rect, self.padding_rect, self.content_rect]);
+         match get_cyclic(&self.style.get_svg().mask_origin.0, layer_index) {
+-            MaskOrigin::ContentBox | MaskOrigin::FillBox => self.content_rect,
+-            MaskOrigin::PaddingBox => self.padding_rect,
+-            MaskOrigin::BorderBox | MaskOrigin::StrokeBox | MaskOrigin::ViewBox => self.border_rect,
++            MaskOrigin::ContentBox | MaskOrigin::FillBox => content_rect,
++            MaskOrigin::PaddingBox => padding_rect,
++            MaskOrigin::BorderBox | MaskOrigin::StrokeBox | MaskOrigin::ViewBox => border_rect,
+         }
+     }
+ }
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -119,6 +119,7 @@ use servo_arc::Arc as ServoArc;
+ use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+ use servo_config::compat;
+ use style::Zero;
++use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
+ use style::computed_values::text_wrap_mode::T as TextWrapMode;
+ use style::computed_values::unicode_bidi::T as UnicodeBidi;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+@@ -160,7 +161,7 @@ use crate::flow::{
+ };
+ use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
+ use crate::fragment_tree::{
+-    CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
++    BoxFragment, CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
+     WithLogicalRect,
+ };
+ use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
+@@ -3151,6 +3152,27 @@ impl InlineFormattingContext {
+                 trimmed_children.trims_after(self.inline_items.len()),
+             );
+ 
++        for inline_box in self.inline_boxes.iter() {
++            let inline_box = inline_box.borrow();
++            let fragments = inline_box.base.fragments();
++            if fragments.len() < 2 ||
++                inline_box.base.style.get_border().box_decoration_break ==
++                    BoxDecorationBreak::Clone
++            {
++                continue;
++            }
++            // The pieces around a block-level box have no decorations.
++            let pieces: Vec<&BoxFragment> = fragments
++                .iter()
++                .filter_map(|fragment| match fragment {
++                    Fragment::Box(piece) => Some(&**piece),
++                    _ => None,
++                })
++                .filter(|piece| !piece.base.flags.contains(FragmentFlags::DO_NOT_PAINT))
++                .collect();
++            BoxFragment::join_inline_pieces(&pieces, containing_block.style.writing_mode);
++        }
++
+         IndependentFormattingContextLayoutResult {
+             fragments: FragmentChildren(layout.fragments),
+             content_block_size,
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -121,7 +121,7 @@ pub(crate) struct BoxFragmentRareData {
+     /// Information that is specific to a layout system (e.g., grid, table, etc.).
+     pub specific_layout_info: Option<SpecificLayoutInfo>,
+ 
+-    /// Set on the pieces of a box that was split into columns.
++    /// Set on the pieces of a box that was split into columns or lines.
+     pub unbroken: Option<Box<UnbrokenBox>>,
+ 
+     /// How far relative positioning moved a rendered legend away from its gap in the border.
+@@ -425,6 +425,52 @@ impl BoxFragment {
+         }));
+     }
+ 
++    /// Note where the pieces of an inline box are if they are all on one line.
++    /// <https://drafts.csswg.org/css-break-3/#joining-boxes>
++    pub(crate) fn join_inline_pieces(pieces: &[&Self], writing_mode: WritingMode) {
++        let [first, .., last] = pieces else {
++            return;
++        };
++        let sides = |piece: &Self| {
++            let logical = |sides| LogicalSides::from_physical(sides, writing_mode);
++            (
++                logical(&piece.sides.padding),
++                logical(&piece.sides.border),
++                logical(&piece.sides.margin),
++            )
++        };
++        let size =
++            |piece: &Self| LogicalVec2::from_physical_size(&piece.border_rect().size, writing_mode);
++        let total = pieces.iter().map(|piece| size(piece).inline).sum();
++        let (starts, ends) = (sides(first), sides(last));
++        let mut before = Au::zero();
++        for piece in pieces {
++            let (mut padding, mut border, mut margin) = sides(piece);
++            padding.inline_start = starts.0.inline_start;
++            border.inline_start = starts.1.inline_start;
++            margin.inline_start = starts.2.inline_start;
++            padding.inline_end = ends.0.inline_end;
++            border.inline_end = ends.1.inline_end;
++            margin.inline_end = ends.2.inline_end;
++            let size = size(piece);
++            let rect = LogicalRect {
++                start_corner: LogicalVec2 {
++                    inline: -before,
++                    block: Au::zero(),
++                },
++                size: LogicalVec2 {
++                    inline: total,
++                    block: size.block,
++                },
++            };
++            piece.ensure_rare_data().unbroken = Some(Box::new(UnbrokenBox {
++                border_rect: rect.to_physical(writing_mode, size),
++                sides: PhysicalBoxSides::from_logical(padding, border, margin, writing_mode),
++            }));
++            before += size.inline;
++        }
++    }
++
+     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
+         self.style.borrow()
+     }
