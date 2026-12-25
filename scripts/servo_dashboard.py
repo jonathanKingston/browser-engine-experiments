@@ -555,8 +555,15 @@ def speed_changes(run, before):
     return {"slower": sorted(slower, key=lambda row: -row["ratio"]), "faster": sorted(faster, key=lambda row: row["ratio"])}
 
 
-def speed(history, index):
-    """Every Speedometer run by stage, and the newest one's times for each suite beside unpatched Servo's."""
+def browser_name(browser, version):
+    """The name and version to show, such as Chrome 159. Chrome's other numbers say little."""
+    found = re.search(r"\d+(\.\d+)*", version)
+    number = found[0].split(".")[0] if found and browser == "chrome" else found and found[0]
+    return " ".join(filter(None, (browser.capitalize(), number)))
+
+
+def speed(name, history, index):
+    """Every run of a benchmark by stage, and the newest one's times for each test beside unpatched Servo's."""
     runs = []
     for run, before in zip(history["runs"], [None, *history["runs"]]):
         results = run["results"]
@@ -570,34 +577,39 @@ def speed(history, index):
                     if results[browser]["scores"][number] else None for number in rounds]
 
         row = {"stage": run["stage"], "number": index[run["stage"]], "date": run["date"], "machine": run["machine"],
-               "browser": run["browsers"]["safari"], "servo": full_revision(run["stage"]),
+               "servo": full_revision(run["stage"]),
+               "browsers": {browser: browser_name(browser, run["browsers"][browser]) for browser in MAJOR if browser in results},
                "against": paired(typical("series"), typical("base")),
                **{browser: {"score": statistics.median(found), "low": min(found), "high": max(found), "rounds": len(found)}
-                  for browser, result in results.items() if (found := [score for score in result["scores"] if score])}}
+                  # A score without every test can't stand beside the others.
+                  for browser, result in results.items()
+                  if not result.get("skipped") and (found := [score for score in result["scores"] if score])}}
         # Times from another machine don't show what the patches changed.
         if before and before["machine"] == run["machine"]:
             row.update(speed_changes(run, before))
         runs.append(row)
     newest = history["runs"][-1]["results"]
     suites = []
-    for name in shared:
-        times = {browser: newest[browser]["ms"][name] for browser in ("series", "base", "safari")}
+    for test in shared:
+        times = {browser: result["ms"][test] for browser, result in newest.items() if test in result["ms"]}
         ratio = paired(times["series"], times["base"])
-        suites.append({"name": name, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
-                       **{key: statistics.median(time for time in times[browser] if time)
-                          for key, browser in (("patched", "series"), ("unpatched", "base"), ("safari", "safari"))}})
-    return {"runs": runs, "note": REPOSITORY + "servo/notes/speedometer-history.md",
-            "left_out": sorted(UNEQUAL & newest["series"]["ms"].keys()),
+        suites.append({"name": test, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
+                       "ms": {browser: statistics.median(time for time in found if time) for browser, found in times.items()}})
+    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "runs": runs,
+            "note": REPOSITORY + "servo/notes/speedometer-history.md",
+            "left_out": sorted(newest["series"]["ms"].keys() - set(shared)),
             "suites": sorted(suites, key=lambda row: (-row["ratio"], row["name"]))}
 
 
 def speed_measure(timed):
-    """The newest Speedometer score, beside Safari's on the same machine."""
+    """The newest score of a benchmark, beside the other browsers' on the same machine."""
     newest = timed["runs"][-1]
     when = datetime.fromisoformat(newest["date"])
-    return {"score": newest["series"]["score"], "scores": {"safari": newest["safari"]["score"]},
+    base = f"scores {newest['base']['score']:.1f}" if "base" in newest else "has no score, because it does not finish every test"
+    return {"score": newest["series"]["score"],
+            "scores": {browser: newest[browser]["score"] for browser in MAJOR if browser in newest},
             "note": f"Higher is better. The median of {newest['series']['rounds']} runs at stage {newest['number']:,}. "
-                    f"Unpatched Servo scores {newest['base']['score']:.1f}. "
+                    f"Unpatched Servo {base}. "
                     f"{newest['machine']['cpu']}, {newest['machine']['os']}, {when.day} {when:%B %Y}."}
 
 
@@ -885,7 +897,8 @@ def build(tentative=False):
 
     features = {name: {**row, "tests": sorted(keep(set(row["tests"])))}
                 for name, row in servo_baseline.load()["features"].items()}
-    timed = speed(json.loads(servo_benchmarks.SPEED.read_text()), index)
+    timed = {name: speed(name, json.loads(path.read_text()), index)
+             for name, path in servo_benchmarks.HISTORIES.items() if path.exists()}
     # The WebGL suite is outside the WPT inventory. It has its own section and one readiness check.
     webgl = webgl_suite(servo_extra_results.load(servo_extra_results.EXTRA / "webgl.tsv.gz"),
                         json.loads((servo_extra_results.EXTRA / "webgl.json").read_text()), index)
@@ -910,12 +923,13 @@ def build(tentative=False):
         "webgl": webgl_measure(webgl),
         **site_measures(sampled := servo_sites.load()),
         "multiprocess": multiprocess_measure(servo_modes.load()),
-        "speedometer": speed_measure(timed),
+        "speedometer": speed_measure(timed["speedometer"]),
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "baseline": baseline_measure(features, {"servo": latest, "ahead": ahead, **browsers}),
-        "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
+        "jetstream": speed_measure(timed["jetstream"]) if "jetstream" in timed
+        else benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
         "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
         "flaky": flaky_measure(servo_flaky.load(), index),
         "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
@@ -983,7 +997,7 @@ def build(tentative=False):
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
         "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
-        "speed": timed,
+        "speed": list(timed.values()),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
