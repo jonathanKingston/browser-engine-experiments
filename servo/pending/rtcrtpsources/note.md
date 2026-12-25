@@ -1,1 +1,0 @@
-**Add `getContributingSources()` and `getSynchronizationSources()` to `RTCRtpReceiver`, on libwebrtc.** It needs `dom_webrtc_transceiver_enabled` and the `libwebrtc` feature. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

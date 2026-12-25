@@ -1,1 +1,0 @@
-**Apply `justify-self` to the static position of absolutely positioned boxes in block containers.** The static position rectangle is as wide as the content box of the block container, and the box was always at its start. Drop when upstream Servo implements this part of CSS Align.

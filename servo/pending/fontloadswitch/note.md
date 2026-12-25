@@ -1,1 +1,0 @@
-**Add a switch for delaying the load event for web fonts.** Stage 1022 waits for them, as other browsers do, although no specification makes a font delay the event. Turn off `compat_web_font_load_event_enabled` to fire `load` without waiting.

@@ -1,1 +1,0 @@
-**Let either element allow a break between words.** Which `word-break` applies between two elements is undefined. Servo used the one after the break. Other browsers break if either element allows it. An exclamation mark also stays with a word after it, as in `!important`. Drop when upstream does this.

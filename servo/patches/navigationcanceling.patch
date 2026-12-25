@@ -1,0 +1,276 @@
+Subject: [PATCH] servo: Cancel navigations when a page asks for that
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 56682e691cd1d2e596c61774b82150734397c211..ce5b97b83ec3b7a1494f2a4fbf1c366141d28b38 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -235,6 +235,8 @@ struct CrashPage {
+ struct PendingApprovalNavigation {
+     /// An outstanding decision is for a previous URL on this pipeline.
+     waiting_for_previous_reply: bool,
++    /// The document has stopped the navigation, so the decision no longer matters.
++    is_canceled: bool,
+     load_data: LoadData,
+     history_behaviour: NavigationHistoryBehavior,
+     target_snapshot_params: TargetSnapshotParams,
+@@ -2297,6 +2299,9 @@ where
+             ScriptToConstellationMessage::AbortLoadUrl => {
+                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
+             },
++            ScriptToConstellationMessage::CancelNavigation => {
++                self.handle_cancel_navigation(webview_id, source_pipeline_id);
++            },
+             ScriptToConstellationMessage::LoadFinished {
+                 aborted,
+                 initial_about_blank,
+@@ -6289,6 +6294,7 @@ where
+         }
+         let mut pending = PendingApprovalNavigation {
+             waiting_for_previous_reply: false,
++            is_canceled: false,
+             load_data,
+             history_behaviour: history_handling,
+             target_snapshot_params,
+@@ -6333,7 +6339,7 @@ where
+             None => return warn!("{}: Attempted to navigate after closure", pipeline_id),
+         };
+ 
+-        if pending.waiting_for_previous_reply {
++        if pending.waiting_for_previous_reply && !pending.is_canceled {
+             if self.get_activity(pipeline_id) == DocumentActivity::FullyActive {
+                 self.schedule_navigation(
+                     webview_id,
+@@ -6346,7 +6352,7 @@ where
+             return;
+         }
+ 
+-        if allowed {
++        if allowed && !pending.is_canceled {
+             self.load_url(
+                 webview_id,
+                 pipeline_id,
+@@ -6592,6 +6598,48 @@ where
+         };
+     }
+ 
++    /// A document has stopped the navigations of its browsing context.
++    /// <https://html.spec.whatwg.org/multipage/#nav-stop>
++    fn handle_cancel_navigation(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
++        let Some(browsing_context) = self
++            .pipelines
++            .get(&pipeline_id)
++            .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
++        else {
++            return;
++        };
++        let browsing_context_id = browsing_context.id;
++        if let Some(pending) = self.pending_approval_navigations.get_mut(&pipeline_id) {
++            pending.is_canceled = true;
++        }
++        // The document may already have been replaced. A traversal is not a navigation.
++        if browsing_context.pipeline_id != pipeline_id ||
++            self.has_pending_traversal(webview_id, browsing_context_id)
++        {
++            return;
++        }
++        // The container of a frame starts its navigations, so it may have one that is not here yet.
++        if let Some(parent) = browsing_context.parent_pipeline_id {
++            self.send_message_to_pipeline(
++                parent,
++                ScriptThreadMessage::CancelIframeNavigation(parent, browsing_context_id),
++                "Navigation canceled after closure",
++            );
++            return;
++        }
++        let pending: Vec<_> = self
++            .webviews
++            .get(&webview_id)
++            .into_iter()
++            .flat_map(|webview| &webview.pending_changes)
++            .filter(|change| change.browsing_context_id == browsing_context_id)
++            .map(|change| change.new_pipeline_id)
++            .collect();
++        for new_pipeline_id in pending {
++            self.handle_abort_load_url_msg(webview_id, new_pipeline_id);
++        }
++    }
++
+     fn is_top_level_pipeline_in_webview(
+         &self,
+         webview_id: WebViewId,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 4d1796b0f53d47a4e750b71653a7b2c6a2e8e6a3..62ce6e10081b4fcc918182b7edab8a7e40fff628 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -189,6 +189,7 @@ mod from_script {
+                     target!("NavigateRemoteBrowsingContext")
+                 },
+                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
++                Self::CancelNavigation => target!("CancelNavigation"),
+                 Self::PostMessage { .. } => target!("PostMessage"),
+                 Self::CheckNavigationTraversal(..) => target!("CheckNavigationTraversal"),
+                 Self::BeforeUnloadListenerAdded => target!("BeforeUnloadListenerAdded"),
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index ca857aff48c1162bcef99b5a0dff577b90ebfdb4..555203a099ebca4a0aa66d7750cfaa9b328ca10b 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -584,6 +584,23 @@ impl HTMLElement {
+         LoadBlocker::terminate(cx, &self.child_navigable().load_blocker);
+     }
+ 
++    /// Cancel the navigation to a document that has not arrived. The constellation answers that
++    /// the load was aborted.
++    /// <https://html.spec.whatwg.org/multipage/#nav-stop>
++    pub(crate) fn cancel_navigation(&self) {
++        let child = self.child_navigable();
++        let (Some(webview_id), Some(pending)) =
++            (child.webview_id.get(), child.pending_pipeline_id.get())
++        else {
++            return;
++        };
++        if Some(pending) == child.pipeline_id.get() {
++            return;
++        }
++        child.pending_navigation.set(false);
++        ScriptThread::abort_navigation(webview_id, pending);
++    }
++
+     fn start_new_pipeline(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index f3c9a90f1641ce58e962c87d13c6c7b047842fae..87ec99fbed13f9e95f648730ccbdc0e3e9461abb 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -295,6 +295,12 @@ impl History {
+         self.navigation
+             .record_scroll(&self.window, self.scroll_restoration.get());
+ 
++        // <https://html.spec.whatwg.org/multipage/#apply-the-history-step>
++        // The ongoing navigation becomes "traversal", which cancels one to another document.
++        if self.window.has_document_navigation() {
++            self.window.cancel_document_navigation();
++        }
++
+         // Steps 5
+         let document = self.window.Document();
+         let old_url = document.url();
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 27ee23915c460e9bedd9ab60d7a734ed5f509c92..2a6c4881f322fb6d41b397780cc146cf995b96ad 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1215,6 +1215,16 @@ impl Window {
+                 .unwrap_or_default()
+     }
+ 
++    /// Cancel the navigation to another document, which may have started at the constellation.
++    pub(crate) fn cancel_document_navigation(&self) {
++        let has_navigation = self.has_document_navigation();
++        self.set_ongoing_navigation();
++        self.loads_another_document.set(false);
++        if has_navigation {
++            self.send_to_constellation(ScriptToConstellationMessage::CancelNavigation);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#nav-stop>
+     pub(crate) fn stop_loading(&self, cx: &mut JSContext) {
+         // 1. Let document be navigable's active document.
+@@ -1225,11 +1235,7 @@ impl Window {
+         //
+         // Note: since the concept of `navigable` is nascent in Servo, for now we only increment the
+         // `ongoing_navigation`(preventing planned form navigations).
+-        //
+-        // TODO: This should also send a `AbortLoadUrl` message (in case the navigation already
+-        // started at the constellation).
+-        self.set_ongoing_navigation();
+-        self.loads_another_document.set(false);
++        self.cancel_document_navigation();
+         if let Some(history) = document.existing_history() {
+             history.navigation_history().abort_ongoing(cx);
+         }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 0d907deca8a2fa0bad8253623d167a944695abde..63a7413e678f1859a06114aa2e5ce51ddb906fd7 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -788,6 +788,20 @@ impl ScriptThread {
+         true
+     }
+ 
++    /// Ask the constellation to drop a navigation to a document that has not arrived.
++    pub(crate) fn abort_navigation(webview_id: WebViewId, pipeline_id: PipelineId) {
++        with_script_thread(|script_thread| {
++            let _ = script_thread
++                .senders
++                .pipeline_to_constellation_sender
++                .send((
++                    webview_id,
++                    pipeline_id,
++                    ScriptToConstellationMessage::AbortLoadUrl,
++                ));
++        })
++    }
++
+     /// Attempt to navigate a global to a javascript: URL. Returns true if a new document is created.
+     /// <https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url>
+     pub(crate) fn navigate_to_javascript_url(
+@@ -2250,6 +2264,18 @@ impl ScriptThread {
+                 history_handling,
+                 target_snapshot_params,
+             ),
++            ScriptThreadMessage::CancelIframeNavigation(
++                parent_pipeline_id,
++                browsing_context_id,
++            ) => {
++                let iframe = self
++                    .documents
++                    .borrow()
++                    .find_iframe(parent_pipeline_id, browsing_context_id);
++                if let Some(iframe) = iframe {
++                    iframe.cancel_navigation();
++                }
++            },
+             ScriptThreadMessage::NavigateServiceWorkerClient(pipeline_id, url) => {
+                 self.handle_navigate_service_worker_client(cx, pipeline_id, url)
+             },
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index 6ba799328b6fd48aa31b1711920951aef3c28f77..a29f648d844d82085619d80f94ae89aa3bf09cd2 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -87,6 +87,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::SetVisibleRect(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateFromRemoteDocument(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
++                ScriptThreadMessage::CancelIframeNavigation(id, _) => Some(*id),
+                 ScriptThreadMessage::NavigateServiceWorkerClient(id, ..) => Some(*id),
+                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
+                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e57ec99a16fecebd51ecf60e1edef82eb767438b..616bcd05c379ac90d9a6ba30677a8128cc8fceb7 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1446,6 +1446,10 @@ pub enum ScriptToConstellationMessage {
+     CloseRemoteBrowsingContext(BrowsingContextId),
+     /// Abort loading after sending a LoadUrl message.
+     AbortLoadUrl,
++    /// Stop the navigations of the browsing context to other documents, except for those of a
++    /// history traversal.
++    /// <https://html.spec.whatwg.org/multipage/#nav-stop>
++    CancelNavigation,
+     /// Post a message to the currently active window of a given browsing context.
+     PostMessage {
+         /// The target of the posted message.
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index abbae6f3311fe11d668b0cb8f8b708abd9186cb7..31968594da76aa4957153ae7b78e7d7a04f65e72 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -258,6 +258,9 @@ pub enum ScriptThreadMessage {
+         NavigationHistoryBehavior,
+         TargetSnapshotParams,
+     ),
++    /// Cancel the navigation of this iframe to a document that has not arrived.
++    /// PipelineId is for the parent, BrowsingContextId is for the nested browsing context
++    CancelIframeNavigation(PipelineId, BrowsingContextId),
+     /// Navigate a document to a URL on behalf of a service worker.
+     /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
+     NavigateServiceWorkerClient(PipelineId, ServoUrl),

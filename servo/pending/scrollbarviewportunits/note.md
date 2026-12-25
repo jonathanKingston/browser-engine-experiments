@@ -1,1 +1,0 @@
-**Leave the scrollbars that the root element always has out of viewport units.** CSS Values 4 says this for `overflow: scroll` and stable gutters. Media queries still include them. Drop with `layoutscrollbars`.

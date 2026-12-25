@@ -1,1 +1,0 @@
-**Follow the whole timeline of an `AudioParam`.** The value is now computed at each frame from all events, also when several are between two frames. This covers `cancelAndHoldAtTime()`, value curves, the end of `setTargetAtTime()`, and the nominal range with a connected input. See [the results](../../notes/safari-gap-media.md#web-audio).

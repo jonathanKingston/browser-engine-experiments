@@ -1,1 +1,0 @@
-**Resolve container queries and units in highlight styles.** If only the style of a highlight used the size of a container, Servo never recorded that size, so the query didn’t match. Drop when upstream does this.

@@ -1,1 +1,0 @@
-**Expose numbers in SVG lengths to Typed OM.** `stroke-width: 2` is a number of user units. Servo stored it as `2px`, so script got a `CSSUnitValue` in pixels and the specified value serialized with a unit. Drop when upstream keeps numbers in the specified value.

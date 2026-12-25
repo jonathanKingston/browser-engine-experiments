@@ -1,1 +1,0 @@
-**Use a fixed gap after a marker image.** The image was followed by a space of the marker’s font. Other browsers leave 7px. `compat_marker_image_spacing_enabled` turns this off. Drop when upstream does this.

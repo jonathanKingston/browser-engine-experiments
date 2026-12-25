@@ -1,1 +1,0 @@
-**Make a `style()` query of `if()` on its own property a cycle.** CSS Values 5 says that the query is false, and Stylo did that. Safari makes the declaration invalid at computed-value time, and `css-values/if-cycle.html` expects it. The switch `compat_if_query_cycles_enabled` turns this off. Drop when CSS Values and the page agree.

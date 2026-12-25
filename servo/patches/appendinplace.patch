@@ -1,0 +1,665 @@
+Subject: [PATCH] layout: keep the boxes before the children appended to a block
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 9ea6abcbd5f7424a36f33cf1d816d2ea4d1e8f85..5f3c68f3c41559d739392a704594f2de4824a8d0 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -41,7 +41,7 @@ use crate::flow::inline::text_run::{SharedTextRunData, TextRun};
+ use crate::flow::inline::{
+     InlineFormattingContext, InlineItem, SharedInlineStyles, WeakInlineItem,
+ };
+-use crate::flow::{BlockLevelBox, BlockLevelCreator};
++use crate::flow::{BlockContainer, BlockLevelBox, BlockLevelCreator};
+ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::fragment_tree::{Fragment, FragmentFlags};
+ use crate::geom::PhysicalSize;
+@@ -54,11 +54,12 @@ use crate::style_ext::{
+ };
+ use crate::table::{TableLevelBox, WeakTableLevelBox};
+ use crate::taffy::{TaffyItemBox, TaffyItemBoxInner};
++use crate::traversal::ChangedChildren;
+ 
+ #[derive(MallocSizeOf)]
+ pub struct PseudoLayoutData {
+-    pseudo: PseudoElement,
+-    data: ArcRefCell<InnerDOMLayoutData>,
++    pub(super) pseudo: PseudoElement,
++    pub(super) data: ArcRefCell<InnerDOMLayoutData>,
+ }
+ 
+ /// The data that is stored in each DOM node that is used by layout.
+@@ -740,6 +741,7 @@ pub(crate) trait NodeExt<'dom> {
+     fn rebuild_box_tree_from_independent_formatting_context(
+         &self,
+         layout_context: &LayoutContext,
++        changed_children: Option<&ChangedChildren<'dom>>,
+     ) -> bool;
+ 
+     /// Whether or not the style of this node indicates that it should be absolutely
+@@ -1146,6 +1148,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+     fn rebuild_box_tree_from_independent_formatting_context(
+         &self,
+         layout_context: &LayoutContext,
++        changed_children: Option<&ChangedChildren<'dom>>,
+     ) -> bool {
+         // Do not run incremental box tree layout at the `<body>` or root element as there
+         // is some special processing that must happen for these elements and it currently
+@@ -1156,12 +1159,14 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+             return false;
+         }
+ 
+-        let layout_box = {
++        let (layout_box, old_pseudo_boxes) = {
+             let Some(mut inner_layout_data) = self.inner_layout_data_mut() else {
+                 return false;
+             };
+-            inner_layout_data.pseudo_boxes.clear();
+-            inner_layout_data.self_box.clone()
++            (
++                inner_layout_data.self_box.clone(),
++                std::mem::take(&mut inner_layout_data.pseudo_boxes),
++            )
+         };
+ 
+         let layout_box = layout_box.borrow();
+@@ -1295,6 +1300,30 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+                         {
+                             return false;
+                         }
++                        if let Some(changed_children) = changed_children &&
++                            let Some(kept_box_count) = contents.boxes_kept_before(
++                                layout_context,
++                                &info,
++                                block,
++                                changed_children,
++                            ) &&
++                            let Some(kept_pseudo_boxes) =
++                                block.anonymous_boxes_kept(kept_box_count, old_pseudo_boxes)
++                        {
++                            if let Some(mut inner_layout_data) = self.inner_layout_data_mut() {
++                                inner_layout_data.pseudo_boxes = kept_pseudo_boxes;
++                            }
++                            let new_boxes = BlockContainer::construct_boxes_after_kept_ones(
++                                layout_context,
++                                &info,
++                                block.propagated_data,
++                                &changed_children.nodes,
++                            );
++                            // The boxes that are kept have this parent already.
++                            BlockContainer::BlockLevelBoxes(new_boxes.clone())
++                                .attached_to_tree(layout_box.downgrade());
++                            return block.rebuild_after(&info, kept_box_count, new_boxes);
++                        }
+                         let contents =
+                             contents.finish(layout_context, &info, None /* first_letter */);
+                         block.rebuild(&info, contents)
+diff --git a/components/layout/dom_traversal.rs b/components/layout/dom_traversal.rs
+index 373edca937eb19f90321dd0654282943d44c2ee0..4779995dfea22d7cbff15ec1e692578e2cf48791 100644
+--- a/components/layout/dom_traversal.rs
++++ b/components/layout/dom_traversal.rs
+@@ -246,29 +246,13 @@ fn traverse_children_of<'dom>(
+     }
+ 
+     for child in children.into_iter().flatten() {
+-        if child.is_text_node() {
+-            let text = child.text_content();
+-            // <https://w3c.github.io/mathml-core/#layout-of-mrow>
+-            // Whitespace separating math boxes doesn't create another item.
+-            // Token and annotation elements lay out their own text normally.
+-            if parent_element_info
+-                .math_layout_element()
+-                .is_some_and(|element| {
+-                    !matches!(
+-                        element.local_name().as_ref(),
+-                        "mi" | "mn" | "mo" | "ms" | "mtext" | "annotation" | "annotation-xml"
+-                    )
+-                }) &&
+-                text.chars().all(char_is_whitespace) &&
+-                !child.text_node_needs_caret_placeholder()
+-            {
+-                continue;
+-            }
+-            let info = NodeAndStyleInfo::new(child, child.style(&context.style_context));
+-            handler.handle_text(&info, text.into());
+-        } else if child.is_element() && rendered_legend != Some(child) {
+-            traverse_element(child, context, handler, rendered_legend);
+-        }
++        traverse_child(
++            parent_element_info,
++            child,
++            context,
++            handler,
++            rendered_legend,
++        );
+     }
+ 
+     if is_element {
+@@ -284,6 +268,55 @@ fn traverse_children_of<'dom>(
+     }
+ }
+ 
++/// Traverse some of the last children of an element and its `::after`, when the boxes of the
++/// other children are kept.
++pub(super) fn traverse_last_children<'dom>(
++    parent_element_info: &NodeAndStyleInfo<'dom>,
++    children: &[ServoLayoutNode<'dom>],
++    context: &LayoutContext,
++    handler: &mut impl TraversalHandler<'dom>,
++) {
++    parent_element_info
++        .node
++        .set_uses_content_attribute_with_attr(false);
++    for child in children {
++        traverse_child(parent_element_info, *child, context, handler, None);
++    }
++    traverse_eager_pseudo_element(PseudoElement::After, parent_element_info, context, handler);
++}
++
++fn traverse_child<'dom>(
++    parent_element_info: &NodeAndStyleInfo<'dom>,
++    child: ServoLayoutNode<'dom>,
++    context: &LayoutContext,
++    handler: &mut impl TraversalHandler<'dom>,
++    rendered_legend: Option<ServoLayoutNode<'dom>>,
++) {
++    if child.is_text_node() {
++        let text = child.text_content();
++        // <https://w3c.github.io/mathml-core/#layout-of-mrow>
++        // Whitespace separating math boxes doesn't create another item.
++        // Token and annotation elements lay out their own text normally.
++        if parent_element_info
++            .math_layout_element()
++            .is_some_and(|element| {
++                !matches!(
++                    element.local_name().as_ref(),
++                    "mi" | "mn" | "mo" | "ms" | "mtext" | "annotation" | "annotation-xml"
++                )
++            }) &&
++            text.chars().all(char_is_whitespace) &&
++            !child.text_node_needs_caret_placeholder()
++        {
++            return;
++        }
++        let info = NodeAndStyleInfo::new(child, child.style(&context.style_context));
++        handler.handle_text(&info, text.into());
++    } else if child.is_element() && rendered_legend != Some(child) {
++        traverse_element(child, context, handler, rendered_legend);
++    }
++}
++
+ fn traverse_element<'dom>(
+     element: ServoLayoutNode<'dom>,
+     context: &LayoutContext,
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index 65cf23115ad5ae47a395912eacb16ece305bcd0c..2e756354e275f0c611865ebe3a1f84069abeeed1 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -2,8 +2,9 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use layout_api::LayoutNode;
++use layout_api::{LayoutElement, LayoutNode};
+ use rayon::iter::{IntoParallelIterator, ParallelIterator};
++use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc;
+ use style::properties::ComputedValues;
+ use style::properties::longhands::list_style_position::computed_value::T as ListStylePosition;
+@@ -26,7 +27,7 @@ use crate::context::LayoutContext;
+ use crate::dom::{BoxSlot, LayoutBox, NodeExt};
+ use crate::dom_traversal::{
+     BoxTreeString, Contents, NodeAndStyleInfo, NonReplacedContents, PseudoElementContentItem,
+-    TraversalHandler,
++    TraversalHandler, traverse_last_children,
+ };
+ use crate::fieldset::is_rendered_legend;
+ use crate::flow::float::FloatBox;
+@@ -45,6 +46,7 @@ use crate::style_ext::{
+     ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayOutside,
+ };
+ use crate::table::{AnonymousTableContent, AnonymousTableContentElement, Table};
++use crate::traversal::ChangedChildren;
+ 
+ impl BlockFormattingContext {
+     pub(crate) fn construct(
+@@ -298,6 +300,22 @@ impl BlockContainer {
+     }
+ }
+ 
++impl BlockContainer {
++    /// Build the boxes for `children`, the last children of a block, and for its `::after`.
++    /// The boxes before them are kept, and end with a block-level box in normal flow.
++    pub(crate) fn construct_boxes_after_kept_ones<'dom>(
++        context: &LayoutContext,
++        info: &NodeAndStyleInfo<'dom>,
++        propagated_data: PropagatedBoxTreeData,
++        children: &[ServoLayoutNode<'dom>],
++    ) -> Vec<ArcRefCell<BlockLevelBox>> {
++        let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
++        builder.have_already_seen_first_formatted_line = true;
++        traverse_last_children(info, children, context, &mut builder);
++        builder.finish_as_block_level_boxes()
++    }
++}
++
+ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
+     pub(crate) fn new(
+         context: &'style LayoutContext,
+@@ -391,8 +409,25 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
+             self.push_block_level_job_for_inline_formatting_context(inline_formatting_context);
+         }
+ 
++        BlockContainer::BlockLevelBoxes(self.finish_block_level_jobs())
++    }
++
++    /// Like [`Self::finish`], but put inline content in a block-level box even if there is
++    /// nothing else.
++    fn finish_as_block_level_boxes(mut self) -> Vec<ArcRefCell<BlockLevelBox>> {
++        debug_assert!(!self.currently_processing_inline_box());
++
++        self.finish_anonymous_table_if_needed();
++        self.finish_anonymous_ruby_if_needed();
++        if let Some(inline_formatting_context) = self.finish_ongoing_inline_formatting_context() {
++            self.push_block_level_job_for_inline_formatting_context(inline_formatting_context);
++        }
++        self.finish_block_level_jobs()
++    }
++
++    fn finish_block_level_jobs(self) -> Vec<ArcRefCell<BlockLevelBox>> {
+         let context = self.context;
+-        let block_level_boxes = if self
++        if self
+             .context
+             .should_parallelize(self.block_level_boxes.len())
+         {
+@@ -405,9 +440,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
+                 .into_iter()
+                 .map(|block_level_job| block_level_job.finish(context))
+                 .collect()
+-        };
+-
+-        BlockContainer::BlockLevelBoxes(block_level_boxes)
++        }
+     }
+ 
+     /// An editing host without in-flow content has a line for the caret.
+@@ -1127,6 +1160,65 @@ impl BlockLevelJob<'_> {
+ }
+ 
+ impl IntermediateBlockContainer {
++    /// How many of the boxes in `block` can be kept when it is built again with this content
++    /// and only `changed_children` need new boxes, or `None` if all must be looked at.
++    ///
++    /// The last one that is kept is a block-level box in normal flow, so no inline content
++    /// or anonymous table before it can take in what follows.
++    pub(crate) fn boxes_kept_before<'dom>(
++        &self,
++        context: &LayoutContext,
++        info: &NodeAndStyleInfo<'dom>,
++        block: &SameFormattingContextBlock,
++        changed_children: &ChangedChildren<'dom>,
++    ) -> Option<usize> {
++        let Self::Deferred {
++            contents: NonReplacedContents::OfElement,
++            is_list_item: false,
++            ..
++        } = self
++        else {
++            return None;
++        };
++        // Whether the boxes that are kept have a float is not known without the others.
++        let BlockContainer::BlockLevelBoxes(boxes) = &block.contents else {
++            return None;
++        };
++        if block.contains_floats ||
++            info.style.get_box().display.inside() == StyloDisplayInside::Ruby ||
++            info.math_layout_element().is_some() ||
++            info.node.is_html_fieldset_element() ||
++            info.node
++                .as_element()
++                .is_none_or(|element| element.is_shadow_host()) ||
++            info.with_pseudo_element(context, PseudoElement::Before)
++                .is_some()
++        {
++            return None;
++        }
++
++        let slot = changed_children
++            .last_unchanged
++            .inner_layout_data()?
++            .self_box
++            .clone();
++        let slot = slot.borrow();
++        let Some(LayoutBox::BlockLevel(last_kept_box)) = &*slot else {
++            return None;
++        };
++        if !matches!(
++            *last_kept_box.borrow(),
++            BlockLevelBox::SameFormattingContextBlock(..) | BlockLevelBox::Independent(..)
++        ) {
++            return None;
++        }
++        // An append leaves few boxes after this one.
++        boxes
++            .iter()
++            .rposition(|block_level_box| block_level_box.ptr_eq(last_kept_box))
++            .map(|index| index + 1)
++    }
++
+     pub(crate) fn finish<'dom>(
+         self,
+         context: &LayoutContext,
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index a64f64efd608cb97c2fe874c9394a4c98175dc2f..304170de0f74af9ce36235f125cf96610ef42e12 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -11,6 +11,7 @@ use std::sync::Arc;
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_arc::Arc as ServoArc;
++use smallvec::SmallVec;
+ use style::Zero;
+ use style::logical_geometry::LogicalAxis;
+ use style::properties::ComputedValues;
+@@ -18,13 +19,15 @@ use style::servo::selector_parser::PseudoElement;
+ use style::values::computed::TextBoxTrim;
+ 
+ use crate::PropagatedBoxTreeData;
++use crate::cell::ArcRefCell;
+ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+ use crate::context::LayoutContext;
++use crate::dom::{LayoutBox, PseudoLayoutData};
+ use crate::dom_traversal::NodeAndStyleInfo;
+ use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
+ use crate::flow::{
+-    BlockContainer, CollapsibleWithParentStartMargin, ContainingBlockPaddingAndBorder,
+-    ResolvedMargins, TrimmedEdges, margin_trim,
++    BlockContainer, BlockLevelBox, CollapsibleWithParentStartMargin,
++    ContainingBlockPaddingAndBorder, ResolvedMargins, TrimmedEdges, margin_trim,
+     solve_containing_block_padding_and_border_for_in_flow_box, solve_margins, trim_margins,
+ };
+ use crate::fragment_tree::{
+@@ -84,11 +87,87 @@ impl SameFormattingContextBlock {
+         self.base.base_fragment_info = node_and_style_info.into();
+         self.base.set_subtree_size(contents.subtree_size() + 1);
+         self.contents = contents;
++        self.clear_after_rebuild(node_and_style_info);
++        ancestors_are_current
++    }
++
++    /// The layout data for the anonymous boxes among the first `kept_box_count` boxes, given
++    /// that of all pseudo-elements, or `None` if there are others than those and `::after`.
++    ///
++    /// Such a box has no element, and is only reached through this one. So lay it out again,
++    /// as something inside may have changed.
++    pub(crate) fn anonymous_boxes_kept(
++        &self,
++        kept_box_count: usize,
++        mut pseudo_boxes: SmallVec<[PseudoLayoutData; 2]>,
++    ) -> Option<SmallVec<[PseudoLayoutData; 2]>> {
++        let BlockContainer::BlockLevelBoxes(boxes) = &self.contents else {
++            return None;
++        };
++        let mut only_known_boxes = true;
++        pseudo_boxes.retain(|pseudo_box| {
++            if pseudo_box.pseudo == PseudoElement::After {
++                return false;
++            }
++            let data = pseudo_box.data.borrow();
++            let slot = data.self_box.borrow();
++            let Some(LayoutBox::BlockLevel(block_level_box)) = &*slot else {
++                only_known_boxes = false;
++                return false;
++            };
++            only_known_boxes &= pseudo_box.pseudo == PseudoElement::ServoAnonymousBox;
++            if boxes[kept_box_count..]
++                .iter()
++                .any(|removed_box| removed_box.ptr_eq(block_level_box))
++            {
++                return false;
++            }
++            block_level_box.borrow().with_base(|base| {
++                base.clear_fragments_and_dirty_fragment_cache();
++                *base.cached_inline_content_size.borrow_mut() = None;
++            });
++            true
++        });
++        only_known_boxes.then_some(pseudo_boxes)
++    }
+ 
++    /// Like [`Self::rebuild`], but keep the first `kept_box_count` boxes and only replace
++    /// those after them. There must not be floats in the boxes that are kept.
++    pub(crate) fn rebuild_after(
++        &mut self,
++        node_and_style_info: &NodeAndStyleInfo,
++        kept_box_count: usize,
++        new_boxes: Vec<ArcRefCell<BlockLevelBox>>,
++    ) -> bool {
++        let BlockContainer::BlockLevelBoxes(boxes) = &mut self.contents else {
++            unreachable!("Kept the block-level boxes of a block without any");
++        };
++        let size = |boxes: &[ArcRefCell<BlockLevelBox>]| -> usize {
++            boxes
++                .iter()
++                .map(|child| child.borrow().subtree_size())
++                .sum()
++        };
++        let subtree_size = (self.base.subtree_size() + size(&new_boxes))
++            .saturating_sub(size(&boxes[kept_box_count..]));
++        let contains_floats = new_boxes
++            .iter()
++            .any(|child| child.borrow().contains_floats());
++        let ancestors_are_current = contains_floats == self.contains_floats;
++        self.contains_floats = contains_floats;
++        boxes.truncate(kept_box_count);
++        boxes.extend(new_boxes);
++
++        self.base.base_fragment_info = node_and_style_info.into();
++        self.base.set_subtree_size(subtree_size);
++        self.clear_after_rebuild(node_and_style_info);
++        ancestors_are_current
++    }
++
++    fn clear_after_rebuild(&mut self, node_and_style_info: &NodeAndStyleInfo) {
+         self.base.clear_fragments_and_dirty_fragment_cache();
+         *self.base.cached_inline_content_size.borrow_mut() = None;
+         self.base.repair_style(&node_and_style_info.style);
+-        ancestors_are_current
+     }
+ 
+     pub(crate) fn layout_style(&self) -> LayoutStyle<'_> {
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index bfc99fce845742df34531c9addacd090eabd7f78..f265970e576f11f1cad3b1e3d0382eef19cc7558 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -460,6 +460,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
+             // any existing layout roots, but they may isolate upward flowing fragment
+             // tree damage.
+             incoming_layout_root_count: layout_roots.len(),
++            changed_children: None,
+         };
+ 
+         damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
+@@ -507,6 +508,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         )
+     };
+ 
++    // From here on, only this tells an append from other changes to the contents.
++    let may_keep_first_children =
++        LayoutDamage::ChildrenAppended.contains(element_damage) && !has_first_line_or_letter_style;
++    if element_damage.contains(LayoutDamage::ChildrenAppended) {
++        element_damage.insert(LayoutDamage::DescendantHasBoxDamage);
++    }
++
+     let has_dirty_descendants;
+     #[expect(unsafe_code)]
+     unsafe {
+@@ -556,6 +564,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         on_element: element_damage,
+         from_children: LayoutDamage::empty(),
+         incoming_layout_root_count: layout_roots.len(),
++        changed_children: None,
+     };
+ 
+     // Depending on the incoming damage, it can be isolated, meaning that some damage
+@@ -567,6 +576,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         layout_context,
+         has_dirty_descendants,
+         damage_for_children,
++        may_keep_first_children,
+         layout_roots,
+     );
+ 
+@@ -591,12 +601,23 @@ impl BoxDamageAction<'_> {
+     }
+ }
+ 
++/// The children of an element that need new boxes, when the boxes of those before them can
++/// be kept without looking at each.
++pub(crate) struct ChangedChildren<'a> {
++    /// The last child element before them.
++    pub last_unchanged: ServoLayoutNode<'a>,
++    /// All nodes after that one.
++    pub nodes: Vec<ServoLayoutNode<'a>>,
++}
++
+ pub(crate) struct ElementDamageSet<'a> {
+     node: ServoLayoutNode<'a>,
+     pub from_parent: LayoutDamage,
+     pub on_element: LayoutDamage,
+     pub from_children: LayoutDamage,
+     pub incoming_layout_root_count: usize,
++    /// The children that changed, if they are known.
++    pub changed_children: Option<ChangedChildren<'a>>,
+ }
+ 
+ impl<'a> ElementDamageSet<'a> {
+@@ -636,6 +657,7 @@ impl<'a> ElementDamageSet<'a> {
+         layout_context: &LayoutContext<'_>,
+         has_dirty_descendants: bool,
+         damage_for_children: LayoutDamage,
++        may_keep_first_children: bool,
+         layout_roots: &mut Vec<LayoutRoot<'a>>,
+     ) {
+         // Propagate damage into children, but only if:
+@@ -648,15 +670,35 @@ impl<'a> ElementDamageSet<'a> {
+         if has_dirty_descendants ||
+             damage_for_children.intersects(LayoutDamage::BoxDamage | LayoutDamage::Relayout)
+         {
++            let mut last_unchanged = None;
++            let mut changed_nodes = Vec::new();
++            let mut found_changed_element = false;
+             for child in self.node.flat_tree_children() {
+                 if child.is_element() {
+-                    self.from_children |= compute_damage_and_rebuild_box_tree_below_dirty_root(
++                    let child_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
+                         layout_context,
+                         child,
+                         damage_for_children,
+                         layout_roots,
+                     );
++                    self.from_children |= child_damage;
++                    found_changed_element |=
++                        child_damage.contains(LayoutDamage::DescendantHasBoxDamage);
++                    if !found_changed_element {
++                        last_unchanged = Some(child);
++                        changed_nodes.clear();
++                        continue;
++                    }
+                 }
++                if may_keep_first_children {
++                    changed_nodes.push(child);
++                }
++            }
++            if may_keep_first_children && let Some(last_unchanged) = last_unchanged {
++                self.changed_children = Some(ChangedChildren {
++                    last_unchanged,
++                    nodes: changed_nodes,
++                });
+             }
+         }
+     }
+@@ -689,7 +731,10 @@ impl<'a> ElementDamageSet<'a> {
+ 
+                 if self
+                     .node
+-                    .rebuild_box_tree_from_independent_formatting_context(layout_context)
++                    .rebuild_box_tree_from_independent_formatting_context(
++                        layout_context,
++                        self.changed_children.as_ref(),
++                    )
+                 {
+                     // In this case, we have rebuilt the box tree from this point and we do not
+                     // have to propagate rebuild box tree damage up the tree any further.
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 2aff96a3260e77f2735e77c749e245dc031026ad..df2fb712f970d68f9ca2e142a46c0272fd98ac90 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -450,7 +450,11 @@ impl Element {
+         restyle.hint.insert(RestyleHint::RESTYLE_SELF);
+         // Text inside the element changes which selectors match only through
+         // tests for content. Any other reason is not recorded.
+-        if damage != NodeDamage::ContentOrHeritage || !doc.only_text_changing() {
++        if !matches!(
++            damage,
++            NodeDamage::ContentOrHeritage | NodeDamage::ChildrenAppended
++        ) || !doc.only_text_changing()
++        {
+             restyle.selectors_may_differ = true;
+         }
+ 
+@@ -467,6 +471,12 @@ impl Element {
+                     .damage
+                     .insert(RestyleDamage::from(LayoutDamage::DescendantHasBoxDamage));
+             },
++            NodeDamage::ChildrenAppended => {
++                doc.note_dirty_element(no_gc, self);
++                restyle
++                    .damage
++                    .insert(RestyleDamage::from(LayoutDamage::ChildrenAppended));
++            },
+             NodeDamage::Other | NodeDamage::SelectorSubtree => {
+                 doc.note_dirty_element(no_gc, self);
+                 if damage == NodeDamage::SelectorSubtree {
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 65d18af20125dcd9cc15c23fbfbe524749218a04..9ce9edb0d4d9386497bec2798c661fbea8aa097b 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -5378,7 +5378,12 @@ impl VirtualMethods for Node {
+         let only_text =
+             document.only_text_changing() || matches!(mutation, ChildrenMutation::ChangeText);
+         document.with_text_change(only_text, || {
+-            document.content_and_heritage_changed(cx.no_gc(), self)
++            if self.is::<Element>() && matches!(mutation, ChildrenMutation::Append { .. }) {
++                self.rev_version_after_mutation(cx.no_gc());
++                self.dirty_for_layout(cx.no_gc(), NodeDamage::ChildrenAppended);
++            } else {
++                document.content_and_heritage_changed(cx.no_gc(), self)
++            }
+         });
+     }
+ 
+@@ -5423,6 +5428,8 @@ pub(crate) enum NodeDamage {
+     /// The node's content or heritage changed, such as the addition or removal of
+     /// children.
+     ContentOrHeritage,
++    /// Children were added after all others.
++    ChildrenAppended,
+     /// Structural selectors on this node or its descendants may match differently.
+     SelectorSubtree,
+     /// Siblings of this node were added or removed. The selectors that this can
+diff --git a/components/shared/layout/layout_damage.rs b/components/shared/layout/layout_damage.rs
+index 08e351f4d2ca263ee5ae27e85adda2533ba43d19..f3c8c4257b89ef45608bd91d84c7fa8762f6d29f 100644
+--- a/components/shared/layout/layout_damage.rs
++++ b/components/shared/layout/layout_damage.rs
+@@ -32,6 +32,10 @@ bitflags! {
+         /// is used when a box's content (such as text content) changes or a descendant
+         /// has box damage ([`Self::BOX_DAMAGE`]).
+         const DescendantHasBoxDamage = 0b0011_1111_1111_0000;
++        /// Children were added after all others, and nothing else changed. This is a part of
++        /// [`Self::DescendantHasBoxDamage`], so together with any other box damage it means
++        /// that the contents of the box changed in some way.
++        const ChildrenAppended = 0b0000_0000_0001_0000;
+         /// Rebuild this box, all of its ancestors and all of its descendants. This is the
+         /// most a box can be damaged.
+         const BoxDamage = 0b1111_1111_1111_0000;

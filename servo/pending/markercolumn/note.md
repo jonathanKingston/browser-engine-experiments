@@ -1,1 +1,0 @@
-**Keep an outside marker in the column of its line.** When the first line of a list item moves to the next column, the marker stayed at the end of the previous one. Drop when upstream Servo fragments markers together with their line.

@@ -1,1 +1,0 @@
-**Keep `@page` descriptors off ordinary styles.** `size` and `page-orientation` were attributes of every `CSSStyleDeclaration`, but [CSSOM](https://drafts.csswg.org/cssom/#cssom-csspagedescriptors) only has them on `CSSPageDescriptors`. Drop with `atpage`.

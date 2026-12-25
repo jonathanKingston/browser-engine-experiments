@@ -1,1 +1,0 @@
-**Visit an open popover right after the button that opened it.** Tab followed the order of the document, so a popover elsewhere on the page came too early or too late. It is now a focus scope of its button, as the HTML standard says. Drop when upstream Servo does this.

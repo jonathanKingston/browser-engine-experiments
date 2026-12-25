@@ -1,1 +1,0 @@
-**Take `responseStart` from the first byte.** It was the time at which all headers had been read, so it could be later than for other browsers, and equal to `responseEnd` for a small response. Over HTTP/1 it now is the time of the first byte. HTTP/2 is unchanged. Fixes `worker-performance.worker.html`. Send upstream.

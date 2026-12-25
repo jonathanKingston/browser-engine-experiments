@@ -1,1 +1,0 @@
-**Update the accessibility tree when a shadow root loses a child.** A change to the children of a shadow root was noted on the root, which is not in the accessibility tree. Its host kept an old list of children, and moving a child out of the shadow root caused a panic. The host is updated now. Drop when upstream fixes this.

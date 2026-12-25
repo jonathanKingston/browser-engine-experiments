@@ -1,1 +1,0 @@
-**Break long words in a textarea.** A word wider than the box ran out of it and made it scroll sideways. The style sheet now has the `overflow-wrap: break-word` that every browser has. Fixes `input-text-scroll-event-when-using-arrow-keys.html`. Send upstream.

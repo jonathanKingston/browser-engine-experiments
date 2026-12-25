@@ -1,1 +1,0 @@
-**Let empty grid items make growth limits finite.** When an item spans several tracks and adds no size, a track with an infinite growth limit now gets its base size as its limit, as the last part of the spec's algorithm says. Taffy left the limit infinite, so the track could take all the free space in the maximize step. Drop when upstream sets the limit.

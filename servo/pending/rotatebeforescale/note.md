@@ -1,1 +1,0 @@
-**Apply `rotate` before `scale`.** The individual transform properties apply as `translate`, `rotate`, `scale`. Servo had the last two in the wrong order, which only shows with both properties and a different scale for each axis. Drop when upstream swaps them.

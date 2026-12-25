@@ -1,1 +1,0 @@
-**Say why a navigation API call fails.** The exceptions of `Navigation`, `NavigateEvent` and the precommit controller, and one of `window.open()`, had no message. Servo’s tidy check rejects new ones without.

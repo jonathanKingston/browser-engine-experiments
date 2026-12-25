@@ -1,1 +1,0 @@
-**Let dedicated and shared workers wait.** `Atomics.wait()` blocks in dedicated and shared workers, as the agents that HTML gives them allow. It threw a `TypeError` in every worker. Terminating the worker ends the wait.

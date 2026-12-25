@@ -1,1 +1,0 @@
-**Keep a fixed box with `safe` alignment and a `position-area` in the viewport.** Default overflow alignment lets the box extend past the end of a page that scrolls, but scrolling never shows more of a fixed box. Drop when upstream Servo has the overflow limits of CSS Align.

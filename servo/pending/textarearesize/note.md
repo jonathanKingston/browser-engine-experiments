@@ -1,1 +1,0 @@
-**Make text areas resizable by default.** Every other browser has `resize: both` on `textarea`, and the HTML rendering section suggests it. `resizehandle` draws the grip and handles the drag. Drop when upstream adds the rule with `resize`.

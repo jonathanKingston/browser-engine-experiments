@@ -1,1 +1,0 @@
-**Support `white-space-trim`.** It discards the collapsible white space before, after or inside an element, and is a part of the `white-space` shorthand. The spaces are dropped while boxes are built, so a change of the property rebuilds the parent. Drop when upstream does this.

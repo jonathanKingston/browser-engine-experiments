@@ -1,1 +1,0 @@
-**Restyle an element when an attribute that its `::marker` reads changes.** Only the styles of the element and its eager pseudo-elements were checked for `attr()`. Drop when upstream Servo tracks attributes for markers.

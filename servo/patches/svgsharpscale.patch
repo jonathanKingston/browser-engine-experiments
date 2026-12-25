@@ -1,0 +1,545 @@
+Subject: [PATCH] servo: Draw SVG images at the scale of a transform
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index b40cb8e35793b67eecf9eea03a758940c29956aa..cee9121553262c8271bf45d34721f17e2d9e9eed 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -121,6 +121,7 @@ mod mask;
+ mod paint_timing_handler;
+ pub(crate) mod paint_traversal;
+ mod painted_region;
++mod scaled_vector_images;
+ mod scroll_anchoring;
+ mod scroll_snap;
+ mod scrollbar;
+@@ -138,6 +139,7 @@ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest, cursor};
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+ };
++pub(crate) use scaled_vector_images::ScaledVectorImages;
+ pub(crate) use scroll_anchoring::{ScrollAnchoringState, ScrollAnchoringSuppressions};
+ pub(crate) use scroll_snap::ScrollSnapState;
+ pub(crate) use skip_ink::SkipInkCache;
+@@ -312,6 +314,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// Where the last painting interrupted decoration lines.
+     skip_ink_cache: &'a mut SkipInkCache,
+ 
++    /// The vector images that are drawn for the scale of a transform.
++    scaled_vector_images: &'a mut ScaledVectorImages,
++
+     /// How many more colors may be mixed for `palette-mix()` in this display list.
+     remaining_mixed_palette_colors: usize,
+ 
+@@ -407,6 +412,7 @@ impl DisplayListBuilder<'_> {
+         cross_origin_frames: &FxHashSet<PipelineId>,
+         svg_masks: &SVGMasks,
+         is_iframe: bool,
++        scaled_vector_images: &mut ScaledVectorImages,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -464,6 +470,7 @@ impl DisplayListBuilder<'_> {
+             remaining_color_glyph_layers: MAX_COLOR_GLYPH_LAYERS,
+             color_glyph_images,
+             skip_ink_cache,
++            scaled_vector_images,
+             remaining_mixed_palette_colors: MAX_MIXED_PALETTE_COLORS,
+             font_palette_values,
+             font_context,
+@@ -1969,7 +1976,24 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+                 .check_if_paintable(rect, state.accumulated_opacity);
+         }
+ 
+-        if let Some(image_key) = fragment.image_key {
++        if let Some(mut image_key) = fragment.image_key {
++            if let Some(drawing) = &fragment.vector_image &&
++                let Some(tag) = fragment.base.tag
++            {
++                let transform = self
++                    .paint_info
++                    .scroll_tree
++                    .cumulative_node_to_root_transform(state.spatial_id);
++                image_key = self
++                    .scaled_vector_images
++                    .get(
++                        &self.image_resolver,
++                        drawing,
++                        tag.node,
++                        &transform.to_transform(),
++                    )
++                    .unwrap_or(image_key);
++            }
+             self.wr().push_image(
+                 &common,
+                 rect,
+@@ -5129,6 +5153,7 @@ pub(crate) fn image_raster_size<U>(
+         css_width: Au::from_f32_px(size.width),
+         css_height: Au::from_f32_px(size.height),
+         zoomed_pixel: Au::from_f32_px(zoom.value()),
++        for_transform: false,
+     }
+ }
+ 
+diff --git a/components/layout/display_list/scaled_vector_images.rs b/components/layout/display_list/scaled_vector_images.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ef3f20962345f9db4b3d1bf11cd5e3f37fa813c
+--- /dev/null
++++ b/components/layout/display_list/scaled_vector_images.rs
+@@ -0,0 +1,126 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Vector images at the scale of a CSS transform. Layout draws them for a transform that does
++//! not scale, which is blurry when WebRender makes the image larger.
++
++use app_units::Au;
++use net_traits::image_cache::{ImageCache, PendingImageId, RasterizationSize};
++use rustc_hash::FxHashMap;
++use style::dom::OpaqueNode;
++use webrender_api::ImageKey;
++use webrender_api::units::LayoutTransform;
++
++use crate::context::ImageResolver;
++use crate::fragment_tree::VectorImageDrawing;
++
++/// The largest number of pixels in an image that is larger because of a transform.
++const MAX_PIXELS: f32 = (1 << 23) as f32;
++
++struct ScaledVectorImage {
++    /// This is missing until the image has been drawn.
++    key: Option<ImageKey>,
++    /// The last display list that this was for.
++    last_used: usize,
++}
++
++#[derive(Default)]
++pub(crate) struct ScaledVectorImages {
++    images: FxHashMap<(PendingImageId, RasterizationSize), ScaledVectorImage>,
++    /// Counts the display lists.
++    display_list: usize,
++}
++
++impl ScaledVectorImages {
++    /// Prepare for a new display list.
++    pub(crate) fn begin(&mut self) {
++        self.display_list += 1;
++    }
++
++    /// The image to show instead of the one from layout, if there is a better one.
++    pub(crate) fn get(
++        &mut self,
++        image_resolver: &ImageResolver,
++        drawing: &VectorImageDrawing,
++        node: OpaqueNode,
++        transform: &LayoutTransform,
++    ) -> Option<ImageKey> {
++        let size = scaled_size(drawing.size, transform)?;
++        let draw = |size| ScaledVectorImage {
++            key: image_resolver
++                .rasterize_vector_image(drawing.id, size, node, drawing.svg_id)
++                .and_then(|image| image.id),
++            last_used: self.display_list,
++        };
++        // While a transform changes, only draw the image again once the last one is finished.
++        let mut is_drawing_other_size = false;
++        for ((id, other_size), image) in &mut self.images {
++            if *id == drawing.id && *other_size != size && image.key.is_none() {
++                *image = draw(*other_size);
++                is_drawing_other_size |= image.key.is_none();
++            }
++        }
++        if !is_drawing_other_size || self.images.contains_key(&(drawing.id, size)) {
++            let image = draw(size);
++            let key = image.key;
++            self.images.insert((drawing.id, size), image);
++            if key.is_some() {
++                return key;
++            }
++        }
++        // The image for the last transform is better than a blurry one.
++        let (_, previous) = self
++            .images
++            .iter_mut()
++            .filter(|((id, other_size), image)| {
++                *id == drawing.id &&
++                    other_size.css_width == size.css_width &&
++                    other_size.css_height == size.css_height &&
++                    image.key.is_some()
++            })
++            .max_by_key(|(_, image)| image.last_used)?;
++        previous.last_used = self.display_list;
++        previous.key
++    }
++
++    /// Forget the images that neither this display list nor the last one has.
++    pub(crate) fn remove_unused(&mut self, image_cache: &dyn ImageCache) {
++        let oldest = self.display_list.saturating_sub(1);
++        let unused = self.images.extract_if(|_, image| image.last_used < oldest);
++        for ((id, size), _) in unused {
++            image_cache.evict_vector_image_rasterization(id, size);
++        }
++    }
++}
++
++/// The size to draw an image in for a transform, unless the image from layout has that size.
++fn scaled_size(size: RasterizationSize, transform: &LayoutTransform) -> Option<RasterizationSize> {
++    let has_perspective = transform.m14 != 0. || transform.m24 != 0. || transform.m44 != 1.;
++    if has_perspective {
++        return None;
++    }
++    let (width, height) = (size.width.to_f32_px(), size.height.to_f32_px());
++    let mut scaled_width = width * f32::hypot(transform.m11, transform.m12);
++    let mut scaled_height = height * f32::hypot(transform.m21, transform.m22);
++    let pixels = scaled_width * scaled_height;
++    // This also is for a scale that is not a number.
++    if !(pixels > 0. && pixels.is_finite()) {
++        return None;
++    }
++    let limit = MAX_PIXELS.max(width * height);
++    if pixels > limit {
++        let reduction = (limit / pixels).sqrt();
++        scaled_width *= reduction;
++        scaled_height *= reduction;
++    }
++    let scaled = RasterizationSize {
++        width: Au::from_px((scaled_width.round() as i32).max(1)),
++        height: Au::from_px((scaled_height.round() as i32).max(1)),
++        for_transform: true,
++        ..size
++    };
++    let is_same = scaled.width.to_nearest_px() == size.width.to_nearest_px() &&
++        scaled.height.to_nearest_px() == size.height.to_nearest_px();
++    (!is_same).then_some(scaled)
++}
+diff --git a/components/layout/foreign_object.rs b/components/layout/foreign_object.rs
+index fe1207a7a5614d3a59b8f722a9e61cc8099ee9e2..45b0102515f60bedaeb2b59e91a898fec12f02bd 100644
+--- a/components/layout/foreign_object.rs
++++ b/components/layout/foreign_object.rs
+@@ -235,7 +235,7 @@ impl ImageLayer {
+         svg: &LayoutBoxBase,
+         size: PhysicalSize<Au>,
+     ) -> Option<Fragment> {
+-        let image_key = svg_image_key(
++        let (image_key, vector_image) = svg_image_key(
+             layout_context,
+             &svg.style,
+             &self.image,
+@@ -248,6 +248,8 @@ impl ImageLayer {
+             selected_style: svg.style.clone().into(),
+             clip: PhysicalRect::new(PhysicalPoint::origin(), size),
+             image_key: Some(image_key),
++            generated_image: None,
++            vector_image: Some(vector_image),
+             showing_broken_image_icon: false,
+             url: None,
+             load_time: None,
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 5f71713b996216aa7706f2a50013be1c7cd414c9..26d02c05a265668bd4dbc3cc0771ac2f19441cee 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -12,6 +12,7 @@ use euclid::{Point2D, Rect, Size2D};
+ use fonts::{FontRef, ShapedTextSlice};
+ use layout_api::BoxAreaType;
+ use malloc_size_of_derive::MallocSizeOf;
++use net_traits::image_cache::{RasterizationSize, VectorImage, VectorImageId};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{PipelineId, ScrollTreeNodeId};
+@@ -24,6 +25,7 @@ use style::properties::ComputedValues;
+ use style::values::computed::Image as ComputedImage;
+ use style_traits::CSSPixel;
+ use unicode_script::Script;
++use uuid::Uuid;
+ use webrender_api::{FontInstanceKey, ImageKey};
+ 
+ use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
+@@ -178,6 +180,24 @@ pub(crate) struct TextFragment {
+     pub text_overflow: Option<TextOverflowEffect>,
+ }
+ 
++/// What the image cache needs to draw a vector image again in another size.
++#[derive(MallocSizeOf)]
++pub(crate) struct VectorImageDrawing {
++    pub id: VectorImageId,
++    pub svg_id: Option<Uuid>,
++    pub size: RasterizationSize,
++}
++
++impl VectorImageDrawing {
++    pub(crate) fn new(image: &VectorImage, size: RasterizationSize) -> Self {
++        Self {
++            id: image.id,
++            svg_id: image.svg_id,
++            size,
++        }
++    }
++}
++
+ #[derive(MallocSizeOf)]
+ pub(crate) struct ImageFragment {
+     pub base: BaseFragment,
+@@ -187,6 +207,8 @@ pub(crate) struct ImageFragment {
+     /// An image that the display list draws, such as a gradient.
+     #[conditional_malloc_size_of]
+     pub generated_image: Option<Arc<ComputedImage>>,
++    /// How the image was drawn, if it is a vector image.
++    pub vector_image: Option<VectorImageDrawing>,
+     pub showing_broken_image_icon: bool,
+     pub url: Option<ServoUrl>,
+     pub load_time: Option<CrossProcessInstant>,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 0f84dccc399b6fc97f0f074373cfea378257f8b7..8448c4c0e2fbb40ee01fc53acb2f9180db9acd7e 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -122,8 +122,8 @@ use crate::context::{
+ use crate::counters::{CounterValues, affects_counters, rebuild_marker};
+ use crate::display_list::{
+     CapturedNodes, ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest,
+-    PaintTimingHandler, ScrollAnchoringState, ScrollSnapState, SkipInkCache, SnapshotAreaCollector,
+-    StackingContextTree, TextHighlight, TopLayerContents, cursor,
++    PaintTimingHandler, ScaledVectorImages, ScrollAnchoringState, ScrollSnapState, SkipInkCache,
++    SnapshotAreaCollector, StackingContextTree, TextHighlight, TopLayerContents, cursor,
+ };
+ use crate::dom::NodeExt;
+ use crate::flow::inline::text_transform::transform_text;
+@@ -520,6 +520,9 @@ pub struct LayoutThread {
+     /// Where the last painting interrupted decoration lines.
+     skip_ink_cache: RefCell<SkipInkCache>,
+ 
++    /// The vector images that are drawn for the scale of a transform.
++    scaled_vector_images: RefCell<ScaledVectorImages>,
++
+     /// Handler for all Paint Timings
+     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
+ 
+@@ -1879,6 +1882,7 @@ impl LayoutThread {
+             font_palette_values: Default::default(),
+             color_glyph_images: Default::default(),
+             skip_ink_cache: Default::default(),
++            scaled_vector_images: Default::default(),
+             paint_timing_handler: Default::default(),
+             pending_container_timing_records: Default::default(),
+             user_stylesheets: config.user_stylesheets,
+@@ -3315,6 +3319,8 @@ impl LayoutThread {
+ 
+         let mut color_glyph_images = self.color_glyph_images.borrow_mut();
+         color_glyph_images.begin();
++        let mut scaled_vector_images = self.scaled_vector_images.borrow_mut();
++        scaled_vector_images.begin();
+ 
+         let is_view_transition_capture = !self.view_transition_captures.is_empty() &&
+             reflow_request.reflow_goal ==
+@@ -3358,6 +3364,7 @@ impl LayoutThread {
+                 &self.cross_origin_frames,
+                 &self.svg_masks,
+                 self.is_iframe,
++                &mut scaled_vector_images,
+             );
+             self.paint_color_glyph_images(&mut color_glyph_images);
+             self.paint_api.send_display_list(
+@@ -3388,6 +3395,7 @@ impl LayoutThread {
+             &self.cross_origin_frames,
+             &self.svg_masks,
+             self.is_iframe,
++            &mut scaled_vector_images,
+         );
+         self.paint_color_glyph_images(&mut color_glyph_images);
+ 
+@@ -3434,6 +3442,7 @@ impl LayoutThread {
+             }
+         }
+         self.update_images(color_glyph_images.remove_unused());
++        scaled_vector_images.remove_unused(&*image_resolver.image_cache);
+ 
+         let (keys, instance_keys) = self
+             .font_context
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index e845759ed55b831a25a010cbde16b21e9fac9ba8..32c0f2e77ef3bfd3847bb6faeb01337b2bb441a3 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -44,7 +44,7 @@ use crate::context::{ImageResolver, LayoutContext, LayoutImageCacheResult};
+ use crate::dom::NodeExt;
+ use crate::fragment_tree::{
+     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
+-    FragmentChildren, FragmentFlags, IFrameFragment, ImageFragment,
++    FragmentChildren, FragmentFlags, IFrameFragment, ImageFragment, VectorImageDrawing,
+ };
+ use crate::geom::{
+     LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+@@ -306,7 +306,7 @@ pub(crate) fn svg_image_key(
+     image: &VectorImage,
+     node: OpaqueNode,
+     size: PhysicalSize<Au>,
+-) -> Option<ImageKey> {
++) -> Option<(ImageKey, VectorImageDrawing)> {
+     let scale = layout_context.style_context.device_pixel_ratio();
+     // Match the nearest-pixel viewport used by the SVG renderer.
+     // Truncating here resamples a fractional CSS box twice.
+@@ -318,10 +318,11 @@ pub(crate) fn svg_image_key(
+         zoomed_pixel: Au::from_f32_px(style.effective_zoom.value()),
+         ..raster_size.into()
+     };
+-    layout_context
++    let key = layout_context
+         .image_resolver
+         .rasterize_vector_image(image.id, size, node, image.svg_id)?
+-        .id
++        .id?;
++    Some((key, VectorImageDrawing::new(image, size)))
+ }
+ 
+ impl ReplacedContentKind {
+@@ -848,19 +849,25 @@ impl ReplacedContents {
+                 css_width: object_fit_size.width,
+                 css_height: object_fit_size.height,
+                 zoomed_pixel: Au::from_f32_px(style.effective_zoom.value()),
++                for_transform: false,
+             };
+-            layout_context.image_resolver.image_key_from_cached_image(
++            let key = layout_context.image_resolver.image_key_from_cached_image(
+                 image,
+                 size,
+                 self.base_fragment_info.tag.map(|tag| tag.node),
+-            )
++            )?;
++            let vector_image = match image {
++                Image::Vector(image) => Some(VectorImageDrawing::new(image, size)),
++                Image::Raster(_) => None,
++            };
++            Some((key, vector_image))
+         };
+         match &self.kind {
+             ReplacedContentKind::Image(image_info) => image_info
+                 .image
+                 .as_ref()
+                 .and_then(image_key)
+-                .map(|image_key| {
++                .map(|(image_key, vector_image)| {
+                     FragmentAndLogicalRect::new(
+                         Fragment::Image(Arc::new(ImageFragment {
+                             base,
+@@ -868,6 +875,7 @@ impl ReplacedContents {
+                             clip,
+                             image_key: Some(image_key),
+                             generated_image: None,
++                            vector_image,
+                             showing_broken_image_icon: image_info.showing_broken_image_icon,
+                             url: image_info.url.clone(),
+                             load_time: image_info.load_time,
+@@ -889,6 +897,7 @@ impl ReplacedContents {
+                         clip,
+                         image_key: None,
+                         generated_image: Some(image.clone()),
++                        vector_image: None,
+                         showing_broken_image_icon: false,
+                         url: None,
+                         load_time: None,
+@@ -903,16 +912,18 @@ impl ReplacedContents {
+                 )]
+             },
+             ReplacedContentKind::Video(video_info) => {
++                let (image_key, vector_image) = match &video_info.vector_poster {
++                    Some(poster) => image_key(poster).unzip(),
++                    None => (video_info.image_key, None),
++                };
+                 vec![FragmentAndLogicalRect::new(
+                     Fragment::Image(Arc::new(ImageFragment {
+                         base,
+                         style: style.clone().into(),
+                         clip,
+-                        image_key: match &video_info.vector_poster {
+-                            Some(poster) => image_key(poster),
+-                            None => video_info.image_key,
+-                        },
++                        image_key,
+                         generated_image: None,
++                        vector_image: vector_image.flatten(),
+                         showing_broken_image_icon: false,
+                         url: video_info.poster_or_src_url.clone(),
+                         load_time: video_info.frame_load_time,
+@@ -932,6 +943,7 @@ impl ReplacedContents {
+                         clip,
+                         image_key: Some(*image_key),
+                         generated_image: None,
++                        vector_image: None,
+                         showing_broken_image_icon: false,
+                         url: None,
+                         load_time: None,
+@@ -1000,6 +1012,7 @@ impl ReplacedContents {
+                         clip,
+                         image_key: Some(image_key),
+                         generated_image: None,
++                        vector_image: None,
+                         showing_broken_image_icon: false,
+                         url: None,
+                         load_time: None,
+@@ -1037,7 +1050,7 @@ impl ReplacedContents {
+                 let is_empty_svg_element = !vector_image.metadata.has_content;
+ 
+                 svg_image_key(layout_context, style, vector_image, tag.node, rect.size)
+-                    .map(|image_key| {
++                    .map(|(image_key, vector_image)| {
+                         FragmentAndLogicalRect::new(
+                             Fragment::Image(Arc::new(ImageFragment {
+                                 base,
+@@ -1045,6 +1058,7 @@ impl ReplacedContents {
+                                 clip,
+                                 image_key: Some(image_key),
+                                 generated_image: None,
++                                vector_image: Some(vector_image),
+                                 showing_broken_image_icon: false,
+                                 url: None,
+                                 load_time: None,
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 76607c88d2bfad72707efa4b8e4eddc3147c1306..7e22a14b2b76212bb4ed791896e872dc403f02a8 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -1535,6 +1535,16 @@ impl ImageCache for ImageCacheImpl {
+         store.remove_loaded_image(url, origin, cors_setting);
+     }
+ 
++    fn evict_vector_image_rasterization(&self, image_id: PendingImageId, size: RasterizationSize) {
++        let cancelled = self
++            .store
++            .lock()
++            .remove_rasterized_vector_image(&image_id, &size);
++        if let Some(mut task) = cancelled {
++            task.notify_listeners(image_id, size);
++        }
++    }
++
+     fn evict_rasterized_image(&self, svg_id: &Uuid) {
+         let mut cancelled = Vec::new();
+         {
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 68cae1ac37ed31f330307892eef860c423b1a7cc..d30638a6b89d38ec635b41d814df7f651def99ae 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -240,6 +240,8 @@ pub struct RasterizationSize {
+     pub css_height: Au,
+     /// The size of a CSS pixel with the used `zoom`. A non-scaling stroke grows with it.
+     pub zoomed_pixel: Au,
++    /// Whether this is for the scale of a CSS transform. Such drawings have their own lifetime.
++    pub for_transform: bool,
+ }
+ 
+ impl From<DeviceIntSize> for RasterizationSize {
+@@ -250,6 +252,7 @@ impl From<DeviceIntSize> for RasterizationSize {
+             css_width: Au::from_px(size.width),
+             css_height: Au::from_px(size.height),
+             zoomed_pixel: Au::from_px(1),
++            for_transform: false,
+         }
+     }
+ }
+@@ -406,6 +409,9 @@ pub trait ImageCache: Sync + Send {
+         callback: ImageCacheResponseCallback,
+     );
+ 
++    /// Remove one drawing of a vector image. Nothing can show it anymore.
++    fn evict_vector_image_rasterization(&self, image_id: PendingImageId, size: RasterizationSize);
++
+     /// Removes the rasterized image from the image_cache, identified by the id of the SVG
+     fn evict_rasterized_image(&self, svg_id: &Uuid);
+ 

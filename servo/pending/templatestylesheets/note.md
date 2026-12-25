@@ -1,1 +1,0 @@
-**Keep constructed stylesheets in templates.** A shadow root lost its `adoptedStyleSheets` when its host moved into or out of a `template`, whose contents have another document. Script cannot reach that document, so the sheets now stay. Drop when upstream follows the discussion in WICG/construct-stylesheets#133.

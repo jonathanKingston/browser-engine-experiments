@@ -1,1 +1,0 @@
-**Count edges and collapsed margins in the scrollable overflow.** Boxes without an area can extend the scrollable area, and boxes that only touch its unreachable side don't. Drop when upstream Servo computes the same area.

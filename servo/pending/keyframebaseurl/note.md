@@ -1,1 +1,0 @@
-**Resolve URLs in `element.animate()` against the base URL.** URLs in the keyframes of script animations used the URL of the document and ignored a `base` element. Drop when upstream uses the base URL of the document.

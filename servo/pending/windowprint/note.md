@@ -1,1 +1,0 @@
-**Add `window.print()`.** It fires `beforeprint` and `afterprint` as in the [printing steps](https://html.spec.whatwg.org/multipage/#printing-steps), and waits for the page to load. Servo cannot print, so nothing else happens. `compat_window_print_enabled` controls it. Drop when upstream can print.

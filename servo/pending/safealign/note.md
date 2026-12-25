@@ -1,1 +1,0 @@
-**Parse `safe normal`, and apply `safe` within the limits of the containing block.** An absolutely positioned box with `safe` alignment now gets the same limits as default overflow alignment. A containing block that scrolls has no limit at its end. Drop when upstream Servo supports the overflow limits.

@@ -1,1 +1,0 @@
-**Give `about:blank` documents the cookies of their creator.** `document.cookie` was empty there and in `srcdoc` documents. Other browsers have the creator's cookies. `compat_about_document_cookies_enabled` turns this off.

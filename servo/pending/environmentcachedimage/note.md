@@ -1,1 +1,0 @@
-**Use a cached image for an environment change.** The pending request never got the image that was already in the cache, so the change was lost. Drop when upstream sets the image of the pending request.

@@ -1,1 +1,0 @@
-**Fix the inner and margin edges of `corner-shape`.** A float with a `shape-outside` box did not use larger radii for its margin edge, and the smooth edge of the box left a trace outside of a cut corner. Notches that meet in a line now still have an area for floats. Drop when upstream paints `corner-shape`.

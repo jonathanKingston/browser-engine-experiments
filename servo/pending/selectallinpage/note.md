@@ -1,1 +1,0 @@
-**Say what `document.execCommand("selectAll")` selects.** This entry added the command too, until `selectallcommand` of the HTML entries did the same. What is left is the comment that explains it, because the rest of the batch was measured on top of this entry. Drop when upstream supports the command.

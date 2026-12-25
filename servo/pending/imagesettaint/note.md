@@ -1,1 +1,0 @@
-**Reject `image-set()` options whose resolution or type comes from `attr()`.** Only the URL was checked, but the option that loads also reveals the value of the attribute. Drop when upstream Stylo checks the whole option.

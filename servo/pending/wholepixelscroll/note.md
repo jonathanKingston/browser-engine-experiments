@@ -1,1 +1,0 @@
-**Scroll to whole device pixels.** `scrollIntoView()` and focus could scroll to half a pixel, which moved what was painted by a pixel. Other browsers round the position. Drop when upstream Servo does this.

@@ -1,1 +1,0 @@
-**Paint gradients at right angles without slope.** The sine of 180 degrees is not zero in floating point, so a gradient at `90deg` had a tiny slope and could differ from `to right` by one step. Drop when upstream snaps right angles.

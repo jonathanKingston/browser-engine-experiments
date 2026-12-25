@@ -1,1 +1,0 @@
-**Support `link.sizes`.** It was undefined, so a script that read its length or called `contains()` on it threw. It is now the token list of the `sizes` attribute, as [HTML](https://html.spec.whatwg.org/multipage/semantics.html#dom-link-sizes) says. On 566 pages, two more subtests pass and nothing is lost. Drop when upstream supports it.

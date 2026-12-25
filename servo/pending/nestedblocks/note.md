@@ -1,1 +1,0 @@
-**Parse rules that are nested deeply.** The `cssparser` crate stops at 75 nested blocks, a limit that is meant for values, so deeper rules were dropped. Stylesheets now allow 100. Drop when upstream raises the limit for rules.

@@ -1,1 +1,0 @@
-**Close the IndexedDB connections of a process that ended.** Its open connections blocked upgrades and deletions in other processes, and its transactions stayed active. Each open request now names its process, and the storage thread closes that process's connections and aborts its transactions. [Causes and checks](notes/multiprocess.md#when-a-process-ends).

@@ -1,1 +1,0 @@
-**Deliver the messages of a `BroadcastChannel` in one order.** The channels in the window of the sender got them first, before older channels elsewhere. A window that is gone no longer sends any. Send upstream.

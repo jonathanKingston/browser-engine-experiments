@@ -1,1 +1,0 @@
-**Apply the color profiles of images.** Convert images with an ICC profile or a PNG `cICP` chunk to sRGB. A still image that has colors outside sRGB also keeps its pixels in Display P3, which a canvas with that color space draws. Images with an HDR transfer function are left as they were.

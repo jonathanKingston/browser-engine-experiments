@@ -1,1 +1,0 @@
-**Decode `rec2020` colors with a gamma of 2.4.** CSS Color 4 changed the transfer function from the camera curve of BT.2020 to the display curve of BT.1886. Mid tones become darker. Drop when Stylo follows the current draft.

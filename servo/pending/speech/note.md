@@ -1,1 +1,0 @@
-**Speak with `speechSynthesis`.** It uses `espeak-ng` on Linux if that is installed, and `say` on macOS. There are no voices otherwise. Speech recognition stays off, since there is no engine for it. See [the results](../../notes/safari-gap-media.md#smaller-features).

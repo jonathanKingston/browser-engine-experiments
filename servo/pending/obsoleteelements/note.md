@@ -1,1 +1,0 @@
-**Give obsolete elements the right interface.** `<basefont>`, `<noembed>`, `<plaintext>`, `<rb>` and `<rtc>` are an [`HTMLElement`](https://html.spec.whatwg.org/multipage/#elements-in-the-dom:element-interface). They were unknown elements, or an `HTMLPreElement`. `HTMLParamElement` has its four properties. Drop when upstream uses these interfaces.

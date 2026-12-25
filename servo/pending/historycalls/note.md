@@ -1,1 +1,0 @@
-**Limit history traversals from script.** A page that calls `history.back()` without end could keep the browser busy. Ignore calls after 200 in ten seconds. `compat_history_traversal_limit_enabled` turns the limit off.

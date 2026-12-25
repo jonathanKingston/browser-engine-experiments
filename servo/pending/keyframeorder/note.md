@@ -1,1 +1,0 @@
-**Apply longhands after shorthands in script keyframes.** The declarations of one keyframe applied in the order of the object, but the order of the properties doesn't depend on it. Drop when upstream Servo sorts them.

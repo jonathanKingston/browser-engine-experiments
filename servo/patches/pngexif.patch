@@ -1,0 +1,175 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ae36cb8533898e001253b5c29bf1e22efa20447c..5d662d47476f2029b6b0e73972249b72b33dae22 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10231,6 +10231,7 @@ version = "0.9.0"
+ dependencies = [
+  "criterion",
+  "euclid",
++ "flate2",
+  "ico",
+  "image",
+  "jxl",
+diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
+index 378204dfe60441a86ce3d1ff2ad4e42b00280a6c..38fc86d90e1865e57761a11b463dcdd495305ea2 100644
+--- a/components/pixels/Cargo.toml
++++ b/components/pixels/Cargo.toml
+@@ -15,6 +15,7 @@ path = "lib.rs"
+ 
+ [dependencies]
+ euclid = { workspace = true }
++flate2 = { workspace = true }
+ ico = { workspace = true }
+ image = { workspace = true }
+ jxl = { workspace = true }
+diff --git a/components/pixels/default_image_codec.rs b/components/pixels/default_image_codec.rs
+index 03cbcc342636a902c2ab172d29764b366d46028a..31bc2bd9a0d92f1cb2e734069d9a3963aca38869 100644
+--- a/components/pixels/default_image_codec.rs
++++ b/components/pixels/default_image_codec.rs
+@@ -19,6 +19,7 @@ use crate::cur_decoder::RustIcoDecoder;
+ use crate::damaged_png::decode_damaged_png;
+ use crate::density_correction::density_corrected_size;
+ use crate::jxl_decoder::{decode_jxl, is_jxl};
++use crate::png_exif::exif_from_text;
+ use crate::{
+     DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat, Repeat,
+     detect_image_format, rgba8_premultiply_inplace,
+@@ -231,10 +232,11 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
+ }
+ 
+ /// Decode an image that is not animated. If that fails, `recover` can return a part of the image.
+-/// `ink` is the decoded image if it has CMYK components, which only `color_converter` makes into
+-/// colors.
++/// `other_exif` has Exif data that the decoder does not read. `ink` is the decoded image if it has
++/// CMYK components, which only `color_converter` makes into colors.
+ fn decode_static_image(
+     mut image_decoder: impl ImageDecoder,
++    other_exif: Option<Vec<u8>>,
+     color_converter: Option<ColorConverter>,
+     ink: Option<DynamicImage>,
+     recover: impl FnOnce() -> Option<DynamicImage>,
+@@ -259,8 +261,13 @@ fn decode_static_image(
+         width: dynamic_image.width(),
+         height: dynamic_image.height(),
+     };
+-    let orientation = orientation.unwrap_or(Orientation::NoTransforms);
++    let orientation = other_exif
++        .as_deref()
++        .and_then(Orientation::from_exif_chunk)
++        .or(orientation.ok())
++        .unwrap_or(Orientation::NoTransforms);
+     let density_corrected_size = exif
++        .or(other_exif)
+         .and_then(|exif| density_corrected_size(&exif, physical_size))
+         .map(|size| size.with_orientation(orientation));
+     dynamic_image.apply_orientation(orientation);
+@@ -479,13 +486,15 @@ impl DefaultImageCodec {
+                     {
+                         return decode_static_image(
+                             image_decoder,
++                            None,
+                             Some(color_converter),
+                             Some(ink),
+                             || None,
+                         );
+                     }
+                     let is_png = matches!(image_decoder, GenericImageDecoder::Png(_));
+-                    decode_static_image(image_decoder, color_converter, None, || {
++                    let other_exif = is_png.then(|| exif_from_text(buffer)).flatten();
++                    decode_static_image(image_decoder, other_exif, color_converter, None, || {
+                         is_png.then(|| decode_damaged_png(buffer)).flatten()
+                     })
+                 }
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index d27d9808ee80bd5fc612aae0b15829f2d734f2fa..29499c15a094c769ae9eaf3c2412138db410a121 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -13,6 +13,7 @@ mod damaged_png;
+ mod default_image_codec;
+ mod density_correction;
+ mod jxl_decoder;
++mod png_exif;
+ mod snapshot;
+ mod traits;
+ mod video_frame;
+diff --git a/components/pixels/png_exif.rs b/components/pixels/png_exif.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..95762e89fcd2c43da612bba59ff4c141e96cce9a
+--- /dev/null
++++ b/components/pixels/png_exif.rs
+@@ -0,0 +1,75 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Exif data in the text of a PNG image. ImageMagick and ExifTool wrote it there before PNG had
++//! the `eXIf` chunk, and other browsers read it too.
++
++use std::io::Read;
++
++use flate2::read::ZlibDecoder;
++
++const SIGNATURE_LENGTH: usize = 8;
++/// A JPEG segment, where Exif data comes from, is not larger than 64 KB. This is the length
++/// as hexadecimal text, with some room for line breaks.
++const MAXIMUM_TEXT_LENGTH: u64 = 150_000;
++
++/// The Exif data in a text chunk. Data after the start of the pixels is ignored.
++/// <https://drafts.csswg.org/css-images-3/#the-image-orientation>
++pub(crate) fn exif_from_text(png: &[u8]) -> Option<Vec<u8>> {
++    let mut rest = png.get(SIGNATURE_LENGTH..)?;
++    loop {
++        let (length, after_length) = rest.split_first_chunk::<4>()?;
++        let (kind, after_kind) = after_length.split_first_chunk::<4>()?;
++        let data = after_kind.get(..u32::from_be_bytes(*length) as usize)?;
++        match kind {
++            b"IDAT" => return None,
++            b"tEXt" | b"zTXt" => {
++                if let Some(exif) = exif_from_chunk(data, kind == b"zTXt") {
++                    return Some(exif);
++                }
++            },
++            _ => {},
++        }
++        // Skip the checksum.
++        rest = after_kind.get(data.len() + 4..)?;
++    }
++}
++
++fn exif_from_chunk(data: &[u8], is_compressed: bool) -> Option<Vec<u8>> {
++    let end = data.iter().position(|byte| *byte == 0)?;
++    let (keyword, text) = (&data[..end], &data[end + 1..]);
++    if keyword != b"Raw profile type exif" && keyword != b"Raw profile type APP1" {
++        return None;
++    }
++    if !is_compressed {
++        return parse_raw_profile(text);
++    }
++    // The first byte is the compression method, and zlib is the only one.
++    let mut decompressed = Vec::new();
++    ZlibDecoder::new(text.get(1..)?)
++        .take(MAXIMUM_TEXT_LENGTH)
++        .read_to_end(&mut decompressed)
++        .ok()?;
++    parse_raw_profile(&decompressed)
++}
++
++/// Parse a line with a name, a line with the length, and then hexadecimal digits.
++fn parse_raw_profile(text: &[u8]) -> Option<Vec<u8>> {
++    let mut words = text
++        .split(u8::is_ascii_whitespace)
++        .filter(|word| !word.is_empty());
++    let _name = words.next()?;
++    let length: usize = std::str::from_utf8(words.next()?).ok()?.parse().ok()?;
++    let digits: Vec<u8> = words
++        .flatten()
++        .map(|digit| (*digit as char).to_digit(16).map(|digit| digit as u8))
++        .collect::<Option<_>>()?;
++    let bytes: Vec<u8> = digits
++        .chunks_exact(2)
++        .map(|pair| pair[0] << 4 | pair[1])
++        .take(length)
++        .collect();
++    // The data keeps the header that it has in a JPEG image.
++    Some(bytes.strip_prefix(b"Exif\0\0")?.to_vec())
++}

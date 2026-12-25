@@ -1,1 +1,0 @@
-**Cancel a `javascript:` navigation when another one starts.** The task that runs the script [checks](https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url) that its navigation is still the ongoing one. `document.open()` cancels it too. Drop when upstream checks the navigation.

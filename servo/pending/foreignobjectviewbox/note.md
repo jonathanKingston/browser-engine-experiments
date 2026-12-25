@@ -1,1 +1,0 @@
-**Use the viewport for `view-box` clips of `foreignObject`.** `clip-path: inset(0) view-box` on a `foreignObject` used its own box. It now uses the nearest SVG viewport. Drop when upstream supports the `view-box` reference box there.

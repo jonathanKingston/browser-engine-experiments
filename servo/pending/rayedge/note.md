@@ -1,1 +1,0 @@
-**Allow `ray()` to start on an edge of its box.** `ray(closest-side)` had no length if the start was on an edge, and an angle such as 90 degrees was not exactly parallel to a side, so the length was wrong by a lot. Drop when upstream handles rays that start on an edge.

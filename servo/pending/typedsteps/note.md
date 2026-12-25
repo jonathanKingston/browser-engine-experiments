@@ -1,1 +1,0 @@
-**Expose `step-start` and `step-end` to Typed OM.** They are keywords in the specified value, but Servo stored them as `steps()`, so script got no `CSSKeywordValue`. The computed value stays `steps(1, start)` and `steps(1)`. Drop when upstream keeps the keywords in the specified value.

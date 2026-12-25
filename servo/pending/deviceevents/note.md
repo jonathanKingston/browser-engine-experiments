@@ -1,1 +1,0 @@
-**Add device motion and orientation events behind a preference.** Servo reads no sensors, so only script creates these events. `dom_device_orientation_enabled` is off by default. Drop when upstream has them.

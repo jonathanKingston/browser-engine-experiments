@@ -1,1 +1,0 @@
-**Add the Payment Request API without a payment handler.** `PaymentRequest`, its response and its events validate their arguments and follow the permissions policy. `canMakePayment()` resolves with false and `show()` rejects with a `NotSupportedError`, as there is nothing to pay with. It is behind `dom_payment_request_enabled`, which is off by default. Drop when upstream has it.

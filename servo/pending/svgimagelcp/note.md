@@ -1,1 +1,0 @@
-**Report images in SVG as the largest contentful paint.** The `<svg>` was the candidate, with no URL. Each `<image>` in it now is one, with its own URL, size and load time, and the `<svg>` is not, as Largest Contentful Paint says. Fixes `image-inside-svg.html`, together with `svgimageautosize`. Send upstream.

@@ -1,1 +1,0 @@
-**Let grouping properties keep a 3D containing block.** `transform-style: preserve-3d` makes an element a containing block for fixed and absolute descendants. When `opacity`, `filter` or another grouping property made the used value `flat`, Servo dropped that too. The check now uses the computed value. Drop when upstream uses the computed value of `transform-style` there.

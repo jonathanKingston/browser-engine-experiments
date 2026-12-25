@@ -1,1 +1,0 @@
-**Justify Chinese and Japanese text.** Only spaces grew on a justified line, so text without them stayed ragged. There is now also space next to ideographs and kana, or between all letters with `text-justify: inter-character`, and none at the end of the line. Drop when upstream does this.

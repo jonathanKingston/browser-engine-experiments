@@ -1,0 +1,583 @@
+Subject: [PATCH] servo: Use the resolution in Exif metadata
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 490a3289a85a7899ab83909273e4fd6f88f2437c..3fe570cf8e12b2c6b77d9eb9ed3807d4a1d5d841 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -269,6 +269,7 @@ fn draw_svg(
+             is_opaque: false,
+             loop_count: None,
+             exif_orientation: 1,
++            density_corrected_size: None,
+         }
+     }));
+     SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+diff --git a/components/pixels/default_image_codec.rs b/components/pixels/default_image_codec.rs
+index d863199f0c0532da60ca2f1f6f6c049c5e797a85..8ca1fb894930084966baf9141e6041ec3953189d 100644
+--- a/components/pixels/default_image_codec.rs
++++ b/components/pixels/default_image_codec.rs
+@@ -13,6 +13,7 @@ use log::debug;
+ 
+ use crate::color_profile::{ColorConverter, png_cicp_chunk};
+ use crate::cur_decoder::RustIcoDecoder;
++use crate::density_correction::density_corrected_size;
+ use crate::jxl_decoder::{decode_jxl, is_jxl};
+ use crate::{
+     DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat, Repeat,
+@@ -230,13 +231,22 @@ fn decode_static_image(
+     color_converter: Option<ColorConverter>,
+ ) -> Option<DecodedRasterImage> {
+     let orientation = image_decoder.orientation();
++    let exif = image_decoder.exif_metadata().ok().flatten();
+ 
+     let Ok(mut dynamic_image) = DynamicImage::from_decoder(image_decoder) else {
+         debug!("Image decoding error");
+         return None;
+     };
+ 
++    // The metadata describes the image before the orientation applies.
++    let physical_size = ImageMetadata {
++        width: dynamic_image.width(),
++        height: dynamic_image.height(),
++    };
+     let orientation = orientation.unwrap_or(Orientation::NoTransforms);
++    let density_corrected_size = exif
++        .and_then(|exif| density_corrected_size(&exif, physical_size))
++        .map(|size| size.with_orientation(orientation));
+     dynamic_image.apply_orientation(orientation);
+ 
+     // Without an alpha channel every pixel is opaque, so premultiplying would change nothing.
+@@ -280,6 +290,7 @@ fn decode_static_image(
+         is_opaque,
+         loop_count: None,
+         exif_orientation: orientation.to_exif(),
++        density_corrected_size,
+     })
+ }
+ 
+@@ -366,6 +377,7 @@ where
+         is_opaque,
+         loop_count: Some(loop_count),
+         exif_orientation: 1,
++        density_corrected_size: None,
+     })
+ }
+ 
+diff --git a/components/pixels/density_correction.rs b/components/pixels/density_correction.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dcec7b2a362e421741c07566bb83e27ce11f491
+--- /dev/null
++++ b/components/pixels/density_correction.rs
+@@ -0,0 +1,200 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use crate::ImageMetadata;
++
++/// The type of a field in an Exif directory.
++const SHORT: u16 = 3;
++const LONG: u16 = 4;
++const RATIONAL: u16 = 5;
++
++/// A reader of the TIFF structure of Exif metadata.
++struct Exif<'a> {
++    data: &'a [u8],
++    is_little_endian: bool,
++}
++
++impl<'a> Exif<'a> {
++    fn new(data: &'a [u8]) -> Option<Self> {
++        // JPEG files have this prefix.
++        let data = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
++        let is_little_endian = match data.get(..4)? {
++            b"II\x2a\0" => true,
++            b"MM\0\x2a" => false,
++            _ => return None,
++        };
++        Some(Self {
++            data,
++            is_little_endian,
++        })
++    }
++
++    fn u16(&self, offset: usize) -> Option<u16> {
++        let bytes = *self.data.get(offset..)?.first_chunk()?;
++        Some(if self.is_little_endian {
++            u16::from_le_bytes(bytes)
++        } else {
++            u16::from_be_bytes(bytes)
++        })
++    }
++
++    fn u32(&self, offset: usize) -> Option<u32> {
++        let bytes = *self.data.get(offset..)?.first_chunk()?;
++        Some(if self.is_little_endian {
++            u32::from_le_bytes(bytes)
++        } else {
++            u32::from_be_bytes(bytes)
++        })
++    }
++
++    /// The value of a field with one number, in the directory at `directory`.
++    fn number(&self, directory: usize, tag: u16) -> Option<f64> {
++        let entries = self.u16(directory)? as usize;
++        let entry = (0..entries)
++            .map(|index| directory + 2 + index * 12)
++            .find(|entry| self.u16(*entry) == Some(tag))?;
++        if self.u32(entry + 4)? != 1 {
++            return None;
++        }
++        match self.u16(entry + 2)? {
++            SHORT => self.u16(entry + 8).map(f64::from),
++            LONG => self.u32(entry + 8).map(f64::from),
++            RATIONAL => {
++                let value = self.u32(entry + 8)? as usize;
++                let denominator = self.u32(value.checked_add(4)?)?;
++                (denominator != 0).then_some(())?;
++                Some(f64::from(self.u32(value)?) / f64::from(denominator))
++            },
++            _ => None,
++        }
++    }
++}
++
++/// The size that Exif metadata gives to an image of `size` pixels, if the metadata is consistent.
++///
++/// <https://html.spec.whatwg.org/multipage/#prepare-an-image-for-presentation>
++pub(crate) fn density_corrected_size(exif: &[u8], size: ImageMetadata) -> Option<ImageMetadata> {
++    // Step 1. Let exifTagMap be the EXIF tags obtained from req's image data, as defined by the
++    // relevant codec.
++    let exif = Exif::new(exif)?;
++    let image_directory = exif.u32(4)? as usize;
++    let exif_directory = exif.number(image_directory, 0x8769)? as usize;
++    // Step 3. Let dimX be the value of exifTagMap for tag 0xA002 (PixelXDimension).
++    let dim_x = exif.number(exif_directory, 0xA002)?;
++    // Step 4. Let dimY be the value of exifTagMap for tag 0xA003 (PixelYDimension).
++    let dim_y = exif.number(exif_directory, 0xA003)?;
++    // Step 5. Let resX be the value of exifTagMap for tag 0x011A (XResolution).
++    let res_x = exif.number(image_directory, 0x011A)?;
++    // Step 6. Let resY be the value of exifTagMap for tag 0x011B (YResolution).
++    let res_y = exif.number(image_directory, 0x011B)?;
++    // Step 7. Let resUnit be the value of exifTagMap for tag 0x0128 (ResolutionUnit).
++    let res_unit = exif.number(image_directory, 0x0128)?;
++    // Step 8. If either dimX or dimY is not a positive integer, then return.
++    // Step 9. If either resX or resY is not a positive floating-point number, then return.
++    // Step 10. If resUnit is not equal to 2 (Inch), then return.
++    if dim_x < 1.0 || dim_y < 1.0 || res_x <= 0.0 || res_y <= 0.0 || res_unit != 2.0 {
++        return None;
++    }
++    // Step 11. Let widthFromDensity be the value of physicalWidth, multiplied by 72 and divided
++    // by resX.
++    let width_from_density = f64::from(size.width) * 72.0 / res_x;
++    // Step 12. Let heightFromDensity be the value of physicalHeight, multiplied by 72 and
++    // divided by resY.
++    let height_from_density = f64::from(size.height) * 72.0 / res_y;
++    // Step 13. If widthFromDensity is not equal to dimX or heightFromDensity is not equal to
++    // dimY, then return.
++    // Few resolutions have an exact quotient, so leave room for rounding.
++    let is_equal = |left: f64, right: f64| (left - right).abs() <= right * 1e-6;
++    if !is_equal(width_from_density, dim_x) || !is_equal(height_from_density, dim_y) {
++        return None;
++    }
++    let corrected = ImageMetadata {
++        width: dim_x as u32,
++        height: dim_y as u32,
++    };
++    (corrected != size).then_some(corrected)
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    /// Exif metadata with one directory for the resolution and one for the dimensions.
++    fn exif(unit: u16, resolution: (u32, u32), dimensions: (u16, u16)) -> Vec<u8> {
++        let mut data = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec();
++        let short = |value: u16| {
++            let [high, low] = value.to_be_bytes();
++            [high, low, 0, 0]
++        };
++        // The first directory has 2 + 4 * 12 + 4 bytes, and the second 2 + 2 * 12 + 4.
++        let second_directory = 8 + 54;
++        let rational = second_directory + 30;
++        data.extend(4u16.to_be_bytes());
++        data.extend(encode_entry(0x011A, RATIONAL, u32::to_be_bytes(rational)));
++        data.extend(encode_entry(0x011B, RATIONAL, u32::to_be_bytes(rational)));
++        data.extend(encode_entry(0x0128, SHORT, short(unit)));
++        data.extend(encode_entry(
++            0x8769,
++            LONG,
++            u32::to_be_bytes(second_directory),
++        ));
++        data.extend([0; 4]);
++        data.extend(2u16.to_be_bytes());
++        data.extend(encode_entry(0xA002, SHORT, short(dimensions.0)));
++        data.extend(encode_entry(0xA003, SHORT, short(dimensions.1)));
++        data.extend([0; 4]);
++        data.extend(resolution.0.to_be_bytes());
++        data.extend(resolution.1.to_be_bytes());
++        data
++    }
++
++    fn encode_entry(tag: u16, field_type: u16, value: [u8; 4]) -> Vec<u8> {
++        let mut data = tag.to_be_bytes().to_vec();
++        data.extend(field_type.to_be_bytes());
++        data.extend(1u32.to_be_bytes());
++        data.extend(value);
++        data
++    }
++
++    const SIZE: ImageMetadata = ImageMetadata {
++        width: 10,
++        height: 20,
++    };
++
++    fn corrected(unit: u16, resolution: (u32, u32), dimensions: (u16, u16)) -> Option<(u32, u32)> {
++        density_corrected_size(&exif(unit, resolution, dimensions), SIZE)
++            .map(|size| (size.width, size.height))
++    }
++
++    #[test]
++    fn test_consistent_metadata() {
++        assert_eq!(corrected(2, (36, 1), (20, 40)), Some((20, 40)));
++        assert_eq!(corrected(2, (360, 1), (2, 4)), Some((2, 4)));
++        assert_eq!(corrected(2, (72000000, 2000000), (20, 40)), Some((20, 40)));
++        assert_eq!(corrected(2, (216, 10), (30, 60)), None);
++        assert_eq!(corrected(2, (240, 10), (30, 60)), Some((30, 60)));
++    }
++
++    #[test]
++    fn test_inconsistent_metadata() {
++        assert_eq!(corrected(2, (72, 1), (10, 20)), None);
++        assert_eq!(corrected(1, (36, 1), (20, 40)), None);
++        assert_eq!(corrected(2, (36, 1), (20, 41)), None);
++        assert_eq!(corrected(2, (0, 1), (20, 40)), None);
++        assert_eq!(corrected(2, (36, 0), (20, 40)), None);
++        assert_eq!(corrected(2, (36, 1), (0, 0)), None);
++    }
++
++    #[test]
++    fn test_truncated_metadata() {
++        let exif = exif(2, (36, 1), (20, 40));
++        for length in 0..exif.len() {
++            assert!(density_corrected_size(&exif[..length], SIZE).is_none());
++        }
++        // Offsets past the end.
++        let mut broken = exif.clone();
++        broken[10..14].fill(0xff);
++        assert!(density_corrected_size(&broken, SIZE).is_none());
++    }
++}
+diff --git a/components/pixels/jxl_decoder.rs b/components/pixels/jxl_decoder.rs
+index 680a92cef48315d4f2d69b15beb3264be01c057b..ba0aea1499d1cb037d02449974ef020f831ad338 100644
+--- a/components/pixels/jxl_decoder.rs
++++ b/components/pixels/jxl_decoder.rs
+@@ -146,6 +146,7 @@ pub(crate) fn decode_jxl(mut input: &[u8]) -> Option<DecodedRasterImage> {
+         loop_count,
+         // The orientation is part of the format, so `image-orientation` doesn't apply.
+         exif_orientation: 1,
++        density_corrected_size: None,
+     })
+ }
+ 
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index f29193a24eee8dfac16440357833a5a45fff505d..a26ab4813f1118d76adac78370d383dc59391a8c 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -6,6 +6,7 @@ mod color_profile;
+ mod color_space;
+ mod cur_decoder;
+ mod default_image_codec;
++mod density_correction;
+ mod jxl_decoder;
+ mod snapshot;
+ mod traits;
+@@ -375,6 +376,9 @@ pub struct RasterImage {
+     /// The Exif orientation that decoding applied to the pixels, or 1 if it left
+     /// them alone.
+     pub exif_orientation: u8,
++    /// The natural size of the image, if its Exif metadata gives it a resolution that differs
++    /// from the default one.
++    pub density_corrected_size: Option<ImageMetadata>,
+ }
+ 
+ impl RasterImage {
+@@ -391,6 +395,7 @@ impl RasterImage {
+             is_opaque: decoded_image.is_opaque,
+             loop_count: decoded_image.loop_count,
+             exif_orientation: decoded_image.exif_orientation,
++            density_corrected_size: decoded_image.density_corrected_size,
+         }
+     }
+ 
+@@ -435,6 +440,9 @@ impl RasterImage {
+             bytes: Arc::new(bytes),
+             display_p3_bytes,
+             exif_orientation: 1,
++            density_corrected_size: self
++                .density_corrected_size
++                .map(|size| size.with_orientation(orientation)),
+             ..self.clone()
+         })
+     }
+@@ -484,6 +492,11 @@ impl ImageFrameView<'_> {
+ }
+ 
+ impl RasterImage {
++    /// The natural size of the image. This is not always the number of pixels.
++    pub fn natural_size(&self) -> ImageMetadata {
++        self.density_corrected_size.unwrap_or(self.metadata)
++    }
++
+     pub fn should_animate(&self) -> bool {
+         self.frames.len() > 1
+     }
+@@ -669,6 +682,22 @@ pub struct ImageMetadata {
+     pub height: u32,
+ }
+ 
++impl ImageMetadata {
++    /// The size after applying `orientation` to the image.
++    fn with_orientation(self, orientation: Orientation) -> Self {
++        match orientation {
++            Orientation::Rotate90 |
++            Orientation::Rotate270 |
++            Orientation::Rotate90FlipH |
++            Orientation::Rotate270FlipH => Self {
++                width: self.height,
++                height: self.width,
++            },
++            _ => self,
++        }
++    }
++}
++
+ // FIXME: Images must not be copied every frame. Instead we should atomically
+ // reference count them.
+ 
+@@ -853,6 +882,9 @@ pub struct DecodedRasterImage {
+     /// The Exif orientation that the decoder applied to the bytes, or 1 if it left
+     /// them alone.
+     pub exif_orientation: u8,
++    /// The natural size of the image, if its Exif metadata gives it a resolution that differs
++    /// from the default one.
++    pub density_corrected_size: Option<ImageMetadata>,
+ }
+ 
+ pub struct PixelFormatNotSupported;
+diff --git a/components/pixels/snapshot.rs b/components/pixels/snapshot.rs
+index ff1bb9e992aa1e46c03b75638f421088fdf7f7b3..714cdbc61e006d6e614bb1ce3fdaf619f7852c08 100644
+--- a/components/pixels/snapshot.rs
++++ b/components/pixels/snapshot.rs
+@@ -16,7 +16,10 @@ use servo_base::generic_channel::GenericSharedMemory;
+ 
+ use crate::color_profile::DISPLAY_P3_PROFILE;
+ use crate::color_space::{PixelColorSpace, convert_pixels};
+-use crate::{EncodedImageType, Multiply, rgba8_get_rect, transform_inplace};
++use crate::{
++    EncodedImageType, FilterQuality, Multiply, compute_rgba8_byte_length_if_within_limit,
++    rgba8_get_rect, scale_rgba8_image, transform_inplace,
++};
+ 
+ #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+ pub enum SnapshotPixelFormat {
+@@ -403,6 +406,28 @@ impl Snapshot {
+         }
+     }
+ 
++    /// Stretch the image to another size. Returns `None` if the size is empty or too large.
++    pub fn scaled_to(mut self, size: Size2D<u32>) -> Option<Snapshot> {
++        compute_rgba8_byte_length_if_within_limit(size.width as usize, size.height as usize)
++            .filter(|length| *length != 0)?;
++        // Filter premultiplied colors, so that transparent pixels don't add theirs.
++        self.transform(
++            SnapshotAlphaMode::Transparent {
++                premultiplied: true,
++            },
++            self.format,
++        );
++        let data = scale_rgba8_image(self.size, self.as_raw_bytes(), size, FilterQuality::Low)?;
++        Some(
++            Snapshot::from_vec(size, self.format, self.alpha_mode, data)
++                .with_color_space(self.color_space)
++                .with_srgb_version(
++                    self.srgb_version
++                        .and_then(|srgb_version| srgb_version.scaled_to(size)),
++                ),
++        )
++    }
++
+     pub fn encode_for_mime_type<W: std::io::Write>(
+         &mut self,
+         image_type: &EncodedImageType,
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index ddcd7f663f037ca3cfe9611dc429b428d599634d..105d68cc2b1cd104285f60379e622365f89e031e 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -716,12 +716,11 @@ impl CanvasState {
+             return;
+         }
+ 
+-        let Some(snapshot) = image.get_raster_image_data() else {
++        let Some((snapshot, image_size)) = image.get_raster_image_pixels() else {
+             return;
+         };
+ 
+         // Step 4. Establish the source and destination rectangles.
+-        let image_size = snapshot.size();
+         let dw = dw.unwrap_or(image_size.width as f64);
+         let dh = dh.unwrap_or(image_size.height as f64);
+         let sw = sw.unwrap_or(image_size.width as f64);
+@@ -735,6 +734,12 @@ impl CanvasState {
+             return;
+         }
+ 
++        // The script gives the source rectangle in terms of the natural size.
++        let source_rect = source_rect.scale(
++            f64::from(snapshot.size().width) / f64::from(image_size.width),
++            f64::from(snapshot.size().height) / f64::from(image_size.height),
++        );
++
+         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
+ 
+         self.send_canvas_command(CanvasCommand::DrawImage(
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index e53f2f080a219faf800ed9462644ac3765361029..30a8131eabd9892f0ceac6643b8d5117bf62bad4 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -193,13 +193,26 @@ impl HTMLImageElement {
+         self.image_data()
+     }
+ 
+-    /// Gets the copy of the raster image data.
++    /// Gets the copy of the raster image data, at its natural size.
+     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
++        let (snapshot, natural_size) = self.get_raster_image_pixels()?;
++        if snapshot.size() == natural_size {
++            return Some(snapshot);
++        }
++        snapshot.scaled_to(natural_size)
++    }
++
++    /// Gets the copy of the raster image data without scaling, and the natural size of the image.
++    pub(crate) fn get_raster_image_pixels(&self) -> Option<(Snapshot, Size2D<u32>)> {
+         let Some(raster_image) = self.image_data()?.as_raster_image() else {
+             warn!("Vector image is not supported as raster image source");
+             return None;
+         };
+-        Some(raster_image.as_wide_gamut_snapshot())
++        let natural_size = raster_image.natural_size();
++        Some((
++            raster_image.as_wide_gamut_snapshot(),
++            Size2D::new(natural_size.width, natural_size.height),
++        ))
+     }
+ 
+     /// Draws an SVG image of this element, laid out in `viewport`. The `source` rectangle
+diff --git a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+index 96c8a7dbc42b61a78bb8f732faf04ae61d03c48f..8c50379c662d9384bbd3c260ef6963caeced2f0a 100644
+--- a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
++++ b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+@@ -220,10 +220,11 @@ impl MediaFrameRenderer {
+ 
+     pub(crate) fn set_poster_frame(&mut self, image: Option<Arc<RasterImage>>) {
+         self.poster_frame = image.and_then(|image| {
++            let size = image.natural_size();
+             image.id.map(|image_key| MediaFrame {
+                 image_key,
+-                width: image.metadata.width as i32,
+-                height: image.metadata.height as i32,
++                width: size.width as i32,
++                height: size.height as i32,
+                 load_time: image.load_time,
+             })
+         });
+diff --git a/components/script/dom/svg/svgimageelement.rs b/components/script/dom/svg/svgimageelement.rs
+index e8dde9cbb8670a5f9d8c1336b0b690a20bef4ef7..97e0fcb69c60b921c0c7da1b21ea7343e8662b36 100644
+--- a/components/script/dom/svg/svgimageelement.rs
++++ b/components/script/dom/svg/svgimageelement.rs
+@@ -194,7 +194,18 @@ impl SVGImageElement {
+                     .as_snapshot()
+                     .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
+                     .ok()?;
+-                ("image/png", png)
++                let natural_size = image.natural_size();
++                if natural_size == image.metadata {
++                    ("image/png", png)
++                } else {
++                    // The decoder only knows the pixels, so stretch them to the natural size.
++                    let png = base64::engine::general_purpose::STANDARD.encode(png);
++                    let svg = format!(
++                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}"><image width="100%" height="100%" preserveAspectRatio="none" href="data:image/png;base64,{png}"/></svg>"#,
++                        natural_size.width, natural_size.height,
++                    );
++                    ("image/svg+xml", svg.into_bytes())
++                }
+             },
+             Image::Vector(image) => (
+                 "image/svg+xml",
+diff --git a/components/servo/tests/image_codec.rs b/components/servo/tests/image_codec.rs
+index 08f36ed9a7a2f37c79603f9966bb301c74b3bed4..f5829952c4bc6085dc5d7ee0cc706e7ef236dd96 100644
+--- a/components/servo/tests/image_codec.rs
++++ b/components/servo/tests/image_codec.rs
+@@ -49,6 +49,7 @@ impl ImageCodec for DummyImageDecoder {
+             is_opaque: true,
+             loop_count: None,
+             exif_orientation: 1,
++            density_corrected_size: None,
+         })
+     }
+ }
+diff --git a/components/servo/tests/multiprocess_image_codec.rs b/components/servo/tests/multiprocess_image_codec.rs
+index 270f4ea48c1254fd44e191322c7993193f2ed4f3..f1e1910f07ddb375d7940549e965f413b8258d51 100644
+--- a/components/servo/tests/multiprocess_image_codec.rs
++++ b/components/servo/tests/multiprocess_image_codec.rs
+@@ -55,6 +55,7 @@ impl ImageCodec for DummyImageDecoder {
+             is_opaque: true,
+             loop_count: None,
+             exif_orientation: 1,
++            density_corrected_size: None,
+         })
+     }
+ }
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 574b870741bb7c3209314f8aa2cc057f8bb6af01..37f4af6bb35c005a9fe47b6082d3417b58e00596 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -1581,6 +1581,7 @@ mod test {
+             loop_count: Some(Repeat::Infinite),
+             is_opaque: false,
+             exif_orientation: 1,
++            density_corrected_size: None,
+         };
+         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
+ 
+@@ -1625,6 +1626,7 @@ mod test {
+             loop_count: Some(Repeat::Finite(NonZeroU32::new(1).unwrap())),
+             is_opaque: false,
+             exif_orientation: 1,
++            density_corrected_size: None,
+         };
+         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
+ 
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 96075e9180365378f6e1137664ec4bb08279726c..4a3593ab0384ae0a8e91adc4dade15d07d4bed96 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -113,13 +113,14 @@ pub struct VectorImageView {
+ }
+ 
+ impl Image {
++    /// The natural size of the image. The pixels of a raster image can have another size.
+     pub fn metadata(&self) -> ImageMetadata {
+         match self {
+             Image::Vector(image) => ImageMetadata {
+                 width: image.metadata.width,
+                 height: image.metadata.height,
+             },
+-            Image::Raster(image) => image.metadata,
++            Image::Raster(image) => image.natural_size(),
+         }
+     }
+ 

@@ -1,1 +1,0 @@
-**Do not add two registered `<transform-function>` values.** Adding transforms makes a list, which the syntax does not allow. An animation with `composite: add` now replaces the value. Drop when upstream replaces the value.

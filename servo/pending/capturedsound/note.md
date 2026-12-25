@@ -1,1 +1,0 @@
-**Give captured sound to Web Audio, and Web Audio to tracks.** With the dummy media backend, `createMediaStreamSource()` now receives the sound of a track and `createMediaStreamDestination()` makes a track that has sound. An `AudioContext` runs in real time there. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

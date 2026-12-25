@@ -1,1 +1,0 @@
-**Give multi-column containers a first and a last baseline.** The first baseline is the highest first baseline of the columns and spanning elements, and the last baseline is the lowest last one. Servo reported none, so flex and grid containers aligned the bottom edge. Drop when upstream reports these baselines.

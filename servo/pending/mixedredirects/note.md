@@ -1,1 +1,0 @@
-**Check redirects for mixed content.** A secure page could follow a redirect back to `http:`. The check now runs for each redirect, and also in sandboxed secure pages, which other browsers treat as secure. `compat_sandboxed_page_mixed_content_enabled` turns the last part off.

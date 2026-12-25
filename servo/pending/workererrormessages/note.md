@@ -1,1 +1,0 @@
-**Say why a service worker call fails.** Exceptions from the container, the registration, `FetchEvent`, `Clients`, `WindowClient`, `importScripts()`, navigation preload and Cache Storage had no message.

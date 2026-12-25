@@ -1,1 +1,0 @@
-**Draw one underline along each line of a decorated box.** Every piece of text placed its own underline and overline from its own font, so a line with a larger or raised word had a broken one. The position and thickness now come from the box with `text-decoration`, as the [specification](https://drafts.csswg.org/css-text-decor-4/#line-position) says. Drop when upstream does this.

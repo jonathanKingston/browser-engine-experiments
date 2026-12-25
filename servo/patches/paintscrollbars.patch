@@ -1,0 +1,429 @@
+Subject: [PATCH] layout: paint scrollbars
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 6ece54e450ada1cf1b1a21284e5ca438e27032cc..658a616773e26d899569bf23e61d395ac14ab38c 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -116,6 +116,7 @@ pub(crate) mod paint_traversal;
+ mod painted_region;
+ mod scroll_anchoring;
+ mod scroll_snap;
++mod scrollbar;
+ mod skip_ink;
+ mod snapshot;
+ mod stacking_context;
+@@ -495,6 +496,7 @@ impl DisplayListBuilder<'_> {
+         }
+ 
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
++        builder.build_viewport_scrollbars();
+         builder.paint_dom_inspector_highlight();
+ 
+         webrender_display_list_builder.end().1
+@@ -577,6 +579,7 @@ impl DisplayListBuilder<'_> {
+         // list. This is merely to ensure that the currently-unused SpatialTreeItemKey
+         // produced for every SpatialTree node is unique.
+         let mut scroll_tree = std::mem::take(&mut self.paint_info.scroll_tree);
++        scroll_tree.clear_scrollbar_thumbs();
+         let mut mapping = Vec::with_capacity(scroll_tree.nodes.len());
+ 
+         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
+@@ -2910,6 +2913,7 @@ impl<'a> BuilderForBoxFragment<'a> {
+         if !self.fragment.is_table_grid_with_collapsed_borders() {
+             self.build_border(builder, state);
+         }
++        self.build_scrollbars(builder, state);
+ 
+         // <https://drafts.csswg.org/css-multicol/#column-gaps-and-rules>
+         // > Column rules are painted just above the border of the multi-column container.
+diff --git a/components/layout/display_list/scrollbar.rs b/components/layout/display_list/scrollbar.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c8eb640275c5f80e268228fc9dbf99006619c2c
+--- /dev/null
++++ b/components/layout/display_list/scrollbar.rs
+@@ -0,0 +1,240 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Paints the scrollbars of [`crate::scrollbars`].
++
++use app_units::Au;
++use paint_api::display_list::{ScrollbarThumbInfo, SpatialTreeNodeInfo};
++use servo_base::id::ScrollTreeNodeId;
++use style::color::AbsoluteColor;
++use style::properties::ComputedValues;
++use style::values::computed::ui::ScrollbarColor;
++use webrender_api as wr;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
++use webrender_api::{ExternalScrollId, SpatialId};
++
++use super::conversions::ToWebRender;
++use super::{BuilderForBoxFragment, DisplayListBuilder, TraversalState, rgba};
++use crate::geom::PhysicalRect;
++use crate::scrollbars::{ScrollbarAxes, fit_scrollbars_in_box, scrollbar_sides};
++use crate::style_ext::ComputedValuesExt;
++
++const MINIMUM_THUMB_LENGTH: f32 = 20.;
++const THUMB_GRAY: u8 = 0x9c;
++const TRACK_GRAY: u8 = 0xf2;
++
++/// The bits that turn the id of a scroll container into the ones of its thumbs. The id is an
++/// address or zero, so it never has them.
++const VERTICAL_THUMB_ID: u64 = 1 << 62;
++const HORIZONTAL_THUMB_ID: u64 = 1 << 63;
++
++/// Where to paint the scrollbars of a scroll container.
++struct Scrollbars<'a> {
++    style: &'a ComputedValues,
++    axes: ScrollbarAxes,
++    is_viewport: bool,
++    /// The padding box, or the scrollport of the viewport.
++    scrollport: PhysicalRect<Au>,
++    scroll_node_id: Option<ScrollTreeNodeId>,
++    spatial_id: SpatialId,
++    clip_chain_id: wr::ClipChainId,
++}
++
++impl BuilderForBoxFragment<'_> {
++    pub(super) fn build_scrollbars(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++    ) {
++        let flags = self.fragment.base.flags;
++        let style = self.fragment.style();
++        let overflow = style.effective_overflow(flags);
++        let axes = ScrollbarAxes::new(overflow, flags.scrollbars_for_auto());
++        if axes == ScrollbarAxes::default() {
++            return;
++        }
++        Scrollbars {
++            style,
++            axes,
++            is_viewport: false,
++            scrollport: self
++                .fragment
++                .padding_rect()
++                .translate(self.containing_block_origin.to_vector()),
++            scroll_node_id: self.fragment.generated_scroll_tree_node_id(),
++            spatial_id: builder.spatial_id(state.spatial_id),
++            clip_chain_id: builder.clip_chain_id(state.clip_id),
++        }
++        .build(builder);
++    }
++}
++
++impl DisplayListBuilder<'_> {
++    pub(super) fn build_viewport_scrollbars(&mut self) {
++        let axes = self.fragment_tree.viewport_scrollbars;
++        if axes == ScrollbarAxes::default() {
++            return;
++        }
++        let Some(root) = self.fragment_tree.root_box_fragment() else {
++            return;
++        };
++        Scrollbars {
++            style: &root.style(),
++            axes,
++            is_viewport: true,
++            scrollport: self.fragment_tree.initial_containing_block,
++            scroll_node_id: Some(self.paint_info.root_scroll_node_id),
++            spatial_id: self.spatial_id(self.paint_info.root_reference_frame_id),
++            clip_chain_id: wr::ClipChainId::INVALID,
++        }
++        .build(self);
++    }
++}
++
++impl Scrollbars<'_> {
++    fn build(self, builder: &mut DisplayListBuilder) {
++        let mut sides = scrollbar_sides(self.style, self.axes, self.is_viewport);
++        if !self.is_viewport {
++            fit_scrollbars_in_box(&mut sides, self.style);
++        }
++        let scrollport: LayoutRect = self.scrollport.to_webrender();
++        let outer: LayoutRect = self.scrollport.outer_rect(sides).to_webrender();
++        let (thumb_color, track_color) = match &self.style.get_inherited_ui().scrollbar_color {
++            ScrollbarColor::Auto => (gray(THUMB_GRAY), gray(TRACK_GRAY)),
++            ScrollbarColor::Colors { thumb, track } => (
++                self.style.resolve_color(thumb),
++                self.style.resolve_color(track),
++            ),
++        };
++
++        if sides.horizontal() > Au(0) {
++            let (min_x, max_x) = if sides.left > Au(0) {
++                (outer.min.x, scrollport.min.x)
++            } else {
++                (scrollport.max.x, outer.max.x)
++            };
++            // The corner between the two scrollbars is a part of this one.
++            let track = LayoutRect::new(
++                LayoutPoint::new(min_x, outer.min.y),
++                LayoutPoint::new(max_x, outer.max.y),
++            );
++            self.push_rect(builder, track, self.spatial_id, track_color);
++            self.build_thumb(builder, track, thumb_color, true /* is_vertical */);
++        }
++        if sides.bottom > Au(0) {
++            let track = LayoutRect::new(
++                LayoutPoint::new(scrollport.min.x, scrollport.max.y),
++                LayoutPoint::new(scrollport.max.x, outer.max.y),
++            );
++            self.push_rect(builder, track, self.spatial_id, track_color);
++            self.build_thumb(builder, track, thumb_color, false /* is_vertical */);
++        }
++    }
++
++    fn push_rect(
++        &self,
++        builder: &mut DisplayListBuilder,
++        rect: LayoutRect,
++        spatial_id: SpatialId,
++        color: AbsoluteColor,
++    ) {
++        if rect.is_empty() || color.alpha == 0. {
++            return;
++        }
++        let common = wr::CommonItemProperties {
++            clip_rect: rect,
++            spatial_id,
++            clip_chain_id: self.clip_chain_id,
++            flags: self.style.webrender_primitive_flags(),
++        };
++        builder.wr().push_rect(&common, rect, rgba(color));
++    }
++
++    /// The thumb has a scroll frame of its own, which the painter scrolls together with the
++    /// one that has the contents.
++    fn build_thumb(
++        &self,
++        builder: &mut DisplayListBuilder,
++        track: LayoutRect,
++        color: AbsoluteColor,
++        is_vertical: bool,
++    ) {
++        let Some(scroll_node_id) = self.scroll_node_id else {
++            return;
++        };
++        let SpatialTreeNodeInfo::Scroll(info) =
++            &builder.paint_info.scroll_tree.get_node(scroll_node_id).info
++        else {
++            return;
++        };
++        let (min, max) = info.scroll_range();
++        let (min, max, offset, scrollport_length) = if is_vertical {
++            (min.y, max.y, info.offset.y, info.clip_rect.height())
++        } else {
++            (min.x, max.x, info.offset.x, info.clip_rect.width())
++        };
++        let range = max - min;
++        if range <= 0. || scrollport_length <= 0. {
++            return;
++        }
++
++        let thumb_length = (scrollport_length * scrollport_length / (scrollport_length + range))
++            .max(MINIMUM_THUMB_LENGTH)
++            .min(scrollport_length);
++        let factor = (scrollport_length - thumb_length) / range;
++        let along = |length: f32| {
++            if is_vertical {
++                LayoutVector2D::new(0., length)
++            } else {
++                LayoutVector2D::new(length, 0.)
++            }
++        };
++        let size = if is_vertical {
++            LayoutSize::new(track.width(), thumb_length)
++        } else {
++            LayoutSize::new(thumb_length, track.height())
++        };
++        // Where the thumb is when the container isn't scrolled, which can be at any edge.
++        let thumb = LayoutRect::from_origin_and_size(track.min + along(-min * factor), size);
++
++        if builder.paint_info.is_view_transition_capture {
++            // WebRender does not apply scroll offsets when it paints offscreen.
++            let thumb = thumb.translate(along(offset * factor));
++            self.push_rect(builder, thumb, self.spatial_id, color);
++            return;
++        }
++        let ExternalScrollId(container_id, pipeline_id) = info.external_id;
++        let external_id = ExternalScrollId(
++            container_id |
++                if is_vertical {
++                    VERTICAL_THUMB_ID
++                } else {
++                    HORIZONTAL_THUMB_ID
++                },
++            pipeline_id,
++        );
++        let spatial_id = builder.wr().define_scroll_frame(
++            self.spatial_id,
++            external_id,
++            track,
++            track,
++            LayoutVector2D::zero(), /* external_scroll_offset */
++            0,                      /* scroll_offset_generation */
++            wr::HasScrollLinkedEffect::No,
++        );
++        builder
++            .paint_info
++            .scroll_tree
++            .add_scrollbar_thumb(ScrollbarThumbInfo {
++                external_id,
++                scroll_node_id,
++                factor: along(factor),
++            });
++        self.push_rect(builder, thumb, spatial_id, color);
++    }
++}
++
++fn gray(value: u8) -> AbsoluteColor {
++    AbsoluteColor::srgb_legacy(value, value, value, 1.)
++}
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index e3ec1b3fdd5f31c618f82b6b0c09e149677c76d5..26ecb7ac991b1e821aef387b374fa6562e6841c7 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -894,6 +894,9 @@ impl Painter {
+                         }],
+                     );
+                 }
++                for (external_id, offset) in details.scroll_tree.scrollbar_thumb_offsets() {
++                    set_scroll_offset(transaction, external_id, offset);
++                }
+             }
+         }
+     }
+@@ -920,6 +923,19 @@ impl Painter {
+                     generation: 0,
+                 }],
+             );
++            let pipeline_id = update.hit_test_result.pipeline_id;
++            if let Some(details) = self
++                .webview_renderers
++                .values()
++                .find_map(|renderer| renderer.pipelines.get(&pipeline_id))
++            {
++                for (external_id, offset) in details
++                    .scroll_tree
++                    .scrollbar_thumb_offsets_for_container(update.external_scroll_id, update.offset)
++                {
++                    set_scroll_offset(&mut transaction, external_id, offset);
++                }
++            }
+         }
+ 
+         self.generate_frame(
+@@ -1132,6 +1148,12 @@ impl Painter {
+                 generation: 0,
+             }],
+         );
++        for (external_id, offset) in pipeline_details
++            .scroll_tree
++            .scrollbar_thumb_offsets_for_container(external_scroll_id, offset)
++        {
++            set_scroll_offset(&mut transaction, external_id, offset);
++        }
+ 
+         self.generate_frame(&mut transaction, RenderReasons::APZ);
+         self.send_transaction(transaction);
+@@ -1906,3 +1928,17 @@ impl SceneBuilderHooks for BoostWebRenderThread {
+ 
+     fn deregister(&self) {}
+ }
++
++fn set_scroll_offset(
++    transaction: &mut Transaction,
++    external_id: ExternalScrollId,
++    offset: LayoutVector2D,
++) {
++    transaction.set_scroll_offsets(
++        external_id,
++        vec![SampledScrollOffset {
++            offset,
++            generation: 0,
++        }],
++    );
++}
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index dd204c97bfb6bda13d552aa4fe1f6c472cc47f8b..2ac44f7111c23bdf3e074dbe7757d9f9547528c3 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -209,6 +209,28 @@ pub fn scroll_range_for_scrolling_area_and_scrollport(
+     )
+ }
+ 
++/// The thumb of a scrollbar, which moves in its own WebRender scroll frame when the container
++/// scrolls.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ScrollbarThumbInfo {
++    /// The external scroll id of the thumb.
++    pub external_id: ExternalScrollId,
++
++    /// The scroll container.
++    pub scroll_node_id: ScrollTreeNodeId,
++
++    /// How far the thumb moves for each pixel that the container scrolls.
++    pub factor: LayoutVector2D,
++}
++
++impl ScrollbarThumbInfo {
++    /// The offset of the scroll frame of the thumb. The contents of a scroll frame move against
++    /// its offset, but the thumb moves with the one of the container.
++    fn offset(&self, container_offset: LayoutVector2D) -> LayoutVector2D {
++        -container_offset.component_mul(self.factor)
++    }
++}
++
+ /// Data stored for nodes in the [ScrollTree] that actually scroll,
+ /// as opposed to reference frames and sticky nodes which do not.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -482,6 +504,9 @@ pub struct ScrollTree {
+     /// of WebRender spatial nodes, used by `Paint` to scroll the
+     /// contents of the display list.
+     pub nodes: Vec<ScrollTreeNode>,
++
++    /// The scrollbar thumbs of the current display list.
++    scrollbar_thumbs: Vec<ScrollbarThumbInfo>,
+ }
+ 
+ impl ScrollTree {
+@@ -677,6 +702,36 @@ impl ScrollTree {
+         }))
+     }
+ 
++    pub fn clear_scrollbar_thumbs(&mut self) {
++        self.scrollbar_thumbs.clear();
++    }
++
++    pub fn add_scrollbar_thumb(&mut self, thumb: ScrollbarThumbInfo) {
++        self.scrollbar_thumbs.push(thumb);
++    }
++
++    /// The offsets of the scroll frames of all scrollbar thumbs.
++    pub fn scrollbar_thumb_offsets(
++        &self,
++    ) -> impl Iterator<Item = (ExternalScrollId, LayoutVector2D)> {
++        self.scrollbar_thumbs.iter().filter_map(|thumb| {
++            let container_offset = self.get_node(thumb.scroll_node_id).offset()?;
++            Some((thumb.external_id, thumb.offset(container_offset)))
++        })
++    }
++
++    /// The offsets of the scroll frames of the scrollbar thumbs of one scroll container.
++    pub fn scrollbar_thumb_offsets_for_container(
++        &self,
++        id: ExternalScrollId,
++        container_offset: LayoutVector2D,
++    ) -> impl Iterator<Item = (ExternalScrollId, LayoutVector2D)> {
++        self.scrollbar_thumbs
++            .iter()
++            .filter(move |thumb| self.get_node(thumb.scroll_node_id).external_id() == Some(id))
++            .map(move |thumb| (thumb.external_id, thumb.offset(container_offset)))
++    }
++
+     /// Get the scroll frame data of the node with the given [`ExternalScrollId`].
+     pub fn scroll_node_info(&self, id: ExternalScrollId) -> Option<&ScrollableNodeInfo> {
+         self.nodes.iter().find_map(|node| match &node.info {

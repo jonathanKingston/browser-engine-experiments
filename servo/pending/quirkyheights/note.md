@@ -1,1 +1,0 @@
-**Lay out a box again if a percentage height in it depends on the height of an outer containing block.** In quirks mode a percentage height skips boxes with an automatic height, but the layout cache only looked at the closest one. A table cell isn't skipped. Drop when upstream Servo tracks this dependency.

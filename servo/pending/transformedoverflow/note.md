@@ -1,1 +1,0 @@
-**Transform scrollable overflow around the border box.** The overflow of a transformed box used the origin of its containing block, so a rotated or scaled box could add overflow in the wrong place. Drop when upstream Servo fixes this.

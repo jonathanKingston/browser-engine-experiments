@@ -1,1 +1,0 @@
-**Let `getBoundingClientRect()` return a box without a width or height rather than an empty one.** If every box of the element is empty, the result was always the first one. Other browsers skip boxes with neither a width nor a height. Drop when upstream Servo does this.

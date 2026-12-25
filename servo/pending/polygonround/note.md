@@ -1,1 +1,0 @@
-**Round the corners of `polygon()`.** `polygon(round 10px, …)` replaces each corner with an arc in `clip-path`, `shape-outside` and `offset-path`. A radius that doesn't fit is reduced to what the two sides allow. `offset-path` also accepts the fill rule now, which it ignores. Drop when Stylo and Servo support `round`.

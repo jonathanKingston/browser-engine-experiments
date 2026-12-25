@@ -1,1 +1,0 @@
-**Support `pointer-events: bounding-box`.** The value from SVG 2 did not parse. It does now, and an SVG container with it is hit anywhere in the bounding box of its contents. Drop when upstream supports `pointer-events: bounding-box`.

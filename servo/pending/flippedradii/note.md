@@ -1,1 +1,0 @@
-**Keep round corners in place under a negative scale.** WebRender kept the radii of a rounded clip in the order of the original corners when a transform mirrors the box, so the wrong corners were round. The radii now move with their corners. Drop when upstream maps corner radii through mirrored transforms.

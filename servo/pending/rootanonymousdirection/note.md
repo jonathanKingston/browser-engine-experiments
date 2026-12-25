@@ -1,1 +1,0 @@
-**Give anonymous boxes of the root element its used direction.** The `direction` and `writing-mode` of the `<body>` propagate to the root, but the anonymous boxes there missed them. Drop when upstream does this.

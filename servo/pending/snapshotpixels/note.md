@@ -1,1 +1,0 @@
-**Align view transition images with device pixels.** The image of an element at a fractional position was half a pixel away from where the page paints it, so it was blurred at the start and end of a transition. It now moves by the distance that WebRender moves the box. Drop when upstream snaps the captured area.

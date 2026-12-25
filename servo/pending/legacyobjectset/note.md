@@ -1,1 +1,0 @@
-**Let scripts set attributes that a named property hides.** `form.method = "post"` now works when the form has a control called `method`, and so does setting a property on an object whose prototype is a collection. Send upstream.

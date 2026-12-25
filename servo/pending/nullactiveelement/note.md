@@ -1,1 +1,0 @@
-**Return null from `activeElement` when there is no body.** The specification returns the document element in this case. Other browsers return null. `compat_null_active_element_enabled` controls it. Drop when the specification or the other browsers change.

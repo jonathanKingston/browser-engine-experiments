@@ -1,1 +1,0 @@
-**Send headers as script wrote them.** Header names went out in lowercase over HTTP/1, and each value of a repeated header had its own line. Keep the spelling that script used, and join the values with commas into one line, as other browsers do. `new Request(request)` also keeps the headers that the guard would refuse, such as `Range`.

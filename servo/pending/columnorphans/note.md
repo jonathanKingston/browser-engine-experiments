@@ -1,1 +1,0 @@
-**Prefer `orphans` over `widows` in a column that can't have enough lines for both.** `orphans` of the multicol container itself also applies to its own lines. Drop when upstream Servo has CSS fragmentation.

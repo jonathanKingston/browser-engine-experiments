@@ -1,1 +1,0 @@
-**Place tab stops like the specification.** They were a multiple of the width of a space from the start of the text. They now count from the edge of the block container, include letter and word spacing in their distance, skip a stop that is less than half a `ch` away, and have the direction of the paragraph. Drop when upstream does this.

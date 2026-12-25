@@ -1,0 +1,575 @@
+Subject: [PATCH] servo: Fetch what the parser finds ahead once
+
+diff --git a/components/net/fetch/fetch_params.rs b/components/net/fetch/fetch_params.rs
+index ec677daea7894f006b32b92c2ab60429dd0604d7..6b1888f2b267d0972003b554f80e82add9df7f8b 100644
+--- a/components/net/fetch/fetch_params.rs
++++ b/components/net/fetch/fetch_params.rs
+@@ -116,6 +116,13 @@ impl ConsumePreloadedResources for RequestClient {
+         let preloads = preloaded_resources_lock.as_mut().unwrap();
+         let preload_entry = preloads.get_mut(preload_id)?;
+ 
++        if preload_entry
++            .speculative_referrer_policy
++            .is_some_and(|policy| policy != self.referrer_policy_of(request.referrer_policy))
++        {
++            return None;
++        }
++
+         // Step 5. Let consumerIntegrityMetadata be the result of parsing integrityMetadata.
+         let consumer_integrity_metadata =
+             csp::parse_subresource_integrity_metadata(&request.integrity_metadata);
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 84d514089f59a5625d9750756fe5dde0e0643528..fa1d576d7ec42df9b69529141c414a31fca39f5c 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -742,7 +742,8 @@ pub async fn main_fetch(
+             {
+                 response.get_resource_timing().inner().preloaded = true;
+                 // The response can still become a network error, which gets a new timing info.
+-                fetch_params.timing_info.inner().preloaded = true;
++                let timing_info = response.get_resource_timing().inner().clone();
++                *fetch_params.timing_info.inner() = timing_info;
+                 context
+                     .preloaded_resources
+                     .lock()
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 7c3da00faad8922c92dd3c5ea50ae152853eb891..260a2ca1d06b8b456dfe9f97b82f431270095051 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -540,15 +540,31 @@ impl ResourceChannelManager {
+                         protocols,
+                     )
+                 },
+-                FetchChannels::Prefetch => self.resource_manager.fetch(
+-                    request_builder,
+-                    None,
+-                    DiscardFetch,
+-                    http_state,
+-                    Arc::new(Default::default()),
+-                    None,
+-                    protocols,
+-                ),
++                FetchChannels::Prefetch => {
++                    if let Some(preload_id) = request_builder.preload_id.clone() {
++                        self.resource_manager
++                            .preloaded_resources
++                            .lock()
++                            .unwrap()
++                            .insert(preload_id, PreloadEntry::new_speculative(&request_builder));
++                    }
++                    self.resource_manager.fetch(
++                        request_builder,
++                        None,
++                        DiscardFetch,
++                        http_state,
++                        Arc::new(Default::default()),
++                        None,
++                        protocols,
++                    )
++                },
++            },
++            CoreResourceMsg::DiscardPreloadedResources(preload_ids) => {
++                let mut preloaded_resources =
++                    self.resource_manager.preloaded_resources.lock().unwrap();
++                for preload_id in preload_ids {
++                    preloaded_resources.remove(&preload_id);
++                }
+             },
+             CoreResourceMsg::Cancel(request_ids) => {
+                 for cancellation_listener in request_ids
+@@ -998,8 +1014,9 @@ impl CoreResourceManager {
+         let preloaded_resources = self.preloaded_resources.clone();
+         if let Some(ref preload_id) = request.preload_id {
+             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
+-            let entry = PreloadEntry::new(request.integrity_metadata.clone());
+-            preloaded_resources.insert(preload_id.clone(), entry);
++            preloaded_resources
++                .entry(preload_id.clone())
++                .or_insert_with(|| PreloadEntry::new(request.integrity_metadata.clone()));
+         }
+ 
+         let keep_alive_record = if res_init_.is_none() {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index b0ba142c4562e6b68e9a675a7a5822de75573714..97a5607db29f653aafc1a94303639c3f88e406bc 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -55,10 +55,13 @@ use net_traits::image_cache::ImageCache;
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::pub_domains::{Site, is_pub_domain};
+ use net_traits::request::{
+-    InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, RequestBuilder,
++    Destination, InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, RequestBuilder,
+     UpgradeInsecureNavigations,
+ };
+-use net_traits::{Metadata, ReferrerPolicy, ResourceFetchTiming, parse_set_cookie_string};
++use net_traits::{
++    CoreResourceMsg, FetchChannels, Metadata, ReferrerPolicy, ResourceFetchTiming,
++    parse_set_cookie_string,
++};
+ use paint_api::ImageUpdate;
+ use paint_api::display_list::PaintTimingInfo;
+ use parking_lot::RwLock;
+@@ -368,6 +371,14 @@ pub(crate) enum SetParserReason {
+     FinishingParser,
+ }
+ 
++/// A resource that the parser requested ahead of the element that needs it.
++#[derive(MallocSizeOf)]
++struct SpeculativeFetch {
++    start: CrossProcessInstant,
++    /// The entry in the map of preloaded resources, if the element takes the response from it.
++    preload_id: Option<PreloadId>,
++}
++
+ /// An LCP candidate paired with its resolved element.
+ ///
+ /// <https://www.w3.org/TR/largest-contentful-paint/#largest-contentful-paint-candidate>
+@@ -684,6 +695,10 @@ pub(crate) struct Document {
+     /// them is not reported to script.
+     #[no_trace]
+     opaque_stylesheet_urls: DomRefCell<FxHashSet<ServoUrl>>,
++    /// When the parser requested resources ahead of the elements that need them.
++    /// <https://html.spec.whatwg.org/multipage/#speculative-html-parsing>
++    #[no_trace]
++    speculative_fetches: DomRefCell<FxHashMap<ServoUrl, SpeculativeFetch>>,
+     /// Number of elements that block the rendering of the page.
+     /// <https://html.spec.whatwg.org/multipage/#implicitly-potentially-render-blocking>
+     render_blocking_element_count: Cell<u32>,
+@@ -3256,6 +3271,70 @@ impl Document {
+             .shift_remove(&id);
+     }
+ 
++    /// Request a resource for the parser ahead of the element that needs it.
++    /// <https://html.spec.whatwg.org/multipage/#speculative-fetch>
++    pub(crate) fn fetch_speculatively(&self, mut request: RequestBuilder) {
++        let url = request.url.url();
++        let mut preload_id = None;
++        // The element takes the response itself, which may not be cacheable. An image can be
++        // loaded late or not at all, so it has to come from the cache.
++        if matches!(
++            request.destination,
++            Destination::Script | Destination::Style
++        ) && matches!(url.scheme(), "http" | "https")
++        {
++            let key = PreloadKey::new(&request);
++            if self.preloaded_resources.borrow().contains_key(&key) {
++                return;
++            }
++            let id = PreloadId::default();
++            self.insert_preloaded_resource(key, id.clone());
++            request = request.preload_id(id.clone());
++            preload_id = Some(id);
++        }
++        self.speculative_fetches
++            .borrow_mut()
++            .entry(url)
++            .or_insert_with(|| SpeculativeFetch {
++                start: CrossProcessInstant::now(),
++                preload_id,
++            });
++        let _ = self
++            .loader()
++            .resource_threads()
++            .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
++    }
++
++    /// The element that needs the resource has got it, so forget the speculative fetch. Returns
++    /// when that started.
++    pub(crate) fn take_speculative_fetch(&self, url: &ServoUrl) -> Option<CrossProcessInstant> {
++        let fetch = self.speculative_fetches.borrow_mut().remove(url)?;
++        self.preloaded_resources
++            .borrow_mut()
++            .retain(|_, id| Some(&*id) != fetch.preload_id.as_ref());
++        Some(fetch.start)
++    }
++
++    /// No element needed these resources while the document was loading.
++    fn discard_speculative_fetches(&self) {
++        let unused: Vec<_> = self
++            .speculative_fetches
++            .take()
++            .into_values()
++            .filter_map(|fetch| fetch.preload_id)
++            .collect();
++        if unused.is_empty() {
++            return;
++        }
++        self.preloaded_resources
++            .borrow_mut()
++            .retain(|_, id| !unused.contains(id));
++        let _ = self
++            .loader()
++            .resource_threads()
++            .send(CoreResourceMsg::DiscardPreloadedResources(unused));
++    }
++
+     pub(crate) fn add_urls_of_opaque_stylesheet(&self, urls: impl Iterator<Item = ServoUrl>) {
+         self.opaque_stylesheet_urls
+             .borrow_mut()
+@@ -4410,6 +4489,7 @@ impl Document {
+ 
+         // Step 2. Set document's completely loaded time to the current time.
+         self.completely_loaded.set(true);
++        self.discard_speculative_fetches();
+         // Step 3. Let container be document's node navigable's container.
+         // TODO
+ 
+@@ -5166,6 +5246,7 @@ impl Document {
+         // from the network for them. If this resulted in any instances of the fetch algorithm
+         // being canceled or any queued tasks or any network data getting discarded,
+         // then make document unsalvageable given document and "fetch".
++        self.discard_speculative_fetches();
+         self.script_blocking_stylesheet_set.borrow_mut().clear();
+         *self.pending_parsing_blocking_script.borrow_mut() = None;
+         *self.asap_scripts_set.borrow_mut() = vec![];
+@@ -7219,6 +7300,7 @@ impl Document {
+             pending_parsing_blocking_script: Default::default(),
+             script_blocking_stylesheet_set: Default::default(),
+             opaque_stylesheet_urls: Default::default(),
++            speculative_fetches: Default::default(),
+             render_blocking_element_count: Default::default(),
+             render_blocking_expect_links: Default::default(),
+             deferred_scripts: Default::default(),
+diff --git a/components/script/dom/servoparser/prefetch.rs b/components/script/dom/servoparser/prefetch.rs
+index 569fc85f7dd1fb6d23d1a1831b12640f459daa18..1c4041188ed230ff779f61534aac9ee7cae33c97 100644
+--- a/components/script/dom/servoparser/prefetch.rs
++++ b/components/script/dom/servoparser/prefetch.rs
+@@ -7,6 +7,8 @@ use std::ops::Deref;
+ use std::sync::Arc;
+ 
+ use content_security_policy::{CspList, Policy, PolicyDisposition, PolicySource};
++use cssparser::{Parser, Token as CssToken};
++use encoding_rs::Encoding;
+ use html5ever::buffer_queue::BufferQueue;
+ use html5ever::tokenizer::states::RawKind;
+ use html5ever::tokenizer::{
+@@ -15,12 +17,11 @@ use html5ever::tokenizer::{
+ use html5ever::{LocalName, local_name};
+ use js::jsapi::JSTracer;
+ use markup5ever::TokenizerResult;
++use net_traits::ReferrerPolicy;
+ use net_traits::request::{
+     CorsSettings, CredentialsMode, Destination, ParserMetadata, RequestBuilder, RequestMode,
+ };
+-use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy};
+ use script_bindings::root::Dom;
+-use servo_base::generic_channel::GenericSend;
+ use servo_url::ServoUrl;
+ 
+ use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
+@@ -90,6 +91,7 @@ impl Tokenizer {
+                     referrer_policy: Cell::new(None),
+                     content_security_policies: RefCell::new(Vec::new()),
+                     prefetching: Cell::new(prefetching),
++                    style_text: Default::default(),
+                     open_contexts: RefCell::new(Vec::new()),
+                     picture: RefCell::new(None),
+                 },
+@@ -137,6 +139,8 @@ struct PrefetchSink {
+     #[no_trace]
+     content_security_policies: RefCell<Vec<Policy>>,
+     prefetching: Cell<bool>,
++    /// The text of the current `style` element, if it applies.
++    style_text: RefCell<Option<String>>,
+     #[no_trace]
+     open_contexts: RefCell<Vec<OpenContext>>,
+     #[no_trace]
+@@ -155,6 +159,12 @@ impl TokenSink for PrefetchSink {
+                 self.process_start_tag(tag)
+             },
+             Token::TagToken(ref tag) => self.process_end_tag(tag),
++            Token::CharacterTokens(ref characters) => {
++                if let Some(text) = &mut *self.style_text.borrow_mut() {
++                    text.push_str(characters);
++                }
++                TokenSinkResult::Continue
++            },
+             _ => TokenSinkResult::Continue,
+         }
+     }
+@@ -218,7 +228,12 @@ impl PrefetchSink {
+             local_name!("title") | local_name!("textarea") => {
+                 return TokenSinkResult::RawData(RawKind::Rcdata);
+             },
+-            local_name!("style") |
++            local_name!("style") => {
++                if self.should_fetch() && self.media_attribute_matches(tag) {
++                    *self.style_text.borrow_mut() = Some(String::new());
++                }
++                return TokenSinkResult::RawData(RawKind::Rawtext);
++            },
+             local_name!("xmp") |
+             local_name!("iframe") |
+             local_name!("noembed") |
+@@ -281,6 +296,7 @@ impl PrefetchSink {
+                 return TokenSinkResult::Script(PrefetchHandle);
+             },
+             local_name!("picture") => *self.picture.borrow_mut() = None,
++            local_name!("style") => self.prefetch_imports(),
+             _ => {},
+         }
+ 
+@@ -472,17 +488,15 @@ impl PrefetchSink {
+         let destination = if has_relation("stylesheet") {
+             if has_relation("alternate") ||
+                 get_attr(tag, "disabled").is_some() ||
+-                !(type_.is_empty() || type_.eq_ignore_ascii_case("text/css"))
++                !(type_.is_empty() || type_.eq_ignore_ascii_case("text/css")) ||
++                !self.media_attribute_matches(tag)
+             {
+                 return;
+             }
+             Destination::Style
+         } else if has_relation("preload") {
+             // The main parser checks if the type matches the destination.
+-            if !type_.is_empty() ||
+-                get_attr(tag, "media")
+-                    .is_some_and(|media| !MediaList::matches_environment(&self.document, media))
+-            {
++            if !type_.is_empty() || !self.media_attribute_matches(tag) {
+                 return;
+             }
+             let Some(destination) = get_attr(tag, "as").and_then(|as_| {
+@@ -522,6 +536,33 @@ impl PrefetchSink {
+         self.fetch(request);
+     }
+ 
++    /// Fetch the style sheets that the `@import` rules at the start of the closed `<style>` name.
++    fn prefetch_imports(&self) {
++        let Some(text) = self.style_text.take() else {
++            return;
++        };
++        for url in leading_import_rules(&text) {
++            let Some(url) = self.parse_url(&url) else {
++                continue;
++            };
++            let request = create_a_potential_cors_request(
++                Some(self.document.webview_id()),
++                url,
++                Destination::Style,
++                None,
++                None,
++                self.document.owner_global().get_referrer(),
++            )
++            .referrer_policy(self.get_referrer_policy(None));
++            self.fetch(request);
++        }
++    }
++
++    fn media_attribute_matches(&self, tag: &Tag) -> bool {
++        get_attr(tag, "media")
++            .is_none_or(|media| MediaList::matches_environment(&self.document, media))
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#prepare-the-script-element>
+     fn prefetch_script(&self, tag: &Tag, source: Option<&str>) {
+         let Some(source) = source.filter(|source| !source.is_empty()) else {
+@@ -561,6 +602,11 @@ impl PrefetchSink {
+                 render_blocking: false,
+             },
+             global.get_referrer(),
++        )
++        .no_cors_script_fallback_encoding(
++            get_attr(tag, "charset")
++                .and_then(|charset| Encoding::for_label(charset.as_bytes()))
++                .unwrap_or_else(|| self.document.encoding()),
+         );
+         // https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script
+         let request = if is_module {
+@@ -578,21 +624,17 @@ impl PrefetchSink {
+         let mut client = global.request_client(None);
+         let policies = self.content_security_policies.borrow();
+         if !policies.is_empty() {
+-            let policy_container = Arc::make_mut(&mut client.policy_container);
+-            policy_container
++            let mut policies = CspList(policies.clone());
++            self.document.set_self_origin(&mut policies);
++            Arc::make_mut(&mut client.policy_container)
+                 .csp_list
+                 .get_or_insert_with(|| CspList(Vec::new()))
+-                .0
+-                .extend(policies.iter().cloned());
++                .append(policies);
+         }
+         let request = request
+             .client(client)
+             .pipeline_id(Some(global.pipeline_id()));
+-        let _ = self
+-            .document
+-            .loader()
+-            .resource_threads()
+-            .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
++        self.document.fetch_speculatively(request);
+     }
+ 
+     fn parse_url(&self, source: &str) -> Option<ServoUrl> {
+@@ -622,6 +664,31 @@ impl PrefetchSink {
+     }
+ }
+ 
++/// The URLs of the `@import` rules that a style sheet starts with. Later ones have no effect.
++fn leading_import_rules(source: &str) -> Vec<String> {
++    let mut parser = Parser::new(source);
++    let mut urls = Vec::new();
++    while let Ok(CssToken::AtKeyword(name)) = parser.next().cloned() {
++        if name.eq_ignore_ascii_case("import") {
++            let Ok(url) = parser.expect_url_or_string() else {
++                break;
++            };
++            urls.push(url.to_string());
++        } else if !name.eq_ignore_ascii_case("charset") && !name.eq_ignore_ascii_case("layer") {
++            break;
++        }
++        // Skip the rest of the rule. A layer with a block ends the import rules.
++        loop {
++            match parser.next() {
++                Ok(CssToken::Semicolon) => break,
++                Ok(CssToken::CurlyBracketBlock) | Err(_) => return urls,
++                Ok(_) => {},
++            }
++        }
++    }
++    urls
++}
++
+ fn get_attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
+     tag.attrs
+         .iter()
+diff --git a/components/script/fetch/network_listener.rs b/components/script/fetch/network_listener.rs
+index 466c6c862140771f39efc5aa1874e32d1ae9952b..19be33b0ade76a88f0909e1b7c2b15fbeafd1d58 100644
+--- a/components/script/fetch/network_listener.rs
++++ b/components/script/fetch/network_listener.rs
+@@ -9,17 +9,19 @@ use content_security_policy::Violation;
+ use js::context::JSContext;
+ use net_traits::request::RequestId;
+ use net_traits::{
+-    BoxedFetchCallback, FetchMetadata, FetchResponseMsg, Metadata, NetworkError,
++    BoxedFetchCallback, DeliveryType, FetchMetadata, FetchResponseMsg, Metadata, NetworkError,
+     ResourceFetchTiming, ResourceTimingType,
+ };
+ use servo_url::ServoUrl;
+ 
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::performance::performanceentry::PerformanceEntry;
+ use crate::dom::performance::performanceresourcetiming::{
+     InitiatorType, PerformanceResourceTiming,
+ };
++use crate::dom::window::Window;
+ use crate::tasks::task_source::SendableTaskSource;
+ 
+ pub(crate) trait ResourceTimingListener {
+@@ -35,7 +37,15 @@ pub(crate) fn submit_timing<T: ResourceTimingListener>(
+ ) {
+     // Resource timings should only be submitted for the initial preload request,
+     // not for the request that consumes the preload: https://github.com/whatwg/html/issues/12047
++    // Only the element that takes the response to a request of the parser reports that one.
+     if resource_timing.preloaded {
++        let (initiator_type, url) = listener.resource_timing_information();
++        if global
++            .downcast::<Window>()
++            .is_some_and(|window| window.Document().take_speculative_fetch(&url).is_some())
++        {
++            submit_timing_data(cx, global, url, initiator_type, resource_timing);
++        }
+         return;
+     }
+     // TODO Resources for which the fetch was initiated, but was later aborted
+@@ -58,6 +68,18 @@ pub(crate) fn submit_timing<T: ResourceTimingListener>(
+         return;
+     }
+ 
++    // Other browsers report the time when the parser requested the resource.
++    if resource_timing.delivery_type == DeliveryType::Cache &&
++        let Some(start) = global
++            .downcast::<Window>()
++            .and_then(|window| window.Document().take_speculative_fetch(&url))
++    {
++        let mut resource_timing = resource_timing.clone();
++        resource_timing.start_time = Some(start);
++        resource_timing.fetch_start = Some(start);
++        submit_timing_data(cx, global, url, initiator_type, &resource_timing);
++        return;
++    }
+     submit_timing_data(cx, global, url, initiator_type, resource_timing);
+ }
+ 
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 04d589ac508f56a21549a0f5cbe846ae41f1ed3b..d0aa8e8eff47b4f99a3c47129943d3a48f5f151f 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -58,7 +58,7 @@ use crate::fetch::headers::determine_nosniff;
+ use crate::filemanager_thread::FileManagerThreadMsg;
+ use crate::http_status::HttpStatus;
+ use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
+-use crate::request::{Request, RequestBuilder};
++use crate::request::{PreloadId, Request, RequestBuilder};
+ use crate::response::{
+     OpaqueResponseBody, OpaqueResponseBodySender, Response, ResponseInit, opaque_response_body,
+ };
+@@ -905,6 +905,8 @@ pub enum FetchChannels {
+ pub enum CoreResourceMsg {
+     Fetch(RequestBuilder, FetchChannels),
+     Cancel(Vec<RequestId>),
++    /// Forget the responses to requests that a parser made ahead of the elements that need them.
++    DiscardPreloadedResources(Vec<PreloadId>),
+     /// Set the minimum number of bytes to be sent before response reading is suspended.
+     /// This has no effect outside HTTP or if backpressure was never requested to begin with.
+     /// See [`crate::request::BackpressureMode`] for more details.
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index b7f17a79b1eff121ffdb9de6d3285ea86f82f54c..6d0b20fb4b7c85e4a16888cc2416b78b7fb28b22 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -286,6 +286,9 @@ impl Default for PreloadId {
+ pub struct PreloadEntry {
+     /// <https://html.spec.whatwg.org/multipage/#preload-integrity-metadata>
+     pub integrity_metadata: String,
++    /// The referrer policy of a request that the parser made ahead of an element, which only
++    /// takes the response if a `meta` element has not changed the policy since.
++    pub speculative_referrer_policy: Option<ReferrerPolicy>,
+     /// <https://html.spec.whatwg.org/multipage/#preload-response>
+     pub response: Option<Response>,
+     /// <https://html.spec.whatwg.org/multipage/#preload-on-response-available>
+@@ -296,11 +299,26 @@ impl PreloadEntry {
+     pub fn new(integrity_metadata: String) -> Self {
+         Self {
+             integrity_metadata,
++            speculative_referrer_policy: None,
+             response: None,
+             on_response_available: None,
+         }
+     }
+ 
++    /// An entry for a resource that the parser requests ahead of the element that needs it.
++    pub fn new_speculative(request: &RequestBuilder) -> Self {
++        let policy = request
++            .client
++            .as_ref()
++            .map_or(request.referrer_policy, |client| {
++                client.referrer_policy_of(request.referrer_policy)
++            });
++        Self {
++            speculative_referrer_policy: Some(policy),
++            ..Self::new(request.integrity_metadata.clone())
++        }
++    }
++
+     /// Part of step 11.5 of <https://html.spec.whatwg.org/multipage/#preload>
+     pub fn with_response(&mut self, response: Response) {
+         // Step 11.5. If entry's on response available is null, then set entry's response to response;
+@@ -352,6 +370,14 @@ pub struct RequestClient {
+ }
+ 
+ impl RequestClient {
++    /// The referrer policy that a request of this client with `policy` uses.
++    pub fn referrer_policy_of(&self, policy: ReferrerPolicy) -> ReferrerPolicy {
++        match policy {
++            ReferrerPolicy::EmptyString => self.policy_container.get_referrer_policy(),
++            policy => policy,
++        }
++    }
++
+     pub fn report_policy_violation(
+         &self,
+         kind: PolicyViolationKind,

@@ -1,1 +1,0 @@
-**Read the computed color of a `<font>` element for `foreColor`.** Its attribute only counts while the element is outside of the document. The command sets the attribute as a color, so that it applies at once, and compares colors in any notation. Send upstream.

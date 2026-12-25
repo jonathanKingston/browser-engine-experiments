@@ -1,1 +1,0 @@
-**Add Encrypted Media Extensions with Clear Key,** behind `dom_encrypted_media_enabled`. It is the only key system that needs no license from a vendor. Servo decrypts the frames itself, for both `cenc` and `cbcs`. See [the results](../../notes/safari-gap-media.md#encrypted-media).

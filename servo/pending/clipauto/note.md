@@ -1,1 +1,0 @@
-**Add two `auto` values of `clip`.** Adding and accumulating `rect()` values failed when both had `auto` for the same edge, which made the whole animation discrete. The sum of two `auto` values is now `auto`. Drop when upstream adds `auto` edges in `clip`.

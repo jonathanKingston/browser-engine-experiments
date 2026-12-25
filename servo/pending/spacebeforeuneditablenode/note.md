@@ -1,1 +1,0 @@
-**Keep a typed space visible in front of any uneditable element.** `spacebeforeuneditable` missed the most common case, where the element directly follows the text. Send upstream together with that one.

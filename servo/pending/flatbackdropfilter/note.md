@@ -1,1 +1,0 @@
-**Flatten the contents of a box with a `backdrop-filter`.** `backdrop-filter` is one of the properties that force `transform-style: flat`, but it was missing from that list. Drop when upstream adds it to the grouping properties.

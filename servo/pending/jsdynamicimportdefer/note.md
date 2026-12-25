@@ -1,1 +1,0 @@
-**Import dynamically in the phase that was asked for.** SpiderMonkey now links and evaluates the module of an `import()`, so `import.defer()` gives a deferred namespace. Servo had its own copy of these steps, which evaluated every module.

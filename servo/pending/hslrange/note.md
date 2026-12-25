@@ -1,1 +1,0 @@
-**Keep `hsl()` values above their range.** A color such as `hsl(0 150% 150%)` had its saturation and lightness clamped to 100% while parsing. The specification only clamps a negative saturation, and the larger values show in relative colors and `color-mix()`. Drop when upstream stops clamping them.
