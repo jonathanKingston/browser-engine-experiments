@@ -1,0 +1,1 @@
+**Keep the colors of a blob that should not be converted.** `createImageBitmap(blob, {colorSpaceConversion: "none"})` ignores the color profile of PNG, JPEG, WebP and other formats, as WebGL texture loaders ask. An `img` element, AVIF and JPEG XL are still converted.

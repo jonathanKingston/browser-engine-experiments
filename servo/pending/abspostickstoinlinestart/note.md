@@ -1,0 +1,1 @@
+**Move an absolutely positioned box with the inline box around it.** Its static position ignored the padding, border and margin at the start of an inline box that wrapped to the next line with it. Drop when upstream does this.

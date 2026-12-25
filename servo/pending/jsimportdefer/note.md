@@ -1,0 +1,1 @@
+**Defer the evaluation of modules.** `import defer * as ns from "x"` and `import.defer()` load a module without running it until a property of its namespace is read. Based on the implementation in Firefox ([bug 1952263](https://bugzilla.mozilla.org/show_bug.cgi?id=1952263)).

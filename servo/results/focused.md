@@ -735,3 +735,22 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [softhyphen](focused/softhyphen.json.gz) on `topanchormode` (recorded trees) | 15,658 / 18,507 (84.61%) | 15,673 / 18,507 (84.69%) | 16 | 1 | 13 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [hyphensproperty](focused/hyphensproperty.json.gz) on `softhyphen` (recorded trees) | 15,673 / 18,507 (84.69%) | 15,689 / 18,507 (84.77%) | 16 | 0 | 11 | 0 | 278 | 0 | 0 | 0 | 0 | 0 |
 | [svgclipinline – capsgroupcheck](focused/capsgroupcheck.json.gz) | 2,577 / 3,512 (73.38%) | 2,578 / 3,512 (73.41%) | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+| [bidicontrolfont](focused/bidicontrolfont.json.gz) on `hyphensproperty` (recorded trees) | 2,536 / 2,845 (89.14%) | 2,538 / 2,845 (89.21%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [unitfontrange](focused/unitfontrange.json.gz) on `topanchormode` (recorded trees) | 863 / 1,214 (71.09%) | 865 / 1,214 (71.25%) | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [backgroundcliptext](focused/backgroundcliptext.json.gz) on `topanchormode` (recorded trees) | 2,302 / 2,627 (87.63%) | 2,311 / 2,627 (87.97%) | 9 | 0 | 6 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [imagealttext](focused/imagealttext.json.gz) on `topanchormode` (recorded trees) | 1,115 / 1,299 (85.84%) | 1,122 / 1,299 (86.37%) | 7 | 0 | 4 | 0 | 12 | 1 | 0 | 0 | 0 | 0 |
+| [inputimagecontent](focused/inputimagecontent.json.gz) on `imagealttext` (recorded trees) | 450 / 548 (82.12%) | 451 / 548 (82.30%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [restorefontsize](focused/restorefontsize.json.gz) on `topanchormode` (recorded trees) | 2,699 / 3,612 (74.72%) | 2,700 / 3,612 (74.75%) | 1 | 0 | 1 | 0 | 287 | 0 | 0 | 0 | 0 | 0 |
+| [designmode](focused/designmode.json.gz) on `restorefontsize` (recorded trees) | 2,700 / 3,612 (74.75%) | 2,703 / 3,612 (74.83%) | 3 | 0 | 0 | 0 | 100 | 7 | 0 | 0 | 1 | 0 |
+| [caretkeys](focused/caretkeys.json.gz) on `designmode` (recorded trees) | 2,703 / 3,612 (74.83%) | 2,708 / 3,612 (74.97%) | 5 | 0 | 3 | 0 | 48 | 0 | 0 | 0 | 0 | 1 |
+| [linkedges](focused/linkedges.json.gz) on `caretkeys` (recorded trees) | 2,708 / 3,612 (74.97%) | 2,718 / 3,612 (75.25%) | 10 | 0 | 0 | 0 | 335 | 1 | 0 | 0 | 0 | 0 |
+| [editableselectors](focused/editableselectors.json.gz) on `linkedges` (recorded trees) | 4,075 / 5,431 (75.03%) | 4,076 / 5,431 (75.05%) | 1 | 0 | 1 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
+| [fontwithoutsize](focused/fontwithoutsize.json.gz) on `editableselectors` (recorded trees) | 4,080 / 5,430 (75.14%) | 4,080 / 5,430 (75.14%) | 0 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [joinformatting](focused/joinformatting.json.gz) on `fontwithoutsize` (recorded trees) | 4,080 / 5,430 (75.14%) | 4,082 / 5,430 (75.17%) | 2 | 0 | 0 | 0 | 82 | 0 | 0 | 0 | 0 | 0 |
+| [svguseexternal](focused/svguseexternal.json.gz) on `joinformatting` (recorded trees) | 1,265 / 1,932 (65.48%) | 1,277 / 1,932 (66.10%) | 12 | 0 | 8 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
+| [webdrivermoves](focused/webdrivermoves.json.gz) on `svguseexternal` (recorded trees) | 1,619 / 2,835 (57.11%) | 1,619 / 2,835 (57.11%) | 0 | 0 | 0 | 0 | 32 | 0 | 0 | 0 | 0 | 0 |
+| [svgusexlink](focused/svgusexlink.json.gz) on `topanchormode` (recorded trees) | 1,114 / 1,681 (66.27%) | 1,116 / 1,681 (66.39%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [svgusetarget – svgusecycle](focused/svgusecycle.json.gz) on `svgusexlink` (recorded trees) | 1,116 / 1,681 (66.39%) | 1,116 / 1,681 (66.39%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [svgviewtimeline](focused/svgviewtimeline.json.gz) on `svgintersection` (recorded trees) | 3,817 / 4,937 (77.31%) | 3,819 / 4,937 (77.35%) | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [hiddenscroll](focused/hiddenscroll.json.gz) on `hyphensproperty` (recorded trees) | 2,839 / 5,421 (52.37%) | 2,840 / 5,421 (52.39%) | 4 | 3 | 2 | 1 | 3 | 3 | 0 | 0 | 1 | 0 |
+| [firstletterfloat](focused/firstletterfloat.json.gz) on `hyphensproperty` (recorded trees) | 5,005 / 5,705 (87.73%) | 5,006 / 5,705 (87.75%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

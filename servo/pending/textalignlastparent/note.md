@@ -1,0 +1,1 @@
+**Align the last line with `text-align: match-parent` and `justify-all`.** The computed value of `match-parent` lost its keyword, so scripts read another one, and `text-align-last: auto` did not see what it stood for. The value now keeps both. Drop when upstream does this.

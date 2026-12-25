@@ -1,0 +1,1 @@
+**Make the descriptors of `CSSFontFaceRule` writable.** `rule.style.fontFamily` and the others were read-only. A changed rule now counts as a new font face, which loads again. Drop when upstream does this.

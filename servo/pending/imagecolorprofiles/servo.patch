@@ -1,0 +1,949 @@
+Subject: [PATCH] servo: Apply the color profiles of images
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 0b08da760ca3c3d351039922b395e4f94e2eacc5..e705f7a2928ee1dd74489f1ab59ac1f04eeff6ee 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10104,6 +10104,7 @@ dependencies = [
+  "image",
+  "log",
+  "malloc_size_of_derive",
++ "moxcms",
+  "rand 0.10.4",
+  "serde",
+  "servo-base",
+diff --git a/Cargo.toml b/Cargo.toml
+index e5467fff48a9527e98ec78ab18664f3c5f458b8f..0cef266c8f3e601710a74376a5bf48c9eaf21e9d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -162,6 +162,7 @@ mime = "0.3.13"
+ mime_guess = "2.0.5"
+ ml-dsa = { version = "0.1", features = ["zeroize"] }
+ ml-kem = { version = "0.3", features = ["getrandom", "pkcs8", "zeroize"] }
++moxcms = "0.8"
+ mozangle = "0.7"
+ napi-derive-ohos = "1.2.0"
+ napi-ohos = "1.2.0"
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 216db89df1172d43c72d7fed3202396f15ff6d0d..490a3289a85a7899ab83909273e4fd6f88f2437c 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -262,6 +262,7 @@ fn draw_svg(
+             format: PixelFormat::RGBA8,
+             frames: vec![frame],
+             bytes: Arc::new(bytes),
++            display_p3_bytes: None,
+             id: None,
+             cors_status: vector_image.cors_status,
+             load_time: None,
+diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
+index 1ebc280a48ed799761853fa8bd3fb65247b7d988..19ec0a789220f36a0f8a3fd0e767ca4b9d4ab93e 100644
+--- a/components/pixels/Cargo.toml
++++ b/components/pixels/Cargo.toml
+@@ -20,6 +20,7 @@ image = { workspace = true }
+ log = { workspace = true }
+ malloc_size_of = { workspace = true }
+ malloc_size_of_derive = { workspace = true }
++moxcms = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ servo-base = { workspace = true }
+ webrender_api = { workspace = true }
+diff --git a/components/pixels/color_profile.rs b/components/pixels/color_profile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d0a9fcdcb31590d3f98f2317b2b33ba4da2e8c4
+--- /dev/null
++++ b/components/pixels/color_profile.rs
+@@ -0,0 +1,285 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::{Arc, LazyLock};
++
++use log::debug;
++use moxcms::{
++    CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout, MatrixCoefficients,
++    TransferCharacteristics, Transform8BitExecutor, TransformOptions,
++};
++
++use crate::PixelColorSpace;
++use crate::color_space::convert_pixels;
++
++/// How many bytes of an image to convert at a time.
++const CONVERSION_CHUNK_LENGTH: usize = 16 * 1024;
++
++/// An embedded Display P3 profile, for images that Servo encodes.
++pub(crate) static DISPLAY_P3_PROFILE: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
++    let mut profile = ColorProfile::new_display_p3();
++    // The primaries of the profile say all that is needed.
++    profile.cicp = None;
++    profile.encode().ok()
++});
++
++/// Converts the pixels of an image from the color space that its file describes.
++pub(crate) struct ColorConverter {
++    /// `None` if this would not change the pixels.
++    to_srgb: Option<Arc<Transform8BitExecutor>>,
++    /// `None` if sRGB can hold every color of the file's color space.
++    to_display_p3: Option<Arc<Transform8BitExecutor>>,
++}
++
++impl ColorConverter {
++    /// A converter for an embedded ICC profile. Returns `None` if there is nothing to convert.
++    pub(crate) fn from_icc_profile(profile: &[u8]) -> Option<Self> {
++        match ColorProfile::new_from_slice(profile) {
++            Ok(profile) => Self::new(&profile),
++            Err(error) => {
++                debug!("Ignoring an ICC profile: {error:?}");
++                None
++            },
++        }
++    }
++
++    /// A converter for the content of a `cICP` chunk. Returns `None` if the chunk is not valid or
++    /// not supported, so that the other color chunks apply.
++    /// <https://www.w3.org/TR/png-3/#cICP-chunk>
++    pub(crate) fn from_cicp(chunk: &[u8]) -> Option<Self> {
++        let &[primaries, transfer, matrix, full_range] = chunk else {
++            return None;
++        };
++        // > MatrixCoefficients shall be set to 0.
++        if matrix != 0 || full_range != 1 {
++            return None;
++        }
++        let color_primaries = CicpColorPrimaries::try_from(primaries).ok()?;
++        let transfer_characteristics = TransferCharacteristics::try_from(transfer).ok()?;
++        // These describe light that is brighter than white, and need tone mapping.
++        if matches!(
++            transfer_characteristics,
++            TransferCharacteristics::Smpte2084 | TransferCharacteristics::Hlg
++        ) {
++            return None;
++        }
++        let mut profile = ColorProfile::new_from_cicp(CicpProfile {
++            color_primaries,
++            transfer_characteristics,
++            matrix_coefficients: MatrixCoefficients::Identity,
++            full_range: true,
++        });
++        // Without a transfer function, the primaries or the function are not supported.
++        profile.red_trc.as_ref()?;
++        profile.cicp = None;
++        Some(Self::new(&profile).unwrap_or(Self {
++            to_srgb: None,
++            to_display_p3: None,
++        }))
++    }
++
++    fn new(profile: &ColorProfile) -> Option<Self> {
++        // The decoders convert other models to RGB without the profile.
++        if profile.color_space != DataColorSpace::Rgb {
++            return None;
++        }
++        let transform = |target: ColorProfile| {
++            profile
++                .create_transform_8bit(
++                    Layout::Rgba,
++                    &target,
++                    Layout::Rgba,
++                    TransformOptions::default(),
++                )
++                .inspect_err(|error| debug!("Ignoring a color profile: {error:?}"))
++                .ok()
++        };
++        let to_srgb = transform(ColorProfile::new_srgb())?;
++        let to_display_p3 = transform(ColorProfile::new_display_p3())?;
++
++        let samples = sample_colors();
++        let mut srgb = samples.clone();
++        convert(&to_srgb, &mut srgb);
++        let mut display_p3 = samples.clone();
++        convert(&to_display_p3, &mut display_p3);
++        if is_close(&srgb, &samples) {
++            return None;
++        }
++        let is_wide = !srgb_can_hold(&srgb, &display_p3);
++        Some(Self {
++            to_srgb: Some(to_srgb),
++            to_display_p3: is_wide.then_some(to_display_p3),
++        })
++    }
++
++    /// Convert unpremultiplied RGBA pixels to sRGB.
++    pub(crate) fn convert_to_srgb(&self, pixels: &mut [u8]) {
++        if let Some(to_srgb) = &self.to_srgb {
++            convert(to_srgb, pixels);
++        }
++    }
++
++    /// Convert unpremultiplied RGBA pixels to Display P3. Returns `None` if no pixel has a color
++    /// that is lost in `srgb_pixels`, which are the same pixels after
++    /// [`Self::convert_to_srgb`].
++    pub(crate) fn convert_to_display_p3(
++        &self,
++        mut pixels: Vec<u8>,
++        srgb_pixels: &[u8],
++    ) -> Option<Vec<u8>> {
++        convert(self.to_display_p3.as_ref()?, &mut pixels);
++        (!srgb_can_hold(srgb_pixels, &pixels)).then_some(pixels)
++    }
++
++    pub(crate) fn has_wide_gamut(&self) -> bool {
++        self.to_display_p3.is_some()
++    }
++}
++
++fn convert(transform: &Arc<Transform8BitExecutor>, pixels: &mut [u8]) {
++    let mut source = [0; CONVERSION_CHUNK_LENGTH];
++    for chunk in pixels.chunks_mut(CONVERSION_CHUNK_LENGTH) {
++        let source = &mut source[..chunk.len()];
++        source.copy_from_slice(chunk);
++        if let Err(error) = transform.transform(source, chunk) {
++            debug!("Could not convert the colors of an image: {error:?}");
++            chunk.copy_from_slice(source);
++        }
++    }
++}
++
++/// Opaque colors that are spread over the whole color space.
++fn sample_colors() -> Vec<u8> {
++    const COMPONENTS: [u8; 7] = [0, 13, 51, 102, 153, 204, 255];
++    let mut pixels = Vec::with_capacity(COMPONENTS.len().pow(3) * 4);
++    for red in COMPONENTS {
++        for green in COMPONENTS {
++            for blue in COMPONENTS {
++                pixels.extend([red, green, blue, 255]);
++            }
++        }
++    }
++    pixels
++}
++
++/// Whether two lists of pixels are the same except for rounding.
++fn is_close(left: &[u8], right: &[u8]) -> bool {
++    left.iter()
++        .zip(right)
++        .all(|(left, right)| left.abs_diff(*right) <= 2)
++}
++
++/// Whether the colors of `srgb` are those of `display_p3`, so that none of them were clipped.
++fn srgb_can_hold(srgb: &[u8], display_p3: &[u8]) -> bool {
++    srgb.chunks(CONVERSION_CHUNK_LENGTH)
++        .zip(display_p3.chunks(CONVERSION_CHUNK_LENGTH))
++        .all(|(srgb, display_p3)| {
++            let mut converted = srgb.to_vec();
++            convert_pixels(
++                &mut converted,
++                PixelColorSpace::Srgb,
++                PixelColorSpace::DisplayP3,
++                false,
++                false,
++            );
++            is_close(&converted, display_p3)
++        })
++}
++
++/// The content of the `cICP` chunk of a PNG image.
++/// <https://www.w3.org/TR/png-3/#5Chunk-layout>
++pub(crate) fn png_cicp_chunk(image: &[u8]) -> Option<&[u8]> {
++    const SIGNATURE_LENGTH: usize = 8;
++    const CRC_LENGTH: usize = 4;
++    let mut rest = image.get(SIGNATURE_LENGTH..)?;
++    loop {
++        let (length, after_length) = rest.split_first_chunk::<4>()?;
++        let (chunk_type, after_type) = after_length.split_first_chunk::<4>()?;
++        let length = u32::from_be_bytes(*length) as usize;
++        match chunk_type {
++            b"cICP" => return after_type.get(..length),
++            // The chunk has to come before these.
++            b"PLTE" | b"IDAT" | b"IEND" => return None,
++            _ => rest = after_type.get(length.checked_add(CRC_LENGTH)?..)?,
++        }
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    #[test]
++    fn test_cicp_display_p3() {
++        let converter = ColorConverter::from_cicp(&[12, 13, 0, 1]).unwrap();
++        assert!(converter.has_wide_gamut());
++
++        let original = vec![51, 102, 153, 255, 255, 0, 0, 128];
++        let mut srgb = original.clone();
++        converter.convert_to_srgb(&mut srgb);
++        assert!(is_close(&srgb, &[27, 104, 157, 255, 255, 0, 0, 128]));
++
++        let display_p3 = converter
++            .convert_to_display_p3(original.clone(), &srgb)
++            .unwrap();
++        assert!(is_close(&display_p3, &original));
++
++        // Neither of these colors is outside sRGB.
++        let original = vec![51, 102, 153, 255, 255, 255, 255, 255];
++        let mut srgb = original.clone();
++        converter.convert_to_srgb(&mut srgb);
++        assert_eq!(converter.convert_to_display_p3(original, &srgb), None);
++    }
++
++    #[test]
++    fn test_cicp_without_conversion() {
++        let converter = ColorConverter::from_cicp(&[1, 13, 0, 1]).unwrap();
++        let mut pixels = sample_colors();
++        converter.convert_to_srgb(&mut pixels);
++        assert_eq!(pixels, sample_colors());
++
++        // Too short, reserved primaries, a matrix, a narrow range, and PQ.
++        for chunk in [
++            &[12, 13, 0][..],
++            &[0, 13, 0, 1],
++            &[12, 13, 1, 1],
++            &[12, 13, 0, 0],
++            &[9, 16, 0, 1],
++        ] {
++            assert!(ColorConverter::from_cicp(chunk).is_none(), "{chunk:?}");
++        }
++    }
++
++    #[test]
++    fn test_encoded_display_p3_profile() {
++        let profile = DISPLAY_P3_PROFILE.as_ref().unwrap();
++        let converter = ColorConverter::from_icc_profile(profile).unwrap();
++        assert!(converter.has_wide_gamut());
++        let mut pixels = vec![51, 102, 153, 255];
++        converter.convert_to_srgb(&mut pixels);
++        assert!(is_close(&pixels, &[27, 104, 157, 255]));
++    }
++
++    #[test]
++    fn test_icc_profile_without_conversion() {
++        let srgb = ColorProfile::new_srgb().encode().unwrap();
++        assert!(ColorConverter::from_icc_profile(&srgb).is_none());
++        assert!(ColorConverter::from_icc_profile(&[]).is_none());
++        assert!(ColorConverter::from_icc_profile(&srgb[..srgb.len() / 2]).is_none());
++    }
++
++    #[test]
++    fn test_png_cicp_chunk() {
++        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
++        assert_eq!(png_cicp_chunk(&png), None);
++        png.extend(b"\0\0\0\x01gAMA\x07crc.");
++        png.extend(b"\0\0\0\x04cICP\x0c\x0d\0\x01crc.");
++        assert_eq!(png_cicp_chunk(&png), Some(&[12, 13, 0, 1][..]));
++        png.truncate(png.len() - 6);
++        assert_eq!(png_cicp_chunk(&png), None);
++        png.truncate(8);
++        png.extend(b"\xff\xff\xff\xffgAMA\x07crc.");
++        assert_eq!(png_cicp_chunk(&png), None);
++    }
++}
+diff --git a/components/pixels/default_image_codec.rs b/components/pixels/default_image_codec.rs
+index d25d52f60a47880bf69473f2e442c6118ddea23d..a670c2e61e065e7a0ce4d4307d2c3deb512e9594 100644
+--- a/components/pixels/default_image_codec.rs
++++ b/components/pixels/default_image_codec.rs
+@@ -11,6 +11,7 @@ use image::metadata::{LoopCount, Orientation};
+ use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageResult, Limits};
+ use log::debug;
+ 
++use crate::color_profile::{ColorConverter, png_cicp_chunk};
+ use crate::cur_decoder::RustIcoDecoder;
+ use crate::{
+     DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat, Repeat,
+@@ -223,7 +224,10 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
+     }
+ }
+ 
+-fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRasterImage> {
++fn decode_static_image(
++    mut image_decoder: impl ImageDecoder,
++    color_converter: Option<ColorConverter>,
++) -> Option<DecodedRasterImage> {
+     let orientation = image_decoder.orientation();
+ 
+     let Ok(mut dynamic_image) = DynamicImage::from_decoder(image_decoder) else {
+@@ -238,6 +242,20 @@ fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRa
+     let has_alpha = dynamic_image.color().has_alpha();
+     let mut rgba = dynamic_image.into_rgba8();
+ 
++    let mut display_p3_bytes = None;
++    if let Some(color_converter) = color_converter {
++        let original = color_converter
++            .has_wide_gamut()
++            .then(|| rgba.as_raw().clone());
++        color_converter.convert_to_srgb(&mut rgba);
++        display_p3_bytes = original
++            .and_then(|original| color_converter.convert_to_display_p3(original, &rgba))
++            .map(|mut pixels| {
++                rgba8_premultiply_inplace(&mut pixels);
++                pixels
++            });
++    }
++
+     // Store pre-multiplied data as that prevents having to do conversions of the data at later
+     // times. This does cause an issue with some canvas APIs. See:
+     // https://github.com/servo/servo/issues/40257
+@@ -257,13 +275,17 @@ fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRa
+         format: PixelFormat::RGBA8,
+         frames: vec![frame],
+         bytes: rgba.into_vec(),
++        display_p3_bytes,
+         is_opaque,
+         loop_count: None,
+         exif_orientation: orientation.to_exif(),
+     })
+ }
+ 
+-fn decode_animated_image<'a, T>(animated_image_decoder: T) -> Option<DecodedRasterImage>
++fn decode_animated_image<'a, T>(
++    animated_image_decoder: T,
++    color_converter: Option<ColorConverter>,
++) -> Option<DecodedRasterImage>
+ where
+     T: AnimationDecoder<'a>,
+ {
+@@ -291,6 +313,10 @@ where
+                 },
+             };
+ 
++            if let Some(color_converter) = &color_converter {
++                color_converter.convert_to_srgb(animated_frame.buffer_mut());
++            }
++
+             // Store pre-multiplied data as that prevents having to do conversions of the data at later
+             // times. This does cause an issue with some canvas APIs. See:
+             // https://github.com/servo/servo/issues/40257
+@@ -334,6 +360,8 @@ where
+         frames,
+         format: PixelFormat::RGBA8,
+         bytes,
++        // An animation only has the colors that sRGB can hold.
++        display_p3_bytes: None,
+         is_opaque,
+         loop_count: Some(loop_count),
+         exif_orientation: 1,
+@@ -347,12 +375,22 @@ impl DefaultImageCodec {
+     fn make_decoder<'a>(
+         format: ImageFormat,
+         buffer: &'a [u8],
+-    ) -> ImageResult<GenericImageDecoder<'a>> {
++    ) -> ImageResult<(GenericImageDecoder<'a>, Option<ColorConverter>)> {
+         let reader = Cursor::new(buffer);
+-        let decoder = match format {
++        let mut color_converter = None;
++        let mut decoder = match format {
+             ImageFormat::Png => {
+                 let limits = Limits::default();
+-                let png_decoder = png::PngDecoder::with_limits(reader, limits)?;
++                let mut png_decoder = png::PngDecoder::with_limits(reader, limits)?;
++                // > When the cICP chunk is present, decoders that recognize it shall ignore the
++                // > iCCP chunk.
++                // The frames of an animation use the chunks of the whole file.
++                color_converter = png_cicp_chunk(buffer)
++                    .and_then(ColorConverter::from_cicp)
++                    .or_else(|| {
++                        let profile = png_decoder.icc_profile().ok().flatten()?;
++                        ColorConverter::from_icc_profile(&profile)
++                    });
+                 if png_decoder.is_apng().unwrap_or_default() {
+                     let decoder = png_decoder.apng()?;
+                     GenericImageDecoder::Apng(Box::new(decoder))
+@@ -371,7 +409,17 @@ impl DefaultImageCodec {
+             ImageFormat::Ico => GenericImageDecoder::Ico(Box::new(ico::IcoDecoder::new(reader)?)),
+             ImageFormat::Cur => GenericImageDecoder::Cur(Box::new(RustIcoDecoder::new(reader)?)),
+         };
+-        Ok(decoder)
++        if !matches!(
++            decoder,
++            GenericImageDecoder::Apng(_) | GenericImageDecoder::Png(_)
++        ) {
++            color_converter = decoder
++                .icc_profile()
++                .ok()
++                .flatten()
++                .and_then(|profile| ColorConverter::from_icc_profile(&profile));
++        }
++        Ok((decoder, color_converter))
+     }
+ }
+ 
+@@ -384,14 +432,15 @@ impl ImageCodec for DefaultImageCodec {
+                 None
+             },
+             Ok(format) => {
+-                let Ok(image_decoder) = Self::make_decoder(format, buffer) else {
++                let Ok((image_decoder, color_converter)) = Self::make_decoder(format, buffer)
++                else {
+                     return None;
+                 };
+ 
+                 if image_decoder.is_animated() {
+-                    decode_animated_image(image_decoder)
++                    decode_animated_image(image_decoder, color_converter)
+                 } else {
+-                    decode_static_image(image_decoder)
++                    decode_static_image(image_decoder, color_converter)
+                 }
+             },
+         }
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index ba361eb103709e234e31d827cf0a356c8525e8ec..2c66273aee3a267d6eedad06d4542ad9fee5ef0f 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod color_profile;
+ mod color_space;
+ mod cur_decoder;
+ mod default_image_codec;
+@@ -359,6 +360,10 @@ pub struct RasterImage {
+     pub load_time: Option<CrossProcessInstant>,
+     #[conditional_malloc_size_of]
+     pub bytes: Arc<Vec<u8>>,
++    /// The pixels of the first frame in Display P3, if the image has colors that sRGB can't hold.
++    /// The other fields describe the pixels in sRGB.
++    #[conditional_malloc_size_of]
++    pub display_p3_bytes: Option<Arc<Vec<u8>>>,
+     pub frames: Vec<ImageFrame>,
+     /// Whether or not all of the frames of this image are opaque.
+     pub is_opaque: bool,
+@@ -380,6 +385,7 @@ impl RasterImage {
+             cors_status,
+             load_time: None,
+             bytes: Arc::new(decoded_image.bytes),
++            display_p3_bytes: decoded_image.display_p3_bytes.map(Arc::new),
+             frames: decoded_image.frames,
+             is_opaque: decoded_image.is_opaque,
+             loop_count: decoded_image.loop_count,
+@@ -402,12 +408,20 @@ impl RasterImage {
+             return None;
+         }
+         let frame = self.first_frame();
+-        let pixels = ImageBuffer::from_raw(frame.width, frame.height, frame.bytes.to_vec())?;
+-        let mut pixels = DynamicImage::ImageRgba8(pixels);
+-        pixels.apply_orientation(orientation);
+-        let pixels = pixels.into_rgba8();
++        let apply_orientation = |bytes: &[u8]| {
++            let pixels = ImageBuffer::from_raw(frame.width, frame.height, bytes.to_vec())?;
++            let mut pixels = DynamicImage::ImageRgba8(pixels);
++            pixels.apply_orientation(orientation);
++            Some(pixels.into_rgba8())
++        };
++        let pixels = apply_orientation(frame.bytes)?;
+         let (width, height) = pixels.dimensions();
+         let bytes = pixels.into_raw();
++        let display_p3_bytes = self
++            .display_p3_bytes
++            .as_ref()
++            .and_then(|bytes| apply_orientation(bytes))
++            .map(|pixels| Arc::new(pixels.into_raw()));
+         Some(Self {
+             metadata: ImageMetadata { width, height },
+             id: None,
+@@ -418,6 +432,7 @@ impl RasterImage {
+                 height,
+             }],
+             bytes: Arc::new(bytes),
++            display_p3_bytes,
+             exif_orientation: 1,
+             ..self.clone()
+         })
+@@ -513,6 +528,24 @@ impl RasterImage {
+         )
+     }
+ 
++    /// Like [`Self::as_snapshot`], but in Display P3 if sRGB can't hold the colors of the image.
++    pub fn as_wide_gamut_snapshot(&self) -> Snapshot {
++        let Some(bytes) = &self.display_p3_bytes else {
++            return self.as_snapshot();
++        };
++        Snapshot::from_arc_vec(
++            Size2D::new(self.metadata.width, self.metadata.height),
++            SnapshotPixelFormat::RGBA,
++            SnapshotAlphaMode::Transparent {
++                premultiplied: true,
++            },
++            bytes.clone(),
++            0..bytes.len(),
++        )
++        .with_color_space(PixelColorSpace::DisplayP3)
++        .with_srgb_version(Some(self.as_snapshot()))
++    }
++
+     pub fn frame_data(&self, index: usize) -> Option<&ImageFrame> {
+         self.frames.get(index)
+     }
+@@ -805,6 +838,9 @@ pub struct DecodedRasterImage {
+     pub format: PixelFormat,
+     /// The bytes of this decoded image.
+     pub bytes: Vec<u8>,
++    /// The premultiplied RGBA pixels of the first frame in Display P3, if the image has colors
++    /// that sRGB can't hold. The other fields describe the pixels in sRGB.
++    pub display_p3_bytes: Option<Vec<u8>>,
+     /// The frames of the image.
+     pub frames: Vec<ImageFrame>,
+     /// Whether or not all of the frames of this decoded image are opaque.
+@@ -842,13 +878,24 @@ impl TryFrom<DecodedRasterImage> for Snapshot {
+             premultiplied: true,
+         };
+ 
+-        Ok(Snapshot::from_arc_vec(
++        let snapshot = Snapshot::from_arc_vec(
+             size.cast(),
+             format,
+             alpha_mode,
+             Arc::new(image.bytes),
+             image.frames[0].byte_range.clone(),
+-        ))
++        );
++        let Some(display_p3_bytes) = image.display_p3_bytes else {
++            return Ok(snapshot);
++        };
++        Ok(Snapshot::from_vec(
++            size.cast(),
++            SnapshotPixelFormat::RGBA,
++            alpha_mode,
++            display_p3_bytes,
++        )
++        .with_color_space(PixelColorSpace::DisplayP3)
++        .with_srgb_version(Some(snapshot)))
+     }
+ }
+ 
+diff --git a/components/pixels/snapshot.rs b/components/pixels/snapshot.rs
+index 6666f20ff1ef90a364955635fff2ab47d87ee7f8..ff1bb9e992aa1e46c03b75638f421088fdf7f7b3 100644
+--- a/components/pixels/snapshot.rs
++++ b/components/pixels/snapshot.rs
+@@ -14,6 +14,7 @@ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::GenericSharedMemory;
+ 
++use crate::color_profile::DISPLAY_P3_PROFILE;
+ use crate::color_space::{PixelColorSpace, convert_pixels};
+ use crate::{EncodedImageType, Multiply, rgba8_get_rect, transform_inplace};
+ 
+@@ -149,6 +150,9 @@ pub struct Snapshot {
+     alpha_mode: SnapshotAlphaMode,
+     /// The color space of the data
+     color_space: PixelColorSpace,
++    /// The same pixels in sRGB, if `data` is in Display P3 and was converted from a color space that
++    /// has colors outside both. Converting `data` to sRGB would not give the same colors.
++    srgb_version: Option<Box<Snapshot>>,
+ }
+ 
+ impl Snapshot {
+@@ -174,6 +178,19 @@ impl Snapshot {
+         self
+     }
+ 
++    pub fn srgb_version(&self) -> Option<&Snapshot> {
++        self.srgb_version.as_deref()
++    }
++
++    /// Adds the same pixels in sRGB, to use when this snapshot is converted to sRGB.
++    pub fn with_srgb_version(mut self, srgb_version: Option<Snapshot>) -> Self {
++        debug_assert!(srgb_version.as_ref().is_none_or(|srgb_version| {
++            srgb_version.size == self.size && srgb_version.color_space == PixelColorSpace::Srgb
++        }));
++        self.srgb_version = srgb_version.map(Box::new);
++        self
++    }
++
+     pub fn empty() -> Self {
+         Self {
+             size: Size2D::zero(),
+@@ -183,6 +200,7 @@ impl Snapshot {
+                 premultiplied: true,
+             },
+             color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
+         }
+     }
+ 
+@@ -196,6 +214,7 @@ impl Snapshot {
+                 premultiplied: true,
+             },
+             color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
+         }
+     }
+ 
+@@ -211,6 +230,7 @@ impl Snapshot {
+             format,
+             alpha_mode,
+             color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
+         }
+     }
+ 
+@@ -237,6 +257,7 @@ impl Snapshot {
+             format,
+             alpha_mode,
+             color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
+         }
+     }
+ 
+@@ -244,6 +265,7 @@ impl Snapshot {
+         let data = rgba8_get_rect(self.as_raw_bytes(), self.size(), rect).to_vec();
+         Self::from_vec(rect.size, self.format, self.alpha_mode, data)
+             .with_color_space(self.color_space)
++            .with_srgb_version(self.srgb_version().map(|version| version.get_rect(rect)))
+     }
+ 
+     /// Convert inner data of snapshot to target format and alpha mode.
+@@ -303,6 +325,14 @@ impl Snapshot {
+         if self.color_space == target {
+             return;
+         }
++        if let Some(srgb_version) = self.srgb_version.take() &&
++            !target.is_display_p3()
++        {
++            let (alpha_mode, format) = (self.alpha_mode, self.format);
++            *self = *srgb_version;
++            self.transform(alpha_mode, format);
++            return self.convert_color_space(target);
++        }
+         convert_pixels(
+             self.data.deref_mut(),
+             self.color_space,
+@@ -318,6 +348,7 @@ impl Snapshot {
+     }
+ 
+     pub fn as_raw_bytes_mut(&mut self) -> &mut [u8] {
++        self.srgb_version = None;
+         &mut self.data
+     }
+ 
+@@ -340,6 +371,9 @@ impl Snapshot {
+             format: self.format,
+             alpha_mode: self.alpha_mode,
+             color_space: self.color_space,
++            srgb_version: self
++                .srgb_version()
++                .map(|srgb_version| Box::new(srgb_version.to_shared())),
+         }
+     }
+ 
+@@ -363,6 +397,9 @@ impl Snapshot {
+             format: self.format,
+             alpha_mode: self.alpha_mode,
+             color_space: self.color_space,
++            srgb_version: self
++                .srgb_version
++                .map(|srgb_version| Box::new(srgb_version.into_shared())),
+         }
+     }
+ 
+@@ -383,7 +420,8 @@ impl Snapshot {
+             },
+         };
+ 
+-        self.convert_color_space(PixelColorSpace::Srgb);
++        self.convert_color_space(self.color_space.without_linear());
++        let color_space = self.color_space;
+         self.transform(alpha_mode, SnapshotPixelFormat::RGBA);
+         let data = &self.data;
+ 
+@@ -391,7 +429,9 @@ impl Snapshot {
+             EncodedImageType::Png => {
+                 // FIXME(nox): https://github.com/image-rs/image-png/issues/86
+                 // FIXME(nox): https://github.com/image-rs/image-png/issues/87
+-                PngEncoder::new(encoder).write_image(data, width, height, ExtendedColorType::Rgba8)
++                let mut png_encoder = PngEncoder::new(encoder);
++                set_color_profile(&mut png_encoder, color_space)?;
++                png_encoder.write_image(data, width, height, ExtendedColorType::Rgba8)
+             },
+             EncodedImageType::Jpeg => {
+                 let mut jpeg_encoder = if let Some(quality) = quality {
+@@ -440,21 +480,34 @@ impl Snapshot {
+                     data,
+                 };
+ 
++                set_color_profile(&mut jpeg_encoder, color_space)?;
+                 jpeg_encoder.encode_image(&image)
+             },
+             EncodedImageType::Webp => {
+                 // No quality support because of https://github.com/image-rs/image/issues/1984
+-                WebPEncoder::new_lossless(encoder).write_image(
+-                    data,
+-                    width,
+-                    height,
+-                    ExtendedColorType::Rgba8,
+-                )
++                let mut webp_encoder = WebPEncoder::new_lossless(encoder);
++                set_color_profile(&mut webp_encoder, color_space)?;
++                webp_encoder.write_image(data, width, height, ExtendedColorType::Rgba8)
+             },
+         }
+     }
+ }
+ 
++/// Say in an encoded image that its pixels are in Display P3. An image that says nothing is in sRGB.
++fn set_color_profile(
++    encoder: &mut impl ImageEncoder,
++    color_space: PixelColorSpace,
++) -> Result<(), ImageError> {
++    if color_space == PixelColorSpace::DisplayP3 &&
++        let Some(profile) = DISPLAY_P3_PROFILE.as_ref()
++    {
++        encoder
++            .set_icc_profile(profile.clone())
++            .map_err(ImageError::Unsupported)?;
++    }
++    Ok(())
++}
++
+ impl From<Snapshot> for Vec<u8> {
+     fn from(value: Snapshot) -> Self {
+         match value.data {
+@@ -482,6 +535,8 @@ pub struct SharedSnapshot {
+     alpha_mode: SnapshotAlphaMode,
+     /// The [`PixelColorSpace`] of this [`SharedSnapshot`].
+     color_space: PixelColorSpace,
++    /// The same pixels in sRGB, if converting `data` would not give the same colors.
++    srgb_version: Option<Box<SharedSnapshot>>,
+ }
+ 
+ impl SharedSnapshot {
+@@ -492,6 +547,10 @@ impl SharedSnapshot {
+             format: self.format,
+             alpha_mode: self.alpha_mode,
+             color_space: self.color_space,
++            srgb_version: self
++                .srgb_version
++                .as_ref()
++                .map(|srgb_version| Box::new(SharedSnapshot::to_owned(srgb_version))),
+         }
+     }
+ 
+@@ -507,6 +566,7 @@ impl SharedSnapshot {
+                 premultiplied: true,
+             },
+             color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
+         }
+     }
+ 
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 952ac283dcca613c12103f7c63eaf26dae85511b..148c067a596141d1925c0fc0b7af8d7888d1fec5 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -524,7 +524,7 @@ impl CanvasState {
+             },
+         };
+ 
+-        Some(raster_image.as_snapshot())
++        Some(raster_image.as_wide_gamut_snapshot())
+     }
+ 
+     fn request_image_from_cache(
+diff --git a/components/script/dom/canvas/imagebitmap.rs b/components/script/dom/canvas/imagebitmap.rs
+index a41abf2e91b23fdc025cc1c45ce9e938a6ae1ec7..a82608db369d37163594ba196bdd7dad84d7e21e 100644
+--- a/components/script/dom/canvas/imagebitmap.rs
++++ b/components/script/dom/canvas/imagebitmap.rs
+@@ -137,6 +137,17 @@ impl ImageBitmap {
+         sh: Option<i32>,
+         options: &ImageBitmapOptions,
+     ) -> Option<Snapshot> {
++        let srgb_version = match input.srgb_version() {
++            Some(version) => Some(Self::crop_and_transform_bitmap_data(
++                version.clone(),
++                sx,
++                sy,
++                sw,
++                sh,
++                options,
++            )?),
++            None => None,
++        };
+         let input_size = input.size().to_i32();
+ 
+         // Step 2. If sx, sy, sw and sh are specified, let sourceRectangle be a rectangle whose corners
+@@ -308,7 +319,7 @@ impl ImageBitmap {
+         }
+ 
+         // Step 11. Return output.
+-        Some(output)
++        Some(output.with_srgb_version(srgb_version))
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-createimagebitmap>
+@@ -664,16 +675,7 @@ impl ImageBitmap {
+                     return p;
+                 }
+ 
+-                let alpha_mode = SnapshotAlphaMode::Transparent {
+-                    premultiplied: false,
+-                };
+-
+-                let snapshot = Snapshot::from_vec(
+-                    image_data.get_size().cast(),
+-                    SnapshotPixelFormat::RGBA,
+-                    alpha_mode,
+-                    image_data.to_vec(realm.no_gc()),
+-                );
++                let snapshot = image_data.get_snapshot(realm.no_gc());
+ 
+                 // Step 6.3. Set imageBitmap's bitmap data to image's image data,
+                 // cropped to the source rectangle with formatting.
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index 915b994970637a5be26c321d52b313d4b73e23e6..809008ecd7f26e9f3758d6a94887ff17db7c09f4 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -195,7 +195,7 @@ impl HTMLImageElement {
+             warn!("Vector image is not supported as raster image source");
+             return None;
+         };
+-        Some(raster_image.as_snapshot())
++        Some(raster_image.as_wide_gamut_snapshot())
+     }
+ 
+     /// Draws an SVG image of this element, laid out in `viewport`. The `source` rectangle
+diff --git a/components/servo/tests/image_codec.rs b/components/servo/tests/image_codec.rs
+index c9ef1e09915d955422ba774d7f2a24ab2920d5e8..08f36ed9a7a2f37c79603f9966bb301c74b3bed4 100644
+--- a/components/servo/tests/image_codec.rs
++++ b/components/servo/tests/image_codec.rs
+@@ -39,6 +39,7 @@ impl ImageCodec for DummyImageDecoder {
+             },
+             format: PixelFormat::BGRA8,
+             bytes: PNG_START_BYTES.to_vec(),
++            display_p3_bytes: None,
+             frames: vec![ImageFrame {
+                 delay: None,
+                 byte_range: 0..PNG_START_BYTES.len(),
+diff --git a/components/servo/tests/multiprocess_image_codec.rs b/components/servo/tests/multiprocess_image_codec.rs
+index 70d34efa58762cd44320855e06f5e0f464a01cd5..270f4ea48c1254fd44e191322c7993193f2ed4f3 100644
+--- a/components/servo/tests/multiprocess_image_codec.rs
++++ b/components/servo/tests/multiprocess_image_codec.rs
+@@ -45,6 +45,7 @@ impl ImageCodec for DummyImageDecoder {
+             },
+             format: PixelFormat::BGRA8,
+             bytes: vec![0; 4 * 2],
++            display_p3_bytes: None,
+             frames: vec![ImageFrame {
+                 delay: None,
+                 byte_range: 0..1,
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index b45f34c59b41e345cf7eb26c19287f8b1d59cd20..80219d55e149202536ed34f5c35e13b1f27ae9d7 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -1539,6 +1539,7 @@ mod test {
+             format: PixelFormat::BGRA8,
+             id: None,
+             bytes: Arc::new(vec![1]),
++            display_p3_bytes: None,
+             frames: image_frames,
+             cors_status: CorsStatus::Unsafe,
+             load_time: None,
+@@ -1582,6 +1583,7 @@ mod test {
+             format: PixelFormat::BGRA8,
+             id: None,
+             bytes: Arc::new(vec![1]),
++            display_p3_bytes: None,
+             frames: image_frames,
+             cors_status: CorsStatus::Unsafe,
+             load_time: None,

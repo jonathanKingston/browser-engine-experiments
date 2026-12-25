@@ -1,0 +1,250 @@
+Subject: [PATCH] servo: Clean up after finalization registries
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 1274455f2bc556f6cb182cb701ee86909d23f634..1859d6195fddcb501cd66ca408ff4dd2db6afdd8 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -26,13 +26,16 @@ use embedder_traits::{
+ };
+ use fonts::{FontContext, WebFontDocumentContext};
+ use js::context::{JSContext, NoGC};
+-use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
++use js::jsapi::{
++    GetNonCCWObjectGlobal, HandleObject, HandleValueArray, Heap, JSFunction, JSObject,
++};
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::panic::maybe_resume_unwind;
+ use js::realm::CurrentRealm;
+-use js::rust::wrappers2::{Compile1, CurrentGlobalOrNull, JS_ExecuteScript};
++use js::rust::wrappers2::{Compile1, CurrentGlobalOrNull, JS_CallFunction, JS_ExecuteScript};
+ use js::rust::{
+-    HandleValue, MutableHandleValue, ParentRuntime, get_object_class, transform_str_to_source_text,
++    HandleObject as RustHandleObject, HandleValue, MutableHandleValue, ParentRuntime,
++    get_object_class, transform_str_to_source_text,
+ };
+ use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
+ use net_traits::blob_url_store::BlobBuf;
+@@ -60,7 +63,7 @@ use script_bindings::cell::{DomRefCell, RefMut};
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::interfaces::GlobalScopeHelpers;
+ use script_bindings::reflector::DomObject;
+-use script_bindings::settings_stack::run_a_script;
++use script_bindings::settings_stack::{run_a_callback, run_a_script};
+ use servo_base::generic_channel;
+ use servo_base::generic_channel::{GenericCallback, GenericSend};
+ use servo_base::id::{
+@@ -203,6 +206,10 @@ impl Drop for CountedWebLock {
+     }
+ }
+ 
++/// The cleanup work of one `FinalizationRegistry`: the function that calls its callbacks, and the
++/// incumbent global when the registry was created, or null.
++type FinalizationRegistryCleanup = (Box<Heap<*mut JSFunction>>, Box<Heap<*mut JSObject>>);
++
+ #[dom_struct]
+ pub(crate) struct GlobalScope {
+     eventtarget: EventTarget,
+@@ -356,6 +363,12 @@ pub(crate) struct GlobalScope {
+     #[allow(clippy::vec_box)]
+     consumed_rejections: DomRefCell<Vec<Box<Heap<*mut JSObject>>>>,
+ 
++    /// The `FinalizationRegistry` objects that have cleanup work, each with its own queued task.
++    #[ignore_malloc_size_of = "mozjs"]
++    // `Heap` values must stay boxed, as they need semantics like `Pin`
++    // (that is, they cannot be moved).
++    finalization_registry_cleanups: DomRefCell<Vec<FinalizationRegistryCleanup>>,
++
+     /// Errors of response bodies that WebAssembly was reading, by the error code given to
+     /// SpiderMonkey, until it rejects the promise with them.
+     #[ignore_malloc_size_of = "mozjs"]
+@@ -564,6 +577,7 @@ impl GlobalScope {
+             abort_signal_dependents: Default::default(),
+             uncaught_rejections: Default::default(),
+             consumed_rejections: Default::default(),
++            finalization_registry_cleanups: Default::default(),
+             wasm_stream_errors: Default::default(),
+             last_wasm_stream_error: Default::default(),
+             #[cfg(feature = "webgpu")]
+@@ -2411,6 +2425,85 @@ impl GlobalScope {
+         }
+     }
+ 
++    /// Remember the cleanup work of a `FinalizationRegistry`, and queue a task that does it. This is
++    /// called during garbage collection, so it must not allocate any JavaScript object.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#hostenqueuefinalizationregistrycleanupjob>
++    pub(crate) fn queue_finalization_registry_cleanup(
++        &self,
++        do_cleanup: *mut JSFunction,
++        incumbent_global: *mut JSObject,
++    ) {
++        self.finalization_registry_cleanups
++            .borrow_mut()
++            .push((Heap::boxed(do_cleanup), Heap::boxed(incumbent_global)));
++
++        // Step 2. Queue a global task on the JavaScript engine task source given global to perform
++        // the following steps:
++        let this = Trusted::new(self);
++        self.task_manager().javascript_engine_task_source().queue(
++            task!(clean_up_finalization_registry: move |cx| {
++                this.root().clean_up_finalization_registry(cx);
++            }),
++        );
++    }
++
++    /// The steps of the task that `queue_finalization_registry_cleanup` queues. The order in which
++    /// registries are cleaned up is up to the implementation.
++    #[expect(unsafe_code)]
++    fn clean_up_finalization_registry(&self, cx: &mut JSContext) {
++        rooted!(&in(cx) let mut do_cleanup: *mut JSFunction);
++        rooted!(&in(cx) let mut incumbent_global: *mut JSObject);
++        {
++            let mut cleanups = self.finalization_registry_cleanups.borrow_mut();
++            let Some(cleanup) = cleanups.last() else {
++                return;
++            };
++            do_cleanup.set(cleanup.0.get());
++            incumbent_global.set(cleanup.1.get());
++            cleanups.pop();
++        }
++        let incumbent_global = (!incumbent_global.is_null())
++            .then(|| unsafe { GlobalScope::from_object(incumbent_global.get()) });
++
++        // Step 2.2. Check if we can run script with entry. If this returns "do not run", then return.
++        if !self.can_run_script() {
++            return;
++        }
++
++        let mut realm = enter_auto_realm(cx, self);
++        let cx = &mut realm.current_realm();
++
++        // Step 2.3. Prepare to run script with entry.
++        // Step 2.6. Clean up after running script with entry.
++        run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
++            // Step 2.4. Let result be the result of performing
++            // CleanupFinalizationRegistry(finalizationRegistry).
++            rooted!(&in(cx) let mut result = UndefinedValue());
++            let mut run = || unsafe {
++                JS_CallFunction(
++                    cx,
++                    RustHandleObject::null(),
++                    do_cleanup.handle(),
++                    &HandleValueArray::empty(),
++                    result.handle_mut(),
++                )
++            };
++            let succeeded = match incumbent_global {
++                Some(incumbent_global) => {
++                    run_a_callback::<DomTypeHolder, _>(&incumbent_global, run)
++                },
++                None => run(),
++            };
++
++            // Step 2.7. If result is an abrupt completion, then report the exception given by
++            // result.[[Value]] for global.
++            if !succeeded {
++                report_pending_exception(cx);
++            }
++        });
++    }
++
+     /// Keep the error of a response body, and return the error code to give to SpiderMonkey.
+     pub(crate) fn add_wasm_stream_error(&self, error: HandleValue) -> usize {
+         let error_code = self.last_wasm_stream_error.get().wrapping_add(1);
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index b26366b82970df9645f320b9746f548448c52d7c..a0983793da7a3731cc3757e2682562d0891beff3 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -30,10 +30,11 @@ use js::glue::{
+ use js::jsapi::{
+     AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown,
+     ExceptionStackBehavior, GCDescription, GCOptions, GCProgress, GCReason, Handle as RawHandle,
+-    HandleObject, HandleString, HandleValue as RawHandleValue, Heap, JSContext as RawJSContext,
+-    JSGCParamKey, JSGCStatus, JSJitCompilerOption, JSObject, JSSecurityCallbacks, JSString,
+-    JSTracer, MimeType, MutableHandleString, PromiseRejectionHandlingState, RuntimeCode,
+-    ScriptEnvironmentPreparer_Closure, SetProcessBuildIdOp, StreamConsumer as JSStreamConsumer,
++    HandleObject, HandleString, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
++    JSContext as RawJSContext, JSFunction, JSGCParamKey, JSGCStatus, JSJitCompilerOption, JSObject,
++    JSSecurityCallbacks, JSString, JSTracer, MimeType, MutableHandleString,
++    PromiseRejectionHandlingState, RuntimeCode, ScriptEnvironmentPreparer_Closure,
++    SetProcessBuildIdOp, StreamConsumer as JSStreamConsumer,
+ };
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::panic::wrap_panic;
+@@ -45,7 +46,8 @@ use js::rust::wrappers2::{
+     JS_InitDestroyPrincipalsCallback, JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N,
+     JS_SetGCCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
+     JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, SetDOMCallbacks,
+-    SetGCSliceCallback, SetPreserveWrapperCallbacks, SetPromiseRejectionTrackerCallback,
++    SetGCSliceCallback, SetHostCleanupFinalizationRegistryCallback, SetPreserveWrapperCallbacks,
++    SetPromiseRejectionTrackerCallback,
+ };
+ use js::rust::{
+     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
+@@ -455,6 +457,21 @@ unsafe extern "C" fn content_security_policy_allows(
+     true
+ }
+ 
++/// Called during garbage collection when a `FinalizationRegistry` has cleanup work. It must not do
++/// anything that could cause another collection.
++///
++/// <https://html.spec.whatwg.org/multipage/#hostenqueuefinalizationregistrycleanupjob>
++#[expect(unsafe_code)]
++unsafe extern "C" fn queue_finalization_registry_cleanup(
++    do_cleanup: *mut JSFunction,
++    incumbent_global: *mut JSObject,
++    _data: *mut c_void,
++) {
++    // Step 1. Let global be finalizationRegistry.[[CleanupCallback]].[[Realm]]'s global object.
++    let global = unsafe { GlobalScope::from_object(JS_GetFunctionObject(do_cleanup)) };
++    global.queue_finalization_registry_cleanup(do_cleanup, incumbent_global);
++}
++
+ #[expect(unsafe_code)]
+ /// <https://html.spec.whatwg.org/multipage/#notify-about-rejected-promises>
+ pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &GlobalScope) {
+@@ -711,6 +728,11 @@ impl Runtime {
+                 Some(promise_rejection_tracker),
+                 ptr::null_mut(),
+             );
++            SetHostCleanupFinalizationRegistryCallback(
++                cx,
++                Some(queue_finalization_registry_cleanup),
++                ptr::null_mut(),
++            );
+ 
+             RegisterScriptEnvironmentPreparer(
+                 cx.raw_cx(),
+diff --git a/components/script/tasks/task_manager.rs b/components/script/tasks/task_manager.rs
+index dcd04c1034a8cda25cdbd7b1e87c0ae21e10e9d5..b573271142ed075365b3b6639d1c69870ca6879a 100644
+--- a/components/script/tasks/task_manager.rs
++++ b/components/script/tasks/task_manager.rs
+@@ -146,6 +146,7 @@ impl TaskManager {
+     task_source_functions!(self, functional_task_source, Functional);
+     task_source_functions!(self, gamepad_task_source, Gamepad);
+     task_source_functions!(self, geolocation_task_source, Geolocation);
++    task_source_functions!(self, javascript_engine_task_source, JavaScriptEngine);
+     task_source_functions!(self, media_element_task_source, MediaElement);
+     task_source_functions!(
+         self,
+diff --git a/components/script/tasks/task_source.rs b/components/script/tasks/task_source.rs
+index 7b7d1a10806a19f0116bf2e186148d3a5f471f3a..7468bf4f5a7e0c698c14e7643a2e54cfbfb3accd 100644
+--- a/components/script/tasks/task_source.rs
++++ b/components/script/tasks/task_source.rs
+@@ -60,6 +60,8 @@ pub(crate) enum TaskSourceName {
+     Geolocation,
+     /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-task-source>
+     IntersectionObserver,
++    /// <https://html.spec.whatwg.org/multipage/#javascript-engine-task-source>
++    JavaScriptEngine,
+     /// <https://storage.spec.whatwg.org/#storage-task-source>
+     Storage,
+     /// <https://www.w3.org/TR/webgpu/#-webgpu-task-source>
+@@ -99,6 +101,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
+             TaskSourceName::Timer => ScriptThreadEventCategory::TimerEvent,
+             TaskSourceName::Gamepad => ScriptThreadEventCategory::InputEvent,
+             TaskSourceName::IntersectionObserver => ScriptThreadEventCategory::ScriptEvent,
++            TaskSourceName::JavaScriptEngine => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::Storage => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::WebGPU => ScriptThreadEventCategory::ScriptEvent,
+         }

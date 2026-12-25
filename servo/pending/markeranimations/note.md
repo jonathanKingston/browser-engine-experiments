@@ -1,0 +1,1 @@
+**Run CSS animations and transitions on `::marker`.** Only scripts could animate a marker, because its style isn’t a part of the restyle. The restyle of a list item now starts, updates and cancels them, on pages with `::marker` rules. Drop when upstream does this.

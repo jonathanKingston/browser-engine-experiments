@@ -1,0 +1,193 @@
+Subject: [PATCH] servo: Import dynamically in the phase that was asked for
+
+diff --git a/components/script/scripting/module_loading.rs b/components/script/scripting/module_loading.rs
+index d082d1cc2539fe94a81a5e060453514ea7724d64..4b591943812297d6843365b3c6bc56618cbd826b 100644
+--- a/components/script/scripting/module_loading.rs
++++ b/components/script/scripting/module_loading.rs
+@@ -14,14 +14,14 @@ use js::jsapi::{
+     CallArgs, GetFunctionNativeReserved, Heap, JS_GetFunctionObject, JS_GetGlobalFromScript,
+     JSObject, JSScript, ModuleType, SetFunctionNativeReserved,
+ };
+-use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
++use js::jsval::{JSVal, PrivateValue, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::Handle;
+ use js::rust::wrappers2::{
+     AddPromiseReactions, FinishLoadingDynamicImportedModule, FinishLoadingImportedModule,
+     FinishLoadingImportedModuleFailed, FinishLoadingImportedModuleFailedWithPendingException,
+-    GetModuleNamespace, GetModuleRequestType, IsPromiseObject, JS_GetScriptPrivate,
+-    LoadRequestedModules1, ModuleEvaluate, ModuleLink, NewFunctionWithReserved,
++    GetModuleRequestType, IsPromiseObject, JS_ClearPendingException, JS_GetScriptPrivate,
++    LoadRequestedModules1, ModuleLink, NewFunctionWithReserved,
+ };
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{Destination, Referrer, RequestClient};
+@@ -166,6 +166,7 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
+     true
+ }
+ 
++#[derive(JSTraceable)]
+ struct ImportRequest {
+     referrer: RootedTraceableBox<Heap<*mut JSScript>>,
+     module_request: RootedTraceableBox<Heap<*mut JSObject>>,
+@@ -236,29 +237,49 @@ pub(crate) fn load_requested_modules(
+ /// <https://tc39.es/ecma262/#sec-FinishLoadingImportedModule>
+ fn finish_loading_imported_module(
+     cx: &mut CurrentRealm,
+-    referrer: Handle<*mut JSScript>,
+-    module_request: Handle<*mut JSObject>,
+-    payload: Handle<JSVal>,
++    request: ImportRequest,
+     module_record: Handle<*mut JSObject>,
+ ) {
+-    rooted!(&in(cx) let object = payload.to_object());
++    rooted!(&in(cx) let object = request.payload.get().to_object());
+     let is_promise = unsafe { IsPromiseObject(object.handle()) };
+ 
+     if is_promise {
+         unsafe {
+-            FinishLoadingDynamicImportedModule(cx, referrer, module_request, payload, module_record)
++            FinishLoadingDynamicImportedModule(
++                cx,
++                request.referrer.handle(),
++                request.module_request.handle(),
++                request.payload.handle(),
++                module_record,
++            )
+         };
+         let promise = Promise::new_with_js_promise(cx, object.handle());
+-        return continue_dynamic_import(cx, promise, ModuleObject::new(module_record));
++        // The engine has rejected the promise if the module can't be imported.
++        if !promise.is_pending() {
++            return;
++        }
++        return continue_dynamic_import(cx, promise, request, ModuleObject::new(module_record));
+     }
+ 
+     assert!(unsafe {
+-        FinishLoadingImportedModule(cx, referrer, module_request, payload, module_record, true)
++        FinishLoadingImportedModule(
++            cx,
++            request.referrer.handle(),
++            request.module_request.handle(),
++            request.payload.handle(),
++            module_record,
++            true,
++        )
+     });
+ }
+ 
+ /// <https://tc39.es/ecma262/#sec-ContinueDynamicImport>
+-fn continue_dynamic_import(realm: &mut CurrentRealm, promise: RootedPromise, module: ModuleObject) {
++fn continue_dynamic_import(
++    realm: &mut CurrentRealm,
++    promise: RootedPromise,
++    request: ImportRequest,
++    module: ModuleObject,
++) {
+     // Step 1. If moduleCompletion is an abrupt completion, then
+     // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « moduleCompletion.[[Value]] »).
+     // b. Return unused.
+@@ -289,71 +310,31 @@ fn continue_dynamic_import(realm: &mut CurrentRealm, promise: RootedPromise, mod
+     // Note: implemented by OnRejectedHandler.
+ 
+     let global_scope = global.clone();
+-    let inner_promise = promise.clone();
+-    let fulfilled_promise = promise.clone();
+ 
+     // Step 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures
+     // module, promiseCapability, and onRejected and performs the following steps when called:
+     // Step 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
++    // Note: The engine runs the steps of the closure, because only it knows the phase of the
++    // import. It leaves out the loading above when it is asked not to use a promise.
+     let link_and_evaluate = ModuleHandler::new_boxed(Box::new(
+-        task!(link_and_evaluate: |cx, global_scope: DomRoot<GlobalScope>, inner_promise: RootedPromise, module: ModuleObject| {
++        task!(link_and_evaluate: |cx, global_scope: DomRoot<GlobalScope>, request: ImportRequest, module: ModuleObject| {
+             let mut realm = enter_auto_realm(cx, &*global_scope);
+             let cx = &mut realm.current_realm();
+ 
+-            // a. Let link be Completion(module.Link()).
+-            let link = unsafe { ModuleLink(cx, module.handle()) };
+-
+-            // b. If link is an abrupt completion, then
+-            if !link {
+-                // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
+-                let exception = RethrowError::from_pending_exception(cx);
+-                inner_promise.reject(cx, exception.handle());
+-
+-                // ii. Return NormalCompletion(undefined).
+-                return;
+-            }
+-
+-            rooted!(&in(cx) let mut rval = UndefinedValue());
+-
+-            // c. Let evaluatePromise be module.Evaluate().
+-            assert!(unsafe { ModuleEvaluate(cx, module.handle(), rval.handle_mut()) });
+-
+-            if !rval.is_object() {
+-                let error = RethrowError::from_pending_exception(cx);
+-                return inner_promise.reject(cx, error.handle());
++            let finished = unsafe {
++                FinishLoadingImportedModule(
++                    cx,
++                    request.referrer.handle(),
++                    request.module_request.handle(),
++                    request.payload.handle(),
++                    module.handle(),
++                    false,
++                )
++            };
++            if !finished {
++                // The script was stopped, or memory ran out, and the promise stays pending.
++                unsafe { JS_ClearPendingException(cx) };
+             }
+-
+-            rooted!(&in(cx) let evaluate_promise = rval.to_object());
+-            let evaluate_promise = Promise::new_with_js_promise(cx, evaluate_promise.handle());
+-
+-            // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures
+-            // module and promiseCapability and performs the following steps when called:
+-            // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
+-            let on_fulfilled = ModuleHandler::new_boxed(Box::new(
+-                task!(on_fulfilled: |cx, fulfilled_promise: RootedPromise, module: ModuleObject| {
+-
+-                    // i. Let namespace be GetModuleNamespace(module).
+-                    rooted!(&in(cx) let rval = unsafe { GetModuleNamespace(cx, module.handle()) });
+-                    rooted!(&in(cx) let namespace = ObjectValue(rval.get()));
+-
+-                    // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
+-                    fulfilled_promise.resolve(cx, namespace.handle());
+-
+-                    // iii. Return NormalCompletion(undefined).
+-            })));
+-
+-            rooted!(&in(cx) let mut rejected_handler = Some(OnRejectedHandler { promise: inner_promise.to_traced() }));
+-
+-            // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
+-            let handler = PromiseNativeHandler::new(
+-                cx,
+-                &global_scope,
+-                Some(on_fulfilled),
+-                rejected_handler.take().map(|h| Box::new(h) as Box<dyn Callback>),
+-            );
+-            evaluate_promise.append_native_handler(cx, &handler);
+-
+-            // g. Return unused.
+         }),
+     ));
+ 
+@@ -558,13 +539,7 @@ pub(crate) fn host_load_imported_module(
+                         let completion = module_tree.record().unwrap();
+ 
+                         // Step 5. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, completion).
+-                        finish_loading_imported_module(
+-                            cx,
+-                            request.referrer.handle(),
+-                            request.module_request.handle(),
+-                            request.payload.handle(),
+-                            completion.handle(),
+-                        );
++                        finish_loading_imported_module(cx, request, completion.handle());
+                     }
+                 },
+             }
