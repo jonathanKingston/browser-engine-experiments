@@ -1,0 +1,167 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10081,6 +10081,7 @@ version = "0.9.0"
+ dependencies = [
+  "criterion",
+  "euclid",
++ "flate2",
+  "ico",
+  "image",
+  "log",
+diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
+--- a/components/pixels/Cargo.toml
++++ b/components/pixels/Cargo.toml
+@@ -15,6 +15,7 @@ path = "lib.rs"
+ 
+ [dependencies]
+ euclid = { workspace = true }
++flate2 = { workspace = true }
+ ico = { workspace = true }
+ image = { workspace = true }
+ log = { workspace = true }
+diff --git a/components/pixels/default_image_codec.rs b/components/pixels/default_image_codec.rs
+--- a/components/pixels/default_image_codec.rs
++++ b/components/pixels/default_image_codec.rs
+@@ -13,6 +13,7 @@ use log::debug;
+ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+ 
+ use crate::cur_decoder::RustIcoDecoder;
++use crate::png_exif::exif_from_text;
+ use crate::{
+     DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat, Repeat,
+     detect_image_format, rgba8_premultiply_inplace,
+@@ -253,7 +254,11 @@ fn convert_to_srgb(rgba: &mut [u8], icc_profile: &[u8]) {
+     }
+ }
+ 
+-fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRasterImage> {
++/// `other_exif` has Exif data that the decoder does not read.
++fn decode_static_image(
++    mut image_decoder: impl ImageDecoder,
++    other_exif: Option<Vec<u8>>,
++) -> Option<DecodedRasterImage> {
+     let orientation = image_decoder.orientation();
+     let icc_profile = image_decoder.icc_profile().ok().flatten();
+ 
+@@ -262,7 +267,10 @@ fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRa
+         return None;
+     };
+ 
+-    let orientation = orientation.unwrap_or(Orientation::NoTransforms);
++    let orientation = other_exif
++        .and_then(|exif| Orientation::from_exif_chunk(&exif))
++        .or(orientation.ok())
++        .unwrap_or(Orientation::NoTransforms);
+     dynamic_image.apply_orientation(orientation);
+ 
+     // Without an alpha channel every pixel is opaque, so premultiplying would change nothing.
+@@ -418,6 +426,7 @@ impl ImageCodec for DefaultImageCodec {
+                 None
+             },
+             Ok(format) => {
++                let is_png = matches!(format, ImageFormat::Png);
+                 let Ok(image_decoder) = Self::make_decoder(format, buffer) else {
+                     return None;
+                 };
+@@ -425,7 +434,8 @@ impl ImageCodec for DefaultImageCodec {
+                 if image_decoder.is_animated() {
+                     decode_animated_image(image_decoder)
+                 } else {
+-                    decode_static_image(image_decoder)
++                    let other_exif = is_png.then(|| exif_from_text(buffer)).flatten();
++                    decode_static_image(image_decoder, other_exif)
+                 }
+             },
+         }
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ mod cur_decoder;
+ mod default_image_codec;
++mod png_exif;
+ mod snapshot;
+ mod traits;
+ mod video_frame;
+diff --git a/components/pixels/png_exif.rs b/components/pixels/png_exif.rs
+new file mode 100644
+--- /dev/null
++++ b/components/pixels/png_exif.rs
+@@ -0,0 +1,75 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Exif data in the text of a PNG image. ImageMagick and ExifTool wrote it there before PNG had
++//! the `eXIf` chunk, and other browsers read it too.
++
++use std::io::Read;
++
++use flate2::read::ZlibDecoder;
++
++const SIGNATURE_LENGTH: usize = 8;
++/// A JPEG segment, where Exif data comes from, is not larger than 64 KB. This is the length
++/// as hexadecimal text, with some room for line breaks.
++const MAXIMUM_TEXT_LENGTH: u64 = 150_000;
++
++/// The Exif data in a text chunk. Data after the start of the pixels is ignored.
++/// <https://drafts.csswg.org/css-images-3/#the-image-orientation>
++pub(crate) fn exif_from_text(png: &[u8]) -> Option<Vec<u8>> {
++    let mut rest = png.get(SIGNATURE_LENGTH..)?;
++    loop {
++        let (length, after_length) = rest.split_first_chunk::<4>()?;
++        let (kind, after_kind) = after_length.split_first_chunk::<4>()?;
++        let data = after_kind.get(..u32::from_be_bytes(*length) as usize)?;
++        match kind {
++            b"IDAT" => return None,
++            b"tEXt" | b"zTXt" => {
++                if let Some(exif) = exif_from_chunk(data, kind == b"zTXt") {
++                    return Some(exif);
++                }
++            },
++            _ => {},
++        }
++        // Skip the checksum.
++        rest = after_kind.get(data.len() + 4..)?;
++    }
++}
++
++fn exif_from_chunk(data: &[u8], is_compressed: bool) -> Option<Vec<u8>> {
++    let end = data.iter().position(|byte| *byte == 0)?;
++    let (keyword, text) = (&data[..end], &data[end + 1..]);
++    if keyword != b"Raw profile type exif" && keyword != b"Raw profile type APP1" {
++        return None;
++    }
++    if !is_compressed {
++        return parse_raw_profile(text);
++    }
++    // The first byte is the compression method, and zlib is the only one.
++    let mut decompressed = Vec::new();
++    ZlibDecoder::new(text.get(1..)?)
++        .take(MAXIMUM_TEXT_LENGTH)
++        .read_to_end(&mut decompressed)
++        .ok()?;
++    parse_raw_profile(&decompressed)
++}
++
++/// Parse a line with a name, a line with the length, and then hexadecimal digits.
++fn parse_raw_profile(text: &[u8]) -> Option<Vec<u8>> {
++    let mut words = text
++        .split(u8::is_ascii_whitespace)
++        .filter(|word| !word.is_empty());
++    let _name = words.next()?;
++    let length: usize = std::str::from_utf8(words.next()?).ok()?.parse().ok()?;
++    let digits: Vec<u8> = words
++        .flatten()
++        .map(|digit| (*digit as char).to_digit(16).map(|digit| digit as u8))
++        .collect::<Option<_>>()?;
++    let bytes: Vec<u8> = digits
++        .chunks_exact(2)
++        .map(|pair| pair[0] << 4 | pair[1])
++        .take(length)
++        .collect();
++    // The data keeps the header that it has in a JPEG image.
++    Some(bytes.strip_prefix(b"Exif\0\0")?.to_vec())
++}

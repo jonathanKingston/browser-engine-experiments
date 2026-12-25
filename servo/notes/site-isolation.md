@@ -1,19 +1,22 @@
 # Sandbox and site isolation
 
-With the pending batch `multiprocessdefault`, Servo gives most sites their own process by default, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. The series before that batch gives the same results as an upstream nightly. None of it changes the sandbox code.
+With the pending batches `multiprocessdefault` and `schemefulprocesses`, Servo gives each site its own process by default, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. The series before those batches gives the same results as an upstream nightly. None of it changes the sandbox code.
 
 [servo_isolation.py](../../scripts/servo_isolation.py) checks both from outside the browser. On Linux x86_64, 23 and 25 December 2026:
 
 | Build | Mode | Sites kept apart | Process protections |
 | --- | --- | --- | --- |
-| Pending `multiprocessdefault` | default, or `--multiprocess` | 5 of 6 | 0 of 5 |
+| Pending `schemefulprocesses` | default, or `--multiprocess` | 8 of 8 | 0 of 5 |
+| Pending `multiprocessdefault` | default, or `--multiprocess` | 5 of 8 | 0 of 5 |
 | Pending `multiprocessdefault` | `--multiprocess --sandbox` | no page loads | no page loads |
 | Series at `hyphensproperty` | default | 0 of 6 | not measured |
 | Series at `svgcsstransform` | `--multiprocess` | 5 of 6 | 0 of 5 |
 | Series at `svgcsstransform` | `--multiprocess --sandbox` | no page loads | no page loads |
 | Nightly of 22 December (`3ed1c03e9`) | `--multiprocess` | 5 of 6 | 0 of 5 |
 | Nightly of 22 December | `--multiprocess --sandbox` | no page loads | no page loads |
-| Chromium 159.0.8154.112 | default | 6 of 6 | 5 of 5 |
+| Chromium 159.0.8154.112 | default | 8 of 8 | 5 of 5 |
+
+The two redirect checks came later than the other six, so the rows out of 6 don't have them.
 
 Builds before `multiprocessdefault`, and upstream Servo, run everything in one process unless `--multiprocess` is given, so by default they have none of these.
 
@@ -23,24 +26,37 @@ These checks show whether a protection is in place. They don't show that it with
 
 Each check loads local pages on new sites and counts the content processes that appear.
 
-| Second page | Series | Nightly | Chromium |
-| --- | --- | --- | --- |
-| Another site in another tab | yes | yes | yes |
-| Another site in a frame | yes | yes | yes |
-| Two more sites in two frames | yes | yes | yes |
-| Same site in a sandboxed frame | yes | yes | yes |
-| `https` frame in an `http` page of the same host | no | no | yes |
-| Another site in the same tab | yes | yes | yes |
+| Second page | `schemefulprocesses` | Before it | Nightly | Chromium |
+| --- | --- | --- | --- | --- |
+| Another site in another tab | yes | yes | yes | yes |
+| Another site in a frame | yes | yes | yes | yes |
+| Two more sites in two frames | yes | yes | yes | yes |
+| Same site in a sandboxed frame | yes | yes | yes | yes |
+| `https` frame in an `http` page of the same host | yes | no | no | yes |
+| Another site in the same tab | yes | yes | yes | yes |
+| Same tab, with a redirect to another site | yes | no | not checked | yes |
+| Frame with a redirect to another site | yes | no | not checked | yes |
 
 A frame of the same site shares its parent's process in all three.
 
 ### HTTP and HTTPS
 
-Servo names a process by its registered domain without the scheme, so an attacker on the network who controls the `http` page shares a process with the `https` one.
+An attacker on the network controls the `http` page of a domain, so it must not share a process with the `https` one. Servo named a process by its registered domain only. `schemefulprocesses` adds the scheme.
 
-Adding the scheme is a small patch, but it can't land alone. The constellation picks the process from the URL that a navigation asks for, before any redirect. An `http` page that redirects to `https` then stays in the process for `http`, where it can't reach `https` windows and frames of its own origin. In WPT, `pageswap-push-with-cross-origin-redirect.sub.html` and `pageswap-replace-with-cross-origin-redirect.sub.html` time out for this reason, with one process too. It first needs a way to move a navigation to another process once the response is known.
+That needed `redirectprocesses` first. The constellation picked the process from the URL that a navigation asked for, before any redirect. So any site could get another one into its own process by redirecting to it. With the scheme in the name, an `http` page that redirects to `https` would also have stayed apart from the other `https` windows and frames of its origin. In WPT, `pageswap-push-with-cross-origin-redirect.sub.html` and `pageswap-replace-with-cross-origin-redirect.sub.html` timed out for this reason. They pass now.
 
-The same gap exists today for redirects to another domain.
+A navigation that ends on another site moves once the response headers arrive, with the message that `crossoriginisolated` added. It continues in the process of that site in the browsing context group, or in a new process if the group has none. Frames move too.
+
+One gap remains: the first process still receives the response and passes it on, so a process that has been taken over could read the page that it redirects to. Closing it means that the network thread sends the body straight to the new process.
+
+The checks compare `schemefulprocesses` with `multiprocessdefault`, both built on `crossoriginisolated`, on Linux x86_64:
+
+* 1,974 pages with redirects, both schemes or two sites, in both modes. `no-view-transition-with-cross-origin-redirect.sub.html` passes instead of timing out.
+* `redirect-keepalive.https.any.html` now times out more often. With one process, it passed in all 4 runs before and in 1 of 5 after. With content processes it varied already. It only listens for the message of a frame after the frame's `load` event, but the frame sends the message first. The likely reason for the change is that the page no longer shares a thread with the test runner's `http` window, so the message is handled sooner.
+* 3,000 other pages with content processes: no difference that repeats.
+* The [batch check](multiprocess.md#checking-a-batch) found no difference between the modes, and the tab test gave the expected results.
+
+The first run also lost a subtest of `secure-iframe-in-insecure-context.html`. An `http` page no longer got the connection times of its `https` frame, because only a frame in the same process reported them. `frametimings` sends them between processes, so frames on other sites have them too.
 
 ## Process protections
 
@@ -75,7 +91,7 @@ From reading the pin and the series, as in [multiprocess.md](multiprocess.md#iso
 * Chrome on desktop [locks each process to one site](https://chromium.googlesource.com/chromium/src/+/main/docs/process_model_and_site_isolation.md), counting the scheme. Its [Linux sandbox](https://chromium.googlesource.com/chromium/src/+/main/sandbox/linux/README.md) combines namespaces, an empty root and a system call filter. `site_per_process_browsertest.cc` tests the processes, and `security_exploit_browsertest.cc` has 151 tests of what the browser does with a content process that misbehaves.
 * Firefox with Fission [uses a process type per site](https://firefox-source-docs.mozilla.org/dom/ipc/process_model.html). Its content sandbox level is [6 on Linux, 3 on macOS and 9 on Windows](https://github.com/mozilla-firefox/firefox/blob/main/browser/app/profile/firefox.js). The Linux levels add a system call filter, brokered file access, network limits and a new root, then no display server and a default refusal of `ioctl`. `security/sandbox/test` tries files and system calls from inside a content process.
 
-The six and five checks here are ours. They are comparable between browsers, but they are not either project's test suite.
+The eight and five checks here are ours. They are comparable between browsers, but they are not either project's test suite.
 
 ## Repeating it
 

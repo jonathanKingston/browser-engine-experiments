@@ -1,0 +1,1 @@
+**Round the luminance of SVG masks to the nearest value.** `tiny-skia` rounds up, so black with any color noise was one step too light and a mask of gray differed from the same alpha. `resvg` now converts the mask itself. Drop when upstream rounds to the nearest value.

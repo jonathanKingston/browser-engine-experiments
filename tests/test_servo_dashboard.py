@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, advisory_measure, baseline_measure, benchmark_measure, benchmark_tests_measure, build, burndown,
     by_age, by_removal, devtools_measure, estimate,
-    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
+    first_added, flaky_measure, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness, safari_sites,
     multiprocess_measure, recurring_crashes, release_measure, run_summary, sanitizer_measure, screenreader_measure, site_measures,
     site_report_measure, tls_measure, webgl_measure, webgl_suite, write,
 )
@@ -131,6 +131,22 @@ class DashboardTests(unittest.TestCase):
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
+
+    def test_safari_sites_sums_up_only_sites_that_both_builds_laid_out(self):
+        def visit(boxes, height):
+            return {"status": "load", "boxes": boxes, "height": [height, 1000], "pixels": .01}
+        sites = [{"url": "https://a.example/", "recorded": 200, "before": visit(.5, 1100), "after": visit(.95, 1010), "again": 1},
+                 {"url": "https://b.example/", "recorded": 200, "before": visit(.7, 1000), "after": visit(.75, 1011), "again": .9},
+                 {"url": "https://c.example/", "recorded": 200, "before": {"status": "timeout"}, "after": visit(1, 1000), "again": 1},
+                 {"url": "https://d.example/", "recorded": None}]
+        found = safari_sites({"date": "2026-12-25", "webkit": "Safari 27", "sites": sites})
+        self.assertEqual(found["compared"], 2)
+        self.assertAlmostEqual(found["again"], .95)
+        for run, boxes, close, heights in (("before", .6, 0, 1), ("after", .85, 1, 1)):
+            self.assertAlmostEqual(found[run]["boxes"], boxes)
+            self.assertEqual((found[run]["close"], found[run]["heights"]), (close, heights))
+        self.assertNotIn("before", found["sites"][2])
+        self.assertEqual(found["sites"][3], {"url": "https://d.example/", "answered": None})
 
     def test_advisory_check_counts_only_vulnerabilities(self):
         found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
@@ -378,6 +394,8 @@ class DashboardTests(unittest.TestCase):
         for check in checks:
             self.assertTrue(check["others"])
             self.assertIn(check.get("state"), (None, "running", "absent"))
+            if "expected" in check:
+                self.assertTrue(0 <= check["expected"] <= check["urls"])
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):
@@ -408,6 +426,12 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        self.assertEqual(checks[0]["expected"], waiting["priority"])
+        self.assertEqual([named["Interop focus areas"][key] for key in ("passed", "expected")],
+                         [data["focus"]["totals"][0][key] for key in ("passed", "expected")])
+        self.assertTrue(0 < history["ahead"] < history["urls"])
+        for found in data["interop_scores"]["years"].values():
+            self.assertTrue(0 <= found["scores"]["ahead"] <= 1000)
         ages = [row[side] for row in data["ages"]["rows"] for side in ("css", "other")]
         self.assertEqual(sum(row["urls"] for row in ages), totals["priority"])
         self.assertEqual(sum(row["misses"] for row in ages), totals["priority"] - latest["priority"])

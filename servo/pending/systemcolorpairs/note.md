@@ -1,0 +1,1 @@
+**Map two 3D system colors to `ButtonBorder`.** `ThreeDHighlight` and `ThreeDLightShadow` had the value of `ButtonFace`. CSS Color 4 maps them to `ButtonBorder`, with the other names for 3D edges. Drop when upstream maps the deprecated names.

@@ -1,0 +1,1 @@
+**Round border widths down before the conversion to app units.** 2.999px became 3px when it was converted, so the snap to device pixels no longer rounded it down. Drop when upstream Stylo snaps the unrounded length.
