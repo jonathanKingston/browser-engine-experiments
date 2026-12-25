@@ -1,1 +1,1 @@
-**Keep focus off a `<slot>` with `display: contents`.** A slot with a `tabindex` is still the owner of its focus scope. Two tentative pages, `slot-element-focusable` and `slot-element-tabbable`, expect the opposite. Chrome, Firefox and Safari fail them.
+**Order slots correctly in sequential focus navigation.** A shadow host or slot with a negative `tabindex` leaves out its contents. Other browsers never focus a `<slot>` itself. Turn off `compat_unfocusable_slots_enabled` for that.

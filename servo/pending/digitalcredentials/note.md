@@ -1,0 +1,1 @@
+**Add the Digital Credentials API without a wallet.** Requests are validated and then rejected as if the user had dismissed them. `userAgentAllowsProtocol()` returns true for the protocols that the specification lists, although no wallet can answer. It is part of `dom_credential_management_enabled`, which this turns on with the experimental features. Drop when upstream has it.
