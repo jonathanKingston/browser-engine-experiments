@@ -1,0 +1,1 @@
+**Send mouse events to the frame in which a button was pressed.** This lasts until the button is released, also outside of the frame. Turn off `compat_frame_mouse_capture_enabled` for events wherever the pointer is.

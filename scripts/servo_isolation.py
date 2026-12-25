@@ -27,7 +27,7 @@ import time
 LIMIT = 8  # Seconds before a page counts as not loaded.
 # Each subdomain of localhost is a site of its own.
 SITES = tuple(f"site{number}.localhost" for number in range(30))
-SERVO_MODES = {"multiprocess": ["--multiprocess"], "sandbox": ["--multiprocess", "--sandbox"]}
+SERVO_MODES = {"default": [], "multiprocess": ["--multiprocess"], "sandbox": ["--multiprocess", "--sandbox"]}
 NAMESPACES = ("net", "pid")
 
 # Each asks for a new process, or none, when the second page joins the first.

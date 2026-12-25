@@ -1,0 +1,1 @@
+**Send cookies without a name between processes.** A cookie crosses processes as text, and one without a name starts with `=`, which the parser rejects. The network thread dropped the message, so `cookieStore` calls about such a cookie never settled. Drop when upstream Servo serializes these cookies.

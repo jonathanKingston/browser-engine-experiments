@@ -1,0 +1,1 @@
+**Match `:placeholder-shown` for an empty placeholder.** `placeholder=""` did not match, though the control does have the attribute and shows its empty text. Other browsers match it. Drop when upstream matches it for an empty attribute.
