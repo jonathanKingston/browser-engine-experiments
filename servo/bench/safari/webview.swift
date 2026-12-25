@@ -1,7 +1,7 @@
 // Loads one page in the system's WebKit, the engine Safari uses, and reports what it holds.
 //
 //   webview URL SCREENSHOT MEASURE.js [--proxy PORT] [--observe FILE] [--limit SECONDS] [--settle SECONDS]
-//           [--act FILE]
+//           [--act FILE] [--size WIDTHxHEIGHT]
 //
 // --act runs a script on the loaded page, and waits once more before the page is measured.
 //
@@ -22,7 +22,10 @@ guard places.count == 3, let address = URL(string: places[0]) else {
     FileHandle.standardError.write(Data("usage: webview URL SCREENSHOT MEASURE.js [options]\n".utf8))
     exit(2)
 }
-let size = NSSize(width: 1280, height: 800)
+let sides = (options["--size"] ?? "1280x800").split(separator: "x").compactMap { Double($0) }
+let size = NSSize(width: sides[0], height: sides[1])
+// Otherwise macOS may slow down a program whose window is out of sight, and with it any timing.
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Loading a page")
 
 final class Loader: NSObject, WKNavigationDelegate, WKUIDelegate {
     var failure: String?
