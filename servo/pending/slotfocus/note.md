@@ -1,0 +1,1 @@
+**Keep focus off a `<slot>` with `display: contents`.** A slot with a `tabindex` is still the owner of its focus scope. Two tentative pages, `slot-element-focusable` and `slot-element-tabbable`, expect the opposite. Chrome, Firefox and Safari fail them.

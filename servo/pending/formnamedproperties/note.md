@@ -1,0 +1,1 @@
+**Let the controls of a form override its built-in properties.** With a button named `submit`, `form.submit` is that button. Setting `form.action` still works if a control is named `action`. A control also hides a property of that name that a script set earlier. The specification says so, and Chrome does it, but one assertion in `form-nameditem.html` expects the opposite.
