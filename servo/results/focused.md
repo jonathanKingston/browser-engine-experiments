@@ -986,3 +986,10 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [navigationcanceling](focused/navigationcanceling.json.gz) on `firstletterfloat` (recorded trees) | 171 / 5,497 (3.11%) | 4,726 / 5,497 (85.97%) | 4,684 | 129 | 2,310 | 46 | 35,834 | 1,093 | 1 | 15 | 67 | 28 |
 | [highlightroots – initialbodycolor](focused/initialbodycolor.json.gz) | 1,359 / 1,576 (86.23%) | 1,396 / 1,576 (88.58%) | 37 | 0 | 19 | 0 | 267 | 0 | 13 | 0 | 0 | 0 |
 | [avifsignature](focused/avifsignature.json.gz) on `navigationcanceling` (recorded trees) | 4,340 / 5,456 (79.55%) | 4,338 / 5,456 (79.51%) | 3 | 5 | 1 | 4 | 19 | 24 | 3 | 3 | 0 | 1 |
+| [nestedcheckpoint](focused/nestedcheckpoint.json.gz) on `firstletterfloat` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,248 / 7,665 (81.51%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [backgroundsweep](focused/backgroundsweep.json.gz) on `nestedcheckpoint` (recorded trees) | 6,248 / 7,665 (81.51%) | 6,245 / 7,665 (81.47%) | 0 | 3 | 0 | 3 | 0 | 6 | 0 | 0 | 2 | 0 |
+| [clientresults](focused/clientresults.json.gz) on `firstletterfloat` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,247 / 7,665 (81.50%) | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+| [microtaskbatches](focused/microtaskbatches.json.gz) on `clientresults` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,247 / 7,665 (81.50%) | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [finishedworkers](focused/finishedworkers.json.gz) on `microtaskbatches` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,248 / 7,665 (81.51%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [simplemarkup – hiddencontexts](focused/hiddencontexts.json.gz) on `navigationcanceling` (recorded trees) | 10,582 / 12,006 (88.14%) | 10,584 / 12,006 (88.16%) | 4 | 2 | 1 | 1 | 4 | 7 | 0 | 0 | 0 | 0 |
+| [keptcontexts – unchangedtransitions](focused/unchangedtransitions.json.gz) on `hiddencontexts` (recorded trees) | 15,162 / 17,450 (86.89%) | 15,162 / 17,450 (86.89%) | 1 | 1 | 1 | 0 | 7 | 1 | 0 | 0 | 1 | 0 |
