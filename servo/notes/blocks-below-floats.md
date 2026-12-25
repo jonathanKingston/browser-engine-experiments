@@ -37,7 +37,7 @@ Before is the series through `firstletterfloat` with `blockrebuild`, and after a
 - In the final version, the checking build compared 191,641 layouts on the check page with three seeds, 4,661 on 3,600 pages of `servo_fuzz.py --relayout` and 288 on 14,356 WPT pages. None differ. Few WPT pages change after they load, so those say little about this entry.
 - All 17,952 comparisons of the check page are equal, before and after.
 - On 3,600 fuzz pages from other seeds, the same two fail before and after. `canvas-4210` hangs and `dom-4357` has a stale layout.
-- `layout-2226` had a stale layout once in the checking build. It has no floats and does not get to the new code. With eight copies at once, it fails now and then on both builds.
+- `layout-2226` had a stale layout once in the checking build. With eight copies at once it fails in 5 of 1,195 runs before and 17 of 1,199 after. It has no floats and does not get to the new code. The cause is an image that finishes decoding between the two layouts that are compared. A page with only that image fails in 78 of 600 runs before and 80 of 600 after. When both pages wait for the image, neither fails in 400 runs on either build.
 
 ## Timings
 
