@@ -1,0 +1,1 @@
+**Correct details of `XMLHttpRequest`.** Sort the names in `getAllResponseHeaders()` as in the specification, keep the bytes of values, replace only the `charset` parameter of `Content-Type`, and take the encoding of a response from the same steps as documents.

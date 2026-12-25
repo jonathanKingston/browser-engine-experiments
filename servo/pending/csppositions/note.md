@@ -1,0 +1,1 @@
+**Report where a policy violation happened.** Violations now have the line of the element or the script that caused them, and the URL that the specification asks for. For a frame from another origin that is only its origin, as in other browsers. `compat_csp_frame_violation_origin_enabled` turns the last part off.

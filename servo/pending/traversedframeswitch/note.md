@@ -1,0 +1,1 @@
+**Add a switch for the load event of a frame after a traversal.** Stage 992 fires `load` at the container when a traversal shows a document that was kept, where HTML only fires it when a document has loaded. Turn off `compat_traversed_frame_load_event_enabled` to leave the event out.

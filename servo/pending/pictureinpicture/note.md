@@ -1,0 +1,1 @@
+**Show a video in a picture-in-picture window.** `requestPictureInPicture()` opens a window above the others that shows the frames of the video. Embedders get the frames through three new methods of `WebViewDelegate`, and can say no. It is off by default, and on with the experimental features of servoshell. See [the results](../../notes/safari-gap-media.md#picture-in-picture).

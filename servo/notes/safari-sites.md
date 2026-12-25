@@ -37,6 +37,8 @@ Of the 100 sites, `mail.ru`, `dzen.ru`, `auto.drom.ru`, `emaktab.uz` and `hrms.i
 | `svgattributevar`, `svgredrawload` | Black icons, and pages with animated SVG that never finish loading |
 | `linksizes`, `casechange` | `link.sizes`, and changes of `text-transform` |
 
+A later patch, `quirkmargins`, drops the space above the first heading, paragraph or list of a page in quirks mode. Together with the 12 above it takes the error pages of uniqlo.com (67%) and sigizikesga.kemkes.go.id (0%) to 100%. The table above was measured without it.
+
 The dropped ones made a drop-down as wide as its longest option, which the pending `selectwidestoption` does, let script type into text fields, which `textfieldcommands` does, and let checkboxes and radio buttons change size, which `checkablestretch` and `zerosizecheckbox` do.
 
 ## WPT pages lost
@@ -49,7 +51,7 @@ Other pages changed in one run and not in the next. One at a time, at least thre
 
 * lequipe.fr, `classroom.google.com`, `m.yahoo.co.jp` and `m.dcinside.com` match on less than 55% of their elements. We have not found the causes.
 * `system-ui` lines with Chinese, Japanese or Korean text are 22px to 24px high at 16px, and 18px in Safari. Fallback fonts for kana and Korean don't follow the serifs of the text around them.
-* In quirks mode, the first `<h1>`, `<p>` or list in `<body>` or a table cell should have [no margin above it](https://html.spec.whatwg.org/multipage/rendering.html#margin-collapsing-quirks). Servo keeps it, so old pages and many error pages start 8px to 13px too low, and table cells are taller. This is the next one to fix.
+* In quirks mode, `<body>` fills the window. Safari takes the margin below its last child off that height, and Servo does not.
 * `<meter>` and `<progress>` are 100px and 200px wide at any font size. [HTML](https://html.spec.whatwg.org/multipage/rendering.html#the-progress-element-2) and Safari use 5em and 10em. Buttons have less padding than Safari's, 2px at the top, 6px at the sides and 3px at the bottom.
 * aternos.org, lichess.org, tgju.org and clarin.com give `::-webkit-scrollbar` a width. Servo has no such scroll bars, so their pages are wider.
 * Servo loads some web fonts that a page declares but doesn't use, and starts fewer lazy images.

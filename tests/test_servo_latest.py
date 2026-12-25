@@ -82,13 +82,13 @@ class LatestTests(unittest.TestCase):
               patch.object(servo_latest, "targets", lambda browsers: ({"learned", "new", "gone"}, set()))):
             path = Path(directory) / "history.json.xz"
             servo_latest.save_history(datetime(2026, 12, 23, 12, tzinfo=timezone.utc), path)
-            history = servo_latest.history({"always", "learned", "new"}, {"learned", "new", "gone"}, path)
+            history = servo_latest.history({"always", "learned", "new"}, {"always", "new"}, {"learned", "new", "gone"}, path)
             with patch.dict(servo_latest.PINS, reference_sha256="other"), self.assertRaises(ValueError):
-                servo_latest.history(set(), set(), path)
+                servo_latest.history(set(), set(), set(), path)
         # The URL that joined during the year is left out, though our own run and the newest ones pass it.
-        self.assertEqual((history["urls"], history["local"]), (2, 2))
+        self.assertEqual((history["urls"], history["local"], history["ahead"]), (2, 2, 1))
         # One of the shared URLs is in the priority set, and each run is counted on it too.
-        self.assertEqual(history["priority"], {"urls": 1, "local": 1})
+        self.assertEqual(history["priority"], {"urls": 1, "local": 1, "ahead": 0})
         runs = {product: [run for run in history["runs"] if run["product"] == product] for product in servo_latest.YEAR}
         self.assertEqual([run["date"] for run in runs["servo"]][::6], ["2025-12-28", "2026-06-26", "2026-12-23"])
         self.assertEqual([run["passed"] for run in runs["chrome"]], [2] * 13)

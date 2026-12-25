@@ -1,0 +1,1363 @@
+Subject: [PATCH] servo: Follow the whole timeline of an AudioParam
+
+diff --git a/components/media/audio/audio_node.rs b/components/media/audio/audio_node.rs
+index e89b69902e8eb0d1078df0dbdf58c0214b6357e5..ef9fe4427e2c615ff87269130cc8a233ebdfe34e 100644
+--- a/components/media/audio/audio_node.rs
++++ b/components/media/audio/audio_node.rs
+@@ -186,9 +186,10 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
+             AudioNodeMessage::SetChannelCount(c) => self.set_channel_count(c),
+             AudioNodeMessage::SetChannelMode(c) => self.set_channel_count_mode(c),
+             AudioNodeMessage::SetChannelInterpretation(c) => self.set_channel_interpretation(c),
+-            AudioNodeMessage::SetParam(id, event) => self
+-                .get_param(id)
+-                .insert_event(event.convert_to_event(sample_rate, current_frame)),
++            AudioNodeMessage::SetParam(id, event) => {
++                self.get_param(id)
++                    .insert_event(event, sample_rate, current_frame)
++            },
+             AudioNodeMessage::SetParamRange(id, range) => self.get_param(id).set_range(range),
+             AudioNodeMessage::SetParamRate(id, rate) => self.get_param(id).set_rate(rate),
+             _ => self.message_specific(msg, sample_rate),
+diff --git a/components/media/audio/param.rs b/components/media/audio/param.rs
+index 56116e186febc30bddef89b96a20aae7e8ff1b52..f0ac7dd327149fe388e85fb7d83b282866e172e5 100644
+--- a/components/media/audio/param.rs
++++ b/components/media/audio/param.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cmp::Ordering;
++use std::collections::VecDeque;
+ use std::mem;
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -30,6 +30,8 @@ pub enum ParamType {
+     Attack,
+     Release,
+     MakeupGain,
++    /// A parameter of an `AudioWorkletNode`, by index.
++    Custom(u32),
+ }
+ 
+ #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]
+@@ -44,17 +46,19 @@ pub enum ParamDir {
+ /// <https://webaudio.github.io/web-audio-api/#AudioParam>
+ #[derive(Debug)]
+ pub struct Param {
++    /// The value of the automation timeline, without that of the connected inputs.
+     val: f32,
+-    /// Time of the value update
+-    time: Tick,
+     default_value: f32,
+     val_range: (f32, f32),
+     kind: ParamRate,
+-    /// AutomationEvent and Cancel Hold Tick, if applicable
+-    events: Vec<AutomationEvent>,
+-    current_event: usize,
+-    event_start_time: Tick,
+-    event_start_value: f32,
++    /// The events that have not started, by time. A ramp stays here until it ends.
++    events: VecDeque<AutomationEvent>,
++    /// The event that computes the value now, if there is one that does so after its start.
++    running: Option<RunningEvent>,
++    /// The time and the value at which the last event ended, from which a ramp starts.
++    /// There is no time until there is an event.
++    anchor_time: Option<f64>,
++    anchor_value: f64,
+     /// Cache of inputs from connect()ed nodes
+     blocks: Vec<Block>,
+     /// The value of all connect()ed inputs mixed together, for this frame
+@@ -74,34 +78,23 @@ pub enum ParamRate {
+ 
+ impl Param {
+     pub fn new(val: f32) -> Self {
+-        Param {
+-            val,
+-            time: Tick(0),
+-            default_value: val,
+-            val_range: (f32::MIN, f32::MAX),
+-            kind: ParamRate::ARate,
+-            events: vec![],
+-            current_event: 0,
+-            event_start_time: Tick(0),
+-            event_start_value: val,
+-            blocks: Vec::new(),
+-            block_mix_val: 0.,
+-            blocks_frame: Tick(0),
+-            dirty: false,
+-        }
++        Self::new_with_rate(val, ParamRate::ARate)
+     }
+ 
+     pub fn new_krate(val: f32) -> Self {
++        Self::new_with_rate(val, ParamRate::KRate)
++    }
++
++    fn new_with_rate(val: f32, kind: ParamRate) -> Self {
+         Param {
+             val,
+-            time: Tick(0),
+             default_value: val,
+             val_range: (f32::MIN, f32::MAX),
+-            kind: ParamRate::KRate,
+-            events: vec![],
+-            current_event: 0,
+-            event_start_time: Tick(0),
+-            event_start_value: val,
++            kind,
++            events: VecDeque::new(),
++            running: None,
++            anchor_time: None,
++            anchor_value: val as f64,
+             blocks: Vec::new(),
+             block_mix_val: 0.,
+             blocks_frame: Tick(0),
+@@ -109,22 +102,6 @@ impl Param {
+         }
+     }
+ 
+-    fn get_previous_event(&self, index: usize) -> Option<&AutomationEvent> {
+-        if index > 0 {
+-            self.events.get(index - 1)
+-        } else {
+-            None
+-        }
+-    }
+-
+-    fn get_previous_event_mut(&mut self, index: usize) -> Option<&mut AutomationEvent> {
+-        if index > 0 {
+-            self.events.get_mut(index - 1)
+-        } else {
+-            None
+-        }
+-    }
+-
+     /// Update the value of this param to the next
+     ///
+     /// Invariant: This should be called with monotonically increasing
+@@ -132,8 +109,7 @@ impl Param {
+     ///
+     /// Returns true if anything changed
+     pub fn update(&mut self, block: &BlockInfo, tick: Tick) -> bool {
+-        let mut changed = self.dirty;
+-        self.dirty = false;
++        let mut changed = mem::take(&mut self.dirty);
+         if tick.0 == 0 {
+             self.clear_blocks_from_other_quantum(block.frame);
+             if let Some(first) = self.blocks.pop() {
+@@ -162,76 +138,154 @@ impl Param {
+             mem::take(&mut self.block_mix_val) != 0.
+         };
+ 
+-        if self.events.len() <= self.current_event {
++        if self.events.is_empty() && self.running.is_none() {
+             return changed;
+         }
+ 
+-        let current_tick = block.absolute_tick(tick);
+-        let mut current_event = &self.events[self.current_event];
++        let time = block.absolute_tick(tick).0 as f64 / block.sample_rate as f64;
++        let value = self.advance_timeline(time) as f32;
++        changed |= value != self.val;
++        self.val = value;
++        changed
++    }
+ 
+-        // Update then move to next event if necessary.
+-        // This will also handle cases where we have overlap,
+-        // ie. two ramps with the same end time.
++    /// Start and end the events of the timeline until the given time, in seconds, and return the
++    /// value at that time. The times of events are not those of sample frames, so this has to
++    /// follow each event even if several of them are between two frames.
++    ///
++    /// <https://webaudio.github.io/web-audio-api/#computation-of-value>
++    fn advance_timeline(&mut self, time: f64) -> f64 {
+         loop {
+-            let maybe_next_event = self.events.get(self.current_event + 1);
+-            // Run the event automation if it is active.
+-            if current_event.is_active(
+-                current_tick,
+-                self.get_previous_event(self.current_event),
+-                maybe_next_event,
+-            ) {
+-                if let Some(start_time) = current_event.start_time() {
+-                    // If the current event just started, update the param event start time and val
+-                    if start_time == current_tick {
+-                        self.event_start_time = self.time;
+-                        self.event_start_value = self.val;
+-                        // > If the preceding event is a SetTarget event,
+-                        // > T0 and V0 are chosen from the current time and value of SetTarget automation.
+-                        // > That is, if the SetTarget event has not started, T0 is the start time of the event,
+-                        // > and V0 is the value just before the SetTarget event starts.
+-                        // > In this case, the LinearRampToValue event effectively replaces the SetTarget event.
+-                        if current_event.is_set_target() &&
+-                            maybe_next_event
+-                                .map(|next_event| next_event.is_ramp())
+-                                .unwrap_or_default()
+-                        {
+-                            continue;
+-                        }
+-                    }
+-                }
+-                // Update the value
+-                if current_event.run(
+-                    &mut self.val,
+-                    &mut self.time,
+-                    current_tick,
+-                    self.event_start_time,
+-                    self.event_start_value,
+-                ) {
+-                    // If at least one event updated the param value, then changed is true.
+-                    changed = true;
++            if let Some(RunningEvent::Curve {
++                start,
++                duration,
++                hold,
++                ref values,
++            }) = self.running
++            {
++                // > An implicit call to setValueAtTime() is made at time T0+TD with value V[N−1]
++                let end = hold.unwrap_or(start + duration);
++                let value = curve_value(values, start, duration, end.min(time));
++                if time < end {
++                    return value;
+                 }
++                self.hold_value(end, value);
++                continue;
+             }
+-            // Continue to the next event if the next event is active.
+-            if let Some(next_event) = maybe_next_event &&
+-                next_event.is_active(
+-                    current_tick,
+-                    Some(current_event),
+-                    self.events.get(self.current_event + 2),
+-                )
++
++            let Some(event) = self.events.front() else {
++                return self.running_value(time);
++            };
++
++            if let AutomationEvent::RampToValueAtTime {
++                kind,
++                value,
++                time: end,
++                hold,
++            } = *event
+             {
+-                self.current_event += 1;
+-                // If the next event is a ramp, set the param event start value and time.
+-                // This is because ramp does not have a start time.
+-                if next_event.is_ramp() {
+-                    self.event_start_time = self.time;
+-                    self.event_start_value = self.val;
++                // > If the SetTarget event has already started, T0 is the current context time,
++                // > and V0 is the current SetTarget automation value at time T0.
++                if self.running.is_some() {
++                    self.set_anchor(time, self.running_value(time));
+                 }
+-                current_event = next_event;
++                let start = *self.anchor_time.get_or_insert(time);
++                let end_or_hold = hold.unwrap_or(end);
++                let ramp_time = end_or_hold.min(time);
++                let ramp = ramp_value(
++                    kind,
++                    (start, self.anchor_value),
++                    (end, value as f64),
++                    ramp_time,
++                );
++                if time < end_or_hold {
++                    return ramp;
++                }
++                self.events.pop_front();
++                self.hold_value(end_or_hold, ramp);
+                 continue;
+             }
+-            break;
++
++            let start = event.time();
++            if time < start {
++                return self.running_value(time);
++            }
++            let value = self.running_value(start);
++            self.set_anchor(start, value);
++            match self.events.pop_front() {
++                Some(AutomationEvent::SetValueAtTime(value, _)) => {
++                    self.anchor_value = value as f64;
++                },
++                Some(AutomationEvent::SetTargetAtTime(target, _, time_constant)) => {
++                    // > If the preceding event is a SetTarget event, T0 and V0 are chosen from
++                    // > the current time and value of SetTarget automation. That is, if the
++                    // > SetTarget event has not started, T0 is the start time of the event, and
++                    // > V0 is the value just before the SetTarget event starts. In this case,
++                    // > the LinearRampToValue event effectively replaces the SetTarget event.
++                    if !self.events.front().is_some_and(AutomationEvent::is_ramp) {
++                        self.running = Some(RunningEvent::Target {
++                            start,
++                            target: target as f64,
++                            time_constant,
++                        });
++                    }
++                },
++                Some(AutomationEvent::SetValueCurveAtTime {
++                    values,
++                    start,
++                    duration,
++                    hold,
++                }) => {
++                    self.running = Some(RunningEvent::Curve {
++                        values,
++                        start,
++                        duration,
++                        hold,
++                    });
++                },
++                // This keeps the value of the event before it.
++                Some(AutomationEvent::HoldAtTime(time)) => self.hold_value(time, value),
++                Some(AutomationEvent::RampToValueAtTime { .. }) | None => {
++                    unreachable!("This is not the first event of the timeline")
++                },
++            }
++        }
++    }
++
++    /// End the running event, and keep a value from the given time.
++    fn set_anchor(&mut self, time: f64, value: f64) {
++        self.running = None;
++        self.anchor_time = Some(time);
++        self.anchor_value = value;
++    }
++
++    /// Keep a value as if `setValueAtTime()` had set it, which takes a `float`.
++    fn hold_value(&mut self, time: f64, value: f64) {
++        self.set_anchor(time, value as f32 as f64);
++    }
++
++    /// The value at the given time if no other event starts before it.
++    fn running_value(&self, time: f64) -> f64 {
++        match self.running {
++            None => self.anchor_value,
++            Some(RunningEvent::Target {
++                start,
++                target,
++                time_constant,
++            }) => {
++                if time_constant == 0. {
++                    return target;
++                }
++                let decay = (-(time - start) / time_constant).exp();
++                target + (self.anchor_value - target) * decay
++            },
++            Some(RunningEvent::Curve {
++                start,
++                duration,
++                ref values,
++                ..
++            }) => curve_value(values, start, duration, time),
+         }
+-        changed
+     }
+ 
+     pub fn value(&self) -> f32 {
+@@ -262,99 +316,171 @@ impl Param {
+         self.val_range.0 = value;
+     }
+ 
+-    pub(crate) fn insert_event(&mut self, event: AutomationEvent) {
+-        if let AutomationEvent::SetValue(val) = event {
+-            self.val = val;
+-            self.event_start_value = val;
+-            self.dirty = true;
+-            return;
+-        }
+-
+-        let time = event.time();
++    /// Handle a call of one of the automation methods, or a new value from script.
++    pub(crate) fn insert_event(
++        &mut self,
++        event: UserAutomationEvent,
++        sample_rate: f32,
++        current_frame: Tick,
++    ) {
++        let now = current_frame.0 as f64 / sample_rate as f64;
++        // Every automation method clamps a time in the past to the current time. The context can
++        // also have rendered more blocks since script read its current time.
++        // <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvalueattime>
++        let event_time = |time: f64| time.max(now);
++        let event = match event {
++            // > This is equivalent to calling setValueAtTime() with the current time and value.
++            UserAutomationEvent::SetValue(value) => {
++                self.set_anchor(now, value as f64);
++                self.val = value;
++                self.dirty = true;
++                return;
++            },
++            UserAutomationEvent::CancelScheduledValues(time) => {
++                self.cancel_scheduled_values(event_time(time));
++                return;
++            },
++            UserAutomationEvent::CancelAndHoldAtTime(time) => {
++                self.cancel_and_hold(event_time(time));
++                return;
++            },
++            UserAutomationEvent::SetValueAtTime(value, time) => {
++                AutomationEvent::SetValueAtTime(value, event_time(time))
++            },
++            UserAutomationEvent::RampToValueAtTime(kind, value, time) => {
++                // > If there is no event preceding this event, the linear ramp behaves as if
++                // > setValueAtTime(value, currentTime) were called
++                if self.anchor_time.is_none() && self.events.is_empty() {
++                    self.anchor_time = Some(now);
++                }
++                AutomationEvent::RampToValueAtTime {
++                    kind,
++                    value,
++                    time: event_time(time),
++                    hold: None,
++                }
++            },
++            UserAutomationEvent::SetValueCurveAtTime(values, start, duration) => {
++                AutomationEvent::SetValueCurveAtTime {
++                    values,
++                    start: event_time(start),
++                    duration,
++                    hold: None,
++                }
++            },
++            UserAutomationEvent::SetTargetAtTime(value, start, time_constant) => {
++                AutomationEvent::SetTargetAtTime(value, event_time(start), time_constant)
++            },
++        };
+ 
+         // > If one of these events is added at a time where there is already one or more events,
+         // > then it will be placed in the list after them, but before events whose times are after the event.
+         // https://webaudio.github.io/web-audio-api/#dfn-automation-method
+-        let result = self.events.binary_search_by(|e| {
+-            if e.time() <= time {
+-                Ordering::Less
+-            } else {
+-                Ordering::Greater
++        let time = event.time();
++        let index = self.events.partition_point(|other| other.time() <= time);
++        self.events.insert(index, event);
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelscheduledvalues>
++    fn cancel_scheduled_values(&mut self, cancel_time: f64) {
++        // A ramp that is running is one of these, because its time is the end of it.
++        let ends_ramp = self.anchor_time.is_some() &&
++            self.running.is_none() &&
++            self.events
++                .front()
++                .is_some_and(|event| event.is_ramp() && event.time() >= cancel_time);
++        self.events.retain(|event| event.time() < cancel_time);
++
++        // > Any active automations whose automation event time is less than cancelTime are also
++        // > cancelled, and such cancellations may cause discontinuities because the original
++        // > value (from before such automation) is restored immediately.
++        if let Some(event) = self.events.back() {
++            if event.is_active_at(cancel_time) {
++                self.events.pop_back();
+             }
+-        });
+-        let idx = match result {
+-            // Through custom comparator, binary search will never find a match.
+-            // It will always find the largest index with time greater than or equal to the event.
+-            Ok(_) => unreachable!(),
+-            Err(idx) => idx,
++            return;
++        }
++        let ends_running = match self.running {
++            Some(RunningEvent::Target { .. }) => true,
++            Some(RunningEvent::Curve {
++                start,
++                duration,
++                hold,
++                ..
++            }) => hold.unwrap_or(start + duration) >= cancel_time,
++            None => ends_ramp,
+         };
++        if ends_running {
++            self.running = None;
++            self.val = self.anchor_value as f32;
++            self.dirty = true;
++        }
++    }
+ 
+-        if let Some(is_hold) = event.cancel_event() {
+-            let mut events_to_keep = idx;
+-            // https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelandholdattime
+-            if is_hold {
+-                // > the automation value that would have happened at cancelTime
+-                // > is then propagated for all future time until other automation events are introduced.
+-                //
+-                // If we have a hold, set the cancel hold tick for the event.
+-                // When updating the param, once we reach the hold tick, we will hold the current value.
+-                if let Some(overlap_event) = self.events.get_mut(idx) &&
+-                    overlap_event.is_ramp()
+-                {
+-                    overlap_event.set_cancel_tick(event.time());
+-                    // Keep the RampToValueAtTime event.
+-                    events_to_keep = idx + 1;
+-                } else {
+-                    if let Some(overlap_event) = self.get_previous_event_mut(idx) &&
+-                        (overlap_event.is_set_target() ||
+-                            // SetValueCurve always has done time
+-                            (overlap_event.is_set_value_curve() &&
+-                                overlap_event
+-                                    .done_time()
+-                                    .unwrap() >=
+-                                    event.time()))
+-                    {
+-                        overlap_event.set_cancel_tick(event.time());
+-                    }
+-                }
+-                self.events.truncate(events_to_keep);
+-            } else {
+-                // If the event preceding the cancel is not setValueAtTime,
+-                // then it is an active event.
+-                // > Any active automations whose automation event time is less
+-                // > than cancelTime are also cancelled.
+-                // https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelscheduledvalues
+-                let mut overlap_start_time = None;
+-                if let Some(overlap_event) = self.get_previous_event(idx) &&
+-                    (overlap_event.is_set_target() ||
+-                        (overlap_event.is_set_value_curve() &&
+-                            // SetValueCurve always has done time
+-                            overlap_event
+-                                .done_time()
+-                                .unwrap() >=
+-                                event.time()))
+-                {
+-                    events_to_keep = idx - 1;
+-                    overlap_start_time = Some(overlap_event.time());
+-                }
+-                self.events.truncate(events_to_keep);
+-                // If the current value was set after the overlap start time,
+-                // then we need to reset the value to before the active event started.
+-                // > cancellations may cause discontinuities because
+-                // > the original value (from before such automation) is restored immediately.
+-                if let Some(overlap_start_time) = overlap_start_time &&
+-                    self.time > overlap_start_time
+-                {
+-                    self.val = self.event_start_value;
+-                    self.time = self.event_start_time;
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelandholdattime>
++    fn cancel_and_hold(&mut self, cancel_time: f64) {
++        // > 1. Let E1 be the event (if any) at time t1 where t1 is the largest number
++        // >    satisfying t1 <= tc.
++        // > 2. Let E2 be the event (if any) at time t2 where t2 is the smallest number
++        // >    satisfying tc < t2.
++        let index = self
++            .events
++            .partition_point(|event| event.time() <= cancel_time);
++        // > 3. If E2 exists: If E2 is a linear or exponential ramp, effectively rewrite E2 to be
++        // >    the same kind of ramp ending at time tc with an end value that would be the value
++        // >    of the original ramp at time tc.
++        if let Some(AutomationEvent::RampToValueAtTime { hold, .. }) = self.events.get_mut(index) {
++            *hold = Some(cancel_time);
++            self.events.truncate(index + 1);
++            return;
++        }
++
++        // > 5. Remove all events with time greater than tc.
++        self.events.truncate(index);
++
++        // > 4. If E1 is a setValueCurve with a start time of t3 and a duration of d: If tc > t3+d,
++        // >    go to step 5. Otherwise, effectively replace this event with a setValueCurveAtTime()
++        // >    with a start time of t3 and a new duration of tc-t3.
++        let curve = match self.events.back_mut() {
++            Some(AutomationEvent::SetValueCurveAtTime {
++                start,
++                duration,
++                hold,
++                ..
++            }) => Some((*start, *duration, hold)),
++            None => match &mut self.running {
++                Some(RunningEvent::Curve {
++                    start,
++                    duration,
++                    hold,
++                    ..
++                }) => Some((*start, *duration, hold)),
++                _ => None,
++            },
++            _ => None,
++        };
++        if let Some((start, duration, hold)) = curve {
++            if cancel_time <= start {
++                // Nothing is left of it.
++                if self.events.pop_back().is_none() {
++                    self.running = None;
+                 }
++            } else if cancel_time <= hold.unwrap_or(start + duration) {
++                *hold = Some(cancel_time);
+             }
+-            // don't actually insert the event
+             return;
+         }
+-        self.events.insert(idx, event);
+-        // XXXManishearth handle inserting events with a time before that
+-        // of the current one
++
++        // > 4. If E1 is a setTarget event, implicitly insert a setValueAtTime event at time tc
++        // >    with the value that the setTarget would have at time tc.
++        let is_target = match self.events.back() {
++            Some(event) => matches!(event, AutomationEvent::SetTargetAtTime(..)),
++            None => matches!(self.running, Some(RunningEvent::Target { .. })),
++        };
++        if is_target {
++            self.events
++                .push_back(AutomationEvent::HoldAtTime(cancel_time));
++        }
+     }
+ 
+     pub(crate) fn add_block(&mut self, block: Block, info: &BlockInfo) {
+@@ -375,355 +501,139 @@ impl Param {
+     /// Flush an entire block of values into a buffer
+     ///
+     /// Only for use with AudioListener.
+-    ///
+-    /// Invariant: `block` must be a FRAMES_PER_BLOCK length array filled with silence
+     pub(crate) fn flush_to_block(&mut self, info: &BlockInfo, block: &mut [f32]) {
+-        // common case
+-        if self.current_event >= self.events.len() && self.blocks.is_empty() {
+-            if self.val != 0. {
+-                for block_tick in &mut block[0..FRAMES_PER_BLOCK_USIZE] {
+-                    // ideally this can use some kind of vectorized memset()
+-                    *block_tick = self.val;
+-                }
+-            }
+-        // if the value is zero, our buffer is already zeroed
+-        } else {
+-            for block_tick in &mut block[0..FRAMES_PER_BLOCK_USIZE] {
+-                self.update(info, Tick(*block_tick as u64));
+-                *block_tick = self.val;
+-            }
++        for (tick, value) in block[0..FRAMES_PER_BLOCK_USIZE].iter_mut().enumerate() {
++            self.update(info, Tick(tick as u64));
++            *value = self.value();
+         }
+     }
+ }
+ 
++/// <https://webaudio.github.io/web-audio-api/#dom-audioparam-linearramptovalueattime>
++/// <https://webaudio.github.io/web-audio-api/#dom-audioparam-exponentialramptovalueattime>
++fn ramp_value(
++    kind: RampKind,
++    (start, start_value): (f64, f64),
++    (end, end_value): (f64, f64),
++    time: f64,
++) -> f64 {
++    if time >= end || end <= start {
++        return end_value;
++    }
++    let progress = (time - start) / (end - start);
++    match kind {
++        // The change is rounded by itself, so that it doesn't matter if the start is added here or if
++        // it is the value of a parameter with the rest as its input.
++        RampKind::Linear => start_value + ((end_value - start_value) * progress) as f32 as f64,
++        // > If V0 and V1 have opposite signs or if V0 is zero, then v(t) = V0 for T0 <= t < T1.
++        RampKind::Exponential if start_value * end_value <= 0. => start_value,
++        RampKind::Exponential => start_value * (end_value / start_value).powf(progress),
++    }
++}
++
++/// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvaluecurveattime>
++fn curve_value(values: &[f32], start: f64, duration: f64, time: f64) -> f64 {
++    let last = values.len() - 1;
++    let position = last as f64 * ((time - start) / duration).max(0.);
++    let index = position.floor();
++    if time >= start + duration || index >= last as f64 {
++        return values[last] as f64;
++    }
++    let (from, to) = (
++        values[index as usize] as f64,
++        values[index as usize + 1] as f64,
++    );
++    from + (to - from) * (position - index)
++}
++
+ #[derive(Clone, Copy, Eq, PartialEq, Debug, MallocSizeOf)]
+ pub enum RampKind {
+     Linear,
+     Exponential,
+ }
+ 
+-#[derive(Clone, PartialEq, Debug)]
++/// An event of the timeline that has not started, with times in seconds.
++///
+ /// <https://webaudio.github.io/web-audio-api/#dfn-automation-event>
+-pub(crate) enum AutomationEvent {
+-    SetValue(f32),
+-    SetValueAtTime(f32, Tick),
+-    RampToValueAtTime(
+-        RampKind,
+-        f32,
+-        Tick,
+-        /* Cancel and Hold Tick */ Option<Tick>,
+-    ),
+-    SetTargetAtTime(
+-        f32,
+-        Tick,
+-        /* time constant, units of Tick */
+-        f64,
+-        // Cancel and Hold Tick
+-        Option<Tick>,
+-    ),
+-    SetValueCurveAtTime(
+-        Vec<f32>,
+-        /* start time */ Tick,
+-        /* duration */ Tick,
+-        // Cancel and Hold Tick
+-        Option<Tick>,
+-    ),
+-    CancelAndHoldAtTime(Tick),
+-    CancelScheduledValues(Tick),
+-}
+-
+-#[derive(Clone, PartialEq, Debug, MallocSizeOf)]
+-/// An AutomationEvent that uses times in s instead of Ticks
+-pub enum UserAutomationEvent {
+-    SetValue(f32),
++#[derive(Clone, PartialEq, Debug)]
++enum AutomationEvent {
+     SetValueAtTime(f32, /* time */ f64),
+-    RampToValueAtTime(RampKind, f32, /* time */ f64),
+-    SetTargetAtTime(f32, f64, /* time constant, units of s */ f64),
+-    SetValueCurveAtTime(Vec<f32>, /* start time */ f64, /* duration */ f64),
+-    CancelAndHoldAtTime(f64),
+-    CancelScheduledValues(f64),
+-}
+-
+-impl UserAutomationEvent {
+-    /// Every automation method clamps a time in the past to the current time. The context can
+-    /// also have rendered more blocks since script read its current time.
+-    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvalueattime>
+-    pub(crate) fn convert_to_event(self, rate: f32, current_frame: Tick) -> AutomationEvent {
+-        let event_time = |time| Tick::from_time(time, rate).max(current_frame);
+-        match self {
+-            UserAutomationEvent::SetValue(val) => AutomationEvent::SetValue(val),
+-            UserAutomationEvent::SetValueAtTime(val, time) => {
+-                AutomationEvent::SetValueAtTime(val, event_time(time))
+-            },
+-            UserAutomationEvent::RampToValueAtTime(kind, val, time) => {
+-                AutomationEvent::RampToValueAtTime(kind, val, event_time(time), None)
+-            },
+-            UserAutomationEvent::SetValueCurveAtTime(values, start, duration) => {
+-                AutomationEvent::SetValueCurveAtTime(
+-                    values,
+-                    event_time(start),
+-                    Tick::from_time(duration, rate),
+-                    None,
+-                )
+-            },
+-            UserAutomationEvent::SetTargetAtTime(val, start, tau) => {
+-                AutomationEvent::SetTargetAtTime(val, event_time(start), tau * rate as f64, None)
+-            },
+-            UserAutomationEvent::CancelScheduledValues(t) => {
+-                AutomationEvent::CancelScheduledValues(event_time(t))
+-            },
+-            UserAutomationEvent::CancelAndHoldAtTime(t) => {
+-                AutomationEvent::CancelAndHoldAtTime(event_time(t))
+-            },
+-        }
+-    }
++    RampToValueAtTime {
++        kind: RampKind,
++        value: f32,
++        time: f64,
++        /// The time from which the ramp keeps its value, if `cancelAndHoldAtTime()` set one.
++        hold: Option<f64>,
++    },
++    SetTargetAtTime(f32, /* start time */ f64, /* time constant */ f64),
++    SetValueCurveAtTime {
++        values: Vec<f32>,
++        start: f64,
++        duration: f64,
++        /// The time from which the curve keeps its value, if `cancelAndHoldAtTime()` set one.
++        hold: Option<f64>,
++    },
++    /// Keeps the value that there is at this time.
++    HoldAtTime(f64),
+ }
+ 
+ impl AutomationEvent {
+     /// The time of the event used for ordering
+-    pub fn time(&self) -> Tick {
+-        match *self {
+-            AutomationEvent::SetValueAtTime(_, tick) => tick,
+-            AutomationEvent::SetValueCurveAtTime(_, start, _, _) => start,
+-            AutomationEvent::RampToValueAtTime(_, _, tick, cancel_tick) => {
+-                cancel_tick.unwrap_or(tick)
+-            },
+-            AutomationEvent::SetTargetAtTime(_, start, _, _) => start,
+-            AutomationEvent::CancelAndHoldAtTime(t) => t,
+-            AutomationEvent::CancelScheduledValues(tick) => tick,
+-            AutomationEvent::SetValue(..) => {
+-                unreachable!("SetValue should never appear in the timeline")
+-            },
+-        }
+-    }
+-
+-    pub fn done_time(&self) -> Option<Tick> {
+-        match *self {
+-            AutomationEvent::SetValueAtTime(_, tick) => Some(tick),
+-            AutomationEvent::RampToValueAtTime(_, _, tick, cancel_tick) => {
+-                Some(cancel_tick.unwrap_or(tick))
+-            },
+-            AutomationEvent::SetValueCurveAtTime(_, start, duration, cancel_tick) => {
+-                Some(cancel_tick.unwrap_or(start + duration))
+-            },
+-            AutomationEvent::SetTargetAtTime(_, _, _, cancel_tick) => cancel_tick,
+-            AutomationEvent::CancelAndHoldAtTime(t) => Some(t),
+-            AutomationEvent::CancelScheduledValues(..) | AutomationEvent::SetValue(..) => {
+-                unreachable!("CancelScheduledValues/SetValue should never appear in the timeline")
+-            },
+-        }
+-    }
+-
+-    pub fn start_time(&self) -> Option<Tick> {
+-        match *self {
+-            AutomationEvent::SetValueAtTime(_, tick) => Some(tick),
+-            AutomationEvent::RampToValueAtTime(..) => None,
+-            AutomationEvent::SetValueCurveAtTime(_, start, _, _) => Some(start),
+-            AutomationEvent::SetTargetAtTime(_, start, _, _) => Some(start),
+-            AutomationEvent::CancelAndHoldAtTime(t) => Some(t),
+-            AutomationEvent::CancelScheduledValues(..) | AutomationEvent::SetValue(..) => {
+-                unreachable!("CancelScheduledValues/SetValue should never appear in the timeline")
+-            },
+-        }
+-    }
+-
+-    /// Returns Some if it's a cancel event
+-    /// the boolean is if it's CancelAndHold
+-    pub fn cancel_event(&self) -> Option<bool> {
++    fn time(&self) -> f64 {
+         match *self {
+-            AutomationEvent::CancelAndHoldAtTime(..) => Some(true),
+-            AutomationEvent::CancelScheduledValues(..) => Some(false),
+-            _ => None,
++            AutomationEvent::SetValueAtTime(_, time) |
++            AutomationEvent::SetTargetAtTime(_, time, _) |
++            AutomationEvent::HoldAtTime(time) => time,
++            AutomationEvent::RampToValueAtTime { time, hold, .. } => hold.unwrap_or(time),
++            AutomationEvent::SetValueCurveAtTime { start, .. } => start,
+         }
+     }
+ 
+     fn is_ramp(&self) -> bool {
+-        matches!(*self, AutomationEvent::RampToValueAtTime(..))
+-    }
+-
+-    fn is_set_target(&self) -> bool {
+-        matches!(*self, AutomationEvent::SetTargetAtTime(..))
+-    }
+-
+-    fn is_set_value_curve(&self) -> bool {
+-        matches!(*self, AutomationEvent::SetValueCurveAtTime(..))
++        matches!(self, AutomationEvent::RampToValueAtTime { .. })
+     }
+ 
+-    fn is_active(
+-        &self,
+-        current_tick: Tick,
+-        previous_event: Option<&AutomationEvent>,
+-        next_event: Option<&AutomationEvent>,
+-    ) -> bool {
+-        match self {
+-            AutomationEvent::SetValueAtTime(_, time) => *time == current_tick,
+-            // https://webaudio.github.io/web-audio-api/#dom-audioparam-linearramptovalueattime
+-            AutomationEvent::RampToValueAtTime(..) => {
+-                // Ramp always has a done time.
+-                let done_time = self.done_time().unwrap();
+-                let previous_event_check = previous_event.is_none_or(|event| {
+-                    // > If the preceding event is a SetTarget event, T0 and V0
+-                    // > are chosen from the current time and value of SetTarget automation.
+-                    // > If the SetTarget event has already started, T0 is the current context time,
+-                    // > and V0 is the current SetTarget automation value at time T0.
+-                    //
+-                    // If previous event is an active SetTarget, then this ramp will be active,
+-                    // because T0 is set to current time.
+-                    if event.is_set_target() {
+-                        event.is_active(current_tick, None, None)
+-                    } else {
+-                        // > The value during the time interval T0≤t<T1
+-                        // > (where T0 is the time of the previous event
+-                        // > and T1 is the endTime parameter passed into this method) will be calculated as:
+-                        // > v(t)=V0+(V1−V0)*(t−T0)/(T1−T0)
+-                        // > where V0 is the value at the time T0 and V1 is the value parameter passed into this method.
+-                        //
+-                        // This means the event is not active until T0 <= t.
+-                        event.time() <= current_tick
+-                    }
+-                });
+-                // > If there are no more events after this LinearRampToValue event then for t≥T1, v(t)=V1.
+-                //
+-                // This means if there are no active events after this, the event is active at T1.
+-                // The specs are not explicit about what happens if the next event starts at T1.
+-                // Based on behavior from Firefox and Chrome, v(t)=V1 for t=T1 even if next event
+-                // starts at T1.
+-                // Therefore we consider the event active at T1.
+-                done_time >= current_tick && previous_event_check
+-            },
+-            // > During the time interval: T0≤t, where T0 is the startTime parameter.
+-            // https://webaudio.github.io/web-audio-api/#dom-audioparam-settargetattime
+-            AutomationEvent::SetTargetAtTime(_, start_time, _, _) => {
+-                // SetTarget has a start time. Once current tick reaches the start time,
+-                // the event becomes active.
+-                let next_event_check = next_event.is_none_or(|event| {
+-                    // If next event is Ramp, it will become active once the SetTarget is active.
+-                    // We need to handle the edge case where the SetTarget event is already started.
+-                    // In this case, as mentioned above, the value as of current context time will
+-                    // be used by the ramp as V0.
+-                    // Therefore this should return true as we would always want to calculate the value,
+-                    // assuming the other checks pass.
+-                    event.is_ramp() ||
+-                        // > For all other events, the SetTarget event ends at the time of the next event.
+-                        // So event is active until next event starts
+-                        event.time() > current_tick
+-                });
+-                // https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelandholdattime
+-                // Calculate based on automation, and then at t_c the value calculated will be held.
+-                let cancel_and_hold_check = self
+-                    .done_time()
+-                    .is_none_or(|done_time| done_time >= current_tick);
+-
+-                *start_time <= current_tick && next_event_check && cancel_and_hold_check
+-            },
+-            // https://webaudio.github.io/web-audio-api/#dom-audioparam-setvaluecurveattime
+-            AutomationEvent::SetValueCurveAtTime(_, start_time, _, _) => {
+-                // > An implicit call to setValueAtTime() is made at time T0+TD with value V[N−1]
+-                // > so that following automations will start from the end of the setValueCurveAtTime() event.
+-                //
+-                // Therefore when t = T0+TD, it is active because we need to calculate V(t).
+-                *start_time <=
+-                    current_tick &&
+-                    // SetValueCurve always has an end time.
+-                    self.done_time()
+-                        .unwrap() >=
+-                        current_tick
+-            },
++    /// Whether the event still changes the value at a time after its start, if it is the last one.
++    fn is_active_at(&self, time: f64) -> bool {
++        match *self {
++            AutomationEvent::SetTargetAtTime(..) => true,
++            AutomationEvent::SetValueCurveAtTime {
++                start,
++                duration,
++                hold,
++                ..
++            } => hold.unwrap_or(start + duration) >= time,
+             _ => false,
+         }
+     }
++}
+ 
+-    fn set_cancel_tick(&mut self, cancel_tick: Tick) {
+-        match self {
+-            AutomationEvent::RampToValueAtTime(_, _, _, maybe_tick) |
+-            AutomationEvent::SetTargetAtTime(_, _, _, maybe_tick) |
+-            AutomationEvent::SetValueCurveAtTime(_, _, _, maybe_tick) => {
+-                maybe_tick.replace(cancel_tick);
+-            },
+-            _ => {},
+-        }
+-    }
+-
+-    /// Update a parameter based on this event
+-    ///
+-    /// Returns true if something changed
+-    pub fn run(
+-        &self,
+-        value: &mut f32,
+-        value_time: &mut Tick,
+-        current_tick: Tick,
+-        event_start_time: Tick,
+-        event_start_value: f32,
+-    ) -> bool {
+-        if matches!(self.start_time(), Some(start_time) if start_time > current_tick) {
+-            // The previous event finished and we advanced to this
+-            // event, but it's not started yet. Return early
+-            return false;
+-        }
++/// An event that computes the value of the param from its start until another event starts.
++#[derive(Debug)]
++enum RunningEvent {
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-settargetattime>
++    Target {
++        start: f64,
++        target: f64,
++        time_constant: f64,
++    },
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvaluecurveattime>
++    Curve {
++        values: Vec<f32>,
++        start: f64,
++        duration: f64,
++        hold: Option<f64>,
++    },
++}
+ 
+-        match *self {
+-            AutomationEvent::SetValueAtTime(val, time) => {
+-                if current_tick == time {
+-                    *value = val;
+-                    *value_time = time;
+-                    true
+-                } else {
+-                    false
+-                }
+-            },
+-            AutomationEvent::RampToValueAtTime(kind, val, time, _) => {
+-                if time == event_start_time {
+-                    *value = val;
+-                } else {
+-                    let progress = (current_tick - event_start_time).0 as f32 /
+-                        (time - event_start_time).0 as f32;
+-                    match kind {
+-                        RampKind::Linear => {
+-                            *value = event_start_value + (val - event_start_value) * progress;
+-                        },
+-                        RampKind::Exponential => {
+-                            let ratio = val / event_start_value;
+-                            if event_start_value == 0. || ratio < 0. {
+-                                if time == current_tick {
+-                                    *value = val;
+-                                } else {
+-                                    *value = event_start_value;
+-                                }
+-                            } else {
+-                                *value = event_start_value * (ratio).powf(progress);
+-                            }
+-                        },
+-                    }
+-                }
+-                *value_time = current_tick;
+-                true
+-            },
+-            AutomationEvent::SetTargetAtTime(val, start, tau, _) => {
+-                let exp = -((current_tick - start) / tau);
+-                *value = val + (event_start_value - val) * exp.exp() as f32;
+-                *value_time = current_tick;
+-                true
+-            },
+-            AutomationEvent::SetValueCurveAtTime(ref values, start, duration, _) => {
+-                let progress = ((current_tick.0 as f32) - (start.0 as f32)) / (duration.0 as f32);
+-                debug_assert!(progress >= 0.);
+-                let n = values.len() as f32;
+-                let k_float = (n - 1.) * progress;
+-                let k = k_float.floor();
+-                if (k + 1.) < n {
+-                    let progress = k_float - k;
+-                    *value =
+-                        values[k as usize] * (1. - progress) + values[(k + 1.) as usize] * progress;
+-                } else {
+-                    *value = values[(n - 1.) as usize];
+-                }
+-                *value_time = current_tick;
+-                true
+-            },
+-            AutomationEvent::CancelAndHoldAtTime(..) => false,
+-            AutomationEvent::CancelScheduledValues(..) | AutomationEvent::SetValue(..) => {
+-                unreachable!("CancelScheduledValues/SetValue should never appear in the timeline")
+-            },
+-        }
+-    }
++#[derive(Clone, PartialEq, Debug, MallocSizeOf)]
++/// A call of an automation method, with times in seconds.
++pub enum UserAutomationEvent {
++    SetValue(f32),
++    SetValueAtTime(f32, /* time */ f64),
++    RampToValueAtTime(RampKind, f32, /* time */ f64),
++    SetTargetAtTime(f32, f64, /* time constant, units of s */ f64),
++    SetValueCurveAtTime(Vec<f32>, /* start time */ f64, /* duration */ f64),
++    CancelAndHoldAtTime(f64),
++    CancelScheduledValues(f64),
+ }
+diff --git a/components/script/dom/audio/audioparam.rs b/components/script/dom/audio/audioparam.rs
+index 6409f078cc768ec7b63ffd0175ce89e38421306e..898baa8f93a164f22f19c55ecd3fca87dd45ae7e 100644
+--- a/components/script/dom/audio/audioparam.rs
++++ b/components/script/dom/audio/audioparam.rs
+@@ -6,7 +6,8 @@ use std::cell::Cell;
+ use std::sync::mpsc;
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::cformat;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_media::audio::audio_node::{AudioNodeMessage, AudioNodeType};
+@@ -19,6 +20,7 @@ use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+ use crate::dom::bindings::codegen::Bindings::AudioParamBinding::{
+     AudioParamMethods, AutomationRate,
+ };
++use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContextMethods;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+@@ -40,6 +42,8 @@ pub(crate) struct AudioParam {
+     default_value: f32,
+     min_value: f32,
+     max_value: f32,
++    /// The events that can still have an effect.
++    scheduled_events: DomRefCell<Vec<ScheduledEvent>>,
+ }
+ 
+ impl AudioParam {
+@@ -65,6 +69,7 @@ impl AudioParam {
+             default_value,
+             min_value,
+             max_value,
++            scheduled_events: Default::default(),
+         }
+     }
+ 
+@@ -145,6 +150,74 @@ impl AudioParam {
+     }
+ }
+ 
++/// Checks of the times of events, which the rendering thread would do too late for an exception.
++impl AudioParam {
++    /// Remember an event, unless another one is during its curve or it is during another curve.
++    ///
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvaluecurveattime>
++    fn schedule(&self, no_gc: &NoGC, start: f64, curve_duration: Option<f64>) -> Fallible<()> {
++        let mut events = self.scheduled_events.safe_borrow_mut(no_gc);
++        // Forget the past now and then. A page can add events forever.
++        if events.len() >= 64 && events.len().is_power_of_two() {
++            let now = *self.context.CurrentTime();
++            events.retain(|event| event.end > now);
++        }
++
++        let has_curve = events.iter().any(ScheduledEvent::is_curve);
++        let start = if has_curve || curve_duration.is_some() {
++            start.max(*self.context.CurrentTime())
++        } else {
++            start
++        };
++        let event = ScheduledEvent {
++            start,
++            end: start + curve_duration.unwrap_or(0.),
++        };
++        if events.iter().any(|other| {
++            other.has_during_curve(start) || (event.start < other.start && other.start < event.end)
++        }) {
++            return Err(Error::NotSupported(Some(
++                "The event overlaps a value curve".into(),
++            )));
++        }
++        events.push(event);
++        Ok(())
++    }
++
++    /// The value cannot be set during a curve.
++    fn check_no_curve_now(&self) -> Fallible<()> {
++        let events = self.scheduled_events.borrow();
++        if !events.iter().any(ScheduledEvent::is_curve) {
++            return Ok(());
++        }
++        let now = *self.context.CurrentTime();
++        if events.iter().any(|event| event.has_during_curve(now)) {
++            return Err(Error::NotSupported(Some(
++                "The value cannot be set during a value curve".into(),
++            )));
++        }
++        Ok(())
++    }
++}
++
++/// The times of an event of the timeline of an `AudioParam`.
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++struct ScheduledEvent {
++    start: f64,
++    /// This is after the start for a curve only.
++    end: f64,
++}
++
++impl ScheduledEvent {
++    fn is_curve(&self) -> bool {
++        self.end > self.start
++    }
++
++    fn has_during_curve(&self, time: f64) -> bool {
++        self.start <= time && time < self.end
++    }
++}
++
+ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-automationrate>
+     fn AutomationRate(&self) -> AutomationRate {
+@@ -203,6 +276,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-value>
+     fn SetValue(&self, value: Finite<f32>) -> Fallible<()> {
+         self.check_automatic_makeup_gain()?;
++        self.check_no_curve_now()?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::SetValue(*value),
+@@ -228,6 +302,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvalueattime>
+     fn SetValueAtTime(
+         &self,
++        no_gc: &NoGC,
+         value: Finite<f32>,
+         start_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
+@@ -238,6 +313,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *start_time
+             )));
+         }
++        self.schedule(no_gc, *start_time, None)?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::SetValueAtTime(*value, *start_time),
+@@ -248,6 +324,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-linearramptovalueattime>
+     fn LinearRampToValueAtTime(
+         &self,
++        no_gc: &NoGC,
+         value: Finite<f32>,
+         end_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
+@@ -258,6 +335,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *end_time
+             )));
+         }
++        self.schedule(no_gc, *end_time, None)?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::RampToValueAtTime(RampKind::Linear, *value, *end_time),
+@@ -268,6 +346,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-exponentialramptovalueattime>
+     fn ExponentialRampToValueAtTime(
+         &self,
++        no_gc: &NoGC,
+         value: Finite<f32>,
+         end_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
+@@ -284,6 +363,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *value
+             )));
+         }
++        self.schedule(no_gc, *end_time, None)?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::RampToValueAtTime(RampKind::Exponential, *value, *end_time),
+@@ -294,6 +374,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-settargetattime>
+     fn SetTargetAtTime(
+         &self,
++        no_gc: &NoGC,
+         target: Finite<f32>,
+         start_time: Finite<f64>,
+         time_constant: Finite<f32>,
+@@ -311,6 +392,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *time_constant
+             )));
+         }
++        self.schedule(no_gc, *start_time, None)?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::SetTargetAtTime(*target, *start_time, (*time_constant).into()),
+@@ -321,9 +403,10 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-setvaluecurveattime>
+     fn SetValueCurveAtTime(
+         &self,
++        no_gc: &NoGC,
+         values: Vec<Finite<f32>>,
+         start_time: Finite<f64>,
+-        end_time: Finite<f64>,
++        duration: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
+         self.check_automatic_makeup_gain()?;
+         if *start_time < 0. {
+@@ -338,25 +421,30 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+             )));
+         }
+ 
+-        if *end_time < 0. {
++        if *duration <= 0. {
+             return Err(Error::Range(cformat!(
+-                "end time {} should not be negative",
+-                *end_time
++                "duration {} should be positive",
++                *duration
+             )));
+         }
++        self.schedule(no_gc, *start_time, Some(*duration))?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::SetValueCurveAtTime(
+                 values.into_iter().map(|v| *v).collect(),
+                 *start_time,
+-                *end_time,
++                *duration,
+             ),
+         ));
+         Ok(DomRoot::from_ref(self))
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelscheduledvalues>
+-    fn CancelScheduledValues(&self, cancel_time: Finite<f64>) -> Fallible<DomRoot<AudioParam>> {
++    fn CancelScheduledValues(
++        &self,
++        no_gc: &NoGC,
++        cancel_time: Finite<f64>,
++    ) -> Fallible<DomRoot<AudioParam>> {
+         self.check_automatic_makeup_gain()?;
+         if *cancel_time < 0. {
+             return Err(Error::Range(cformat!(
+@@ -364,6 +452,9 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *cancel_time
+             )));
+         }
++        self.scheduled_events
++            .safe_borrow_mut(no_gc)
++            .retain(|event| event.start < *cancel_time && !event.has_during_curve(*cancel_time));
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::CancelScheduledValues(*cancel_time),
+@@ -372,7 +463,11 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelandholdattime>
+-    fn CancelAndHoldAtTime(&self, cancel_time: Finite<f64>) -> Fallible<DomRoot<AudioParam>> {
++    fn CancelAndHoldAtTime(
++        &self,
++        no_gc: &NoGC,
++        cancel_time: Finite<f64>,
++    ) -> Fallible<DomRoot<AudioParam>> {
+         self.check_automatic_makeup_gain()?;
+         if *cancel_time < 0. {
+             return Err(Error::Range(cformat!(
+@@ -380,6 +475,13 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+                 *cancel_time
+             )));
+         }
++        {
++            let mut events = self.scheduled_events.safe_borrow_mut(no_gc);
++            events.retain(|event| event.start <= *cancel_time);
++            for event in events.iter_mut() {
++                event.end = event.end.min(*cancel_time);
++            }
++        }
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::CancelAndHoldAtTime(*cancel_time),
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e723a0d1800c31af7027521f1a96d186ecdff694..5a1378198543d76ab49a2dae579922d7fa653e35 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -75,6 +75,11 @@ DOMInterfaces = {
+     'cx': ['Close', 'Configure', 'Flush', 'IsConfigSupported', 'Reset'],
+ },
+ 
++
++'AudioParam': {
++    'no_gc': ['SetValueAtTime', 'LinearRampToValueAtTime', 'ExponentialRampToValueAtTime', 'SetTargetAtTime', 'SetValueCurveAtTime', 'CancelScheduledValues', 'CancelAndHoldAtTime'],
++},
++
+ 'BaseAudioContext': {
+     'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateDynamicsCompressor', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateStereoPanner', 'CreateWaveShaper', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
+     'realm': ['DecodeAudioData', 'Resume'],

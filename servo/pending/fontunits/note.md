@@ -1,0 +1,1 @@
+**Resolve font-relative lengths in `font-*` properties with the font of the parent.** `em` in a registered custom property, a function or a math function in `font-weight` or `font-variation-settings` used the font of the element, which can depend on the property itself. Drop when upstream Stylo does this.

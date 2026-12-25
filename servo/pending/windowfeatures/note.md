@@ -1,0 +1,1 @@
+**Apply the size and position given to `open()`.** Script saw the default size in the new window. Its first document also gets a `resize` event, as in other browsers, unless `compat_opened_window_resize_enabled` is off.

@@ -1,0 +1,1 @@
+**Update `content-visibility: auto` for a selection that starts before anything is checked.** A selection in skipped contents did not make them relevant if no element had been checked for relevancy yet. Drop when upstream Servo does this.

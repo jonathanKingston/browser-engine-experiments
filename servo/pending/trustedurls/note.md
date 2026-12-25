@@ -1,0 +1,1 @@
+**Apply Trusted Types to `javascript:` URLs and parsed scripts once.** The default policy ran once for each policy that asks for trusted types, and an exception from it reached the script that navigated. Scripts also lost the text that the parser had inserted if other script changed it meanwhile.

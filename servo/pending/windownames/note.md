@@ -1,0 +1,1 @@
+**Find windows by name as specified.** A name now finds windows that the current one is familiar with, in other groups too. A top-level window without an opener forgets its name when it goes to another origin.

@@ -1,0 +1,1 @@
+**Send a preflight for beacons whose type needs one.** `sendBeacon()` with a blob of type `application/json` sent the request to another origin without asking. The steps in the specification miss the flag for this.
