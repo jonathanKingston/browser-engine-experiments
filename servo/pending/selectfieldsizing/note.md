@@ -1,0 +1,1 @@
+**Update a `<select>` when its `field-sizing` changes.** The element that measures the options took the initial value of [`field-sizing`](https://drafts.csswg.org/css-forms-1/#field-sizing), since it isn't an inherited property. The elements between the two now inherit it. Drop when upstream sizes the drop-down from the style of the select.

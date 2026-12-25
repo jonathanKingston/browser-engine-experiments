@@ -1,0 +1,1 @@
+**Clear `:active` from elements that moved during a press.** Releasing the button only cleared [`:active`](https://html.spec.whatwg.org/multipage/#selector-active) on the current ancestors of the pressed element. If script removed or moved it meanwhile, its former ancestors stayed active. The document now remembers the elements that it made active. Drop when upstream does.
