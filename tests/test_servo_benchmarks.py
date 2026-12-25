@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_benchmarks import SAVED, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
+from servo_benchmarks import SAVED, SPEED, SPEEDOMETER, add_speed, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
 
 
 def result(status, *events):
@@ -47,6 +47,43 @@ class Benchmarks(unittest.TestCase):
 
     def test_crash_between_tests_names_no_test(self):
         self.assertIsNone(reduce(result("exit 1", start("A"), score("A", 4)))["stopped"])
+
+    def test_speedometer_times_become_scores(self):
+        data = {"A": {"mean": 50}, "A/Adding": {"mean": 30}, "Iteration-0-Total": {"mean": 9}, "Geomean": {"mean": 50},
+                "Score": {"mean": 20.1}}
+        found = reduce(result("ok", {"kind": "done", "data": data}))
+        self.assertEqual((found["score"], found["scores"], found["ms"]), (20.1, {"A": 20}, {"A": 50}))
+
+    def test_speedometer_history_has_one_run_for_each_stage(self):
+        def entry(value, **more):
+            records = [{**sample("series", number, {}, ms={"A": value + number}, score=value), "report": "x"} for number in (0, 1)]
+            records[1].update(more)
+            return {"setup": {"source": SPEEDOMETER, "date": "2026-12-25", "machine": {}, "browsers": {"series": "Servo"}},
+                    "records": records}
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "speedometer.json"
+            for stage, value in (("flowedges", 5), ("builtin", 4), ("flowedges", 6)):
+                add_speed(entry(value), stage, path)
+            add_speed(entry(7, status="timeout"), "tryorder", path)
+            runs = json.loads(path.read_text())["runs"]
+            self.assertEqual([run["stage"] for run in runs], ["builtin", "flowedges", "tryorder"])
+            self.assertEqual(runs[1]["results"]["series"], {"scores": [6, 6], "ms": {"A": [6, 7]}})
+            self.assertEqual(runs[2]["results"]["series"], {"scores": [7, None], "ms": {"A": [7, None]}})
+            for bad in ({"alone": True}, {"skipped": ["B"]}):
+                with self.assertRaises(ValueError):
+                    add_speed(entry(7, **bad), "tryorder", path)
+            other = entry(7)
+            other["setup"]["source"] = "abc"
+            with self.assertRaises(ValueError):
+                add_speed(other, "tryorder", path)
+
+    def test_saved_speedometer_runs_have_every_browser(self):
+        for run in json.loads(SPEED.read_text())["runs"]:
+            self.assertEqual(set(run["results"]), {"series", "base", "safari"})
+            for result in run["results"].values():
+                self.assertTrue(any(result["scores"]))
+                self.assertEqual({len(times) for times in result["ms"].values()}, {len(result["scores"])})
 
     def test_waiting_ends_at_a_failure(self):
         self.assertFalse(ended([start("A"), {"kind": "log", "msg": "ERROR"}], {}))

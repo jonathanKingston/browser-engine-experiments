@@ -44,18 +44,20 @@ BROWSERS = {
     "firefox": Path(shutil.which("firefox") or "/usr/bin/firefox"),
 }
 FIREFOX_PREFS = HERE / "firefox-user.js"
+# Everything else is a Servo build. "safari" is the web view that scripts/servo_safari.py builds on a Mac.
+OTHERS = ("chrome", "firefox", "safari")
 
 
 def browser_path(name, value):
     path = Path(value)
-    if name not in ("chrome", "firefox") and len(path.parts) == 1:
+    if name not in OTHERS and len(path.parts) == 1:
         path = REPO / ".runs/servo-current/servo/target/release" / path
     return path.resolve()
 
 
 def command(name, url, tmp, extra):
     exe = str(BROWSERS[name.split("@")[0]])
-    if name not in ("chrome", "firefox"):
+    if name not in OTHERS:
         args = [exe, "--headless", f"--window-size={W}x{H}", "--temporary-storage",
                 "--enable-experimental-web-platform-features"]
         if "@" in name:  # e.g. servo-head@y1 → single layout thread
@@ -76,6 +78,10 @@ def command(name, url, tmp, extra):
         shutil.copy(FIREFOX_PREFS, Path(tmp) / "user.js")
         return [exe, "--headless", "--no-remote", "--profile", tmp,
                 "--window-size", f"{W},{H}", *extra, url]
+    if name == "safari":
+        # The view would measure the page after it settles. The harness stops it long before that.
+        return [exe, url, f"{tmp}/page.png", os.devnull, "--size", f"{W}x{H}",
+                "--limit", "86400", "--settle", "86400", *extra]
     raise ValueError(name)
 
 
@@ -121,6 +127,8 @@ PERF = os.environ.get("PERF", "perf")
 
 class Quiet(ThreadingHTTPServer):
     daemon_threads = True
+    # Python's default of 5 drops connections when a page loads many scripts at once.
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         pass
@@ -239,7 +247,7 @@ def run_one(name, job, port, sample, extra=()):
         url += "#" + frag
     tmp = tempfile.mkdtemp(prefix="perf-")
     argv = command(name, url, tmp, list(job.get("args", {}).get(name.split("@")[0], [])) + list(extra))
-    if PROFILE_DIR and name not in ("chrome", "firefox"):
+    if PROFILE_DIR and name not in OTHERS:
         data = Path(PROFILE_DIR) / f"{name}-{job['id']}-{sample}.perf.data"
         argv = [PERF, "record", "-F", "1999", "--call-graph", "dwarf,32768", "-o", str(data), "--", *argv]
     timeout = job.get("timeout", 60)
@@ -268,7 +276,7 @@ def run_one(name, job, port, sample, extra=()):
         before = group_cpu_seconds(proc.pid)
         time.sleep(job["idle_cpu"])
         idle_cpu = 100 * (group_cpu_seconds(proc.pid) - before) / job["idle_cpu"]
-    if PROFILE_DIR and name not in ("chrome", "firefox"):
+    if PROFILE_DIR and name not in OTHERS:
         # Let perf flush its data before anything is killed.
         try:
             os.killpg(proc.pid, signal.SIGINT)
@@ -336,7 +344,7 @@ def main():
         for job in jobs:
             for sample in range(args.rounds):
                 for name in browsers:  # interleave browsers within each round
-                    extra = args.servo_arg if name not in ("chrome", "firefox") else []
+                    extra = args.servo_arg if name not in OTHERS else []
                     result = run_one(name, job, args.port, sample, extra)
                     out.write(json.dumps(result) + "\n")
                     out.flush()

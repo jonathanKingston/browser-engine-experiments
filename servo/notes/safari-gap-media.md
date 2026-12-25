@@ -128,6 +128,14 @@ Four `.tentative` pages were left out of the 600:
 * `SpeechSynthesis-pause-resume` expects `paused` to change some time after `pause()` returns. In the specification [`pause()`](https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-pause) puts the instance into the paused state itself.
 * `portrait` expects cues sized by the shorter side of the video. WebVTT has [5% of its height](https://www.w3.org/TR/webvtt1/#applying-css-properties).
 
+## After the first run on macOS
+
+A run on a Mac Studio with GStreamer found two more problems. Two entries after `pictureinpicture` fix them.
+
+`imagevideosource`: GStreamer decodes a PNG file as a video with one frame. `video-default-object-width-constrained-by-max-height` and `video-default-object-height-constrained-by-max-width` use an image as a source that can't be played, so they passed with the dummy backend and failed with GStreamer. A response with an image type is now an unsupported format.
+
+`decoderthreads`: FFmpeg starts a thread for each core, up to 16, and holds back a frame for each but one. With 18 cores, ten chunks gave no frame before `flush()`, and the H.264 variants of `videoDecoder-reconfigure` timed out. A Linux build that is set to 16 threads does the same. Decoders for WebCodecs now use four, except with `optimizeForLatency`, which already decodes one frame at a time.
+
 ## Known problems
 
 `STYLE` blocks in WebVTT are not supported. Six pages of `webvtt/rendering/…/embedded_style_*` passed before only because no cue was drawn, and now fail. Safari fails them too.
