@@ -40,11 +40,11 @@ class InteropTests(unittest.TestCase):
     def test_totals_count_a_shared_test_once_and_skip_tests_without_a_result(self):
         areas = [("Old", [2024], {"a", "b", "new"}), ("Wide", [2024, 2025], {"b", "c"})]
         browsers = {"chrome": {"a", "b"}, "firefox": {"c"}, "safari": {"b"}}
-        data = by_focus_area(areas, {"a", "b", "c", "d"}, {"b"}, {"a"}, browsers)
-        self.assertEqual([(row["name"], row["urls"], row["expected"], row["left"], row["priority_left"])
+        data = by_focus_area(areas, {"a", "b", "c", "d"}, {"b"}, {"a", "b"}, {"a"}, browsers)
+        self.assertEqual([(row["name"], row["urls"], row["passed"], row["expected"], row["left"], row["priority_left"])
                           for row in data["areas"] + data["totals"]],
-                         [("Wide", 2, 0, 2, 1), ("Old", 2, 1, 1, 1),
-                          ("Every year", 3, 1, 2, 1), ("2025", 2, 0, 2, 1), ("2024", 3, 1, 2, 1)])
+                         [("Wide", 2, 1, 0, 2, 1), ("Old", 2, 2, 1, 1, 1),
+                          ("Every year", 3, 2, 1, 2, 1), ("2025", 2, 1, 0, 2, 1), ("2024", 3, 2, 1, 2, 1)])
         self.assertEqual(data["pages"], [["b", [0, 1], ["chrome", "safari"]], ["c", [0], ["firefox"]]])
 
     def test_saved_tests_match_the_pinned_inventory(self):

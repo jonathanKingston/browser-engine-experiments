@@ -137,8 +137,8 @@ def save_history(now, path=HISTORY):
     path.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
 
 
-def history(latest, priority, path=HISTORY):
-    """Return the saved year of runs, and count the URLs our own run passes among the shared ones.
+def history(latest, ahead, priority, path=HISTORY):
+    """Return the saved year of runs, and count the URLs our own run and the estimate pass among the shared ones.
 
     The counts come twice: on every shared URL, and on those in the priority set.
     """
@@ -146,8 +146,9 @@ def history(latest, priority, path=HISTORY):
     if data["reference"] != PINS["reference_sha256"]:
         raise ValueError("The reference results changed. Run scripts/servo_latest.py --history")
     common = set(data["common"])
-    return {"urls": len(common), "local": len(latest & common),
-            "priority": {"urls": len(common & priority), "local": len(latest & common & priority)},
+    return {"urls": len(common), "local": len(latest & common), "ahead": len(ahead & common),
+            "priority": {"urls": len(common & priority), "local": len(latest & common & priority),
+                         "ahead": len(ahead & common & priority)},
             "runs": data["runs"]}
 
 

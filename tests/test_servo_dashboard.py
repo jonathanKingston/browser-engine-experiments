@@ -378,6 +378,8 @@ class DashboardTests(unittest.TestCase):
         for check in checks:
             self.assertTrue(check["others"])
             self.assertIn(check.get("state"), (None, "running", "absent"))
+            if "expected" in check:
+                self.assertTrue(0 <= check["expected"] <= check["urls"])
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):
@@ -408,6 +410,12 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        self.assertEqual(checks[0]["expected"], waiting["priority"])
+        self.assertEqual([named["Interop focus areas"][key] for key in ("passed", "expected")],
+                         [data["focus"]["totals"][0][key] for key in ("passed", "expected")])
+        self.assertTrue(0 < history["ahead"] < history["urls"])
+        for found in data["interop_scores"]["years"].values():
+            self.assertTrue(0 <= found["scores"]["ahead"] <= 1000)
         ages = [row[side] for row in data["ages"]["rows"] for side in ("css", "other")]
         self.assertEqual(sum(row["urls"] for row in ages), totals["priority"])
         self.assertEqual(sum(row["misses"] for row in ages), totals["priority"] - latest["priority"])
