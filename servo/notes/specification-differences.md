@@ -203,6 +203,7 @@ Each preference was then turned off once, and changed these pages:
 | `inlinemouseoffset`, pending | [CSSOM View](https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx): `offsetX` and `offsetY` are relative to the target | Relative to the block around an inline target | WPT, and other browsers do | `compat_inline_mouse_offset_enabled` |
 | `xmlfragmentunwrap`, pending | [HTML](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-range-createcontextualfragment): keeps `html`, `head` and `body` in a fragment from an XML document | Replaces them with their children | WPT, and other browsers do | `compat_xml_fragment_unwrap_enabled` |
 | `webdriverfullscreen`, pending | [Fullscreen](https://fullscreen.spec.whatwg.org/#api): has no `webkitIsFullScreen` | Adds it to `Document` | WPT, and older pages that read it | `compat_webkit_is_full_screen_enabled` |
+| `pictureinpicture`, pending | [Picture-in-Picture](https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement): `document.pictureInPictureElement` is `null` for a video outside the document | Returns the video | WPT, and Safari does | `compat_disconnected_picture_in_picture_element_enabled` |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
 
