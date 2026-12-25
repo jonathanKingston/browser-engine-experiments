@@ -1,1 +1,0 @@
-**Do not log the end of a parse that had no load.** A `DOMParser` document was never fetched, so its loader does not know the load that ends with the parse, and logged a warning. The warning went to another process each time, and took 2% of Speedometer's TodoMVC-JavaScript-ES5. [Timings](notes/speedometer-gap.md). Send upstream.
