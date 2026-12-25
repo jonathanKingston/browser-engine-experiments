@@ -1,0 +1,191 @@
+Subject: [PATCH] stylo: Report the container conditions that an element answers
+
+diff --git a/style/dom.rs b/style/dom.rs
+index 178d490dd3d74e9be4ff128dee606ee49f3e633c..5c84c0109b6712fd0d50fea82a73009e9664b031 100644
+--- a/style/dom.rs
++++ b/style/dom.rs
+@@ -19,13 +19,14 @@ use crate::properties::{AnimationDeclarations, ComputedValues, PropertyDeclarati
+ use crate::selector_map::PrecomputedHashMap;
+ use crate::selector_parser::{AttrValue, Lang, PseudoElement, RestyleDamage, SelectorImpl};
+ use crate::shared_lock::{Locked, SharedRwLock};
++use crate::stylesheets::container_rule::{ContainerCondition, SizeContainerResult};
+ #[cfg(feature = "servo")]
+ use crate::stylesheets::keyframes_rule::KeyframesAnimation;
+ use crate::stylesheets::scope_rule::ImplicitScopeRoot;
+ use crate::stylist::CascadeData;
+ use crate::values::AtomIdent;
+ use crate::values::computed::{Display, TreeCountingResult};
+-use crate::{LocalName, Namespace, WeakAtom};
++use crate::{ArcSlice, LocalName, Namespace, WeakAtom};
+ use dom::ElementState;
+ use selectors::matching::{ElementSelectorFlags, QuirksMode};
+ use selectors::sink::Push;
+@@ -939,6 +940,17 @@ pub trait TElement:
+         display: &Display,
+     ) -> euclid::default::Size2D<Option<app_units::Au>>;
+ 
++    /// Notes that a style in this container's subtree depends on its size. With a condition of
++    /// an `@container` rule, given as its list, its index there and its result, the style only
++    /// changes when that result does. Without one it used a container-relative length, or the
++    /// subtree was styled before this element became this kind of container, and any change
++    /// of the size can change a style.
++    fn note_container_size_dependency(
++        &self,
++        _condition: Option<(&ArcSlice<ContainerCondition>, usize, SizeContainerResult)>,
++    ) {
++    }
++
+     /// Returns true if the element has all of specified selector flags.
+     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool;
+ 
+diff --git a/style/matching.rs b/style/matching.rs
+index 09fe03de2b76a8b9892a1b904c71dc642d3d78b8..f641500921355ce75bac8ee980c657bdaad5be1a 100644
+--- a/style/matching.rs
++++ b/style/matching.rs
+@@ -1203,7 +1203,12 @@ pub trait MatchMethods: TElement {
+             // Stopped being a size container. Re-evaluate container queries and units on all our descendants.
+             // Changes into and between different size containment is handled in `UpdateContainerQueryStyles`.
+             child_restyle_hint |= RestyleHint::restyle_subtree();
+-        } else if old_container_type.is_size_container_type()
++        } else if old_container_type != new_container_type {
++            // The styles in the subtree were computed against other containers, so it isn't
++            // known what they would take from this one.
++            self.note_container_size_dependency(None);
++        }
++        if old_container_type.is_size_container_type()
+             && !old_primary_style.is_display_contents()
+             && new_primary_style.is_display_contents()
+         {
+diff --git a/style/stylesheets/container_rule.rs b/style/stylesheets/container_rule.rs
+index 1414c12ca04e6aadd253f3fefe0eded40c1a3f1b..54ded8c496f979a11cbd516bf829cc604e45d69b 100644
+--- a/style/stylesheets/container_rule.rs
++++ b/style/stylesheets/container_rule.rs
+@@ -214,6 +214,11 @@ where
+     None
+ }
+ 
++/// What evaluating a condition against a size container gave: whether it matched, and the
++/// flags of the evaluation, which say what else the result depends on. An evaluation that
++/// stops early, as one does while the size is unknown, leaves flags out.
++pub type SizeContainerResult = (bool, ComputedValueFlags);
++
+ impl ContainerCondition {
+     /// Get the name of this condition.
+     #[inline]
+@@ -331,14 +336,15 @@ impl ContainerCondition {
+         .map(|(_, result)| result)
+     }
+ 
+-    /// Tries to match a container query condition for a given element.
++    /// Tries to match a container query condition for a given element. Also returns the
++    /// container and what the evaluation gave, if the result depends on its size.
+     pub fn matches<E>(
+         &self,
+         stylist: &Stylist,
+         element: E,
+         originating_element_style: Option<&ComputedValues>,
+         invalidation_flags: &mut ComputedValueFlags,
+-    ) -> KleeneValue
++    ) -> (KleeneValue, Option<(E, SizeContainerResult)>)
+     where
+         E: TElement,
+     {
+@@ -346,7 +352,7 @@ impl ContainerCondition {
+         // This early check prevents a nested unknown term from being hidden by an `or true`.
+         // See: https://github.com/w3c/csswg-drafts/issues/7551
+         if self.flags.contains(FeatureFlags::UNKNOWN_TERM) {
+-            return KleeneValue::Unknown;
++            return (KleeneValue::Unknown, None);
+         }
+         // A named query depends on container-name even if it has no
+         // condition or no suitable ancestor exists yet. Record this before
+@@ -356,12 +362,12 @@ impl ContainerCondition {
+         }
+         let result = self.find_container(element, originating_element_style);
+         if self.query.is_none() {
+-            return KleeneValue::from(result.is_some());
++            return (KleeneValue::from(result.is_some()), None);
+         }
+         let Some(result) = result else {
+             // If we did not find the named (or any) container,
+             // the query must fail to match.
+-            return KleeneValue::False;
++            return (KleeneValue::False, None);
+         };
+         let container = result.element;
+         let mut attribute_tracker = AttributeTracker::new(&container);
+@@ -387,7 +393,33 @@ impl ContainerCondition {
+             container
+                 .apply_selector_flags(ElementSelectorFlags::CONTAINER_QUERY_WITH_UNPARSED_ATTR);
+         }
+-        matches
++        let size_container = (!self.flags.container_axes().is_empty()).then_some((
++            container,
++            (matches.to_bool(/* unknown = */ false), evaluated_flags),
++        ));
++        (matches, size_container)
++    }
++
++    /// Evaluates this condition against the current size of `container`, which an earlier
++    /// call to `matches` returned. This tells whether a change of that size changes what
++    /// the evaluation gives. Returns `None` if the element is no longer a container for
++    /// this condition.
++    pub fn matches_for_size_container<E>(
++        &self,
++        stylist: &Stylist,
++        container: E,
++    ) -> Option<SizeContainerResult>
++    where
++        E: TElement,
++    {
++        self.query.as_ref()?;
++        let TraversalResult::Done(result) = self.valid_container_info(container, None) else {
++            return None;
++        };
++        let mut attribute_tracker = AttributeTracker::new(&container);
++        let (matches, evaluated_flags) =
++            self.evaluate_on_container(stylist, result, &mut attribute_tracker);
++        Some((matches.to_bool(/* unknown = */ false), evaluated_flags))
+     }
+ 
+     fn evaluate_on_container<E>(
+@@ -734,6 +766,7 @@ impl<'a> ContainerSizeQuery<'a> {
+             return TraversalResult::InProgress;
+         }
+         let size = e.query_container_size(box_style.get_display());
++        e.note_container_size_dependency(None);
+         if container_type.intersects(ContainerType::SIZE) {
+             TraversalResult::Done(ContainerSizeQueryResult {
+                 width: size.width,
+diff --git a/style/stylist.rs b/style/stylist.rs
+index 6b88180bbef43e86da6b0000304cfbf216ef1a30..bde5d8193e041b28387a35c1cafec8a561c16f30 100644
+--- a/style/stylist.rs
++++ b/style/stylist.rs
+@@ -3919,15 +3919,18 @@ impl CascadeData {
+             if condition_ref.conditions.is_empty() {
+                 return true;
+             }
+-            let matches = condition_ref.conditions.iter().any(|condition| {
+-                condition
+-                    .matches(
+-                        stylist,
+-                        element,
+-                        context.extra_data.originating_element_style,
+-                        &mut context.extra_data.cascade_input_flags,
+-                    )
+-                    .to_bool(/* unknown = */ false)
++            let conditions = &condition_ref.conditions;
++            let matches = conditions.iter().enumerate().any(|(index, condition)| {
++                let (matches, size_container) = condition.matches(
++                    stylist,
++                    element,
++                    context.extra_data.originating_element_style,
++                    &mut context.extra_data.cascade_input_flags,
++                );
++                if let Some((container, result)) = size_container {
++                    container.note_container_size_dependency(Some((conditions, index, result)));
++                }
++                matches.to_bool(/* unknown = */ false)
+             });
+             if !matches {
+                 return false;
