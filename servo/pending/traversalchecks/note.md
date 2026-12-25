@@ -1,0 +1,1 @@
+**Ask documents before a history traversal unloads them.** A traversal did not fire `beforeunload` or a cancelable `navigate` event in the documents that it replaces. The top-level document answers before its frames are asked, and a document without listeners is not asked.

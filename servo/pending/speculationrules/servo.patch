@@ -1,0 +1,3051 @@
+Subject: [PATCH] servo: Support speculation rules for prefetching
+
+diff --git a/components/config/compat/compat_frame_speculation_rules_header_enabled.md b/components/config/compat/compat_frame_speculation_rules_header_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2ffe4d6859ed4ec3af57e0bea808dc25aea0b97
+--- /dev/null
++++ b/components/config/compat/compat_frame_speculation_rules_header_enabled.md
+@@ -0,0 +1,2 @@
++Ignore the `Speculation-Rules` header of a document in a frame, as other browsers do. The
++specification has no such limit.
+diff --git a/components/net/fetch/headers.rs b/components/net/fetch/headers.rs
+index b3f358e5054069e175e8f505d627dc954e357c50..b310d949ed4a97720f7266df39d8d2273ba2f998 100644
+--- a/components/net/fetch/headers.rs
++++ b/components/net/fetch/headers.rs
+@@ -179,6 +179,7 @@ const fn destination_as_str(destination: Destination) -> &'static str {
+         Destination::Script => "script",
+         Destination::ServiceWorker => "serviceworker",
+         Destination::SharedWorker => "sharedworker",
++        Destination::SpeculationRules => "speculationrules",
+         Destination::Style => "style",
+         Destination::Text => "text",
+         Destination::Track => "track",
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 2aa9ace4977058ba9149a4fc072dc02a6d3ffe15..707488359a7de3a3016453f1539d5a342b11665c 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -117,6 +117,7 @@ use crate::http_cache::{
+     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
+     invalidate_cached_resources, refresh,
+ };
++use crate::navigational_prefetch::NavigationalPrefetches;
+ use crate::resource_thread::{AuthCache, AuthCacheEntry};
+ use crate::service_workers::{
+     ServiceWorkers, clear_site_data, controller_for_request, handle_fetch,
+@@ -155,6 +156,7 @@ pub struct HttpState {
+     pub override_manager: CertificateErrorOverrideManager,
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+     pub opaque_response_media_urls: Mutex<MediaUrls>,
++    pub navigational_prefetches: NavigationalPrefetches,
+ }
+ 
+ impl HttpState {
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index 35e0073c000d36a0dfaeda15054e25ca9bd0ef81..3ba96134ffcdaf1b1b9fa984fc4566a812573d19 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -20,6 +20,7 @@ pub mod http_cache;
+ pub mod http_loader;
+ pub mod image_cache;
+ pub mod local_directory_listing;
++pub mod navigational_prefetch;
+ pub mod protocols;
+ mod request_body_tee;
+ pub mod request_interceptor;
+diff --git a/components/net/navigational_prefetch.rs b/components/net/navigational_prefetch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f74219190d62dda6296e02ce284d889cbcb689f
+--- /dev/null
++++ b/components/net/navigational_prefetch.rs
+@@ -0,0 +1,601 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://wicg.github.io/nav-speculation/prefetch.html>
++
++use std::collections::VecDeque;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use futures::future::select_all;
++use http::{HeaderMap, HeaderValue};
++use log::debug;
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::cookie_context::CookieContext;
++use net_traits::fetch::headers::get_attachment;
++use net_traits::navigational_prefetch::NavigationalPrefetch;
++use net_traits::no_vary_search::UrlSearchVariance;
++use net_traits::pub_domains::is_same_site;
++use net_traits::request::{CredentialsMode, Referrer, RequestBuilder, RequestId};
++use net_traits::response::ResponseInit;
++use net_traits::storage_key::StorageKey;
++use net_traits::{
++    ChannelFetchTaskTarget, CookieSource, FetchMetadata, FetchResponseMsg, Metadata, ReferrerPolicy,
++};
++use parking_lot::Mutex;
++use rustc_hash::FxHashMap;
++use servo_base::cross_process_instant::CrossProcessInstant;
++use servo_base::generic_channel::GenericCallback;
++use servo_base::id::PipelineId;
++use servo_url::{ImmutableOrigin, ServoUrl};
++use tokio::sync::{mpsc, watch};
++use url::Position;
++
++use crate::fetch::methods::CancellationListener;
++use crate::http_loader::{HttpState, set_cookies_from_headers};
++use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
++use crate::resource_thread::CoreResourceManager;
++
++/// How long a navigation can use a prefetched response.
++///
++/// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-complete>
++const LIFETIME: Duration = Duration::from_secs(5 * 60);
++
++/// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-state>
++#[derive(Clone, Copy, PartialEq)]
++enum PrefetchState {
++    Ongoing,
++    /// The headers of the last response are there. Its body can still be on the way.
++    Completed(Instant),
++    Canceled,
++}
++
++/// One response of a prefetch.
++///
++/// <https://wicg.github.io/nav-speculation/prefetch.html#exchange-record>
++struct Exchange {
++    metadata: Metadata,
++    /// Whether the request had no credentials, since a navigation to its URL changes the partition.
++    is_cross_site: bool,
++    /// The messages up to and including the headers.
++    received: Vec<FetchResponseMsg>,
++    /// The messages after the headers.
++    receiver: mpsc::UnboundedReceiver<FetchResponseMsg>,
++}
++
++/// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record>
++struct PrefetchRecord {
++    id: RequestId,
++    document: PipelineId,
++    source_origin: ImmutableOrigin,
++    url: ServoUrl,
++    no_vary_search_hint: UrlSearchVariance,
++    state: watch::Sender<PrefetchState>,
++    cancellation_listener: Arc<CancellationListener>,
++    redirect_chain: Mutex<VecDeque<Exchange>>,
++}
++
++fn urls_match_without_fragment(a: &ServoUrl, b: &ServoUrl) -> bool {
++    a.as_url()[..Position::AfterQuery] == b.as_url()[..Position::AfterQuery]
++}
++
++impl PrefetchRecord {
++    fn cancel(&self) {
++        self.state.send_replace(PrefetchState::Canceled);
++        self.cancellation_listener.cancel();
++    }
++
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-matches-a-url>
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-is-expected-to-match-a-url>
++    fn matches(&self, url: &ServoUrl) -> bool {
++        if urls_match_without_fragment(&self.url, url) {
++            return true;
++        }
++        let redirect_chain = self.redirect_chain.lock();
++        match redirect_chain.front() {
++            Some(exchange) => {
++                UrlSearchVariance::from_response_headers(exchange.metadata.headers.as_deref())
++                    .are_equivalent(&self.url, url)
++            },
++            None => self.no_vary_search_hint.are_equivalent(&self.url, url),
++        }
++    }
++
++    /// Whether this can be used without the credentials that the requests did not have.
++    fn has_conflicting_credentials(&self, http_state: &HttpState) -> bool {
++        self.redirect_chain.lock().iter().any(|exchange| {
++            exchange.is_cross_site && has_credentials(http_state, &exchange.metadata.final_url)
++        })
++    }
++}
++
++fn has_credentials(http_state: &HttpState, url: &ServoUrl) -> bool {
++    let mut cookie_jar = http_state.cookie_jar.write();
++    cookie_jar.remove_expired_cookies_for_url(url);
++    cookie_jar
++        .cookies_for_url(
++            url,
++            CookieSource::HTTP,
++            &CookieContext::top_level().ignoring_same_site(),
++        )
++        .is_some_and(|cookies| !cookies.is_empty())
++}
++
++/// The responses that a navigation uses, in the order of its requests.
++struct ActivatedPrefetch {
++    navigation_start: CrossProcessInstant,
++    time: Instant,
++    redirect_chain: VecDeque<Exchange>,
++}
++
++/// The [prefetch records](https://wicg.github.io/nav-speculation/prefetch.html#document-prefetch-records)
++/// of every document.
++#[derive(Default)]
++pub struct NavigationalPrefetches {
++    records: Mutex<Vec<Arc<PrefetchRecord>>>,
++    /// The rest of the responses of navigations that were redirected, by the new pipeline.
++    activated: Mutex<FxHashMap<PipelineId, ActivatedPrefetch>>,
++}
++
++impl NavigationalPrefetches {
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-cancel-and-discard>
++    pub(crate) fn discard(&self, document: PipelineId, ids: Option<&[RequestId]>) {
++        self.discard_if(|record| {
++            record.document == document && ids.is_none_or(|ids| ids.contains(&record.id))
++        });
++    }
++
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#clear-prefetch-cache>
++    pub(crate) fn clear_for_origin(&self, origin: &ImmutableOrigin) {
++        self.discard_if(|record| record.source_origin == *origin);
++    }
++
++    fn discard_if(&self, should_discard: impl Fn(&PrefetchRecord) -> bool) {
++        self.records.lock().retain(|record| {
++            let should_discard = should_discard(record);
++            if should_discard {
++                record.cancel();
++            }
++            !should_discard
++        });
++    }
++
++    /// The first response for the navigation of a new pipeline from the source document to the URL.
++    ///
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#wait-for-a-matching-prefetch-record>
++    pub(crate) async fn activate(
++        &self,
++        http_state: &HttpState,
++        source: PipelineId,
++        pipeline_id: PipelineId,
++        url: &ServoUrl,
++    ) -> Option<PrefetchedResponse> {
++        let navigation_start = CrossProcessInstant::now();
++        // A navigation that a service worker controls has to go through the service worker.
++        // <https://wicg.github.io/nav-speculation/prefetch.html#issue-1ea0021d>
++        if StorageKey::with_ancestors(url.origin(), None).is_some_and(|storage_key| {
++            http_state
++                .service_workers
++                .read()
++                .match_registration(&storage_key, url)
++                .is_some_and(|registration| registration.active_worker.is_some())
++        }) {
++            return None;
++        }
++        let records: Vec<_> = self
++            .records
++            .lock()
++            .iter()
++            .filter(|record| record.document == source)
++            .cloned()
++            .collect();
++        let record = loop {
++            let mut changes: Vec<_> = Vec::new();
++            let mut inexact_match = None;
++            let mut exact_match = None;
++            for record in &records {
++                let mut state = record.state.subscribe();
++                let current_state = *state.borrow_and_update();
++                match current_state {
++                    PrefetchState::Ongoing if record.matches(url) => {
++                        changes.push(Box::pin(async move {
++                            let _ = state.changed().await;
++                        }));
++                    },
++                    PrefetchState::Completed(time)
++                        if time.elapsed() < LIFETIME && record.matches(url) =>
++                    {
++                        if urls_match_without_fragment(&record.url, url) {
++                            exact_match = Some(record);
++                            break;
++                        }
++                        inexact_match.get_or_insert(record);
++                    },
++                    _ => {},
++                }
++            }
++            if let Some(record) = exact_match.or(inexact_match) {
++                break record;
++            }
++            if changes.is_empty() {
++                return None;
++            }
++            select_all(changes).await;
++        };
++
++        if record.has_conflicting_credentials(http_state) {
++            return None;
++        }
++
++        // A response is only used once.
++        let mut own_records = self.records.lock();
++        let index = own_records
++            .iter()
++            .position(|other| Arc::ptr_eq(other, record))?;
++        own_records.remove(index);
++        drop(own_records);
++
++        self.activated.lock().insert(
++            pipeline_id,
++            ActivatedPrefetch {
++                navigation_start,
++                time: Instant::now(),
++                redirect_chain: std::mem::take(&mut *record.redirect_chain.lock()),
++            },
++        );
++        let mut response = self.next_response(http_state, pipeline_id)?;
++        // The document has the URL of the navigation, not that of the prefetch.
++        response.url = Some(url.clone());
++        Some(response)
++    }
++
++    /// The response for the next request of a navigation that uses a prefetch.
++    pub(crate) fn next_response(
++        &self,
++        http_state: &HttpState,
++        pipeline_id: PipelineId,
++    ) -> Option<PrefetchedResponse> {
++        let mut activated = self.activated.lock();
++        let activated_prefetch = activated.get_mut(&pipeline_id)?;
++        let navigation_start = activated_prefetch.navigation_start;
++        let exchange = activated_prefetch.redirect_chain.pop_front();
++        if activated_prefetch.redirect_chain.is_empty() {
++            activated.remove(&pipeline_id);
++        }
++        let exchange = exchange?;
++
++        // <https://wicg.github.io/nav-speculation/prefetch.html#copy-prefetch-cookies>
++        if exchange.is_cross_site &&
++            let Some(headers) = &exchange.metadata.headers
++        {
++            set_cookies_from_headers(
++                &exchange.metadata.final_url,
++                &CookieContext::top_level().for_cross_site_top_level_navigation(true),
++                headers,
++                &http_state.cookie_jar,
++            );
++        }
++        Some(PrefetchedResponse {
++            exchange,
++            url: None,
++            navigation_start,
++        })
++    }
++
++    fn add(&self, record: Arc<PrefetchRecord>) {
++        self.records.lock().push(record);
++        // These belong to navigations that stopped at a redirect.
++        self.activated
++            .lock()
++            .retain(|_, activated| activated.time.elapsed() < LIFETIME);
++    }
++
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-complete>
++    fn complete(&self, record: &Arc<PrefetchRecord>) {
++        self.records.lock().retain(|other| {
++            other.document != record.document ||
++                other.url != record.url ||
++                Arc::ptr_eq(other, record) ||
++                !matches!(*other.state.borrow(), PrefetchState::Completed(_))
++        });
++        record.state.send_if_modified(|state| {
++            let is_ongoing = *state == PrefetchState::Ongoing;
++            if is_ongoing {
++                *state = PrefetchState::Completed(Instant::now());
++            }
++            is_ongoing
++        });
++    }
++}
++
++/// A response that takes the place of the one to a navigation request.
++pub(crate) struct PrefetchedResponse {
++    exchange: Exchange,
++    /// The URL that replaces that of the response.
++    url: Option<ServoUrl>,
++    navigation_start: CrossProcessInstant,
++}
++
++impl PrefetchedResponse {
++    /// Send the response as if it was the one to the given request.
++    pub(crate) async fn send(
++        self,
++        request_id: RequestId,
++        sender: GenericCallback<FetchResponseMsg>,
++        cancellation_listener: Arc<CancellationListener>,
++    ) {
++        let PrefetchedResponse {
++            exchange:
++                Exchange {
++                    received,
++                    mut receiver,
++                    ..
++                },
++            url,
++            navigation_start,
++        } = self;
++        for message in received {
++            let _ = sender.send(message_for_request(
++                message,
++                request_id,
++                url.as_ref(),
++                navigation_start,
++            ));
++        }
++        while let Some(message) = receiver.recv().await {
++            if cancellation_listener.cancelled() {
++                return;
++            }
++            let _ = sender.send(message_for_request(
++                message,
++                request_id,
++                None,
++                navigation_start,
++            ));
++        }
++    }
++}
++
++fn message_for_request(
++    message: FetchResponseMsg,
++    id: RequestId,
++    url: Option<&ServoUrl>,
++    navigation_start: CrossProcessInstant,
++) -> FetchResponseMsg {
++    match message {
++        FetchResponseMsg::ProcessRequestBody(_) => FetchResponseMsg::ProcessRequestBody(id),
++        FetchResponseMsg::ProcessResponse(_, mut result) => {
++            if let (
++                Ok(
++                    FetchMetadata::Unfiltered(metadata) |
++                    FetchMetadata::Filtered {
++                        unsafe_: metadata, ..
++                    },
++                ),
++                Some(url),
++            ) = (&mut result, url)
++            {
++                metadata.final_url = url.clone();
++            }
++            FetchResponseMsg::ProcessResponse(id, result)
++        },
++        FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
++            FetchResponseMsg::ProcessResponseChunk(id, chunk)
++        },
++        FetchResponseMsg::ProcessResponseEOF(_, result, mut timing) => {
++            timing.set_navigational_prefetch(navigation_start);
++            FetchResponseMsg::ProcessResponseEOF(id, result, timing)
++        },
++        FetchResponseMsg::ProcessCspViolations(_, violations) => {
++            FetchResponseMsg::ProcessCspViolations(id, violations)
++        },
++        FetchResponseMsg::ProcessContentLength(_, length) => {
++            FetchResponseMsg::ProcessContentLength(id, length)
++        },
++    }
++}
++
++/// <https://wicg.github.io/nav-speculation/prefetch.html#list-of-sufficiently-strict-speculative-navigation-referrer-policies>
++fn is_sufficiently_strict(referrer_policy: ReferrerPolicy) -> bool {
++    matches!(
++        referrer_policy,
++        ReferrerPolicy::EmptyString |
++            ReferrerPolicy::StrictOriginWhenCrossOrigin |
++            ReferrerPolicy::StrictOrigin |
++            ReferrerPolicy::SameOrigin |
++            ReferrerPolicy::NoReferrer
++    )
++}
++
++/// <https://wicg.github.io/nav-speculation/prefetch.html#start-a-referrer-initiated-navigational-prefetch>
++pub(crate) async fn start_navigational_prefetch(
++    prefetch: NavigationalPrefetch,
++    resource_manager: CoreResourceManager,
++    http_state: Arc<HttpState>,
++    protocols: Arc<ProtocolRegistry>,
++) {
++    let record = Arc::new(PrefetchRecord {
++        id: prefetch.request.id,
++        document: prefetch.document,
++        source_origin: prefetch.source_origin.clone(),
++        url: prefetch.request.url.url(),
++        no_vary_search_hint: prefetch.no_vary_search_hint.clone(),
++        state: watch::channel(PrefetchState::Ongoing).0,
++        cancellation_listener: Default::default(),
++        redirect_chain: Default::default(),
++    });
++    http_state.navigational_prefetches.add(record.clone());
++    if fetch_redirect_chain(
++        &record,
++        prefetch,
++        &resource_manager,
++        &http_state,
++        &protocols,
++    )
++    .await
++    .is_some()
++    {
++        http_state.navigational_prefetches.complete(&record);
++    } else {
++        debug!("Prefetch of {} failed", record.url);
++        http_state
++            .navigational_prefetches
++            .discard(record.document, Some(&[record.id]));
++    }
++}
++
++/// Returns `None` if a navigation cannot use the prefetch.
++///
++/// <https://wicg.github.io/nav-speculation/prefetch.html#create-navigation-params-by-fetching>
++async fn fetch_redirect_chain(
++    record: &Arc<PrefetchRecord>,
++    prefetch: NavigationalPrefetch,
++    resource_manager: &CoreResourceManager,
++    http_state: &Arc<HttpState>,
++    protocols: &Arc<ProtocolRegistry>,
++) -> Option<()> {
++    let mut request = prefetch.request;
++    let mut url = record.url.clone();
++    let mut response_init = None;
++    request
++        .headers
++        .insert("Sec-Purpose", HeaderValue::from_static("prefetch"));
++
++    loop {
++        if !is_url_potentially_trustworthy(protocols, &url) {
++            return None;
++        }
++
++        // Note: there is no way to hide the address of the client.
++        let origin = url.origin();
++        if prefetch.needs_anonymous_client_ip_when_cross_origin && origin != prefetch.source_origin
++        {
++            return None;
++        }
++
++        if is_same_site(&origin, &record.url.origin()) &&
++            let Ok(tags) = HeaderValue::from_str(&prefetch.tags)
++        {
++            request.headers.insert("Sec-Speculation-Tags", tags);
++        } else {
++            request.headers.remove("Sec-Speculation-Tags");
++        }
++
++        // Note: the partition of a top-level navigation is the site of its URL. The credentials of
++        // another partition must not be used. The response is not used if there are any.
++        let is_cross_site = !is_same_site(&origin, &prefetch.source_origin);
++        if is_cross_site {
++            if !is_sufficiently_strict(request.referrer_policy) || has_credentials(http_state, &url)
++            {
++                return None;
++            }
++            request.credentials_mode = CredentialsMode::Omit;
++        } else {
++            request.credentials_mode = CredentialsMode::Include;
++        }
++
++        let (sender, mut receiver) = mpsc::unbounded_channel();
++        let callback = GenericCallback::new(move |message| {
++            if let Ok(message) = message {
++                let _ = sender.send(message);
++            }
++        })
++        .ok()?;
++        resource_manager.fetch(
++            request.clone(),
++            response_init.take(),
++            ChannelFetchTaskTarget::new(callback, false, false),
++            http_state,
++            record.cancellation_listener.clone(),
++            None,
++            protocols.clone(),
++        );
++
++        let mut received = Vec::new();
++        let metadata = loop {
++            let message = receiver.recv().await?;
++            let metadata = match &message {
++                FetchResponseMsg::ProcessResponse(_, Ok(metadata)) => {
++                    Some(metadata.metadata().clone())
++                },
++                FetchResponseMsg::ProcessResponse(_, Err(_)) => return None,
++                _ => None,
++            };
++            received.push(message);
++            if let Some(metadata) = metadata {
++                break metadata;
++            }
++        };
++
++        let redirect_url = match &metadata.location_url {
++            Some(Ok(location_url)) if matches!(location_url.scheme(), "http" | "https") => {
++                Some(location_url.clone())
++            },
++            _ => None,
++        };
++        let is_usable = redirect_url.is_some() || supports_prefetch(&metadata);
++        if redirect_url.is_some() {
++            prepare_redirected_request(&mut request, &metadata);
++            response_init = Some(response_init_for_redirect(&metadata));
++        }
++        record.redirect_chain.lock().push_back(Exchange {
++            metadata,
++            is_cross_site,
++            received,
++            receiver,
++        });
++        if !is_usable {
++            return None;
++        }
++        match redirect_url {
++            Some(redirect_url) => url = redirect_url,
++            None => return Some(()),
++        }
++    }
++}
++
++/// <https://wicg.github.io/nav-speculation/prefetch.html#supports-prefetch>
++///
++/// The navigation has to request a download, so that it is saved.
++fn supports_prefetch(metadata: &Metadata) -> bool {
++    metadata.status.is_success() &&
++        metadata
++            .headers
++            .as_deref()
++            .is_none_or(|headers| get_attachment(headers).is_none())
++}
++
++/// This has to do what the script thread does with the request for a redirected navigation.
++fn prepare_redirected_request(request: &mut RequestBuilder, metadata: &Metadata) {
++    request
++        .url_list
++        .push(UrlWithBlobClaim::from_url_without_having_claimed_blob(
++            metadata.final_url.clone(),
++        ));
++    // The reserved client does not change for another origin, as no document gets the identifier.
++    request.referrer = metadata
++        .referrer
++        .clone()
++        .map(Referrer::ReferrerUrl)
++        .unwrap_or(Referrer::NoReferrer);
++    request.referrer_policy = metadata.referrer_policy;
++    if let Some(client) = &request.client {
++        request.origin = client.origin.clone();
++    }
++}
++
++fn response_init_for_redirect(metadata: &Metadata) -> ResponseInit {
++    ResponseInit {
++        url: metadata.final_url.clone(),
++        location_url: metadata.location_url.clone(),
++        headers: metadata
++            .headers
++            .clone()
++            .map_or_else(HeaderMap::new, |headers| headers.into_inner()),
++        referrer: metadata.referrer.clone(),
++        status_code: metadata.status.try_code().map_or(200, |code| code.as_u16()),
++        redirect_start: metadata.redirect_start,
++        container_redirect: metadata.container_redirect,
++    }
++}
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index f3ea815a35726938296ece85e724b0c126c0912b..0e81c3aa98d9844d5218c8f24d2669ae1965e2e1 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -67,6 +67,7 @@ use crate::filemanager_thread::FileManager;
+ use crate::hsts::{self, HstsList};
+ use crate::http_cache::{HttpCache, HttpCacheAssignment};
+ use crate::http_loader::{HttpState, http_redirect_fetch};
++use crate::navigational_prefetch::start_navigational_prefetch;
+ use crate::protocols::ProtocolRegistry;
+ use crate::request_interceptor::RequestInterceptor;
+ use crate::service_workers::connect_manager;
+@@ -261,6 +262,7 @@ fn create_http_states(
+         override_manager,
+         embedder_proxy: embedder_proxy.clone(),
+         opaque_response_media_urls: Default::default(),
++        navigational_prefetches: Default::default(),
+     };
+ 
+     let override_manager = CertificateErrorOverrideManager::new();
+@@ -280,6 +282,7 @@ fn create_http_states(
+         override_manager,
+         embedder_proxy,
+         opaque_response_media_urls: Default::default(),
++        navigational_prefetches: Default::default(),
+     };
+ 
+     (Arc::new(http_state), Arc::new(private_http_state))
+@@ -480,6 +483,40 @@ impl ResourceChannelManager {
+                             self.create_backpressure_channel(request_builder.id, initial_bytes),
+                         ),
+                     };
++                    if let (Some(source), Some(pipeline_id)) =
++                        (request_builder.prefetch_source, request_builder.pipeline_id)
++                    {
++                        let resource_manager = self.resource_manager.clone();
++                        let http_state = http_state.clone();
++                        spawn_task(async move {
++                            let url = request_builder.url.url();
++                            let prefetches = &http_state.navigational_prefetches;
++                            if let Some(response) = prefetches
++                                .activate(&http_state, source, pipeline_id, &url)
++                                .await
++                            {
++                                response
++                                    .send(request_builder.id, sender, cancellation_listener)
++                                    .await;
++                                return;
++                            }
++                            let target = ChannelFetchTaskTarget::new(
++                                sender,
++                                backpressure_listener.is_some(),
++                                request_builder.retain_response_for_cache,
++                            );
++                            resource_manager.fetch(
++                                request_builder,
++                                None,
++                                target,
++                                &http_state,
++                                cancellation_listener,
++                                backpressure_listener,
++                                protocols,
++                            );
++                        });
++                        return true;
++                    }
+                     let target = ChannelFetchTaskTarget::new(
+                         sender,
+                         backpressure_listener.is_some(),
+@@ -603,6 +640,14 @@ impl ResourceChannelManager {
+             CoreResourceMsg::FetchRedirect(request_builder, res_init, sender) => {
+                 let cancellation_listener =
+                     self.get_or_create_cancellation_listener(request_builder.id);
++                if let Some(pipeline_id) = request_builder.pipeline_id &&
++                    let Some(response) = http_state
++                        .navigational_prefetches
++                        .next_response(http_state, pipeline_id)
++                {
++                    spawn_task(response.send(request_builder.id, sender, cancellation_listener));
++                    return true;
++                }
+                 let backpressure_listener = match request_builder.backpressure_mode {
+                     BackpressureMode::Disabled => None,
+                     BackpressureMode::Controlled { initial_bytes } => {
+@@ -625,6 +670,19 @@ impl ResourceChannelManager {
+                     protocols,
+                 )
+             },
++            CoreResourceMsg::StartNavigationalPrefetch(prefetch) => {
++                spawn_task(start_navigational_prefetch(
++                    *prefetch,
++                    self.resource_manager.clone(),
++                    http_state.clone(),
++                    protocols,
++                ));
++            },
++            CoreResourceMsg::DiscardNavigationalPrefetches(document, ids) => {
++                http_state
++                    .navigational_prefetches
++                    .discard(document, ids.as_deref());
++            },
+             CoreResourceMsg::SetCookieForUrl(request, cookie, source, cookie_context, sender) => {
+                 self.resource_manager.set_cookie_for_url(
+                     &request,
+@@ -875,6 +933,7 @@ type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
+ #[cfg(not(feature = "devtools"))]
+ type DevtoolsMessage = ();
+ 
++#[derive(Clone)]
+ pub struct CoreResourceManager {
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+     filemanager: FileManager,
+@@ -948,7 +1007,7 @@ impl CoreResourceManager {
+     }
+ 
+     #[expect(clippy::too_many_arguments)]
+-    fn fetch<Target: 'static + FetchTaskTarget + Send>(
++    pub(crate) fn fetch<Target: 'static + FetchTaskTarget + Send>(
+         &self,
+         request_builder: RequestBuilder,
+         res_init_: Option<ResponseInit>,
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..da53d366e86016c9512496bcf8de1cbfd77edaf3 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -1119,7 +1119,7 @@ pub(crate) fn soft_update_after_navigation(
+ }
+ 
+ /// The part of <https://w3c.github.io/webappsec-clear-site-data/#clear-response> that
+-/// unregisters the service workers of the origin.
++/// unregisters the service workers of the origin and discards its prefetches.
+ /// TODO: clear everything else that the header names too.
+ pub(crate) async fn clear_site_data(
+     request: &Request,
+@@ -1127,15 +1127,24 @@ pub(crate) async fn clear_site_data(
+     context: &FetchContext,
+ ) {
+     // Let types be the result of parsing response’s Clear-Site-Data header.
+-    let clears_storage =
+-        get_decode_and_split_header_name("clear-site-data", headers).is_some_and(|types| {
+-            types
+-                .iter()
+-                .any(|type_| matches!(type_.as_str(), "\"storage\"" | "\"*\""))
+-        });
++    let Some(types) = get_decode_and_split_header_name("clear-site-data", headers) else {
++        return;
++    };
++    let has_type = |names: &[&str]| types.iter().any(|type_| names.contains(&type_.as_str()));
+     // If response’s url is not an a priori authenticated URL, then break.
+     let url = request.current_url();
+-    if !clears_storage || !is_url_potentially_trustworthy(&context.protocols, &url) {
++    if !is_url_potentially_trustworthy(&context.protocols, &url) {
++        return;
++    }
++
++    // <https://wicg.github.io/nav-speculation/prefetch.html#clear-site-data-patches>
++    if has_type(&["\"cache\"", "\"prefetchCache\"", "\"*\""]) {
++        context
++            .state
++            .navigational_prefetches
++            .clear_for_origin(&url.origin());
++    }
++    if !has_type(&["\"storage\"", "\"*\""]) {
+         return;
+     }
+ 
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index 79b1c42bafe6bc2f62cef7fc41f07b6d22192409..aa17369a93ea6fb162416b7c00464cf4e3848a4e 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -141,6 +141,7 @@ fn create_http_state(
+         override_manager,
+         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
+         opaque_response_media_urls: Default::default(),
++        navigational_prefetches: Default::default(),
+     }
+ }
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index f16925e65225ecb9d17f9c59ae91310946c373ab..9f0b1fe76c21c7fa7403bc6abdbe4dcf021001a0 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -103,7 +103,7 @@ use style::values::CustomIdent;
+ use stylo_atoms::Atom;
+ use stylo_dom::ElementState;
+ use time::Duration as TimeDuration;
+-use url::Host;
++use url::{Host, Position};
+ use webrender_api::units::LayoutVector2D;
+ use webrender_api::{ExternalScrollId, SnapshotImageKey};
+ 
+@@ -175,6 +175,7 @@ use crate::dom::document::accessibility_data::AccessibilityData;
+ use crate::dom::document::animation_manager::AnimationManager;
+ use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
+ use crate::dom::document::iframe_collection::IFrameCollection;
++use crate::dom::document::speculativeloads::SpeculativeLoads;
+ use crate::dom::document::textdirective::{TextDirective, find_first_text_directive};
+ use crate::dom::document::textsearch::common_ancestor_element;
+ use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+@@ -532,6 +533,8 @@ bitflags! {
+         const ContentRelevancyChanged = 1 << 3;
+         /// A view transition has to capture the page or check whether it has finished.
+         const PendingViewTransitionOperation = 1 << 4;
++        /// Speculative loads for links depend on layout.
++        const SpeculativeLoads = 1 << 5;
+     }
+ }
+ 
+@@ -802,6 +805,9 @@ pub(crate) struct Document {
+     /// The fragment directive of the active session history entry, which is not part of `url`.
+     /// <https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive>
+     fragment_directive: DomRefCell<Option<String>>,
++
++    /// The speculation rules and the prefetches for them.
++    speculative_loads: SpeculativeLoads,
+     /// The text directives to look for in the next scroll to the fragment. While the document
+     /// loads they stay here, because the text may not be there yet.
+     /// <https://wicg.github.io/scroll-to-text-fragment/#document-pending-text-directives>
+@@ -1566,6 +1572,7 @@ impl Document {
+             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+ 
+         if activity != DocumentActivity::FullyActive {
++            self.discard_prefetches();
+             if !self.window_detached() {
+                 self.flush_event_timing_without_rendering(cx);
+                 self.window().suspend(cx);
+@@ -1679,6 +1686,22 @@ impl Document {
+         *self.url.borrow_mut() = url;
+     }
+ 
++    /// Set the URL and [respond to base URL changes].
++    ///
++    /// [respond to base URL changes]: https://html.spec.whatwg.org/multipage/#respond-to-base-url-changes
++    pub(crate) fn change_url(&self, cx: &mut JSContext, url: ServoUrl) {
++        let old_url = self.base_url();
++        self.set_url(url);
++        let new_url = self.base_url();
++        if old_url.as_url()[..Position::AfterQuery] != new_url.as_url()[..Position::AfterQuery] {
++            self.update_speculation_rules_for_base_url(cx);
++        }
++    }
++
++    pub(crate) fn speculative_loads(&self) -> &SpeculativeLoads {
++        &self.speculative_loads
++    }
++
+     /// Whether the user took part in the navigation to this document and no text directive has
+     /// used that. A document that redirects from script passes this on to the next one.
+     pub(crate) fn take_text_directive_user_activation(&self) -> bool {
+@@ -1899,6 +1922,7 @@ impl Document {
+             .next();
+         self.target_base_element
+             .set(new_target_base_element.as_deref());
++        self.update_speculation_rules_for_base_url(cx);
+     }
+ 
+     pub(crate) fn quirks_mode(&self) -> QuirksMode {
+@@ -5178,6 +5202,7 @@ impl Document {
+             self.display_list_epoch.set(Some(current_rendering_epoch));
+             self.event_handler.note_layout_change();
+         }
++        self.consider_speculative_loads_after_layout(cx.no_gc());
+         let phases = phases.union(reflow_phases);
+ 
+         self.window().paint_api().update_epoch(
+@@ -6426,6 +6451,7 @@ impl Document {
+             selection: MutNullableDom::new(None),
+             fragment_directive_object: Default::default(),
+             fragment_directive: Default::default(),
++            speculative_loads: Default::default(),
+             pending_text_directives: Default::default(),
+             text_directive_user_activation: Default::default(),
+             force_load_at_top: Default::default(),
+@@ -9856,7 +9882,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+ 
+             // Step 12.3. Run the URL and history update steps with document and newURL.
+             // TODO: https://github.com/servo/servo/issues/21939
+-            self.set_url(new_url);
++            self.change_url(cx, new_url);
+         }
+ 
+         // Step 13. Set document's is initial about:blank to false.
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 532d2084705ce5f856ec767c0ee1d016a4b09a4a..0f7f508197586aeaea071d823f25f3a23cf265dc 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -78,6 +78,7 @@ use crate::dom::document::FireMouseEventType;
+ use crate::dom::document::editing::{ClipboardActionSource, editing_action_from_keyboard_event};
+ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::interactive_element_command::InteractiveElementCommand;
++use crate::dom::document::speculationrules::Eagerness;
+ use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
+ #[cfg(feature = "gamepad")]
+ use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
+@@ -1255,6 +1256,7 @@ impl DocumentEventHandler {
+                 old_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
+             }
+             new_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), true);
++            self.window.Document().note_hover(&new_target);
+ 
+             // Update the target before firing any events. If a listener removes it, its nearest
+             // connected ancestor then becomes the target.
+@@ -1678,6 +1680,10 @@ impl DocumentEventHandler {
+         );
+         let element = self.update_hover_target(cx, element, &hit_test_result, input_event);
+ 
++        if mouse_button_event.action == MouseButtonAction::Down {
++            document.note_interest_in_link(cx, &element, Eagerness::Conservative);
++        }
++
+         let node = element.upcast::<Node>();
+         debug!("{:?} on {:?}", mouse_button_event.action, node.debug_str());
+ 
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index 1b66bf8c6c178978373878e80d8153ab9a7bd17e..8fdbfcec8c931aaf34b67275e4032b43f70251cd 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -20,6 +20,8 @@ pub(crate) mod focus;
+ pub(crate) mod fragmentdirective;
+ mod iframe_collection;
+ mod interactive_element_command;
++pub(crate) mod speculationrules;
++pub(crate) mod speculativeloads;
+ pub(crate) mod textdirective;
+ pub(crate) mod textsearch;
+ mod tree_ordered_index_map;
+diff --git a/components/script/dom/document/speculationrules.rs b/components/script/dom/document/speculationrules.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a8ac483aacf8b6de3253a542f4a33a287b5d79a
+--- /dev/null
++++ b/components/script/dom/document/speculationrules.rs
+@@ -0,0 +1,478 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Parsing of [speculation rules](https://html.spec.whatwg.org/multipage/#speculation-rules).
++
++use std::borrow::Cow;
++
++use js::context::NoGC;
++use malloc_size_of_derive::MallocSizeOf;
++use net_traits::ReferrerPolicy;
++use net_traits::no_vary_search::UrlSearchVariance;
++use script_bindings::cformat;
++use selectors::parser::SelectorList;
++use serde_json::{Map, Value};
++use servo_url::ServoUrl;
++use style::selector_parser::SelectorImpl;
++use style::stylesheets::UrlExtraData;
++use urlpattern::quirks::{StringOrInit, UrlPatternInit, process_construct_pattern_input};
++use urlpattern::{UrlPattern, UrlPatternMatchInput};
++
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::document::Document;
++use crate::dom::element::{Element, parse_a_selector};
++
++/// The strings are ordered from the most to the least eager.
++///
++/// <https://html.spec.whatwg.org/multipage/#speculation-rule-eagerness>
++#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Ord, PartialEq, PartialOrd)]
++pub(crate) enum Eagerness {
++    Immediate,
++    Eager,
++    Moderate,
++    Conservative,
++}
++
++/// `None` is the null tag, which comes first when tags are sorted.
++///
++/// <https://html.spec.whatwg.org/multipage/#speculation-rule-tag>
++pub(crate) type SpeculationRuleTag = Option<String>;
++
++/// <https://html.spec.whatwg.org/multipage/#document-rule-predicate>
++#[derive(MallocSizeOf)]
++pub(crate) enum DocumentRulePredicate {
++    Conjunction(Vec<DocumentRulePredicate>),
++    Disjunction(Vec<DocumentRulePredicate>),
++    Negation(Box<DocumentRulePredicate>),
++    UrlPatterns(#[ignore_malloc_size_of = "defined in urlpattern"] Vec<UrlPattern>),
++    Selectors(#[ignore_malloc_size_of = "shared with a cache"] Vec<SelectorList<SelectorImpl>>),
++}
++
++impl DocumentRulePredicate {
++    /// <https://html.spec.whatwg.org/multipage/#document-rule-predicate-matches>
++    pub(crate) fn matches(&self, no_gc: &NoGC, link: &Element, url: &ServoUrl) -> bool {
++        match self {
++            Self::Conjunction(clauses) => clauses
++                .iter()
++                .all(|clause| clause.matches(no_gc, link, url)),
++            Self::Disjunction(clauses) => clauses
++                .iter()
++                .any(|clause| clause.matches(no_gc, link, url)),
++            Self::Negation(clause) => !clause.matches(no_gc, link, url),
++            Self::UrlPatterns(patterns) => patterns.iter().any(|pattern| {
++                pattern
++                    .test(UrlPatternMatchInput::Url(url.as_url().clone()))
++                    .unwrap_or(false)
++            }),
++            Self::Selectors(selectors) => selectors
++                .iter()
++                .any(|selectors| link.matches_in_its_tree(selectors)),
++        }
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#speculation-rule>
++#[derive(MallocSizeOf)]
++pub(crate) struct SpeculationRule {
++    pub(crate) urls: Vec<ServoUrl>,
++    pub(crate) predicate: Option<DocumentRulePredicate>,
++    pub(crate) eagerness: Eagerness,
++    pub(crate) referrer_policy: ReferrerPolicy,
++    pub(crate) tags: Vec<SpeculationRuleTag>,
++    /// Whether the requirements contain "anonymous-client-ip-when-cross-origin", which is the only one.
++    pub(crate) needs_anonymous_client_ip_when_cross_origin: bool,
++    pub(crate) no_vary_search_hint: UrlSearchVariance,
++}
++
++/// <https://html.spec.whatwg.org/multipage/#speculation-rule-set>
++#[derive(MallocSizeOf)]
++pub(crate) struct SpeculationRuleSet {
++    pub(crate) prefetch_rules: Vec<SpeculationRule>,
++}
++
++/// Replace the escapes of lone surrogates, which are valid JSON but cannot be in a Rust string.
++/// Everything that uses the parsed strings needs scalar values.
++fn replace_lone_surrogate_escapes(input: &str) -> Cow<'_, str> {
++    fn escaped_unit(input: &str) -> Option<u32> {
++        let digits = input.strip_prefix("\\u")?.get(..4)?;
++        digits
++            .bytes()
++            .all(|byte| byte.is_ascii_hexdigit())
++            .then(|| u32::from_str_radix(digits, 16).ok())
++            .flatten()
++    }
++
++    const ESCAPE_LENGTH: usize = 6;
++    let mut result = String::new();
++    let mut copied = 0;
++    let mut position = 0;
++    while let Some(offset) = input[position..].find('\\') {
++        position += offset;
++        let is_high = |unit: u32| (0xD800..0xDC00).contains(&unit);
++        let is_low = |unit: u32| (0xDC00..0xE000).contains(&unit);
++        match escaped_unit(&input[position..]) {
++            Some(unit)
++                if is_high(unit) &&
++                    escaped_unit(&input[position + ESCAPE_LENGTH..]).is_some_and(is_low) =>
++            {
++                position += 2 * ESCAPE_LENGTH;
++            },
++            Some(unit) if is_high(unit) || is_low(unit) => {
++                result.push_str(&input[copied..position]);
++                result.push('\u{FFFD}');
++                position += ESCAPE_LENGTH;
++                copied = position;
++            },
++            Some(_) => position += ESCAPE_LENGTH,
++            // Skip the escaped character, which can be another backslash.
++            None => {
++                position += 1;
++                position += input[position..].chars().next().map_or(0, char::len_utf8);
++            },
++        }
++    }
++    if copied == 0 {
++        return Cow::Borrowed(input);
++    }
++    result.push_str(&input[copied..]);
++    Cow::Owned(result)
++}
++
++/// <https://html.spec.whatwg.org/multipage/#parse-a-speculation-rule-set-string>
++pub(crate) fn parse_a_speculation_rule_set_string(
++    input: &str,
++    document: &Document,
++    base_url: &ServoUrl,
++) -> Fallible<SpeculationRuleSet> {
++    // Step 1. Let parsed be the result of parsing a JSON string to an Infra value given input.
++    let parsed = serde_json::from_str(&replace_lone_surrogate_escapes(input))
++        .map_err(|error| Error::Type(cformat!("Invalid speculation rules: {error}")))?;
++
++    // Step 2. If parsed is not a map, then throw a TypeError indicating that the top-level value
++    // needs to be a JSON object.
++    let Value::Object(parsed) = parsed else {
++        return Err(Error::Type(
++            c"The top level of speculation rules needs to be a JSON object".to_owned(),
++        ));
++    };
++
++    // Step 4. Let tag be null.
++    // Step 5. If parsed["tag"] exists, then validate it.
++    let tag = parsed
++        .get("tag")
++        .map(|tag| {
++            parse_tag(tag).ok_or_else(|| {
++                Error::Type(c"The tag of the speculation rules is invalid".to_owned())
++            })
++        })
++        .transpose()?;
++
++    // Step 3. Let result be a new speculation rule set.
++    // Step 6. Let typesToTreatAsPrefetch be « "prefetch" ».
++    // Step 7. The user agent may append "prerender" to typesToTreatAsPrefetch.
++    // Step 8. For each type of typesToTreatAsPrefetch, parse the rules.
++    let prefetch_rules = parsed
++        .get("prefetch")
++        .and_then(Value::as_array)
++        .into_iter()
++        .flatten()
++        .filter_map(|rule| parse_a_speculation_rule(rule, tag.as_deref(), document, base_url))
++        .collect();
++
++    // Step 9. Return result.
++    Ok(SpeculationRuleSet { prefetch_rules })
++}
++
++/// <https://html.spec.whatwg.org/multipage/#speculation-rule-tag>
++fn parse_tag(tag: &Value) -> Option<String> {
++    tag.as_str()
++        .filter(|tag| tag.bytes().all(|byte| matches!(byte, b' '..=b'~')))
++        .map(ToOwned::to_owned)
++}
++
++/// The base URL for a rule or a predicate with a "relative_to" key, or `None` if that is invalid.
++fn base_url_for_relative_to(
++    input: &Map<String, Value>,
++    document: &Document,
++    base_url: &ServoUrl,
++) -> Option<ServoUrl> {
++    match input.get("relative_to") {
++        None => Some(base_url.clone()),
++        Some(Value::String(relative_to)) if relative_to == "ruleset" => Some(base_url.clone()),
++        Some(Value::String(relative_to)) if relative_to == "document" => Some(document.base_url()),
++        Some(_) => None,
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#parse-a-speculation-rule>
++fn parse_a_speculation_rule(
++    input: &Value,
++    ruleset_level_tag: Option<&str>,
++    document: &Document,
++    base_url: &ServoUrl,
++) -> Option<SpeculationRule> {
++    // Step 1. If input is not a map, then return null.
++    let input = input.as_object()?;
++
++    // Step 2. If input has any unknown key, then return null.
++    if input.keys().any(|key| {
++        !matches!(
++            key.as_str(),
++            "source" |
++                "urls" |
++                "where" |
++                "relative_to" |
++                "eagerness" |
++                "referrer_policy" |
++                "tag" |
++                "requires" |
++                "expects_no_vary_search" |
++                "target_hint"
++        )
++    }) {
++        return None;
++    }
++
++    // Steps 3-7. Determine the source, or return null if there is no valid one.
++    let is_list = match input.get("source") {
++        Some(source) => match source.as_str()? {
++            "list" => true,
++            "document" => false,
++            _ => return None,
++        },
++        None => match (input.contains_key("urls"), input.contains_key("where")) {
++            (true, false) => true,
++            (false, true) => false,
++            _ => return None,
++        },
++    };
++
++    // Step 8. Let urls be an empty list.
++    let mut urls = Vec::new();
++    // Step 9. Let predicate be null.
++    let mut predicate = None;
++
++    // Step 10. If source is "list":
++    if is_list {
++        // Step 10.1. If input["where"] exists, then return null.
++        if input.contains_key("where") {
++            return None;
++        }
++        // Step 10.2. If input["relative_to"] exists, then validate and use it.
++        let base_url = base_url_for_relative_to(input, document, base_url)?;
++        // Step 10.3. If input["urls"] does not exist or is not a list, then return null.
++        // Step 10.4. For each urlString of input["urls"]:
++        for url_string in input.get("urls")?.as_array()? {
++            // Step 10.4.1. If urlString is not a string, then return null.
++            // Step 10.4.2. Let parsedURL be the result of URL parsing urlString with baseURL.
++            let parsed_url = base_url.join(url_string.as_str()?);
++            // Step 10.4.3. If parsedURL is failure, or parsedURL's scheme is not an HTTP(S)
++            // scheme, then continue.
++            // Step 10.4.4. Append parsedURL to urls.
++            if let Ok(parsed_url) = parsed_url &&
++                matches!(parsed_url.scheme(), "http" | "https") &&
++                !urls.contains(&parsed_url)
++            {
++                urls.push(parsed_url);
++            }
++        }
++    } else {
++        // Step 11.1. If input["urls"] or input["relative_to"] exists, then return null.
++        if input.contains_key("urls") || input.contains_key("relative_to") {
++            return None;
++        }
++        // Step 11.2. If input["where"] does not exist, then set predicate to a document rule
++        // conjunction whose clauses is an empty list.
++        // Step 11.3. Otherwise, set predicate to the result of parsing a document rule predicate.
++        // Step 11.4. If predicate is null, then return null.
++        predicate = Some(match input.get("where") {
++            None => DocumentRulePredicate::Conjunction(Vec::new()),
++            Some(predicate) => parse_a_document_rule_predicate(predicate, document, base_url)?,
++        });
++    }
++
++    // Steps 12-13. Validate the eagerness.
++    let eagerness = match input.get("eagerness") {
++        None if is_list => Eagerness::Immediate,
++        None => Eagerness::Conservative,
++        Some(eagerness) => match eagerness.as_str()? {
++            "immediate" => Eagerness::Immediate,
++            "eager" => Eagerness::Eager,
++            "moderate" => Eagerness::Moderate,
++            "conservative" => Eagerness::Conservative,
++            _ => return None,
++        },
++    };
++
++    // Steps 14-15. Validate the referrer policy.
++    let referrer_policy = match input.get("referrer_policy") {
++        None => ReferrerPolicy::EmptyString,
++        Some(policy) => parse_referrer_policy(policy.as_str()?)?,
++    };
++
++    // Step 16. Let tags be an empty ordered set.
++    // Step 17. If rulesetLevelTag is not null, then append rulesetLevelTag to tags.
++    let mut tags: Vec<SpeculationRuleTag> = ruleset_level_tag
++        .into_iter()
++        .map(|tag| Some(tag.to_owned()))
++        .collect();
++    // Step 18. If input["tag"] exists, then validate it and append it to tags.
++    if let Some(tag) = input.get("tag") {
++        let tag = Some(parse_tag(tag)?);
++        if !tags.contains(&tag) {
++            tags.push(tag);
++        }
++    }
++    // Step 19. If tags is empty, then append null to tags.
++    if tags.is_empty() {
++        tags.push(None);
++    }
++
++    // Steps 21-22. Validate the requirements.
++    let mut needs_anonymous_client_ip_when_cross_origin = false;
++    if let Some(requirements) = input.get("requires") {
++        for requirement in requirements.as_array()? {
++            if requirement != "anonymous-client-ip-when-cross-origin" {
++                return None;
++            }
++            needs_anonymous_client_ip_when_cross_origin = true;
++        }
++    }
++
++    // Steps 23-24. Parse the No-Vary-Search hint.
++    let no_vary_search_hint = match input.get("expects_no_vary_search") {
++        None => UrlSearchVariance::default(),
++        Some(hint) => UrlSearchVariance::parse(hint.as_str()?),
++    };
++
++    // Step 25. Return a speculation rule.
++    Some(SpeculationRule {
++        urls,
++        predicate,
++        eagerness,
++        referrer_policy,
++        tags,
++        needs_anonymous_client_ip_when_cross_origin,
++        no_vary_search_hint,
++    })
++}
++
++/// A [referrer policy](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy), which
++/// does not include the legacy keywords or other cases of these strings.
++fn parse_referrer_policy(policy: &str) -> Option<ReferrerPolicy> {
++    if policy.is_empty() {
++        return Some(ReferrerPolicy::EmptyString);
++    }
++    Some(ReferrerPolicy::from(policy))
++        .filter(|parsed| *parsed != ReferrerPolicy::EmptyString)
++        .filter(|_| !policy.bytes().any(|byte| byte.is_ascii_uppercase()))
++}
++
++/// The items of a list, or the value itself if it is not a list.
++fn one_or_more(input: &Value) -> &[Value] {
++    match input {
++        Value::Array(items) => items,
++        item => std::slice::from_ref(item),
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#parse-a-document-rule-predicate>
++fn parse_a_document_rule_predicate(
++    input: &Value,
++    document: &Document,
++    base_url: &ServoUrl,
++) -> Option<DocumentRulePredicate> {
++    // Step 1. If input is not a map, then return null.
++    let input = input.as_object()?;
++
++    // Step 2. If input does not contain exactly one of "and", "or", "not", "href_matches", or
++    // "selector_matches", then return null.
++    // Step 3. Let predicateType be the single key found in the previous step.
++    // Note: The later steps return null for any other key, except for "relative_to" together with
++    // "href_matches".
++    let mut entries = input.iter().filter(|(key, _)| *key != "relative_to");
++    let (predicate_type, value) = entries.next()?;
++    if entries.next().is_some() {
++        return None;
++    }
++    if predicate_type != "href_matches" && input.contains_key("relative_to") {
++        return None;
++    }
++
++    let parse_clauses = |clauses: &Value| {
++        clauses
++            .as_array()?
++            .iter()
++            .map(|clause| parse_a_document_rule_predicate(clause, document, base_url))
++            .collect::<Option<Vec<_>>>()
++    };
++
++    match predicate_type.as_str() {
++        // Step 4. If predicateType is "and" or "or":
++        "and" => parse_clauses(value).map(DocumentRulePredicate::Conjunction),
++        "or" => parse_clauses(value).map(DocumentRulePredicate::Disjunction),
++        // Step 5. If predicateType is "not":
++        "not" => parse_a_document_rule_predicate(value, document, base_url)
++            .map(|clause| DocumentRulePredicate::Negation(Box::new(clause))),
++        // Step 6. If predicateType is "href_matches":
++        "href_matches" => {
++            let base_url = base_url_for_relative_to(input, document, base_url)?;
++            one_or_more(value)
++                .iter()
++                .map(|pattern| build_a_url_pattern(pattern, &base_url))
++                .collect::<Option<Vec<_>>>()
++                .map(DocumentRulePredicate::UrlPatterns)
++        },
++        // Step 7. If predicateType is "selector_matches":
++        "selector_matches" => one_or_more(value)
++            .iter()
++            .map(|selectors| {
++                parse_a_selector(selectors.as_str()?, &UrlExtraData(document.url().get_arc()))
++            })
++            .collect::<Option<Vec<_>>>()
++            .map(DocumentRulePredicate::Selectors),
++        _ => None,
++    }
++}
++
++/// <https://urlpattern.spec.whatwg.org/#build-a-url-pattern-from-an-infra-value>
++fn build_a_url_pattern(raw_pattern: &Value, base_url: &ServoUrl) -> Option<UrlPattern> {
++    let (input, base_url) = match raw_pattern {
++        // If rawPattern is a string, then create a pattern from it and the serialized base URL.
++        Value::String(pattern) => (
++            StringOrInit::String(Cow::Borrowed(pattern.as_str())),
++            Some(base_url.as_str()),
++        ),
++        // Otherwise, if rawPattern is a map, then each entry has to be a member of URLPatternInit.
++        Value::Object(members) => {
++            let mut init = UrlPatternInit {
++                base_url: Some(base_url.as_str().to_owned()),
++                ..Default::default()
++            };
++            for (key, value) in members {
++                let member = match key.as_str() {
++                    "protocol" => &mut init.protocol,
++                    "username" => &mut init.username,
++                    "password" => &mut init.password,
++                    "hostname" => &mut init.hostname,
++                    "port" => &mut init.port,
++                    "pathname" => &mut init.pathname,
++                    "search" => &mut init.search,
++                    "hash" => &mut init.hash,
++                    "baseURL" => &mut init.base_url,
++                    _ => return None,
++                };
++                *member = Some(value.as_str()?.to_owned());
++            }
++            (StringOrInit::Init(init), None)
++        },
++        _ => return None,
++    };
++    let init = process_construct_pattern_input(input, base_url).ok()?;
++    let options = urlpattern::UrlPatternOptions {
++        ignore_case: false,
++        regex_syntax: urlpattern::parser::RegexSyntax::EcmaScript,
++    };
++    UrlPattern::parse(init, options).ok()
++}
+diff --git a/components/script/dom/document/speculativeloads.rs b/components/script/dom/document/speculativeloads.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f0fe3effa1074ea6af7a6a533617703b5e8de80
+--- /dev/null
++++ b/components/script/dom/document/speculativeloads.rs
+@@ -0,0 +1,802 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! [Speculative loading](https://html.spec.whatwg.org/multipage/#speculative-loading), which
++//! starts navigational prefetches for the speculation rules of a document.
++
++use std::cell::Cell;
++use std::sync::Arc;
++use std::time::Duration;
++
++use bytes::{Bytes, BytesMut};
++use headers::HeaderMap;
++use http::header;
++use js::context::{JSContext, NoGC};
++use malloc_size_of_derive::MallocSizeOf;
++use net_traits::fetch::headers::{extract_mime_type_as_dataurl_mime, get_structured_field_value};
++use net_traits::navigational_prefetch::NavigationalPrefetch;
++use net_traits::no_vary_search::UrlSearchVariance;
++use net_traits::policy_container::PolicyContainer;
++use net_traits::request::{
++    CorsSettings, CredentialsMode, Destination, RedirectMode, RequestBuilder, RequestId,
++    RequestMode, TopLevelNavigationInitiator,
++};
++use net_traits::{
++    CoreResourceMsg, DOCUMENT_ACCEPT_HEADER_VALUE, FetchMetadata, NetworkError, ReferrerPolicy,
++    ResourceFetchTiming, set_default_accept_language,
++};
++use script_bindings::cell::DomRefCell;
++use script_bindings::inheritance::Castable;
++use servo_base::id::ServiceWorkerClientId;
++use servo_url::{ImmutableOrigin, ServoUrl};
++use sfv::ListEntry;
++use stylo_dom::ElementState;
++use url::Position;
++
++use crate::dom::bindings::error::throw_dom_exception;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::csp::{GlobalCspReporting, Violation};
++use crate::dom::document::speculationrules::{
++    DocumentRulePredicate, Eagerness, SpeculationRule, SpeculationRuleSet, SpeculationRuleTag,
++    parse_a_speculation_rule_set_string,
++};
++use crate::dom::document::{Document, RenderingUpdateReason};
++use crate::dom::element::Element;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
++use crate::dom::html::htmlareaelement::HTMLAreaElement;
++use crate::dom::html::links::htmlhyperlinkelementutils::{
++    HyperlinkElement, HyperlinkElementTraits,
++};
++use crate::dom::html::links::relations::hyperlink_referrer_policy;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::event_loop::timers::OneshotTimerCallback;
++use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
++use crate::fetch::network_listener::{
++    FetchResponseListener, ResourceTimingListener, submit_timing,
++};
++use crate::runtime::job_queue::MicrotaskRunnable;
++
++/// The most prefetches that a document can have at the same time.
++const MAXIMUM_PREFETCHES: usize = 50;
++
++/// How long the pointer has to stay on a link before moderate rules apply to it, like in Chromium.
++const HOVER_DURATION: Duration = Duration::from_millis(200);
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct RegisteredRuleSet {
++    /// The element that contains the rules, if they are not from a `Speculation-Rules` header.
++    script: Option<Dom<Element>>,
++    #[no_trace]
++    rules: SpeculationRuleSet,
++}
++
++/// <https://html.spec.whatwg.org/multipage/#prefetch-candidate>
++struct PrefetchCandidate {
++    url: ServoUrl,
++    no_vary_search_hint: UrlSearchVariance,
++    eagerness: Eagerness,
++    referrer_policy: ReferrerPolicy,
++    tags: Vec<SpeculationRuleTag>,
++    needs_anonymous_client_ip_when_cross_origin: bool,
++}
++
++impl PrefetchCandidate {
++    fn new(rule: &SpeculationRule, url: ServoUrl, link_policy: Option<ReferrerPolicy>) -> Self {
++        Self {
++            url,
++            no_vary_search_hint: rule.no_vary_search_hint.clone(),
++            eagerness: rule.eagerness,
++            // <https://html.spec.whatwg.org/multipage/#compute-a-speculative-load-referrer-policy>
++            referrer_policy: match rule.referrer_policy {
++                ReferrerPolicy::EmptyString => link_policy.unwrap_or(ReferrerPolicy::EmptyString),
++                policy => policy,
++            },
++            tags: rule.tags.clone(),
++            needs_anonymous_client_ip_when_cross_origin: rule
++                .needs_anonymous_client_ip_when_cross_origin,
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#redundant-with>
++    fn is_redundant_with(&self, other: &Self) -> bool {
++        self.no_vary_search_hint == other.no_vary_search_hint &&
++            urls_match(&self.url, &other.url, &self.no_vary_search_hint)
++    }
++}
++
++/// The part of a [prefetch record] that a document needs. The network keeps the rest of it.
++///
++/// [prefetch record]: https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record
++#[derive(MallocSizeOf)]
++struct PrefetchRecord {
++    id: RequestId,
++    url: ServoUrl,
++    no_vary_search_hint: UrlSearchVariance,
++    needs_anonymous_client_ip_when_cross_origin: bool,
++}
++
++impl PrefetchRecord {
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record-still-being-speculated>
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#document-has-a-matching-prefetch-record>
++    fn matches(&self, candidate: &PrefetchCandidate) -> bool {
++        self.needs_anonymous_client_ip_when_cross_origin ==
++            candidate.needs_anonymous_client_ip_when_cross_origin &&
++            urls_match(&self.url, &candidate.url, &self.no_vary_search_hint)
++    }
++}
++
++/// Whether the URLs are the same without their fragments, or equivalent with this variance.
++fn urls_match(a: &ServoUrl, b: &ServoUrl, variance: &UrlSearchVariance) -> bool {
++    a.as_url()[..Position::AfterQuery] == b.as_url()[..Position::AfterQuery] ||
++        variance.are_equivalent(a, b)
++}
++
++/// A sign that the user can navigate to a URL soon.
++#[derive(MallocSizeOf)]
++struct Interest {
++    url: ServoUrl,
++    /// The least eager rules that this is enough for.
++    eagerness: Eagerness,
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) struct SpeculationHoverCallback {
++    #[ignore_malloc_size_of = "Because it is non-owning"]
++    document: Trusted<Document>,
++    #[ignore_malloc_size_of = "Because it is non-owning"]
++    target: Trusted<Element>,
++}
++
++impl SpeculationHoverCallback {
++    pub(crate) fn invoke(self, cx: &mut JSContext) {
++        let document = self.document.root();
++        let target = self.target.root();
++        if target.state().contains(ElementState::HOVER) {
++            document.note_interest_in_link(cx, &target, Eagerness::Moderate);
++        }
++    }
++}
++
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct SpeculativeLoads {
++    /// <https://html.spec.whatwg.org/multipage/#document-sr-sets>
++    rule_sets: DomRefCell<Vec<RegisteredRuleSet>>,
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#document-prefetch-records>
++    #[no_trace]
++    prefetch_records: DomRefCell<Vec<PrefetchRecord>>,
++    /// <https://html.spec.whatwg.org/multipage/#consider-speculative-loads-microtask-queued>
++    microtask_queued: Cell<bool>,
++    /// Whether to consider speculative loads after the next layout.
++    waits_for_layout: Cell<bool>,
++    /// Whether there was a layout since the last rendering update. A query can cause one too.
++    layout_changed: Cell<bool>,
++    /// The signs of interest since speculative loads were considered.
++    #[no_trace]
++    interests: DomRefCell<Vec<Interest>>,
++}
++
++/// <https://html.spec.whatwg.org/multipage/#consider-speculative-loads>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct ConsiderSpeculativeLoadsMicrotask {
++    document: Dom<Document>,
++}
++
++impl MicrotaskRunnable for ConsiderSpeculativeLoadsMicrotask {
++    fn handler(&self, cx: &mut JSContext) {
++        let document = &self.document;
++        document.speculative_loads().microtask_queued.set(false);
++        if document.speculative_loads().has_document_rules() {
++            // Only layout knows which links are rendered and match a selector.
++            document.speculative_loads().waits_for_layout.set(true);
++            document.add_rendering_update_reason(RenderingUpdateReason::SpeculativeLoads);
++        } else {
++            document.consider_speculative_loads_now(cx.no_gc());
++        }
++    }
++}
++
++impl SpeculativeLoads {
++    fn has_document_rules(&self) -> bool {
++        self.rule_sets.borrow().iter().any(|rule_set| {
++            rule_set
++                .rules
++                .prefetch_rules
++                .iter()
++                .any(|rule| rule.predicate.is_some())
++        })
++    }
++
++    /// Note a layout, which can change the links that are rendered.
++    pub(crate) fn note_layout_change(&self) {
++        self.layout_changed.set(true);
++    }
++
++    /// Whether a rendering update can change what speculative loads there are.
++    fn depends_on_rendering(&self) -> bool {
++        if self.rule_sets.borrow().is_empty() {
++            return false;
++        }
++        let has_records = !self.prefetch_records.borrow().is_empty();
++        self.rule_sets.borrow().iter().any(|rule_set| {
++            rule_set.rules.prefetch_rules.iter().any(|rule| {
++                rule.predicate.is_some() && (has_records || rule.eagerness == Eagerness::Immediate)
++            })
++        })
++    }
++}
++
++/// The URL and the referrer policy of an `a` or `area` element that has a URL.
++///
++/// <https://html.spec.whatwg.org/multipage/#concept-hyperlink-url>
++fn link_information(no_gc: &NoGC, element: &Element) -> Option<(ServoUrl, ReferrerPolicy)> {
++    fn information<T>(no_gc: &NoGC, link: &T) -> Option<(ServoUrl, ReferrerPolicy)>
++    where
++        T: HyperlinkElement + HyperlinkElementTraits + Castable,
++        T: script_bindings::conversions::DerivedFrom<Element>,
++    {
++        link.reinitialize_url(no_gc);
++        let url = link.get_url().borrow().as_ref()?.url();
++        let policy = hyperlink_referrer_policy(link.upcast(), link.relations());
++        Some((url, policy))
++    }
++
++    if let Some(link) = element.downcast::<HTMLAnchorElement>() {
++        information(no_gc, link)
++    } else {
++        information(no_gc, element.downcast::<HTMLAreaElement>()?)
++    }
++}
++
++impl Document {
++    /// <https://html.spec.whatwg.org/multipage/#create-a-speculation-rules-parse-result>
++    /// <https://html.spec.whatwg.org/multipage/#register-speculation-rules>
++    pub(crate) fn register_speculation_rules(
++        &self,
++        cx: &mut JSContext,
++        input: &str,
++        script: &Element,
++    ) {
++        match parse_a_speculation_rule_set_string(input, self, &self.base_url()) {
++            Ok(rules) => self.append_speculation_rule_set(cx, Some(script), rules),
++            Err(error) => {
++                let global = self.owner_global();
++                rooted!(&in(cx) let mut exception = js::jsval::UndefinedValue());
++                throw_dom_exception(cx, &global, error);
++                // SAFETY: The exception was just thrown in the realm of the current context.
++                #[expect(unsafe_code)]
++                let has_exception = unsafe {
++                    js::rust::wrappers2::JS_GetPendingException(cx, exception.handle_mut())
++                };
++                if has_exception {
++                    #[expect(unsafe_code)]
++                    unsafe {
++                        js::rust::wrappers2::JS_ClearPendingException(cx)
++                    };
++                    global.report_an_exception(cx, exception.handle());
++                }
++            },
++        }
++    }
++
++    fn append_speculation_rule_set(
++        &self,
++        cx: &mut JSContext,
++        script: Option<&Element>,
++        rules: SpeculationRuleSet,
++    ) {
++        self.speculative_loads()
++            .rule_sets
++            .safe_borrow_mut(cx.no_gc())
++            .push(RegisteredRuleSet {
++                script: script.map(Dom::from_ref),
++                rules,
++            });
++        self.consider_speculative_loads(cx);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#unregister-speculation-rules>
++    ///
++    /// Returns whether there were any rules from that element.
++    pub(crate) fn unregister_speculation_rules(
++        &self,
++        cx: &mut JSContext,
++        script: &Element,
++    ) -> bool {
++        let is_from_script =
++            |rule_set: &RegisteredRuleSet| rule_set.script.as_deref() == Some(script);
++        let rule_sets = &self.speculative_loads().rule_sets;
++        if !rule_sets.borrow().iter().any(is_from_script) {
++            return false;
++        }
++        rule_sets
++            .safe_borrow_mut(cx.no_gc())
++            .retain(|rule_set| !is_from_script(rule_set));
++        self.consider_speculative_loads(cx);
++        true
++    }
++
++    /// The part for speculation rules and hyperlinks of
++    /// <https://html.spec.whatwg.org/multipage/#respond-to-base-url-changes>.
++    pub(crate) fn update_speculation_rules_for_base_url(&self, cx: &mut JSContext) {
++        let scripts: Vec<_> = self
++            .speculative_loads()
++            .rule_sets
++            .borrow()
++            .iter()
++            .filter_map(|rule_set| rule_set.script.as_deref().map(DomRoot::from_ref))
++            .collect();
++        for script in scripts {
++            // The spec unregisters the rules and registers them again. Replace them at once, so
++            // that this does not cancel the prefetches that they still ask for.
++            let input = script.upcast::<Node>().child_text_content();
++            if let Ok(rules) =
++                parse_a_speculation_rule_set_string(&input.str(), self, &self.base_url())
++            {
++                if let Some(rule_set) = self
++                    .speculative_loads()
++                    .rule_sets
++                    .safe_borrow_mut(cx.no_gc())
++                    .iter_mut()
++                    .find(|rule_set| rule_set.script.as_deref() == Some(&*script))
++                {
++                    rule_set.rules = rules;
++                }
++                continue;
++            }
++            // The rules can only become invalid when the text of the element changed after it was
++            // prepared. The error is reported in a task, since this can be in the middle of a
++            // mutation.
++            self.unregister_speculation_rules(cx, &script);
++            let document = Trusted::new(self);
++            let script = Trusted::new(&*script);
++            self.owner_global()
++                .task_manager()
++                .dom_manipulation_task_source()
++                .queue(task!(update_speculation_rules: move |cx| {
++                    let script = script.root();
++                    if script.is_connected() {
++                        let input = script.upcast::<Node>().child_text_content();
++                        document.root().register_speculation_rules(cx, &input.str(), &script);
++                    }
++                }));
++        }
++        self.consider_speculative_loads(cx);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#process-the-speculation-rules-header>
++    pub(crate) fn process_speculation_rules_header(&self, items: &[String]) {
++        // Steps 1-2 and step 3.1 are in `parse_speculation_rules_header`.
++        // Step 3. For each item of parsedList:
++        for item in items {
++            // Step 3.2. Let url be the result of URL parsing item with document's document base URL.
++            // Step 3.3. If url is failure, then continue.
++            let Ok(url) = self.base_url().join(item) else {
++                continue;
++            };
++            // Step 3.4. Let request be a new request whose URL is url, destination is
++            // "speculationrules", and mode is "cors", and fetch it.
++            let global = self.owner_global();
++            let request = create_a_potential_cors_request(
++                Some(self.webview_id()),
++                url.clone(),
++                Destination::SpeculationRules,
++                Some(CorsSettings::Anonymous),
++                None,
++                global.get_referrer(),
++            )
++            .with_global_scope(&global);
++            self.fetch_background(
++                request,
++                RuleSetFetch {
++                    document: Trusted::new(self),
++                    url,
++                    response_url: None,
++                    body: BytesMut::new(),
++                },
++            );
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#consider-speculative-loads>
++    pub(crate) fn consider_speculative_loads(&self, cx: &JSContext) {
++        let speculative_loads = self.speculative_loads();
++        // There is nothing to start or to cancel for almost every document.
++        if speculative_loads.rule_sets.borrow().is_empty() &&
++            speculative_loads.prefetch_records.borrow().is_empty()
++        {
++            return;
++        }
++        // Step 1. If document's node navigable is not a top-level traversable, then return.
++        if !self.has_browsing_context() || !self.window().is_top_level() {
++            return;
++        }
++        // Step 2. If document's consider speculative loads microtask queued is true, then return.
++        // Step 3. Set document's consider speculative loads microtask queued to true.
++        if speculative_loads.microtask_queued.replace(true) {
++            return;
++        }
++        // Step 4. Queue a microtask given document to run the inner steps.
++        self.owner_global().enqueue_microtask(
++            cx,
++            Box::new(ConsiderSpeculativeLoadsMicrotask {
++                document: Dom::from_ref(self),
++            }),
++        );
++    }
++
++    /// Consider speculative loads after layout, for the links that it affects.
++    pub(crate) fn consider_speculative_loads_after_layout(&self, no_gc: &NoGC) {
++        let speculative_loads = self.speculative_loads();
++        let layout_changed = speculative_loads.layout_changed.take();
++        if speculative_loads.waits_for_layout.take() ||
++            (layout_changed && speculative_loads.depends_on_rendering())
++        {
++            self.consider_speculative_loads_now(no_gc);
++        }
++    }
++
++    /// The user could be about to follow the link that contains `target`, if there is one.
++    pub(crate) fn note_interest_in_link(
++        &self,
++        cx: &JSContext,
++        target: &Element,
++        eagerness: Eagerness,
++    ) {
++        if self.speculative_loads().rule_sets.borrow().is_empty() {
++            return;
++        }
++        let Some((url, _)) = target
++            .upcast::<Node>()
++            .inclusive_ancestors(ShadowIncluding::Yes)
++            .find_map(|ancestor| link_information(cx.no_gc(), ancestor.downcast()?))
++        else {
++            return;
++        };
++        self.speculative_loads()
++            .interests
++            .borrow_mut()
++            .push(Interest { url, eagerness });
++        self.consider_speculative_loads(cx);
++    }
++
++    /// The pointer has moved to `target`. This only is a sign of interest if it stays there.
++    pub(crate) fn note_hover(&self, target: &Element) {
++        if self.speculative_loads().rule_sets.borrow().is_empty() {
++            return;
++        }
++        self.owner_global().schedule_callback(
++            OneshotTimerCallback::SpeculationHover(SpeculationHoverCallback {
++                document: Trusted::new(self),
++                target: Trusted::new(target),
++            }),
++            HOVER_DURATION,
++        );
++    }
++
++    /// Whether a URL is for a part of this document. A navigation to it does not fetch anything.
++    fn is_url_of_a_fragment(&self, url: &ServoUrl) -> bool {
++        url.fragment().is_some() &&
++            url.as_url()[..Position::AfterQuery] == self.url().as_url()[..Position::AfterQuery]
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#find-matching-links>
++    fn find_matching_links(
++        &self,
++        no_gc: &NoGC,
++        predicate: &DocumentRulePredicate,
++    ) -> Vec<(ServoUrl, ReferrerPolicy)> {
++        // Step 2. For each shadow-including descendant of document, in shadow-including tree order:
++        self.upcast::<Node>()
++            .traverse_preorder(ShadowIncluding::Yes)
++            .filter_map(|descendant| {
++                let element = descendant.downcast::<Element>()?;
++                // Step 2.1. If descendant is not an a or area element with an href attribute, then
++                // continue.
++                // Step 2.3. If descendant's url is null, or its scheme is not an HTTP(S) scheme,
++                // then continue.
++                let (url, policy) = link_information(no_gc, element)
++                    .filter(|(url, _)| matches!(url.scheme(), "http" | "https"))?;
++                if self.is_url_of_a_fragment(&url) {
++                    return None;
++                }
++                // Step 2.2. If descendant is not being rendered or is part of skipped contents,
++                // then continue.
++                if !descendant.is_being_rendered(None) || element.is_in_skipped_contents(no_gc) {
++                    return None;
++                }
++                // Step 2.4. If predicate matches descendant, then append descendant to links.
++                predicate
++                    .matches(no_gc, element, &url)
++                    .then_some((url, policy))
++            })
++            .collect()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#inner-consider-speculative-loads-steps>
++    fn consider_speculative_loads_now(&self, no_gc: &NoGC) {
++        let speculative_loads = self.speculative_loads();
++        let interests = std::mem::take(&mut *speculative_loads.interests.borrow_mut());
++
++        // Step 1. If document is not fully active, then return.
++        if !self.is_fully_active() || !self.window().is_top_level() {
++            return;
++        }
++
++        // Step 2. Let prefetchCandidates be an empty list.
++        let mut candidates = Vec::new();
++        // Step 3. For each ruleSet of document's speculation rule sets, and for each rule of
++        // ruleSet's prefetch rules, append the candidates.
++        for rule_set in speculative_loads.rule_sets.borrow().iter() {
++            for rule in &rule_set.rules.prefetch_rules {
++                candidates.extend(
++                    rule.urls
++                        .iter()
++                        .filter(|url| !self.is_url_of_a_fragment(url))
++                        .map(|url| PrefetchCandidate::new(rule, url.clone(), None)),
++                );
++                if let Some(predicate) = &rule.predicate {
++                    candidates.extend(
++                        self.find_matching_links(no_gc, predicate)
++                            .into_iter()
++                            .map(|(url, policy)| PrefetchCandidate::new(rule, url, Some(policy))),
++                    );
++                }
++            }
++        }
++
++        // Step 4. Cancel and discard each prefetch that is not still being speculated.
++        let mut records = speculative_loads.prefetch_records.borrow_mut();
++        let mut canceled = Vec::new();
++        records.retain(|record| {
++            let is_speculated = candidates.iter().any(|candidate| record.matches(candidate));
++            if !is_speculated {
++                canceled.push(record.id);
++            }
++            is_speculated
++        });
++        if !canceled.is_empty() {
++            self.send_discarded_prefetches(Some(canceled));
++        }
++
++        // Steps 5-7. Group the redundant candidates, and start a prefetch for each group. Groups
++        // that share a candidate do not start another one.
++        for candidate in &candidates {
++            let should_load = candidate.eagerness == Eagerness::Immediate ||
++                interests.iter().any(|interest| {
++                    candidate.eagerness <= interest.eagerness &&
++                        urls_match(
++                            &candidate.url,
++                            &interest.url,
++                            &candidate.no_vary_search_hint,
++                        )
++                });
++            if !should_load || records.iter().any(|record| record.matches(candidate)) {
++                continue;
++            }
++            if records.len() >= MAXIMUM_PREFETCHES {
++                break;
++            }
++            // <https://html.spec.whatwg.org/multipage/#collect-tags-from-speculative-load-candidates>
++            let mut tags: Vec<_> = candidates
++                .iter()
++                .filter(|other| {
++                    other.eagerness <= candidate.eagerness && candidate.is_redundant_with(other)
++                })
++                .flat_map(|other| &other.tags)
++                .collect();
++            tags.sort();
++            tags.dedup();
++            let id = self.start_a_referrer_initiated_navigational_prefetch(candidate, &tags);
++            records.push(PrefetchRecord {
++                id,
++                url: candidate.url.clone(),
++                no_vary_search_hint: candidate.no_vary_search_hint.clone(),
++                needs_anonymous_client_ip_when_cross_origin: candidate
++                    .needs_anonymous_client_ip_when_cross_origin,
++            });
++        }
++    }
++
++    /// <https://wicg.github.io/nav-speculation/prefetch.html#start-a-referrer-initiated-navigational-prefetch>
++    fn start_a_referrer_initiated_navigational_prefetch(
++        &self,
++        candidate: &PrefetchCandidate,
++        tags: &[&SpeculationRuleTag],
++    ) -> RequestId {
++        let global = self.owner_global();
++        let source_origin: ImmutableOrigin = self.origin().immutable().clone();
++        // Like for the navigation itself, only the connection allowlists of the source apply.
++        let policy_container = Arc::new(PolicyContainer {
++            connection_allowlists: self.policy_container().connection_allowlists.clone(),
++            ..Default::default()
++        });
++        let mut client = global.request_client(None);
++        client.policy_container = policy_container.clone();
++        let referrer_policy = match candidate.referrer_policy {
++            ReferrerPolicy::EmptyString => self.get_referrer_policy(),
++            policy => policy,
++        };
++
++        let mut request = RequestBuilder::new(
++            Some(self.webview_id()),
++            net_traits::blob_url_store::UrlWithBlobClaim::from_url_without_having_claimed_blob(
++                candidate.url.clone(),
++            ),
++            global.get_referrer(),
++        )
++        .destination(Destination::Document)
++        .mode(RequestMode::Navigate)
++        .credentials_mode(CredentialsMode::Include)
++        .use_url_credentials(true)
++        .pipeline_id(Some(global.pipeline_id()))
++        .referrer_policy(referrer_policy)
++        .policy_container(policy_container)
++        .redirect_mode(RedirectMode::Manual)
++        .client(client);
++        request.reserved_client_id = Some(ServiceWorkerClientId::new());
++        request.top_level_navigation_initiator =
++            Some(TopLevelNavigationInitiator::Origin(source_origin.clone()));
++        request
++            .headers
++            .insert(header::ACCEPT, DOCUMENT_ACCEPT_HEADER_VALUE);
++        set_default_accept_language(&mut request.headers);
++
++        let id = request.id;
++        let prefetch = NavigationalPrefetch {
++            document: global.pipeline_id(),
++            source_origin,
++            request,
++            no_vary_search_hint: candidate.no_vary_search_hint.clone(),
++            tags: serialize_tags(tags),
++            needs_anonymous_client_ip_when_cross_origin: candidate
++                .needs_anonymous_client_ip_when_cross_origin,
++        };
++        let _ = global
++            .core_resource_thread()
++            .send(CoreResourceMsg::StartNavigationalPrefetch(Box::new(
++                prefetch,
++            )));
++        id
++    }
++
++    fn send_discarded_prefetches(&self, ids: Option<Vec<RequestId>>) {
++        let global = self.owner_global();
++        let _ = global
++            .core_resource_thread()
++            .send(CoreResourceMsg::DiscardNavigationalPrefetches(
++                global.pipeline_id(),
++                ids,
++            ));
++    }
++
++    /// Cancel and discard every prefetch, since the document is no longer fully active.
++    pub(crate) fn discard_prefetches(&self) {
++        let records = std::mem::take(&mut *self.speculative_loads().prefetch_records.borrow_mut());
++        if !records.is_empty() {
++            self.send_discarded_prefetches(None);
++        }
++    }
++}
++
++/// The strings in the `Speculation-Rules` header.
++///
++/// <https://html.spec.whatwg.org/multipage/#process-the-speculation-rules-header>
++pub(crate) fn parse_speculation_rules_header(headers: Option<&HeaderMap>) -> Vec<String> {
++    // Step 1. Let parsedList be the result of getting a structured field value given
++    // `Speculation-Rules` and "list" from response's header list.
++    // Step 2. If parsedList is null, then return.
++    let parsed_list: Option<sfv::List> =
++        headers.and_then(|headers| get_structured_field_value("Speculation-Rules", headers));
++    // Step 3.1. If item is not a string, then continue.
++    parsed_list
++        .into_iter()
++        .flatten()
++        .filter_map(|item| match item {
++            ListEntry::Item(item) => Some(item.bare_item.as_string()?.as_str().to_owned()),
++            ListEntry::InnerList(_) => None,
++        })
++        .collect()
++}
++
++/// The value of the `Sec-Speculation-Tags` header.
++///
++/// <https://html.spec.whatwg.org/multipage/#the-sec-speculation-tags-header>
++fn serialize_tags(tags: &[&SpeculationRuleTag]) -> String {
++    tags.iter()
++        .map(|tag| match tag {
++            None => "null".to_owned(),
++            Some(tag) => format!("\"{}\"", tag.replace('\\', "\\\\").replace('"', "\\\"")),
++        })
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++/// The fetch of an external rule set from a `Speculation-Rules` header.
++struct RuleSetFetch {
++    document: Trusted<Document>,
++    url: ServoUrl,
++    /// The URL of the response, unless it is not usable.
++    response_url: Option<ServoUrl>,
++    body: BytesMut,
++}
++
++impl FetchResponseListener for RuleSetFetch {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        metadata: Result<FetchMetadata, NetworkError>,
++    ) {
++        let Ok(metadata) = metadata else {
++            return;
++        };
++        let metadata = metadata.metadata();
++        let has_rules_type = metadata.headers.as_ref().is_some_and(|headers| {
++            extract_mime_type_as_dataurl_mime(headers).is_some_and(|mime_type| {
++                mime_type.type_ == "application" && mime_type.subtype == "speculationrules+json"
++            })
++        });
++        if metadata.status.is_success() && has_rules_type {
++            self.response_url = Some(metadata.final_url.clone());
++        }
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        chunk: Bytes,
++    ) {
++        if self.response_url.is_some() {
++            self.body.extend_from_slice(&chunk);
++        }
++    }
++
++    fn process_response_eof(
++        self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        response: Result<(), NetworkError>,
++        timing: ResourceFetchTiming,
++    ) {
++        submit_timing(cx, global, &self, &response, &timing);
++        let Some(response_url) = self.response_url.filter(|_| response.is_ok()) else {
++            return;
++        };
++        let document = self.document.root();
++        let (body_text, _) = encoding_rs::UTF_8.decode_with_bom_removal(&self.body);
++        if let Ok(rules) = parse_a_speculation_rule_set_string(&body_text, &document, &response_url)
++        {
++            document.append_speculation_rule_set(cx, None, rules);
++        }
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        violations: Vec<Violation>,
++    ) {
++        global.report_csp_violations(cx, violations, None, None);
++    }
++}
++
++impl ResourceTimingListener for RuleSetFetch {
++    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
++        (InitiatorType::Other, self.url.clone())
++    }
++}
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 2f22300f36248c9f69873b6d1874cc2eaeae9971..b628a649b50186b018bc86861c21ba56c12c68c8 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -47,11 +47,14 @@ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEf
+ use script_bindings::dom::UnrootedDom;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::DomObject;
+-use selectors::OpaqueElement;
+ use selectors::attr::CaseSensitivity;
+-use selectors::matching::ElementSelectorFlags;
++use selectors::context::{
++    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
++};
++use selectors::matching::{ElementSelectorFlags, matches_selector_list};
+ use selectors::parser::SelectorList;
+ use selectors::sink::Push;
++use selectors::{Element as SelectorsElement, OpaqueElement};
+ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+ use servo_base::text::RangeAny;
+ use servo_url::ServoUrl;
+@@ -1404,6 +1407,32 @@ impl Element {
+         })
+     }
+ 
++    /// Whether this matches any of the selectors when the scoping root is the root of its tree.
++    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
++    pub(crate) fn matches_in_its_tree(&self, selectors: &SelectorList<SelectorImpl>) -> bool {
++        let quirks_mode = self.owner_document().quirks_mode();
++        // SAFETY: traced_self is unrooted, but we have a reference to "self" so it won't be freed.
++        let traced_self = Dom::from_ref(self);
++        with_layout_state(|| {
++            #[expect(unsafe_code)]
++            let layout_element: LayoutDom<'_, _> = unsafe { traced_self.to_layout() };
++            let element = ServoDangerousStyleElement::from(layout_element.upcast());
++            let mut selector_caches = SelectorCaches::default();
++            // Without a scope element, `:scope` matches the root of a document.
++            let mut context = MatchingContext::new(
++                MatchingMode::Normal,
++                None,
++                &mut selector_caches,
++                quirks_mode,
++                NeedsSelectorFlags::No,
++                MatchingForInvalidation::No,
++            );
++            context.current_host = SelectorsElement::containing_shadow_host(&element)
++                .map(|host| SelectorsElement::opaque(&host));
++            matches_selector_list(selectors, element, &mut context)
++        })
++    }
++
+     /// Whether an ancestor in the flat tree skips its contents due to `content-visibility: hidden`.
+     /// <https://drafts.csswg.org/css-contain-2/#skips-its-contents>
+     pub(crate) fn is_in_skipped_contents(&self, no_gc: &NoGC) -> bool {
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index cb7542d2649659e46be3e3d78eaffad7a57677bf..0ebb68aa3c4ff795940f5e28213c36f7f6aee37c 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -1124,7 +1124,7 @@ impl Convert<RequestDestination> for Destination {
+             Destination::Video => RequestDestination::Video,
+             Destination::Worker => RequestDestination::Worker,
+             Destination::Xslt => RequestDestination::Xslt,
+-            Destination::WebIdentity => RequestDestination::_empty,
++            Destination::SpeculationRules | Destination::WebIdentity => RequestDestination::_empty,
+         }
+     }
+ }
+diff --git a/components/script/dom/html/embedded_content/htmlareaelement.rs b/components/script/dom/html/embedded_content/htmlareaelement.rs
+index 22d200a5e8cf874d1492879a1bf5591bc0210b86..9ccb0d81c104743bb9e46bc191be8e1df1c00a0c 100644
+--- a/components/script/dom/html/embedded_content/htmlareaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlareaelement.rs
+@@ -373,7 +373,7 @@ impl VirtualMethods for HTMLAreaElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+ 
+-        self.attribute_mutated_for_hyperlinks(cx.no_gc(), attr, mutation);
++        self.attribute_mutated_for_hyperlinks(cx, attr, mutation);
+ 
+         // https://html.spec.whatwg.org/multipage/#introduction-2
+         // > Similarly, for a and area elements with an href attribute and a rel attribute,
+diff --git a/components/script/dom/html/links/htmlhyperlinkelementutils.rs b/components/script/dom/html/links/htmlhyperlinkelementutils.rs
+index dd48aa52ab55cbead877e86de60d75998e1c2151..8d2b1a09732b698bcacea0d293000110c0ab851d 100644
+--- a/components/script/dom/html/links/htmlhyperlinkelementutils.rs
++++ b/components/script/dom/html/links/htmlhyperlinkelementutils.rs
+@@ -65,7 +65,7 @@ pub(crate) trait HyperlinkElementTraits {
+     fn reinitialize_url(&self, no_gc: &NoGC);
+     fn attribute_mutated_for_hyperlinks(
+         &self,
+-        no_gc: &NoGC,
++        cx: &JSContext,
+         attr: AttrRef<'_>,
+         mutation: AttributeMutation,
+     );
+@@ -556,7 +556,7 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
+     /// <https://html.spec.whatwg.org/multipage/#api-for-a-and-area-elements:concept-element-attributes-change-ext>
+     fn attribute_mutated_for_hyperlinks(
+         &self,
+-        no_gc: &NoGC,
++        cx: &JSContext,
+         attr: AttrRef<'_>,
+         mutation: AttributeMutation,
+     ) {
+@@ -574,11 +574,16 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable + NodeTraits> Hyperli
+         }
+         // Step 3. If localName is href, then set the url given element.
+         if attr.local_name() == &local_name!("href") {
+-            self.set_url(no_gc);
++            self.set_url(cx.no_gc());
+         }
+         // Step 4. If localName is href, referrerpolicy, or rel,
+         // then consider speculative loads given element's node document.
+-        // TODO
++        if matches!(
++            *attr.local_name(),
++            local_name!("href") | local_name!("referrerpolicy") | local_name!("rel")
++        ) {
++            self.owner_document().consider_speculative_loads(cx);
++        }
+     }
+ }
+ 
+diff --git a/components/script/dom/html/scripting/htmlscriptelement.rs b/components/script/dom/html/scripting/htmlscriptelement.rs
+index bfcc63af42b22f24c8cad511987e623341039af7..ef11ec4a5ab30d21839109c248422b60505f9e5d 100644
+--- a/components/script/dom/html/scripting/htmlscriptelement.rs
++++ b/components/script/dom/html/scripting/htmlscriptelement.rs
+@@ -322,6 +322,7 @@ pub(crate) enum ScriptType {
+     Classic,
+     Module,
+     ImportMap,
++    SpeculationRules,
+ }
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -907,8 +908,11 @@ impl ScriptElement<'_> {
+         // Step 31. If el has a src content attribute, then:
+         // Step 31.2. Let src be the value of el's src attribute.
+         if let Some(src) = source {
+-            // Step 31.1. If el's type is "importmap".
+-            if script_type == ScriptType::ImportMap {
++            // Step 31.1. If el's type is "importmap" or "speculationrules".
++            if matches!(
++                script_type,
++                ScriptType::ImportMap | ScriptType::SpeculationRules
++            ) {
+                 // then queue an element task on the DOM manipulation task source
+                 // given el to fire an event named error at el, and return.
+                 self.queue_error_event();
+@@ -1000,7 +1004,7 @@ impl ScriptElement<'_> {
+                         },
+                     );
+                 },
+-                ScriptType::ImportMap => (),
++                ScriptType::ImportMap | ScriptType::SpeculationRules => (),
+             }
+         } else {
+             // Step 32. If el does not have a src content attribute:
+@@ -1094,6 +1098,12 @@ impl ScriptElement<'_> {
+                     self.execute(cx, Ok(script));
+                     return;
+                 },
++                ScriptType::SpeculationRules => {
++                    // The element is executed immediately, which registers the rules.
++                    self.unblock_rendering();
++                    doc.register_speculation_rules(cx, &text, element);
++                    return;
++                },
+             }
+         }
+ 
+@@ -1254,10 +1264,17 @@ impl ScriptElement<'_> {
+ 
+                 // Step 11. Otherwise, if the script block's type string is an ASCII case-insensitive
+                 // match for the string "importmap", then set el's type to "importmap".
+-                if element.is::<HTMLScriptElement>() && ty.eq_ignore_ascii_case("importmap") {
++                if ty.eq_ignore_ascii_case("importmap") {
+                     return Some(ScriptType::ImportMap);
+                 }
+ 
++                // Step 12. Otherwise, if the script block's type string is an ASCII case-insensitive
++                // match for the string "speculationrules", then set el's type to "speculationrules".
++                if element.is::<HTMLScriptElement>() && ty.eq_ignore_ascii_case("speculationrules")
++                {
++                    return Some(ScriptType::SpeculationRules);
++                }
++
+                 let type_attr_value = ty.as_attr_ref().value();
+ 
+                 // Step 9. If the script block's type string is a JavaScript MIME type essence match,
+@@ -1382,6 +1399,16 @@ impl VirtualMethods for HTMLScriptElement {
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
+         self.as_script().unblock_rendering();
++
++        // <https://html.spec.whatwg.org/multipage/#the-script-element:html-element-removing-steps>
++        // Step 1. If removedNode's result is a speculation rules parse result, then unregister it,
++        // and let the element start again when it is inserted.
++        if self
++            .owner_document()
++            .unregister_speculation_rules(cx, self.upcast())
++        {
++            self.as_script().set_already_started(false);
++        }
+     }
+ }
+ 
+@@ -1574,7 +1601,10 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
+     fn Supports(_window: &Window, type_: DOMString) -> bool {
+         // The type argument has to exactly match these values,
+         // we do not perform an ASCII case-insensitive match.
+-        matches!(&*type_.str(), "classic" | "module" | "importmap")
++        matches!(
++            &*type_.str(),
++            "classic" | "module" | "importmap" | "speculationrules"
++        )
+     }
+ }
+ 
+diff --git a/components/script/dom/html/textual/htmlanchorelement.rs b/components/script/dom/html/textual/htmlanchorelement.rs
+index 76b105d53c7e09f0034e9f97c7d86c2ddd9e2eb1..2cfd07f998de858158e9e777fafafc5debbca790 100644
+--- a/components/script/dom/html/textual/htmlanchorelement.rs
++++ b/components/script/dom/html/textual/htmlanchorelement.rs
+@@ -116,7 +116,7 @@ impl VirtualMethods for HTMLAnchorElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+ 
+-        self.attribute_mutated_for_hyperlinks(cx.no_gc(), attr, mutation);
++        self.attribute_mutated_for_hyperlinks(cx, attr, mutation);
+ 
+         // https://html.spec.whatwg.org/multipage/#introduction-2
+         // > Similarly, for a and area elements with an href attribute and a rel attribute,
+diff --git a/components/script/dom/mathml/mathmlanchorelement.rs b/components/script/dom/mathml/mathmlanchorelement.rs
+index 17f9c09c78db61def826200d4a05244a7800c411..947f7e223226eb00b23a0fe0e784136c2165707a 100644
+--- a/components/script/dom/mathml/mathmlanchorelement.rs
++++ b/components/script/dom/mathml/mathmlanchorelement.rs
+@@ -201,7 +201,7 @@ impl VirtualMethods for MathMLAnchorElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+ 
+-        self.attribute_mutated_for_hyperlinks(cx.no_gc(), attr, mutation);
++        self.attribute_mutated_for_hyperlinks(cx, attr, mutation);
+ 
+         // https://html.spec.whatwg.org/multipage/#introduction-2
+         // > Similarly, for a and area elements with an href attribute and a rel attribute,
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 712862b05fbfb1dcca6d8da0222ae4f952aa48e9..6f73b72acddab1a32309d68d962f2382283aaf7b 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -47,7 +47,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::script_runtime::temp_cx;
+ use script_traits::DocumentActivity;
+ use servo_base::id::{PipelineId, WebViewId};
+-use servo_config::pref;
++use servo_config::{compat, pref};
+ use servo_constellation_traits::TargetSnapshotParams;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use style::context::QuirksMode as ServoQuirksMode;
+@@ -77,6 +77,7 @@ use crate::dom::characterdata::CharacterData;
+ use crate::dom::comment::Comment;
+ use crate::dom::csp::parse_csp_list_from_metadata;
+ use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
++use crate::dom::document::speculativeloads::parse_speculation_rules_header;
+ use crate::dom::document::{
+     AbortReason, Document, HasBrowsingContext, IsHTMLDocument, SetParserReason,
+ };
+@@ -1174,6 +1175,8 @@ struct NavigationParams {
+     content_type: Option<Mime>,
+     /// link headers from the response
+     link_headers: Vec<LinkHeader>,
++    /// The strings in the `Speculation-Rules` header of the response
++    speculation_rules_header: Vec<String>,
+     /// redirect taint from the response
+     redirect_taint: RedirectTaint,
+     /// <https://html.spec.whatwg.org/multipage/#navigation-params-sandboxing>
+@@ -1242,6 +1245,7 @@ impl ParserContext {
+                 policy_container: Default::default(),
+                 content_type: None,
+                 link_headers: vec![],
++                speculation_rules_header: vec![],
+                 final_sandboxing_flag_set: creation_sandboxing_flag_set,
+                 resource_header: vec![],
+                 about_base_url: Default::default(),
+@@ -1357,6 +1361,14 @@ impl ParserContext {
+             document,
+             LinkProcessingPhase::PreMedia,
+         );
++        // Step 19. Process the `Speculation-Rules` header given document and navigationParams's
++        // response. Other browsers ignore the header in frames.
++        if document.window().is_top_level() ||
++            !compat!(compat_frame_speculation_rules_header_enabled)
++        {
++            document
++                .process_speculation_rules_header(&self.navigation_params.speculation_rules_header);
++        }
+     }
+ 
+     /// Part of various load document methods
+@@ -1688,6 +1700,11 @@ impl ParserContext {
+         // Step 21.9. Set responsePolicyContainer to the result of creating a
+         // policy container from a fetch response given response and request's
+         // reserved client.
++        let speculation_rules_header = parse_speculation_rules_header(
++            metadata
++                .as_ref()
++                .and_then(|metadata| metadata.headers.as_deref()),
++        );
+         let (mut policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
+             metadata
+                 .as_ref()
+@@ -1900,6 +1917,7 @@ impl ParserContext {
+             content_type,
+             final_sandboxing_flag_set,
+             link_headers,
++            speculation_rules_header,
+             about_base_url: document.about_base_url(),
+             inherited_cookie_url: self.navigation_params.inherited_cookie_url.take(),
+             resource_header: vec![],
+diff --git a/components/script/dom/svg/svgaelement.rs b/components/script/dom/svg/svgaelement.rs
+index 18e61ba8ba2d10f75d5e546f2f4fcb073980c334..ff02622d08ade42110ac3af1417b3011ad97c382 100644
+--- a/components/script/dom/svg/svgaelement.rs
++++ b/components/script/dom/svg/svgaelement.rs
+@@ -253,7 +253,7 @@ impl VirtualMethods for SVGAElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+ 
+-        self.attribute_mutated_for_hyperlinks(cx.no_gc(), attr, mutation);
++        self.attribute_mutated_for_hyperlinks(cx, attr, mutation);
+ 
+         // https://html.spec.whatwg.org/multipage/#introduction-2
+         // > Similarly, for a and area elements with an href attribute and a rel attribute,
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 69b1c35fb942a232caac98675bc5df3584cfdfa9..5c08a7c297c0fda618b84613c8335503d7c598f0 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -264,7 +264,7 @@ impl History {
+         // Steps 5
+         let document = self.window.Document();
+         let old_url = document.url();
+-        document.set_url(url.clone());
++        document.change_url(cx, url.clone());
+         // A traversal restores the scroll position. It never looks for text.
+         document.clear_text_directives();
+         url.take_fragment_directive();
+@@ -404,7 +404,7 @@ impl History {
+         };
+         let state_id = self.update_entry(url, behavior);
+         let document = self.window.Document();
+-        document.set_url(url.clone());
++        document.change_url(cx, url.clone());
+         document.clear_text_directives();
+         // Only pushState and replaceState supply classic history API state.
+         self.state.set(NullValue());
+@@ -589,7 +589,7 @@ impl History {
+         // https://github.com/servo/servo/issues/19156
+ 
+         // Step 10
+-        document.set_url(new_url.clone());
++        document.change_url(cx, new_url.clone());
+ 
+         // Step 11
+         rooted!(&in(cx) let mut state = UndefinedValue());
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index cbb4d94fd5e73235685aca8868af13f478b04e7c..f2f3e364446fde9600f4ae3c685d0e24b17eb495 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3424,6 +3424,7 @@ impl Window {
+             .reflow_phases_run
+             .contains(ReflowPhasesRun::RanLayout)
+         {
++            document.speculative_loads().note_layout_change();
+             document.update_embeds_post_reflow(cx);
+         }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index b5b2574b4f69bd51ef479e350954245214a13df0..a17dbdfdc1608f6542e2da55d86778401e8c0573 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4074,6 +4074,7 @@ impl ScriptThread {
+                 }
+             }
+ 
++            document.discard_prefetches();
+             document.event_handler().clear_custom_cursors();
+             document
+                 .event_handler()
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index 4e717a9c7309ae76327b754cde5c9e176a694389..d5688c1e768258a218ed9c02c30058af46515455 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -36,6 +36,7 @@ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::csp::CspReporting;
+ use crate::dom::document::RefreshRedirectDue;
++use crate::dom::document::speculativeloads::SpeculationHoverCallback;
+ use crate::dom::eventsource::EventSourceTimeoutCallback;
+ use crate::dom::geolocation::geolocation::GeolocationTimeoutCallback;
+ use crate::dom::globalscope::GlobalScope;
+@@ -218,6 +219,7 @@ pub(crate) enum OneshotTimerCallback {
+     RefreshRedirectDue(RefreshRedirectDue),
+     /// Step 9 of <https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback>
+     ViewTransitionTimeout(ViewTransitionTimeoutCallback),
++    SpeculationHover(SpeculationHoverCallback),
+     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+     RunStepsAfterTimeout {
+         /// Step 1. timerKey
+@@ -243,6 +245,7 @@ impl OneshotTimerCallback {
+             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
+             OneshotTimerCallback::ViewTransitionTimeout(callback) => callback.invoke(cx),
++            OneshotTimerCallback::SpeculationHover(callback) => callback.invoke(cx),
+             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
+                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+                 // Step 4.4 Perform completionSteps.
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index e9d7759f65ab9deeec79994d8be065bdfe25a7cb..ee31bba7ae5a6899d75db0d0d7adb1d580839855 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -470,6 +470,17 @@ impl InProgressLoad {
+             });
+         }
+ 
++        // Only a document can have prefetched the response, for a navigation of any top-level
++        // traversable.
++        if self.parent_info.is_none() &&
++            self.load_data.method == http::Method::GET &&
++            self.load_data.data.is_none() &&
++            !self.load_data.reload_navigation &&
++            !self.load_data.history_navigation
++        {
++            request_builder.prefetch_source = self.load_data.creator_pipeline_id;
++        }
++
+         // <https://html.spec.whatwg.org/multipage/#navigation-as-a-download>
+         // Note: the sandboxing flags of the response's own policy are checked in `net`.
+         if self.load_data.source_allows_downloading &&
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 7dbe8f0dcf9071f3f3f3250cd252240b727042aa..6266bac133f1bcaea2cae18294130e87b1cf6875 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -51,6 +51,7 @@ use crate::fetch::headers::determine_nosniff;
+ use crate::filemanager_thread::FileManagerThreadMsg;
+ use crate::http_status::HttpStatus;
+ use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
++use crate::navigational_prefetch::NavigationalPrefetch;
+ use crate::request::{PreloadId, Request, RequestBuilder};
+ use crate::response::{
+     OpaqueResponseBody, OpaqueResponseBodySender, Response, ResponseInit, opaque_response_body,
+@@ -72,6 +73,8 @@ pub mod image_cache;
+ pub mod integrity_policy;
+ pub mod mime_classifier;
+ pub mod multipart_image;
++pub mod navigational_prefetch;
++pub mod no_vary_search;
+ pub mod opener_policy;
+ pub mod policy_container;
+ pub mod pub_domains;
+@@ -910,6 +913,10 @@ pub enum CoreResourceMsg {
+         ResponseInit,
+         GenericCallback<FetchResponseMsg>,
+     ),
++    /// Fetch a document that a navigation is expected to need soon.
++    StartNavigationalPrefetch(Box<NavigationalPrefetch>),
++    /// Discard these prefetches of the document, or all of them.
++    DiscardNavigationalPrefetches(PipelineId, Option<Vec<RequestId>>),
+     /// Store a cookie for a given originating URL.
+     /// If a sender is provided, the caller will block until the cookie is stored.
+     SetCookieForUrl(
+diff --git a/components/shared/net/navigational_prefetch.rs b/components/shared/net/navigational_prefetch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4522f0edc01e9492233cb03a0e24b6326b5f6f9b
+--- /dev/null
++++ b/components/shared/net/navigational_prefetch.rs
+@@ -0,0 +1,29 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use serde::{Deserialize, Serialize};
++use servo_base::id::PipelineId;
++use servo_url::ImmutableOrigin;
++
++use crate::no_vary_search::UrlSearchVariance;
++use crate::request::RequestBuilder;
++
++/// A document wants the response for a URL before a navigation to it starts.
++///
++/// <https://wicg.github.io/nav-speculation/prefetch.html#prefetch-record>
++#[derive(Debug, Deserialize, Serialize)]
++pub struct NavigationalPrefetch {
++    /// The document that starts the prefetch. Only its own navigations can use the response.
++    pub document: PipelineId,
++    /// The origin of that document.
++    pub source_origin: ImmutableOrigin,
++    /// The navigation request. Its id identifies the prefetch.
++    pub request: RequestBuilder,
++    /// What the `No-Vary-Search` header is expected to be.
++    pub no_vary_search_hint: UrlSearchVariance,
++    /// The value of the `Sec-Speculation-Tags` header.
++    pub tags: String,
++    /// Whether another origin than that of the document must not get the address of the client.
++    pub needs_anonymous_client_ip_when_cross_origin: bool,
++}
+diff --git a/components/shared/net/no_vary_search.rs b/components/shared/net/no_vary_search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a5e8797cbaabd5cf7a9aa306a6c1c1689e3afbe
+--- /dev/null
++++ b/components/shared/net/no_vary_search.rs
+@@ -0,0 +1,131 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html>
++
++use headers::HeaderMap;
++use malloc_size_of_derive::MallocSizeOf;
++use percent_encoding::percent_decode_str;
++use serde::{Deserialize, Serialize};
++use servo_url::ServoUrl;
++use sfv::{Dictionary, ListEntry, Parser};
++use url::Position;
++
++use crate::fetch::headers::get_structured_field_value;
++
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++enum VaryingParameters {
++    /// Every parameter except these ones.
++    AllExcept(Vec<String>),
++    /// Only these parameters.
++    Only(Vec<String>),
++}
++
++/// The parts of the query of a URL that a response depends on.
++///
++/// <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html#name-data-model>
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub struct UrlSearchVariance {
++    parameters: VaryingParameters,
++    vary_on_key_order: bool,
++}
++
++impl Default for UrlSearchVariance {
++    fn default() -> Self {
++        Self {
++            parameters: VaryingParameters::AllExcept(Vec::new()),
++            vary_on_key_order: true,
++        }
++    }
++}
++
++impl UrlSearchVariance {
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html#obtain-a-url-variation-config>
++    pub fn from_response_headers(headers: Option<&HeaderMap>) -> Self {
++        headers
++            .and_then(|headers| get_structured_field_value("No-Vary-Search", headers))
++            .and_then(Self::parse_dictionary)
++            .unwrap_or_default()
++    }
++
++    /// Parse the value of a `No-Vary-Search` header, as a speculation rule contains it.
++    pub fn parse(value: &str) -> Self {
++        Parser::new(value)
++            .parse()
++            .ok()
++            .and_then(Self::parse_dictionary)
++            .unwrap_or_default()
++    }
++
++    /// Returns `None` where the specification returns the default configuration.
++    ///
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html#parse-a-url-variation-config>
++    fn parse_dictionary(value: Dictionary) -> Option<Self> {
++        let vary_on_key_order = match value.get("key-order") {
++            Some(ListEntry::Item(item)) => !item.bare_item.as_boolean()?,
++            Some(ListEntry::InnerList(_)) => return None,
++            None => true,
++        };
++        let parameters = match (value.get("params"), value.get("except")) {
++            (None, None) => VaryingParameters::AllExcept(Vec::new()),
++            (Some(params), None) => VaryingParameters::AllExcept(parse_keys(params)?),
++            (None, Some(except)) => VaryingParameters::Only(parse_keys(except)?),
++            (Some(_), Some(_)) => return None,
++        };
++        Some(Self {
++            parameters,
++            vary_on_key_order,
++        })
++    }
++
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html#comparing>
++    pub fn are_equivalent(&self, a: &ServoUrl, b: &ServoUrl) -> bool {
++        // Step 1. If the scheme, host, port, or path of urlA and urlB differ, then return false.
++        if a.as_url()[..Position::AfterPath] != b.as_url()[..Position::AfterPath] {
++            return false;
++        }
++
++        // Step 2. If the configuration is the default one, then compare the queries.
++        if *self == Self::default() {
++            return a.query() == b.query();
++        }
++
++        // Steps 3-8.
++        self.varying_pairs(a) == self.varying_pairs(b)
++    }
++
++    fn varying_pairs(&self, url: &ServoUrl) -> Vec<(String, String)> {
++        let mut pairs: Vec<_> = url
++            .as_url()
++            .query_pairs()
++            .filter(|(key, _)| match &self.parameters {
++                VaryingParameters::AllExcept(keys) => !keys.iter().any(|other| other == key),
++                VaryingParameters::Only(keys) => keys.iter().any(|other| other == key),
++            })
++            .map(|(key, value)| (key.into_owned(), value.into_owned()))
++            .collect();
++        if !self.vary_on_key_order {
++            // Pairs with the same key keep their order.
++            pairs.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
++        }
++        pairs
++    }
++}
++
++fn parse_keys(entry: &ListEntry) -> Option<Vec<String>> {
++    let ListEntry::InnerList(list) = entry else {
++        return None;
++    };
++    list.items
++        .iter()
++        .map(|item| Some(parse_key(item.bare_item.as_string()?.as_str())))
++        .collect()
++}
++
++/// <https://httpwg.org/http-extensions/draft-ietf-httpbis-no-vary-search.html#parse-a-key>
++fn parse_key(key: &str) -> String {
++    percent_decode_str(&key.replace('+', " "))
++        .decode_utf8_lossy()
++        .into_owned()
++}
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index b8037c28aa114507f8c7c0c71d40ded473571b18..908c8f74a3c7c4844e6911b39e15a0c78f1a2f27 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -826,6 +826,9 @@ pub struct RequestBuilder {
+ 
+     /// Servo internal: Whether the response may be a download
+     pub download_mode: DownloadMode,
++
++    /// Servo internal: the document whose prefetched responses this navigation can use.
++    pub prefetch_source: Option<PipelineId>,
+ }
+ 
+ impl RequestBuilder {
+@@ -884,6 +887,7 @@ impl RequestBuilder {
+             backpressure_mode: BackpressureMode::Disabled,
+             retain_response_for_cache: false,
+             download_mode: DownloadMode::Never,
++            prefetch_source: None,
+         }
+     }
+ 
+@@ -1458,6 +1462,7 @@ impl Request {
+                 Destination::Manifest |
+                 Destination::PaintWorklet |
+                 Destination::Script |
++                Destination::SpeculationRules |
+                 Destination::Style |
+                 Destination::Text |
+                 Destination::Track |
+diff --git a/components/shared/net/resource_fetch_timing.rs b/components/shared/net/resource_fetch_timing.rs
+index 25b56c4994a45370915edae968bd4d48348dbe4d..819efda2237329e0548261c0b9314e21919f54f8 100644
+--- a/components/shared/net/resource_fetch_timing.rs
++++ b/components/shared/net/resource_fetch_timing.rs
+@@ -273,6 +273,35 @@ impl ResourceFetchTiming {
+         }
+     }
+ 
++    /// The response of a navigation that started at the given time was prefetched. Nothing that
++    /// happened before then took any time of the navigation.
++    pub fn set_navigational_prefetch(&mut self, navigation_start: CrossProcessInstant) {
++        self.delivery_type = DeliveryType::NavigationalPrefetch;
++        self.start_time = Some(navigation_start);
++        self.fetch_start = Some(navigation_start);
++        let mut times = vec![
++            &mut self.request_start,
++            &mut self.response_start,
++            &mut self.first_interim_response_start,
++            &mut self.final_response_headers_start,
++            &mut self.response_end,
++            &mut self.redirect_start,
++            &mut self.redirect_end,
++            &mut self.final_service_worker_start_time,
++        ];
++        if let Some(info) = &mut self.final_connection_timing_info {
++            times.extend([
++                &mut info.domain_lookup_start_time,
++                &mut info.connection_start_time,
++                &mut info.connection_end_time,
++                &mut info.secure_connection_start_time,
++            ]);
++        }
++        for time in times.into_iter().flatten() {
++            *time = navigation_start.max(*time);
++        }
++    }
++
+     /// Set the times of a response that did not need a connection, and that came now.
+     pub fn set_response_without_connection(&mut self) {
+         if !self.timing_check_passed {
+diff --git a/components/shared/net/tests/no_vary_search.rs b/components/shared/net/tests/no_vary_search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..37dfc36fbc278a3aa287e6bd5360edaca6d78c98
+--- /dev/null
++++ b/components/shared/net/tests/no_vary_search.rs
+@@ -0,0 +1,58 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use net_traits::no_vary_search::UrlSearchVariance;
++use servo_url::ServoUrl;
++
++fn equivalent(header: &str, a: &str, b: &str) -> bool {
++    let url = |query: &str| ServoUrl::parse(&format!("https://example.com/{query}")).unwrap();
++    UrlSearchVariance::parse(header).are_equivalent(&url(a), &url(b))
++}
++
++#[test]
++fn test_no_vary_search_params() {
++    assert!(equivalent(r#"params=("a")"#, "?a=1&b=2", "?b=2&a=3"));
++    assert!(equivalent(r#"params=("a")"#, "", "?a=1"));
++    assert!(!equivalent(r#"params=("a")"#, "?b=1", "?b=2"));
++    assert!(!equivalent(r#"params=("a")"#, "page?a=1", "other?a=1"));
++    assert!(equivalent(
++        r#"params=("%C3%A9+%E6%B0%97")"#,
++        "?é 気=1",
++        "?é+気=2"
++    ));
++}
++
++#[test]
++fn test_no_vary_search_except() {
++    assert!(equivalent(r#"except=("a")"#, "?a=1&b=2", "?a=1&c=3"));
++    assert!(!equivalent(r#"except=("a")"#, "?a=1", "?a=2"));
++    assert!(equivalent("except=()", "?a=1", "?b=2"));
++}
++
++#[test]
++fn test_no_vary_search_key_order() {
++    assert!(!equivalent("", "?a=1&b=2", "?b=2&a=1"));
++    assert!(equivalent("key-order", "?a=1&b=2", "?b=2&a=1"));
++    assert!(!equivalent("key-order", "?a=1&a=2", "?a=2&a=1"));
++    assert!(!equivalent("key-order=?0", "?a=1&b=2", "?b=2&a=1"));
++}
++
++#[test]
++fn test_no_vary_search_invalid() {
++    for header in [
++        r#"params="a""#,
++        "params=(a)",
++        "params",
++        r#"params=("a"), except=("b")"#,
++        r#"params=("a"), key-order="x""#,
++        r#"params=("a""#,
++    ] {
++        assert_eq!(
++            UrlSearchVariance::parse(header),
++            UrlSearchVariance::default(),
++            "{header}"
++        );
++    }
++    assert!(!equivalent("", "", "?"));
++}

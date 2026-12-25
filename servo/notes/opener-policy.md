@@ -39,4 +39,4 @@ These are the pages in `html/cross-origin-opener-policy` that Chrome and Safari 
 | Page | Cause |
 |---|---|
 | `coep-with-cross-origin`, `coep-with-same-origin`, `coep-with-same-site` | One assertion in each expects `crossOriginIsolated` to be true. That needs a process for each isolated group. |
-| `header-parsing-failures?1-4` | The HTTP library rejects a response whose header has a vertical tab, form feed or carriage return. |
+| `header-parsing-failures?1-4` | The HTTP library rejects a response whose header has a vertical tab, form feed or carriage return. `responsebytes`, pending, accepts them. |

@@ -1,0 +1,2708 @@
+Subject: [PATCH] servo: Add Web Authentication with virtual authenticators
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 0b08da760ca3c3d351039922b395e4f94e2eacc5..43960c2f7f404334ceb3c2a326b01afc1c500a9b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9919,6 +9919,7 @@ dependencies = [
+  "mime",
+  "mime_guess",
+  "nom 8.0.0",
++ "p256",
+  "parking_lot",
+  "percent-encoding",
+  "postcard",
+@@ -9967,6 +9968,7 @@ dependencies = [
+  "urlpattern",
+  "uuid",
+  "walkdir",
++ "webdriver",
+  "webpki-roots",
+  "webrender_api",
+ ]
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index 0dcd3824a42d0c8f5c04d925649b49b1a9619601..7f316a25194e51ba0293ff8ab67295f303bf6fda 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -62,6 +62,7 @@ mime = { workspace = true }
+ mime_guess = { workspace = true }
+ net_traits = { workspace = true }
+ nom = { workspace = true }
++p256 = { workspace = true }
+ paint_api = { workspace = true }
+ parking_lot = { workspace = true }
+ percent-encoding = { workspace = true }
+@@ -103,6 +104,7 @@ url = { workspace = true }
+ urlpattern = { workspace = true }
+ uuid = { workspace = true }
+ walkdir = { workspace = true }
++webdriver = { workspace = true }
+ webpki-roots = { workspace = true }
+ webrender_api = { workspace = true }
+ 
+diff --git a/components/net/authenticator.rs b/components/net/authenticator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eb455583352986989acf59aa62d1f69dbca849a
+--- /dev/null
++++ b/components/net/authenticator.rs
+@@ -0,0 +1,438 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Authenticators for public key credentials. Only the virtual authenticators that a WebDriver
++//! client adds are supported, so there are none outside of tests.
++//! <https://w3c.github.io/webauthn/#sctn-authenticator-model>
++
++use std::time::Duration;
++
++use base64::Engine;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use embedder_traits::virtual_authenticator::{
++    VirtualAuthenticatorCommand, VirtualAuthenticatorResponse, VirtualAuthenticatorResult,
++};
++use net_traits::authenticator::{
++    Assertion, AuthenticatorAttachment, AuthenticatorError, AuthenticatorMsg,
++    AuthenticatorRequirement, COSE_ALGORITHM_ES256, GetAssertionRequest, MakeCredentialRequest,
++    NewCredential,
++};
++use p256::ecdsa::signature::Signer;
++use p256::ecdsa::{Signature, SigningKey};
++use p256::elliptic_curve::Generate;
++use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::GenericCallback;
++use sha2::{Digest, Sha256};
++use webdriver::command::{AuthenticatorParameters, AuthenticatorProtocol, AuthenticatorTransport};
++use webdriver::common::Credentials;
++use webdriver::error::ErrorStatus;
++
++use crate::async_runtime::spawn_task;
++
++/// <https://w3c.github.io/webauthn/#authdata-flags>
++const USER_PRESENT: u8 = 1 << 0;
++const USER_VERIFIED: u8 = 1 << 2;
++const ATTESTED_CREDENTIAL_DATA: u8 = 1 << 6;
++
++/// <https://w3c.github.io/webauthn/#public-key-credential-source>
++struct CredentialSource {
++    id: Vec<u8>,
++    key: SigningKey,
++    relying_party_id: String,
++    user_handle: Option<Vec<u8>>,
++    is_resident: bool,
++    signature_count: u32,
++}
++
++impl CredentialSource {
++    fn from_parameters(parameters: Credentials) -> Option<CredentialSource> {
++        let user_handle = match parameters.user_handle {
++            Some(user_handle) => Some(URL_SAFE_NO_PAD.decode(user_handle).ok()?),
++            None => None,
++        };
++        let key = URL_SAFE_NO_PAD.decode(parameters.private_key).ok()?;
++        Some(CredentialSource {
++            id: URL_SAFE_NO_PAD.decode(parameters.credential_id).ok()?,
++            key: SigningKey::from_pkcs8_der(&key).ok()?,
++            relying_party_id: parameters.rp_id,
++            user_handle,
++            is_resident: parameters.is_resident_credential,
++            signature_count: parameters.sign_count.try_into().ok()?,
++        })
++    }
++
++    fn to_parameters(&self) -> Option<Credentials> {
++        Some(Credentials {
++            credential_id: URL_SAFE_NO_PAD.encode(&self.id),
++            is_resident_credential: self.is_resident,
++            rp_id: self.relying_party_id.clone(),
++            private_key: URL_SAFE_NO_PAD.encode(self.key.to_pkcs8_der().ok()?.as_bytes()),
++            user_handle: self
++                .user_handle
++                .as_ref()
++                .map(|user_handle| URL_SAFE_NO_PAD.encode(user_handle)),
++            sign_count: self.signature_count.into(),
++            large_blob: None,
++        })
++    }
++}
++
++/// <https://w3c.github.io/webauthn/#virtual-authenticators>
++struct VirtualAuthenticator {
++    id: String,
++    configuration: AuthenticatorParameters,
++    credentials: Vec<CredentialSource>,
++}
++
++impl VirtualAuthenticator {
++    /// <https://w3c.github.io/webauthn/#enum-attachment>
++    fn attachment(&self) -> AuthenticatorAttachment {
++        match self.configuration.transport {
++            AuthenticatorTransport::Internal => AuthenticatorAttachment::Platform,
++            _ => AuthenticatorAttachment::CrossPlatform,
++        }
++    }
++
++    /// Whether the user can be verified, or `None` if a required verification fails.
++    fn verify_user(&self, requirement: AuthenticatorRequirement) -> Option<bool> {
++        let verified =
++            self.configuration.has_user_verification && self.configuration.is_user_verified;
++        match requirement {
++            AuthenticatorRequirement::Required => verified.then_some(true),
++            AuthenticatorRequirement::Preferred => Some(verified),
++            AuthenticatorRequirement::Discouraged => Some(false),
++        }
++    }
++
++    /// The result, or `None` if the authenticator can't complete the request.
++    /// <https://w3c.github.io/webauthn/#sctn-op-make-cred>
++    fn make_credential(
++        &mut self,
++        request: &MakeCredentialRequest,
++    ) -> Option<Result<NewCredential, AuthenticatorError>> {
++        // Step 2. Check if at least one of the specified combinations of
++        // PublicKeyCredentialType and cryptographic parameters in credTypesAndPubKeyAlgs is
++        // supported.
++        if !request.algorithms.contains(&COSE_ALGORITHM_ES256) ||
++            request
++                .attachment
++                .is_some_and(|attachment| attachment != self.attachment())
++        {
++            return None;
++        }
++
++        // Step 4. If requireResidentKey is true and the authenticator cannot store a client-side
++        // discoverable public key credential source, return an error code equivalent to
++        // "ConstraintError" and terminate the operation.
++        let is_resident = match request.resident_key {
++            AuthenticatorRequirement::Required if !self.configuration.has_resident_key => {
++                return None;
++            },
++            AuthenticatorRequirement::Discouraged => false,
++            _ => self.configuration.has_resident_key,
++        };
++
++        // Step 6. Collect an authorization gesture confirming user consent for creating a new
++        // credential.
++        if !self.configuration.is_user_consenting {
++            return None;
++        }
++
++        // Step 3. For each descriptor of excludeCredentialDescriptorList: if looking up
++        // descriptor.id in this authenticator returns non-null, and the returned item's RP ID and
++        // type match rpEntity.id and excludeCredentialDescriptorList.type respectively, then
++        // return an error code equivalent to "InvalidStateError".
++        if self.credentials.iter().any(|credential| {
++            credential.relying_party_id == request.relying_party_id &&
++                request.excluded_credentials.contains(&credential.id)
++        }) {
++            return Some(Err(AuthenticatorError::InvalidState));
++        }
++
++        // Step 5. If requireUserVerification is true and the authenticator cannot perform user
++        // verification, return an error code equivalent to "ConstraintError".
++        let user_verified = self.verify_user(request.user_verification)?;
++
++        // Step 7. Once the authorization gesture has been completed and user consent has been
++        // obtained, generate a new credential object.
++        let key = SigningKey::generate();
++        let mut id = vec![0; 32];
++        rand::fill(&mut id[..]);
++
++        if is_resident {
++            // Step 7.4.3. If a credential with this user handle exists, overwrite it.
++            self.credentials.retain(|credential| {
++                !credential.is_resident ||
++                    credential.relying_party_id != request.relying_party_id ||
++                    credential.user_handle.as_ref() != Some(&request.user_handle)
++            });
++        }
++
++        // Steps 9-11. Generate the authenticator data with the attested credential data.
++        let mut authenticator_data =
++            authenticator_data(&request.relying_party_id, user_verified, true, 0);
++        // The AAGUID, which is zero without attestation.
++        authenticator_data.extend_from_slice(&[0; 16]);
++        authenticator_data.extend_from_slice(&(id.len() as u16).to_be_bytes());
++        authenticator_data.extend_from_slice(&id);
++        authenticator_data.extend_from_slice(&cose_key(&key)?);
++
++        let credential = NewCredential {
++            id: id.clone(),
++            attestation_object: attestation_object(&authenticator_data),
++            authenticator_data,
++            public_key: key.verifying_key().to_public_key_der().ok()?.into_vec(),
++            algorithm: COSE_ALGORITHM_ES256,
++            transport: self.configuration.transport.clone(),
++            attachment: self.attachment(),
++            // Authenticators of CTAP 2.0 can make any credential discoverable.
++            is_resident: (is_resident ||
++                !self.configuration.has_resident_key ||
++                self.configuration.protocol != AuthenticatorProtocol::Ctap2)
++                .then_some(is_resident),
++        };
++        self.credentials.push(CredentialSource {
++            id,
++            key,
++            relying_party_id: request.relying_party_id.clone(),
++            user_handle: is_resident.then(|| request.user_handle.clone()),
++            is_resident,
++            signature_count: 0,
++        });
++        Some(Ok(credential))
++    }
++
++    /// The assertion, or `None` if the authenticator can't complete the request.
++    /// <https://w3c.github.io/webauthn/#sctn-op-get-assertion>
++    fn get_assertion(&mut self, request: &GetAssertionRequest) -> Option<Assertion> {
++        if !self.configuration.is_user_consenting {
++            return None;
++        }
++        let user_verified = self.verify_user(request.user_verification)?;
++        let attachment = self.attachment();
++
++        // Steps 2-6. Let credentialOptions be the credentials that can be used, and prompt the
++        // user to select one of them. The newest one is selected here.
++        let credential = self.credentials.iter_mut().rev().find(|credential| {
++            credential.relying_party_id == request.relying_party_id &&
++                match &request.allowed_credentials {
++                    Some(allowed) => allowed.contains(&credential.id),
++                    None => credential.is_resident,
++                }
++        })?;
++
++        // Step 9. Increment the credential associated signature counter.
++        credential.signature_count = credential.signature_count.saturating_add(1);
++        // Step 10. Let authenticatorData be the byte array without attested credential data.
++        let authenticator_data = authenticator_data(
++            &request.relying_party_id,
++            user_verified,
++            false,
++            credential.signature_count,
++        );
++        // Step 11. Let signature be the assertion signature of the concatenation
++        // authenticatorData || hash.
++        let mut message = authenticator_data.clone();
++        message.extend_from_slice(&Sha256::digest(&request.client_data_json));
++        let signature: Signature = credential.key.sign(&message);
++        Some(Assertion {
++            credential_id: credential.id.clone(),
++            authenticator_data,
++            signature: signature.to_der().as_bytes().to_vec(),
++            user_handle: credential.user_handle.clone(),
++            attachment,
++        })
++    }
++}
++
++/// <https://w3c.github.io/webauthn/#sctn-authenticator-data>
++fn authenticator_data(
++    relying_party_id: &str,
++    user_verified: bool,
++    has_attested_credential_data: bool,
++    signature_count: u32,
++) -> Vec<u8> {
++    let mut flags = USER_PRESENT;
++    if user_verified {
++        flags |= USER_VERIFIED;
++    }
++    if has_attested_credential_data {
++        flags |= ATTESTED_CREDENTIAL_DATA;
++    }
++    let mut data = Sha256::digest(relying_party_id.as_bytes()).to_vec();
++    data.push(flags);
++    data.extend_from_slice(&signature_count.to_be_bytes());
++    data
++}
++
++/// The public key as a COSE_Key structure.
++/// <https://w3c.github.io/webauthn/#sctn-encoded-credPubKey-examples>
++fn cose_key(key: &SigningKey) -> Option<Vec<u8>> {
++    let point = key.verifying_key().to_sec1_point(false);
++    // A map of five entries: kty is EC2, alg is ES256 and crv is P-256. The coordinates follow as
++    // byte strings of 32 bytes.
++    let mut encoded = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
++    encoded.extend_from_slice(point.x()?);
++    encoded.extend_from_slice(&[0x22, 0x58, 0x20]);
++    encoded.extend_from_slice(point.y()?);
++    Some(encoded)
++}
++
++/// An attestation object with the "none" attestation statement format, as CBOR.
++/// <https://w3c.github.io/webauthn/#sctn-generating-an-attestation-object>
++fn attestation_object(authenticator_data: &[u8]) -> Vec<u8> {
++    let mut encoded = vec![0xa3];
++    encoded.extend_from_slice(b"\x63fmt\x64none");
++    encoded.extend_from_slice(b"\x67attStmt\xa0");
++    encoded.extend_from_slice(b"\x68authData");
++    // The length has the shortest encoding.
++    if let Ok(length) = u8::try_from(authenticator_data.len()) {
++        encoded.extend_from_slice(&[0x58, length]);
++    } else {
++        encoded.push(0x59);
++        encoded.extend_from_slice(&(authenticator_data.len() as u16).to_be_bytes());
++    }
++    encoded.extend_from_slice(authenticator_data);
++    encoded
++}
++
++#[derive(Default)]
++pub(crate) struct Authenticators {
++    virtual_authenticators: Vec<VirtualAuthenticator>,
++    next_id: u64,
++}
++
++impl Authenticators {
++    pub(crate) fn handle_message(&mut self, message: AuthenticatorMsg) {
++        match message {
++            AuthenticatorMsg::MakeCredential(request, callback) => {
++                let result = self
++                    .virtual_authenticators
++                    .iter_mut()
++                    .find_map(|authenticator| authenticator.make_credential(&request));
++                match result {
++                    Some(result) => {
++                        let _ = callback.send(result);
++                    },
++                    None => self.refuse(request.timeout, callback),
++                }
++            },
++            AuthenticatorMsg::GetAssertion(request, callback) => {
++                let assertion = self
++                    .virtual_authenticators
++                    .iter_mut()
++                    .find_map(|authenticator| authenticator.get_assertion(&request));
++                match assertion {
++                    Some(assertion) => {
++                        let _ = callback.send(Ok(assertion));
++                    },
++                    None => self.refuse(request.timeout, callback),
++                }
++            },
++            AuthenticatorMsg::HasUserVerifyingPlatformAuthenticator(callback) => {
++                let _ = callback.send(self.virtual_authenticators.iter().any(|authenticator| {
++                    authenticator.attachment() == AuthenticatorAttachment::Platform &&
++                        authenticator.configuration.has_user_verification
++                }));
++            },
++            AuthenticatorMsg::VirtualAuthenticator(command, sender) => {
++                let _ = sender.send(self.handle_command(command));
++            },
++        }
++    }
++
++    /// Refuse a request that no authenticator can complete. A page only learns that before the
++    /// timeout if the user consents to it.
++    /// <https://w3c.github.io/webauthn/#sctn-assertion-privacy>
++    fn refuse<T>(&self, timeout: Duration, callback: GenericCallback<Result<T, AuthenticatorError>>)
++    where
++        T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
++    {
++        let is_user_consenting = self
++            .virtual_authenticators
++            .iter()
++            .any(|authenticator| authenticator.configuration.is_user_consenting);
++        spawn_task(async move {
++            if !is_user_consenting {
++                tokio::time::sleep(timeout).await;
++            }
++            let _ = callback.send(Err(AuthenticatorError::NotAllowed));
++        });
++    }
++
++    fn authenticator_mut(&mut self, id: &str) -> Result<&mut VirtualAuthenticator, ErrorStatus> {
++        self.virtual_authenticators
++            .iter_mut()
++            .find(|authenticator| authenticator.id == id)
++            .ok_or(ErrorStatus::InvalidArgument)
++    }
++
++    /// <https://w3c.github.io/webauthn/#sctn-automation>
++    fn handle_command(
++        &mut self,
++        command: VirtualAuthenticatorCommand,
++    ) -> VirtualAuthenticatorResult {
++        match command {
++            VirtualAuthenticatorCommand::Add(configuration) => {
++                self.next_id += 1;
++                let id = self.next_id.to_string();
++                self.virtual_authenticators.push(VirtualAuthenticator {
++                    id: id.clone(),
++                    configuration,
++                    credentials: Default::default(),
++                });
++                return Ok(VirtualAuthenticatorResponse::Added(id));
++            },
++            VirtualAuthenticatorCommand::Remove(id) => {
++                self.authenticator_mut(&id)?;
++                self.virtual_authenticators
++                    .retain(|authenticator| authenticator.id != id);
++            },
++            VirtualAuthenticatorCommand::AddCredential(id, parameters) => {
++                let authenticator = self.authenticator_mut(&id)?;
++                // No authenticator supports large blobs.
++                if parameters.large_blob.is_some() ||
++                    (parameters.is_resident_credential &&
++                        (!authenticator.configuration.has_resident_key ||
++                            parameters.user_handle.is_none()))
++                {
++                    return Err(ErrorStatus::InvalidArgument);
++                }
++                let credential = CredentialSource::from_parameters(parameters)
++                    .ok_or(ErrorStatus::InvalidArgument)?;
++                authenticator.credentials.push(credential);
++            },
++            VirtualAuthenticatorCommand::GetCredentials(id) => {
++                return Ok(VirtualAuthenticatorResponse::Credentials(
++                    self.authenticator_mut(&id)?
++                        .credentials
++                        .iter()
++                        .filter_map(CredentialSource::to_parameters)
++                        .collect(),
++                ));
++            },
++            VirtualAuthenticatorCommand::RemoveCredential(id, credential_id) => {
++                let authenticator = self.authenticator_mut(&id)?;
++                let credential_id = URL_SAFE_NO_PAD
++                    .decode(credential_id)
++                    .map_err(|_| ErrorStatus::InvalidArgument)?;
++                let count = authenticator.credentials.len();
++                authenticator
++                    .credentials
++                    .retain(|credential| credential.id != credential_id);
++                if authenticator.credentials.len() == count {
++                    return Err(ErrorStatus::InvalidArgument);
++                }
++            },
++            VirtualAuthenticatorCommand::RemoveAllCredentials(id) => {
++                self.authenticator_mut(&id)?.credentials.clear();
++            },
++            VirtualAuthenticatorCommand::SetUserVerified(id, is_user_verified) => {
++                self.authenticator_mut(&id)?.configuration.is_user_verified = is_user_verified;
++            },
++        }
++        Ok(VirtualAuthenticatorResponse::Done)
++    }
++}
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index 3ba96134ffcdaf1b1b9fa984fc4566a812573d19..81aedf6db91ea78b4254f214e8b1a482c420ab0a 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -5,6 +5,7 @@
+ #![deny(unsafe_code)]
+ 
+ pub mod async_runtime;
++mod authenticator;
+ pub mod connector;
+ pub mod cookie;
+ pub mod cookie_storage;
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 0e81c3aa98d9844d5218c8f24d2669ae1965e2e1..ba712bbb1c09868f3fad93bb65f8d178e6278d63 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -50,6 +50,7 @@ use servo_url::ServoUrl;
+ use tokio::sync::{Mutex as TokioMutex, watch};
+ 
+ use crate::async_runtime::{init_async_runtime, spawn_task};
++use crate::authenticator::Authenticators;
+ use crate::connector::{
+     CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+ };
+@@ -191,6 +192,7 @@ pub fn new_core_resource_thread(
+                 ignore_certificate_errors,
+                 cancellation_listeners: Default::default(),
+                 backpressure_channels: Default::default(),
++                authenticators: Default::default(),
+             };
+ 
+             mem_profiler_chan.run_with_memory_reporting(
+@@ -228,6 +230,7 @@ struct ResourceChannelManager {
+     ignore_certificate_errors: bool,
+     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
+     backpressure_channels: FxHashMap<RequestId, watch::Sender<u64>>,
++    authenticators: Authenticators,
+ }
+ 
+ /// This returns a tuple HttpState and a private HttpState.
+@@ -820,6 +823,9 @@ impl ResourceChannelManager {
+                     callback,
+                 );
+             },
++            CoreResourceMsg::Authenticator(message) => {
++                self.authenticators.handle_message(message);
++            },
+             CoreResourceMsg::RemoveCookieListener(cookie_store_id) => {
+                 http_state
+                     .cookie_jar
+diff --git a/components/script/dom/abort/abortsignal.rs b/components/script/dom/abort/abortsignal.rs
+index 67d8e3487efc1795fee28b7d79f4915970871c16..40fa7a8f8afb1d56bf9e4e17ccf08a39a190d18b 100644
+--- a/components/script/dom/abort/abortsignal.rs
++++ b/components/script/dom/abort/abortsignal.rs
+@@ -29,6 +29,7 @@ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::credentialmanagement::credentialscontainer::CredentialsContainer;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::internalclosewatcher::InternalCloseWatcher;
+@@ -62,6 +63,8 @@ pub(crate) enum AbortAlgorithm {
+     PostedTask(Dom<Scheduler>, #[no_trace] SchedulerTaskId),
+     /// <https://w3c.github.io/web-locks/#request-a-lock>
+     WebLocks(Dom<LockManager>, #[no_trace] LockRequestId),
++    /// <https://w3c.github.io/webauthn/#sctn-abortoperation>
++    CredentialRequest(Dom<CredentialsContainer>, u64),
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+@@ -243,6 +246,11 @@ impl AbortSignal {
+                 reason.set(self.abort_reason.get());
+                 manager.abort_request(cx, *id, reason.handle());
+             },
++            AbortAlgorithm::CredentialRequest(container, id) => {
++                rooted!(&in(cx) let mut reason = UndefinedValue());
++                reason.set(self.abort_reason.get());
++                container.abort_request(cx, *id, reason.handle());
++            },
+         }
+     }
+ 
+diff --git a/components/script/dom/credentialmanagement/authenticatorassertionresponse.rs b/components/script/dom/credentialmanagement/authenticatorassertionresponse.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..04918d2bd57f2c618e5f99ead07234f7b5af6fbe
+--- /dev/null
++++ b/components/script/dom/credentialmanagement/authenticatorassertionresponse.rs
+@@ -0,0 +1,85 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::typedarray::HeapArrayBuffer;
++use script_bindings::reflector::reflect_dom_object;
++
++use crate::dom::authenticatorresponse::{AuthenticatorResponse, CachedArrayBuffer};
++use crate::dom::bindings::codegen::Bindings::WebAuthenticationBinding::AuthenticatorAssertionResponseMethods;
++use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
++use crate::dom::bindings::error::Fallible;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/webauthn/#iface-authenticatorassertionresponse>
++#[dom_struct]
++pub(crate) struct AuthenticatorAssertionResponse {
++    response: AuthenticatorResponse,
++    authenticator_data: CachedArrayBuffer,
++    signature: CachedArrayBuffer,
++    user_handle: Option<CachedArrayBuffer>,
++}
++
++impl AuthenticatorAssertionResponse {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        client_data_json: Vec<u8>,
++        authenticator_data: Vec<u8>,
++        signature: Vec<u8>,
++        user_handle: Option<Vec<u8>>,
++    ) -> DomRoot<AuthenticatorAssertionResponse> {
++        reflect_dom_object(
++            cx,
++            Box::new(AuthenticatorAssertionResponse {
++                response: AuthenticatorResponse::new_inherited(client_data_json),
++                authenticator_data: CachedArrayBuffer::new(authenticator_data),
++                signature: CachedArrayBuffer::new(signature),
++                user_handle: user_handle.map(CachedArrayBuffer::new),
++            }),
++            global,
++        )
++    }
++
++    pub(crate) fn authenticator_data(&self) -> &[u8] {
++        self.authenticator_data.bytes()
++    }
++
++    pub(crate) fn signature(&self) -> &[u8] {
++        self.signature.bytes()
++    }
++
++    pub(crate) fn user_handle(&self) -> Option<&[u8]> {
++        self.user_handle.as_ref().map(CachedArrayBuffer::bytes)
++    }
++}
++
++impl AuthenticatorAssertionResponseMethods<DomTypeHolder> for AuthenticatorAssertionResponse {
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorassertionresponse-authenticatordata>
++    fn GetAuthenticatorData(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        self.authenticator_data.get(cx)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorassertionresponse-signature>
++    fn GetSignature(&self, cx: &mut JSContext) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        self.signature.get(cx)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorassertionresponse-userhandle>
++    fn GetUserHandle(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<Option<RootedTraceableBox<HeapArrayBuffer>>> {
++        self.user_handle
++            .as_ref()
++            .map(|user_handle| user_handle.get(cx))
++            .transpose()
++    }
++}
+diff --git a/components/script/dom/credentialmanagement/authenticatorattestationresponse.rs b/components/script/dom/credentialmanagement/authenticatorattestationresponse.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cab6678891ca079dd191b49915bf106ee6aa7b3
+--- /dev/null
++++ b/components/script/dom/credentialmanagement/authenticatorattestationresponse.rs
+@@ -0,0 +1,102 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::typedarray::HeapArrayBuffer;
++use net_traits::authenticator::NewCredential;
++use script_bindings::reflector::reflect_dom_object;
++
++use crate::dom::authenticatorresponse::{
++    AuthenticatorResponse, CachedArrayBuffer, new_array_buffer,
++};
++use crate::dom::bindings::codegen::Bindings::WebAuthenticationBinding::AuthenticatorAttestationResponseMethods;
++use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
++use crate::dom::bindings::error::Fallible;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::credentialmanagement::webauthn::transport_name;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/webauthn/#iface-authenticatorattestationresponse>
++#[dom_struct]
++pub(crate) struct AuthenticatorAttestationResponse {
++    response: AuthenticatorResponse,
++    attestation_object: CachedArrayBuffer,
++    authenticator_data: Vec<u8>,
++    public_key: Vec<u8>,
++    algorithm: i32,
++    transport: &'static str,
++}
++
++impl AuthenticatorAttestationResponse {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        client_data_json: Vec<u8>,
++        credential: NewCredential,
++    ) -> DomRoot<AuthenticatorAttestationResponse> {
++        reflect_dom_object(
++            cx,
++            Box::new(AuthenticatorAttestationResponse {
++                response: AuthenticatorResponse::new_inherited(client_data_json),
++                attestation_object: CachedArrayBuffer::new(credential.attestation_object),
++                authenticator_data: credential.authenticator_data,
++                public_key: credential.public_key,
++                algorithm: credential.algorithm,
++                transport: transport_name(credential.transport),
++            }),
++            global,
++        )
++    }
++
++    pub(crate) fn attestation_object(&self) -> &[u8] {
++        self.attestation_object.bytes()
++    }
++
++    pub(crate) fn authenticator_data(&self) -> &[u8] {
++        &self.authenticator_data
++    }
++
++    pub(crate) fn public_key(&self) -> &[u8] {
++        &self.public_key
++    }
++}
++
++impl AuthenticatorAttestationResponseMethods<DomTypeHolder> for AuthenticatorAttestationResponse {
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-attestationobject>
++    fn GetAttestationObject(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        self.attestation_object.get(cx)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-gettransports>
++    fn GetTransports(&self) -> Vec<DOMString> {
++        vec![DOMString::from_static(self.transport)]
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getauthenticatordata>
++    fn GetAuthenticatorData(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        new_array_buffer(cx, &self.authenticator_data)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getpublickey>
++    fn GetPublicKey(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<Option<RootedTraceableBox<HeapArrayBuffer>>> {
++        new_array_buffer(cx, &self.public_key).map(Some)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorattestationresponse-getpublickeyalgorithm>
++    fn GetPublicKeyAlgorithm(&self) -> i32 {
++        self.algorithm
++    }
++}
+diff --git a/components/script/dom/credentialmanagement/authenticatorresponse.rs b/components/script/dom/credentialmanagement/authenticatorresponse.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbc3ddffd8ea169b07c0944594d0718fce6979d5
+--- /dev/null
++++ b/components/script/dom/credentialmanagement/authenticatorresponse.rs
+@@ -0,0 +1,89 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::ptr;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsapi::JSObject;
++use js::typedarray::{ArrayBufferU8, HeapArrayBuffer};
++use script_bindings::reflector::Reflector;
++
++use crate::dom::bindings::buffer_source::{HeapBufferSource, create_buffer_source};
++use crate::dom::bindings::codegen::Bindings::WebAuthenticationBinding::AuthenticatorResponseMethods;
++use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::trace::RootedTraceableBox;
++
++pub(crate) fn new_array_buffer(
++    cx: &mut JSContext,
++    bytes: &[u8],
++) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++    rooted!(&in(cx) let mut array_buffer = ptr::null_mut::<JSObject>());
++    create_buffer_source::<ArrayBufferU8>(cx, bytes, array_buffer.handle_mut())
++        .map_err(|_| Error::JSFailed)
++}
++
++/// The bytes of an `ArrayBuffer` that an attribute returns, which is created on the first use.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct CachedArrayBuffer {
++    bytes: Vec<u8>,
++    #[ignore_malloc_size_of = "mozjs"]
++    array_buffer: HeapBufferSource<ArrayBufferU8>,
++}
++
++impl CachedArrayBuffer {
++    pub(crate) fn new(bytes: Vec<u8>) -> CachedArrayBuffer {
++        CachedArrayBuffer {
++            bytes,
++            array_buffer: HeapBufferSource::default(),
++        }
++    }
++
++    pub(crate) fn bytes(&self) -> &[u8] {
++        &self.bytes
++    }
++
++    pub(crate) fn get(&self, cx: &mut JSContext) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        if !self.array_buffer.is_initialized() {
++            self.array_buffer
++                .set_data(cx, &self.bytes)
++                .map_err(|_| Error::JSFailed)?;
++        }
++        self.array_buffer
++            .get_typed_array()
++            .map_err(|_| Error::JSFailed)
++    }
++}
++
++/// <https://w3c.github.io/webauthn/#iface-authenticatorresponse>
++#[dom_struct]
++pub(crate) struct AuthenticatorResponse {
++    reflector_: Reflector,
++    client_data_json: CachedArrayBuffer,
++}
++
++impl AuthenticatorResponse {
++    pub(crate) fn new_inherited(client_data_json: Vec<u8>) -> AuthenticatorResponse {
++        AuthenticatorResponse {
++            reflector_: Reflector::new(),
++            client_data_json: CachedArrayBuffer::new(client_data_json),
++        }
++    }
++
++    pub(crate) fn client_data_json(&self) -> &[u8] {
++        self.client_data_json.bytes()
++    }
++}
++
++impl AuthenticatorResponseMethods<DomTypeHolder> for AuthenticatorResponse {
++    /// <https://w3c.github.io/webauthn/#dom-authenticatorresponse-clientdatajson>
++    fn GetClientDataJSON(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        self.client_data_json.get(cx)
++    }
++}
+diff --git a/components/script/dom/credentialmanagement/credential.rs b/components/script/dom/credentialmanagement/credential.rs
+index 928ef3a166e787be92ff07c2ba3f9abdb02d6099..1c61809fea7e80d0460a6fafe6853a5c58bd3e8b 100644
+--- a/components/script/dom/credentialmanagement/credential.rs
++++ b/components/script/dom/credentialmanagement/credential.rs
+@@ -2,16 +2,13 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
+ use js::realm::CurrentRealm;
+ use script_bindings::domstring::TracedDOMString;
+-use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::reflector::Reflector;
+ use script_bindings::str::{DOMString, USVString};
+ 
+ use crate::dom::bindings::codegen::Bindings::CredentialBinding::CredentialMethods;
+ use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
+-use crate::dom::bindings::root::DomRoot;
+-use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::window::Window;
+ 
+@@ -30,20 +27,6 @@ impl Credential {
+             credential_type: credential_type.traced(),
+         }
+     }
+-
+-    #[expect(dead_code)]
+-    pub(crate) fn new(
+-        cx: &mut JSContext,
+-        global: &GlobalScope,
+-        id: USVString,
+-        credential_type: DOMString,
+-    ) -> DomRoot<Credential> {
+-        reflect_dom_object(
+-            cx,
+-            Box::new(Credential::new_inherited(id, credential_type)),
+-            global,
+-        )
+-    }
+ }
+ 
+ impl CredentialMethods<DomTypeHolder> for Credential {
+@@ -59,11 +42,9 @@ impl CredentialMethods<DomTypeHolder> for Credential {
+ 
+     /// <https://www.w3.org/TR/credential-management-1/#dom-credential-isconditionalmediationavailable>
+     fn IsConditionalMediationAvailable(cx: &mut CurrentRealm, _global: &Window) -> RootedPromise {
+-        Promise::new_in_realm(cx)
+-    }
+-
+-    /// <https://www.w3.org/TR/credential-management-1/#dom-credential-willrequestconditionalcreation>
+-    fn WillRequestConditionalCreation(cx: &mut CurrentRealm, _global: &Window) -> RootedPromise {
+-        Promise::new_in_realm(cx)
++        // Conditional mediation is not supported by default.
++        let promise = Promise::new_in_realm(cx);
++        promise.resolve_native(cx, &false);
++        promise
+     }
+ }
+diff --git a/components/script/dom/credentialmanagement/credentialscontainer.rs b/components/script/dom/credentialmanagement/credentialscontainer.rs
+index b2229ca207f302a3c717095195b3c9739aee7a99..dc06acafd9b691335fd4122ad0c8b884edfe5b45 100644
+--- a/components/script/dom/credentialmanagement/credentialscontainer.rs
++++ b/components/script/dom/credentialmanagement/credentialscontainer.rs
+@@ -1,32 +1,70 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++use std::cell::Cell;
++use std::mem::take;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
++use js::rust::HandleValue;
++use net_traits::CoreResourceMsg;
++use net_traits::authenticator::{Assertion, AuthenticatorError, AuthenticatorMsg, NewCredential};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::CredentialsContainerBinding::{
+     CredentialCreationOptions, CredentialRequestOptions,
+ };
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::error::{Error, Fallible};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::{GenericCallback, GenericSend};
+ 
+-use crate::dom::bindings::codegen::Bindings::CredentialsContainerBinding::CredentialsContainerMethods;
++use crate::dom::TracedPromise;
++use crate::dom::abortsignal::{AbortAlgorithm, AbortSignal};
++use crate::dom::authenticatorassertionresponse::AuthenticatorAssertionResponse;
++use crate::dom::authenticatorattestationresponse::AuthenticatorAttestationResponse;
++use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
++use crate::dom::bindings::codegen::Bindings::CredentialsContainerBinding::{
++    CredentialMediationRequirement, CredentialsContainerMethods,
++};
+ use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::credentialmanagement::credential::Credential;
++use crate::dom::credentialmanagement::publickeycredential::PublicKeyCredential;
++use crate::dom::credentialmanagement::webauthn::{
++    ClientExtensionResults, is_allowed_to_use_credentials, prepare_assertion, prepare_creation,
++};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
+ 
++/// A request that no authenticator has answered yet.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingRequest {
++    id: u64,
++    promise: TracedPromise,
++    client_data_json: Vec<u8>,
++    extension_results: ClientExtensionResults,
++}
++
+ #[dom_struct]
+ pub(crate) struct CredentialsContainer {
+     reflector_: Reflector,
++    pending_requests: DomRefCell<Vec<PendingRequest>>,
++    next_request_id: Cell<u64>,
+ }
+ 
+ impl CredentialsContainer {
+     pub(crate) fn new_inherited() -> CredentialsContainer {
+         CredentialsContainer {
+             reflector_: Reflector::new(),
++            pending_requests: Default::default(),
++            next_request_id: Default::default(),
+         }
+     }
+ 
+@@ -34,6 +72,169 @@ impl CredentialsContainer {
+         reflect_dom_object(cx, Box::new(CredentialsContainer::new_inherited()), global)
+     }
+ 
++    fn add_pending_request(
++        &self,
++        promise: &RootedPromise,
++        signal: Option<&AbortSignal>,
++        client_data_json: Vec<u8>,
++        extension_results: ClientExtensionResults,
++    ) -> u64 {
++        let id = self.next_request_id.get();
++        self.next_request_id.set(id + 1);
++        self.pending_requests.borrow_mut().push(PendingRequest {
++            id,
++            promise: promise.to_traced(),
++            client_data_json,
++            extension_results,
++        });
++        if let Some(signal) = signal {
++            signal.add(&AbortAlgorithm::CredentialRequest(Dom::from_ref(self), id));
++        }
++        id
++    }
++
++    /// Reject the promise of a request that is still pending.
++    pub(crate) fn abort_request(&self, cx: &mut CurrentRealm, id: u64, reason: HandleValue) {
++        if let Some((promise, ..)) = self.take_pending_request(cx, id) {
++            promise.reject(cx, reason);
++        }
++    }
++
++    /// Remove a request that is still pending. Returns its promise, client data and extension
++    /// results.
++    fn take_pending_request(
++        &self,
++        cx: &JSContext,
++        id: u64,
++    ) -> Option<(RootedPromise, Vec<u8>, ClientExtensionResults)> {
++        let mut pending_requests = self.pending_requests.borrow_mut();
++        let index = pending_requests
++            .iter()
++            .position(|request| request.id == id)?;
++        let request = &mut pending_requests[index];
++        let result = (
++            request.promise.root(cx),
++            take(&mut request.client_data_json),
++            take(&mut request.extension_results),
++        );
++        pending_requests.remove(index);
++        Some(result)
++    }
++
++    fn send_to_authenticators(&self, message: AuthenticatorMsg) {
++        let _ = self
++            .global()
++            .resource_threads()
++            .send(CoreResourceMsg::Authenticator(message));
++    }
++
++    /// A callback that handles the result of a request in a task, unless that was aborted.
++    fn authenticator_callback<T>(
++        &self,
++        id: u64,
++        handler: fn(
++            &mut JSContext,
++            &GlobalScope,
++            T,
++            Vec<u8>,
++            ClientExtensionResults,
++        ) -> DomRoot<PublicKeyCredential>,
++    ) -> GenericCallback<Result<T, AuthenticatorError>>
++    where
++        T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
++    {
++        let mut container = Some(Trusted::new(self));
++        let task_source = self
++            .global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .to_sendable();
++        GenericCallback::new(move |result| {
++            let Some(container) = container.take() else {
++                return;
++            };
++            let result = result.unwrap_or(Err(AuthenticatorError::NotAllowed));
++            task_source.queue(task!(credential_request: move |cx| {
++                let container = container.root();
++                let Some((promise, client_data_json, extension_results)) =
++                    container.take_pending_request(cx, id)
++                else {
++                    return;
++                };
++                match result {
++                    Ok(result) => {
++                        let credential = handler(
++                            cx,
++                            &container.global(),
++                            result,
++                            client_data_json,
++                            extension_results,
++                        );
++                        promise.resolve_native(cx, &credential);
++                    },
++                    Err(AuthenticatorError::InvalidState) => {
++                        promise.reject_error(cx, Error::InvalidState(None))
++                    },
++                    Err(AuthenticatorError::NotAllowed) => {
++                        promise.reject_error(cx, Error::NotAllowed(None))
++                    },
++                }
++            }));
++        })
++        .expect("Could not create a callback")
++    }
++
++    /// <https://w3c.github.io/webauthn/#sctn-createCredential>
++    fn handle_new_credential(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        credential: NewCredential,
++        client_data_json: Vec<u8>,
++        mut extension_results: ClientExtensionResults,
++    ) -> DomRoot<PublicKeyCredential> {
++        if let Some(is_resident) = &mut extension_results.credential_properties {
++            *is_resident = credential.is_resident;
++        }
++        let id = credential.id.clone();
++        let attachment = credential.attachment;
++        let response =
++            AuthenticatorAttestationResponse::new(cx, global, client_data_json, credential);
++        PublicKeyCredential::new(
++            cx,
++            global,
++            id,
++            response.upcast(),
++            attachment,
++            extension_results,
++        )
++    }
++
++    /// <https://w3c.github.io/webauthn/#sctn-getAssertion>
++    fn handle_assertion(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        assertion: Assertion,
++        client_data_json: Vec<u8>,
++        extension_results: ClientExtensionResults,
++    ) -> DomRoot<PublicKeyCredential> {
++        let response = AuthenticatorAssertionResponse::new(
++            cx,
++            global,
++            client_data_json,
++            assertion.authenticator_data,
++            assertion.signature,
++            assertion.user_handle,
++        );
++        PublicKeyCredential::new(
++            cx,
++            global,
++            assertion.credential_id,
++            response.upcast(),
++            assertion.attachment,
++            extension_results,
++        )
++    }
++
+     /// <https://www.w3.org/TR/credential-management-1/#abstract-opdef-request-a-credential>
+     fn request_credential(
+         &self,
+@@ -54,11 +255,41 @@ impl CredentialsContainer {
+             return Ok(promise);
+         }
+         // Step 5. If options.signal is aborted, then return a promise rejected with options.signal’s abort reason.
+-        if options.signal.as_ref().is_some_and(|s| s.aborted()) {
+-            promise.reject_error(cx, Error::Abort(None));
++        if reject_if_aborted(cx, options.signal.as_deref(), &promise) {
+             return Ok(promise);
+         }
+-        promise.reject_error(cx, Error::NotSupported(None));
++
++        // Only public key credentials are supported.
++        let Some(public_key) = options.publicKey.as_ref().filter(|_| !options.password) else {
++            promise.reject_error(cx, Error::NotSupported(None));
++            return Ok(promise);
++        };
++        if !is_allowed_to_use_credentials(&document) {
++            promise.reject_error(cx, Error::NotAllowed(None));
++            return Ok(promise);
++        }
++        let ceremony = match prepare_assertion(&document, public_key) {
++            Ok(ceremony) => ceremony,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return Ok(promise);
++            },
++        };
++        let id = self.add_pending_request(
++            &promise,
++            options.signal.as_deref(),
++            ceremony.client_data_json,
++            ceremony.extension_results,
++        );
++        // There is no user interface that could offer credentials while the page is used, so a
++        // conditional request waits until it is aborted.
++        if options.mediation != CredentialMediationRequirement::Conditional {
++            let callback = self.authenticator_callback(id, Self::handle_assertion);
++            self.send_to_authenticators(AuthenticatorMsg::GetAssertion(
++                Box::new(ceremony.request),
++                callback,
++            ));
++        }
+         Ok(promise)
+     }
+ 
+@@ -87,7 +318,7 @@ impl CredentialsContainer {
+     fn create_credential(
+         &self,
+         cx: &mut CurrentRealm,
+-        _options: &CredentialCreationOptions<DomTypeHolder>,
++        options: &CredentialCreationOptions<DomTypeHolder>,
+     ) -> Fallible<RootedPromise> {
+         // Step 1. Let settings be the current settings object.
+         let global = GlobalScope::from_current_realm(cx);
+@@ -103,11 +334,64 @@ impl CredentialsContainer {
+             promise.reject_error(cx, Error::InvalidState(None));
+             return Ok(promise);
+         }
+-        promise.reject_error(cx, Error::NotSupported(None));
++        // Step 7. If options.signal is aborted, then return a promise rejected with options.signal’s abort reason.
++        if reject_if_aborted(cx, options.signal.as_deref(), &promise) {
++            return Ok(promise);
++        }
++
++        // Only public key credentials are supported.
++        let Some(public_key) = options
++            .publicKey
++            .as_ref()
++            .filter(|_| options.password.is_none())
++        else {
++            promise.reject_error(cx, Error::NotSupported(None));
++            return Ok(promise);
++        };
++        // Credentials can't be created without asking the user.
++        if options.mediation == CredentialMediationRequirement::Conditional ||
++            !is_allowed_to_use_credentials(&document)
++        {
++            promise.reject_error(cx, Error::NotAllowed(None));
++            return Ok(promise);
++        }
++        let ceremony = match prepare_creation(&document, public_key) {
++            Ok(ceremony) => ceremony,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return Ok(promise);
++            },
++        };
++        let id = self.add_pending_request(
++            &promise,
++            options.signal.as_deref(),
++            ceremony.client_data_json,
++            ceremony.extension_results,
++        );
++        let callback = self.authenticator_callback(id, Self::handle_new_credential);
++        self.send_to_authenticators(AuthenticatorMsg::MakeCredential(
++            Box::new(ceremony.request),
++            callback,
++        ));
+         Ok(promise)
+     }
+ }
+ 
++/// Reject the promise with the abort reason of the signal, if that is aborted.
++fn reject_if_aborted(
++    cx: &mut CurrentRealm,
++    signal: Option<&AbortSignal>,
++    promise: &Promise,
++) -> bool {
++    let Some(signal) = signal.filter(|signal| signal.aborted()) else {
++        return false;
++    };
++    rooted!(&in(cx) let mut reason = UndefinedValue());
++    signal.Reason(reason.handle_mut());
++    promise.reject(cx, reason.handle());
++    true
++}
++
+ impl CredentialsContainerMethods<DomTypeHolder> for CredentialsContainer {
+     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-get>
+     fn Get(
+@@ -134,8 +418,14 @@ impl CredentialsContainerMethods<DomTypeHolder> for CredentialsContainer {
+ 
+     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-preventsilentaccess>
+     fn PreventSilentAccess(&self, cx: &mut CurrentRealm) -> Fallible<RootedPromise> {
++        let global = GlobalScope::from_current_realm(cx);
+         let promise = Promise::new_in_realm(cx);
+-        promise.reject_error(cx, Error::NotSupported(None));
++        if !global.as_window().Document().is_fully_active() {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return Ok(promise);
++        }
++        // Credentials are never used without asking the user, so there is nothing to prevent.
++        promise.resolve_native(cx, &());
+         Ok(promise)
+     }
+ }
+diff --git a/components/script/dom/credentialmanagement/mod.rs b/components/script/dom/credentialmanagement/mod.rs
+index 10e9539e27e261bf4d7b6895ee98348cb87566e1..a14bf5d8878ba40794e64e62471e5dd42e054fda 100644
+--- a/components/script/dom/credentialmanagement/mod.rs
++++ b/components/script/dom/credentialmanagement/mod.rs
+@@ -2,6 +2,11 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod authenticatorassertionresponse;
++pub(crate) mod authenticatorattestationresponse;
++pub(crate) mod authenticatorresponse;
+ pub(crate) mod credential;
+ pub(crate) mod credentialscontainer;
+ pub(crate) mod passwordcredential;
++pub(crate) mod publickeycredential;
++pub(crate) mod webauthn;
+diff --git a/components/script/dom/credentialmanagement/publickeycredential.rs b/components/script/dom/credentialmanagement/publickeycredential.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fea288afeacf5105617c6251bd221fef6a2173ff
+--- /dev/null
++++ b/components/script/dom/credentialmanagement/publickeycredential.rs
+@@ -0,0 +1,399 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use base64::Engine;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsapi::JSObject;
++use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
++use js::rust::MutableHandle;
++use js::typedarray::HeapArrayBuffer;
++use net_traits::CoreResourceMsg;
++use net_traits::authenticator::{AuthenticatorAttachment, AuthenticatorMsg};
++use script_bindings::record::Record;
++use script_bindings::reflector::reflect_dom_object;
++use servo_base::generic_channel::{GenericCallback, GenericSend};
++
++use crate::dom::authenticatorassertionresponse::AuthenticatorAssertionResponse;
++use crate::dom::authenticatorattestationresponse::AuthenticatorAttestationResponse;
++use crate::dom::authenticatorresponse::{
++    AuthenticatorResponse, CachedArrayBuffer, new_array_buffer,
++};
++use crate::dom::bindings::codegen::Bindings::WebAuthenticationBinding::{
++    AuthenticationExtensionsClientInputs, AuthenticationExtensionsClientInputsJSON,
++    AuthenticationExtensionsClientOutputs, AuthenticationExtensionsLargeBlobInputs,
++    AuthenticationExtensionsLargeBlobOutputs, AuthenticationExtensionsPRFInputs,
++    AuthenticationExtensionsPRFOutputs, AuthenticationExtensionsPRFValues,
++    AuthenticationExtensionsPRFValuesJSON, AuthenticationResponseJSON,
++    AuthenticatorAssertionResponseJSON, AuthenticatorAttestationResponseJSON,
++    AuthenticatorAttestationResponseMethods, AuthenticatorSelectionCriteria,
++    CredentialPropertiesOutput, PublicKeyCredentialCreationOptions,
++    PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialDescriptor,
++    PublicKeyCredentialDescriptorJSON, PublicKeyCredentialEntity, PublicKeyCredentialMethods,
++    PublicKeyCredentialParameters, PublicKeyCredentialRequestOptions,
++    PublicKeyCredentialRequestOptionsJSON, PublicKeyCredentialRpEntity,
++    PublicKeyCredentialUserEntity, RegistrationResponseJSON,
++};
++use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::TrustedPromise;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::credentialmanagement::credential::Credential;
++use crate::dom::credentialmanagement::webauthn::{ClientExtensionResults, attachment_name};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::window::Window;
++
++/// <https://w3c.github.io/webauthn/#iface-pkcredential>
++#[dom_struct]
++pub(crate) struct PublicKeyCredential {
++    credential: Credential,
++    raw_id: CachedArrayBuffer,
++    response: Dom<AuthenticatorResponse>,
++    attachment: &'static str,
++    extension_results: ClientExtensionResults,
++}
++
++impl PublicKeyCredential {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        id: Vec<u8>,
++        response: &AuthenticatorResponse,
++        attachment: AuthenticatorAttachment,
++        extension_results: ClientExtensionResults,
++    ) -> DomRoot<PublicKeyCredential> {
++        reflect_dom_object(
++            cx,
++            Box::new(PublicKeyCredential {
++                credential: Credential::new_inherited(
++                    USVString(encode(&id).into()),
++                    DOMString::from_static("public-key"),
++                ),
++                raw_id: CachedArrayBuffer::new(id),
++                response: Dom::from_ref(response),
++                attachment: attachment_name(attachment),
++                extension_results,
++            }),
++            global,
++        )
++    }
++
++    /// Resolve a promise in a task, with whether an authenticator of this device can verify the
++    /// user.
++    fn resolve_with_platform_authenticator<T>(
++        realm: &mut CurrentRealm,
++        global: &Window,
++        result: impl Fn(bool) -> T + Send + 'static,
++    ) -> RootedPromise
++    where
++        T: ToJSValConvertible + 'static,
++    {
++        let promise = Promise::new_in_realm(realm);
++        let global = global.as_global_scope();
++        let task_source = global
++            .task_manager()
++            .dom_manipulation_task_source()
++            .to_sendable();
++        let mut pending = Some((TrustedPromise::new(&promise), result));
++        let callback = GenericCallback::new(move |is_available| {
++            let Some((promise, result)) = pending.take() else {
++                return;
++            };
++            let is_available = is_available.unwrap_or_default();
++            task_source.queue(task!(platform_authenticator: move |cx| {
++                promise.root(cx).resolve_native(cx, &result(is_available));
++            }));
++        })
++        .expect("Could not create a callback");
++        let _ = global
++            .resource_threads()
++            .send(CoreResourceMsg::Authenticator(
++                AuthenticatorMsg::HasUserVerifyingPlatformAuthenticator(callback),
++            ));
++        promise
++    }
++}
++
++fn encode(bytes: &[u8]) -> DOMString {
++    URL_SAFE_NO_PAD.encode(bytes).into()
++}
++
++fn decode(cx: &mut JSContext, encoded: &DOMString) -> Fallible<ArrayBufferViewOrArrayBuffer> {
++    let bytes = URL_SAFE_NO_PAD
++        .decode(&*encoded.str())
++        .map_err(|_| Error::Encoding(Some("The value is not base64url".into())))?;
++    new_array_buffer(cx, &bytes).map(ArrayBufferViewOrArrayBuffer::ArrayBuffer)
++}
++
++fn decode_optional(
++    cx: &mut JSContext,
++    encoded: Option<&DOMString>,
++) -> Fallible<Option<ArrayBufferViewOrArrayBuffer>> {
++    encoded.map(|encoded| decode(cx, encoded)).transpose()
++}
++
++fn decode_values(
++    cx: &mut JSContext,
++    values: &AuthenticationExtensionsPRFValuesJSON,
++) -> Fallible<RootedTraceableBox<AuthenticationExtensionsPRFValues>> {
++    Ok(RootedTraceableBox::new(AuthenticationExtensionsPRFValues {
++        first: decode(cx, &values.first)?,
++        second: decode_optional(cx, values.second.as_ref())?,
++    }))
++}
++
++fn decode_descriptors(
++    cx: &mut JSContext,
++    descriptors: &[PublicKeyCredentialDescriptorJSON],
++    decoded: &mut Vec<PublicKeyCredentialDescriptor>,
++) -> Fallible<()> {
++    for descriptor in descriptors {
++        decoded.push(PublicKeyCredentialDescriptor {
++            type_: descriptor.type_.clone(),
++            id: decode(cx, &descriptor.id)?,
++            transports: descriptor.transports.clone(),
++        });
++    }
++    Ok(())
++}
++
++fn decode_extensions(
++    cx: &mut JSContext,
++    extensions: Option<&AuthenticationExtensionsClientInputsJSON>,
++    decoded: &mut Option<AuthenticationExtensionsClientInputs>,
++) -> Fallible<()> {
++    let Some(extensions) = extensions else {
++        return Ok(());
++    };
++    let decoded = decoded.insert(AuthenticationExtensionsClientInputs {
++        appid: extensions.appid.clone(),
++        credProps: extensions.credProps,
++        prf: None,
++        largeBlob: None,
++    });
++    if let Some(inputs) = &extensions.prf {
++        let prf = decoded
++            .prf
++            .insert(AuthenticationExtensionsPRFInputs::default());
++        if let Some(values) = &inputs.eval {
++            prf.eval = Some(AuthenticationExtensionsPRFValues {
++                first: decode(cx, &values.first)?,
++                second: decode_optional(cx, values.second.as_ref())?,
++            });
++        }
++        if let Some(values_by_credential) = &inputs.evalByCredential {
++            let decoded_values = prf.evalByCredential.insert(Record::new());
++            for (id, values) in values_by_credential.iter() {
++                decoded_values.insert(id.clone(), decode_values(cx, values)?);
++            }
++        }
++    }
++    if let Some(inputs) = &extensions.largeBlob {
++        decoded.largeBlob = Some(AuthenticationExtensionsLargeBlobInputs {
++            support: inputs.support.clone(),
++            read: inputs.read,
++            write: decode_optional(cx, inputs.write.as_ref())?,
++        });
++    }
++    Ok(())
++}
++
++impl PublicKeyCredentialMethods<DomTypeHolder> for PublicKeyCredential {
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-rawid>
++    fn GetRawId(&self, cx: &mut JSContext) -> Fallible<RootedTraceableBox<HeapArrayBuffer>> {
++        self.raw_id.get(cx)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-response>
++    fn Response(&self) -> DomRoot<AuthenticatorResponse> {
++        DomRoot::from_ref(&*self.response)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-authenticatorattachment>
++    fn GetAuthenticatorAttachment(&self) -> Option<DOMString> {
++        Some(DOMString::from_static(self.attachment))
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-getclientextensionresults>
++    fn GetClientExtensionResults(&self) -> AuthenticationExtensionsClientOutputs {
++        let results = &self.extension_results;
++        AuthenticationExtensionsClientOutputs {
++            appid: results.appid,
++            credProps: results
++                .credential_properties
++                .map(|rk| CredentialPropertiesOutput { rk }),
++            prf: results
++                .pseudo_random_function
++                .map(|enabled| AuthenticationExtensionsPRFOutputs { enabled }),
++            largeBlob: results
++                .large_blob
++                .map(|supported| AuthenticationExtensionsLargeBlobOutputs { supported }),
++        }
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-isconditionalmediationavailable>
++    fn IsConditionalMediationAvailable(realm: &mut CurrentRealm, _: &Window) -> RootedPromise {
++        // There is no user interface that could offer credentials while a page is used.
++        let promise = Promise::new_in_realm(realm);
++        promise.resolve_native(realm, &false);
++        promise
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-tojson>
++    fn ToJSON(&self, cx: &mut JSContext, mut rval: MutableHandle<*mut JSObject>) -> Fallible<()> {
++        let id = encode(self.raw_id.bytes());
++        let client_data_json = encode(self.response.client_data_json());
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        if let Some(response) = self.response.downcast::<AuthenticatorAttestationResponse>() {
++            RegistrationResponseJSON {
++                id: id.clone(),
++                rawId: id,
++                response: AuthenticatorAttestationResponseJSON {
++                    clientDataJSON: client_data_json,
++                    authenticatorData: encode(response.authenticator_data()),
++                    transports: response.GetTransports(),
++                    publicKey: Some(encode(response.public_key())),
++                    publicKeyAlgorithm: response.GetPublicKeyAlgorithm(),
++                    attestationObject: encode(response.attestation_object()),
++                },
++                authenticatorAttachment: self.GetAuthenticatorAttachment(),
++                clientExtensionResults: self.GetClientExtensionResults(),
++                type_: DOMString::from_static("public-key"),
++            }
++            .to_jsval(cx, value.handle_mut());
++        } else if let Some(response) = self.response.downcast::<AuthenticatorAssertionResponse>() {
++            AuthenticationResponseJSON {
++                id: id.clone(),
++                rawId: id,
++                response: AuthenticatorAssertionResponseJSON {
++                    clientDataJSON: client_data_json,
++                    authenticatorData: encode(response.authenticator_data()),
++                    signature: encode(response.signature()),
++                    userHandle: response.user_handle().map(encode),
++                },
++                authenticatorAttachment: self.GetAuthenticatorAttachment(),
++                clientExtensionResults: self.GetClientExtensionResults(),
++                type_: DOMString::from_static("public-key"),
++            }
++            .to_jsval(cx, value.handle_mut());
++        }
++        if !value.is_object() {
++            return Err(Error::JSFailed);
++        }
++        rval.set(value.to_object());
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-isuserverifyingplatformauthenticatoravailable>
++    fn IsUserVerifyingPlatformAuthenticatorAvailable(
++        realm: &mut CurrentRealm,
++        global: &Window,
++    ) -> RootedPromise {
++        Self::resolve_with_platform_authenticator(realm, global, |is_available| is_available)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-getclientcapabilities>
++    fn GetClientCapabilities(realm: &mut CurrentRealm, global: &Window) -> RootedPromise {
++        Self::resolve_with_platform_authenticator(realm, global, |is_available| {
++            let mut capabilities = Record::<DOMString, bool>::new();
++            // The keys must be sorted.
++            for (name, is_supported) in [
++                ("conditionalCreate", false),
++                ("conditionalGet", false),
++                ("extension:credProps", true),
++                ("hybridTransport", false),
++                ("passkeyPlatformAuthenticator", is_available),
++                ("relatedOrigins", false),
++                ("signalAllAcceptedCredentials", false),
++                ("signalCurrentUserDetails", false),
++                ("signalUnknownCredential", false),
++                ("userVerifyingPlatformAuthenticator", is_available),
++            ] {
++                capabilities.insert(DOMString::from_static(name), is_supported);
++            }
++            capabilities
++        })
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-parsecreationoptionsfromjson>
++    fn ParseCreationOptionsFromJSON(
++        cx: &mut JSContext,
++        _: &Window,
++        options: &PublicKeyCredentialCreationOptionsJSON,
++    ) -> Fallible<RootedTraceableBox<PublicKeyCredentialCreationOptions>> {
++        let mut decoded = RootedTraceableBox::new(PublicKeyCredentialCreationOptions {
++            rp: PublicKeyCredentialRpEntity {
++                parent: PublicKeyCredentialEntity {
++                    name: options.rp.parent.name.clone(),
++                },
++                id: options.rp.id.clone(),
++            },
++            user: PublicKeyCredentialUserEntity {
++                parent: PublicKeyCredentialEntity {
++                    name: options.user.name.clone(),
++                },
++                id: decode(cx, &options.user.id)?,
++                displayName: options.user.displayName.clone(),
++            },
++            challenge: decode(cx, &options.challenge)?,
++            pubKeyCredParams: options
++                .pubKeyCredParams
++                .iter()
++                .map(|parameters| PublicKeyCredentialParameters {
++                    type_: parameters.type_.clone(),
++                    alg: parameters.alg,
++                })
++                .collect(),
++            timeout: options.timeout,
++            excludeCredentials: vec![],
++            authenticatorSelection: options.authenticatorSelection.as_ref().map(|selection| {
++                AuthenticatorSelectionCriteria {
++                    authenticatorAttachment: selection.authenticatorAttachment.clone(),
++                    residentKey: selection.residentKey.clone(),
++                    requireResidentKey: selection.requireResidentKey,
++                    userVerification: selection.userVerification.clone(),
++                }
++            }),
++            hints: options.hints.clone(),
++            attestation: options.attestation.clone(),
++            attestationFormats: options.attestationFormats.clone(),
++            extensions: None,
++        });
++        decode_descriptors(
++            cx,
++            &options.excludeCredentials,
++            &mut decoded.excludeCredentials,
++        )?;
++        decode_extensions(cx, options.extensions.as_ref(), &mut decoded.extensions)?;
++        Ok(decoded)
++    }
++
++    /// <https://w3c.github.io/webauthn/#dom-publickeycredential-parserequestoptionsfromjson>
++    fn ParseRequestOptionsFromJSON(
++        cx: &mut JSContext,
++        _: &Window,
++        options: &PublicKeyCredentialRequestOptionsJSON,
++    ) -> Fallible<RootedTraceableBox<PublicKeyCredentialRequestOptions>> {
++        let mut decoded = RootedTraceableBox::new(PublicKeyCredentialRequestOptions {
++            challenge: decode(cx, &options.challenge)?,
++            timeout: options.timeout,
++            rpId: options.rpId.clone(),
++            allowCredentials: vec![],
++            userVerification: options.userVerification.clone(),
++            hints: options.hints.clone(),
++            extensions: None,
++        });
++        decode_descriptors(cx, &options.allowCredentials, &mut decoded.allowCredentials)?;
++        decode_extensions(cx, options.extensions.as_ref(), &mut decoded.extensions)?;
++        Ok(decoded)
++    }
++}
+diff --git a/components/script/dom/credentialmanagement/webauthn.rs b/components/script/dom/credentialmanagement/webauthn.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecef0200d611442705a62a73584db7a03cbbcc1a
+--- /dev/null
++++ b/components/script/dom/credentialmanagement/webauthn.rs
+@@ -0,0 +1,327 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The parts of the Web Authentication API that `CredentialsContainer` and
++//! `PublicKeyCredential` share.
++//! <https://w3c.github.io/webauthn/>
++
++use std::time::Duration;
++
++use base64::Engine;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use embedder_traits::virtual_authenticator::AuthenticatorTransport;
++use net_traits::authenticator::{
++    AuthenticatorAttachment, AuthenticatorRequirement, COSE_ALGORITHM_ES256, GetAssertionRequest,
++    MakeCredentialRequest,
++};
++use url::Host;
++
++use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::codegen::Bindings::WebAuthenticationBinding::{
++    PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
++    PublicKeyCredentialRequestOptions,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::document::{Document, get_registrable_domain_suffix_of_or_is_equal_to};
++
++/// <https://w3c.github.io/webauthn/#enum-credentialType>
++const PUBLIC_KEY: &str = "public-key";
++
++/// RSASSA-PKCS1-v1_5 with SHA-256.
++/// <https://www.iana.org/assignments/cose/cose.xhtml#algorithms>
++const COSE_ALGORITHM_RS256: i32 = -257;
++
++/// <https://w3c.github.io/webauthn/#recommended-range-and-default-for-a-webauthn-ceremony-timeout>
++const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
++const MAXIMUM_TIMEOUT: Duration = Duration::from_secs(600);
++
++/// The outputs of the extensions that a page asked for. No authenticator supports an extension.
++/// <https://w3c.github.io/webauthn/#client-extension-output>
++#[derive(Clone, Default, JSTraceable, MallocSizeOf)]
++pub(crate) struct ClientExtensionResults {
++    /// <https://w3c.github.io/webauthn/#sctn-appid-extension>
++    pub(crate) appid: Option<bool>,
++    /// Set if the page asked for this, with whether the credential is discoverable if that is
++    /// known.
++    /// <https://w3c.github.io/webauthn/#sctn-authenticator-credential-properties-extension>
++    pub(crate) credential_properties: Option<Option<bool>>,
++    /// Set if the page asked for this, with whether it is enabled if that applies.
++    /// <https://w3c.github.io/webauthn/#prf-extension>
++    pub(crate) pseudo_random_function: Option<Option<bool>>,
++    /// Set if the page asked for this, with whether it is supported if that applies.
++    /// <https://w3c.github.io/webauthn/#sctn-large-blob-extension>
++    pub(crate) large_blob: Option<Option<bool>>,
++}
++
++/// <https://w3c.github.io/webauthn/#enum-transport>
++pub(crate) fn transport_name(transport: AuthenticatorTransport) -> &'static str {
++    match transport {
++        AuthenticatorTransport::Usb => "usb",
++        AuthenticatorTransport::Nfc => "nfc",
++        AuthenticatorTransport::Ble => "ble",
++        AuthenticatorTransport::SmartCard => "smart-card",
++        AuthenticatorTransport::Hybrid => "hybrid",
++        AuthenticatorTransport::Internal => "internal",
++    }
++}
++
++/// <https://w3c.github.io/webauthn/#enum-attachment>
++pub(crate) fn attachment_name(attachment: AuthenticatorAttachment) -> &'static str {
++    match attachment {
++        AuthenticatorAttachment::Platform => "platform",
++        AuthenticatorAttachment::CrossPlatform => "cross-platform",
++    }
++}
++
++fn buffer_bytes(buffer: &ArrayBufferViewOrArrayBuffer) -> Vec<u8> {
++    get_buffer_source_copy(buffer.into())
++}
++
++/// The requirement with this name, or `None` for an unknown name, which is ignored.
++fn requirement(name: &DOMString) -> Option<AuthenticatorRequirement> {
++    match &*name.str() {
++        "required" => Some(AuthenticatorRequirement::Required),
++        "preferred" => Some(AuthenticatorRequirement::Preferred),
++        "discouraged" => Some(AuthenticatorRequirement::Discouraged),
++        _ => None,
++    }
++}
++
++fn user_verification(name: &DOMString) -> AuthenticatorRequirement {
++    requirement(name).unwrap_or(AuthenticatorRequirement::Preferred)
++}
++
++fn ceremony_timeout(timeout: Option<u32>) -> Duration {
++    timeout.map_or(DEFAULT_TIMEOUT, |timeout| {
++        Duration::from_millis(timeout.into()).min(MAXIMUM_TIMEOUT)
++    })
++}
++
++/// The ids of the descriptors with a supported type.
++fn credential_ids(descriptors: &[PublicKeyCredentialDescriptor]) -> Vec<Vec<u8>> {
++    descriptors
++        .iter()
++        .filter(|descriptor| descriptor.type_ == PUBLIC_KEY)
++        .map(|descriptor| buffer_bytes(&descriptor.id))
++        .collect()
++}
++
++/// The RP ID of a request, after the checks of the origin of the document that makes it.
++fn relying_party_id(document: &Document, id: Option<&DOMString>) -> Fallible<String> {
++    // Let callerOrigin be origin. If callerOrigin is an opaque origin, throw a "NotAllowedError"
++    // DOMException.
++    let Some(effective_domain) = document.origin().effective_domain() else {
++        return Err(Error::NotAllowed(Some("The origin is opaque".into())));
++    };
++    // Let effectiveDomain be the callerOrigin's effective domain. If effective domain is not a
++    // valid domain, then throw a "SecurityError" DOMException.
++    if !matches!(effective_domain, Host::Domain(_)) {
++        return Err(Error::Security(Some("The origin has no domain".into())));
++    }
++    // If options.rpId is not present, then set rpId to effectiveDomain. Otherwise, if
++    // options.rpId is not a registrable domain suffix of and is not equal to effectiveDomain,
++    // throw a "SecurityError" DOMException.
++    let relying_party_id = match id {
++        Some(id) => get_registrable_domain_suffix_of_or_is_equal_to(&id.str(), effective_domain)
++            .ok_or_else(|| {
++                Error::Security(Some(
++                    "The relying party ID does not match the origin".into(),
++                ))
++            })?,
++        None => effective_domain,
++    };
++    Ok(relying_party_id.to_string())
++}
++
++/// <https://w3c.github.io/webauthn/#clientdatajson-serialization>
++fn client_data_json(
++    document: &Document,
++    ceremony: &str,
++    challenge: &ArrayBufferViewOrArrayBuffer,
++) -> Vec<u8> {
++    // Neither the base64url encoding nor the serialization of an origin has characters that
++    // CCDToString escapes. Documents with an ancestor of another origin can't get here.
++    format!(
++        r#"{{"type":"{ceremony}","challenge":"{}","origin":"{}","crossOrigin":false}}"#,
++        URL_SAFE_NO_PAD.encode(buffer_bytes(challenge)),
++        document.origin().immutable().ascii_serialization(),
++    )
++    .into_bytes()
++}
++
++/// Whether the document can use the features "publickey-credentials-create" and
++/// "publickey-credentials-get".
++/// <https://w3c.github.io/webauthn/#sctn-permissions-policy>
++///
++/// Both are limited to their default allowlist, 'self'. A page can't delegate them yet.
++pub(crate) fn is_allowed_to_use_credentials(document: &Document) -> bool {
++    let origin = document.origin().immutable().clone();
++    document
++        .internal_ancestor_origin_objects_list()
++        .as_ref()
++        .is_some_and(|ancestors| ancestors.iter().all(|ancestor| *ancestor == origin))
++}
++
++/// A request to an authenticator, and what is needed to handle its result.
++pub(crate) struct Ceremony<Request> {
++    pub(crate) request: Request,
++    pub(crate) client_data_json: Vec<u8>,
++    pub(crate) extension_results: ClientExtensionResults,
++}
++
++/// The steps before the authenticators are asked to create a credential.
++/// <https://w3c.github.io/webauthn/#sctn-createCredential>
++pub(crate) fn prepare_creation(
++    document: &Document,
++    options: &PublicKeyCredentialCreationOptions,
++) -> Fallible<Ceremony<MakeCredentialRequest>> {
++    // Step 5. If the length of pkOptions.user.id is not between 1 and 64 bytes (inclusive) then
++    // throw a TypeError.
++    let user_handle = buffer_bytes(&options.user.id);
++    if !(1..=64).contains(&user_handle.len()) {
++        return Err(Error::Type(
++            c"The user ID must have between 1 and 64 bytes".into(),
++        ));
++    }
++
++    // Steps 6-8. Check the origin and the RP ID.
++    let relying_party_id = relying_party_id(document, options.rp.id.as_ref())?;
++
++    // Steps 9-10. Let credTypesAndPubKeyAlgs be the supported pairs of pkOptions.pubKeyCredParams.
++    let mut algorithms: Vec<i32> = options
++        .pubKeyCredParams
++        .iter()
++        .filter(|parameters| parameters.type_ == PUBLIC_KEY)
++        .map(|parameters| parameters.alg)
++        .collect();
++    if options.pubKeyCredParams.is_empty() {
++        algorithms.extend([COSE_ALGORITHM_ES256, COSE_ALGORITHM_RS256]);
++    } else if algorithms.is_empty() {
++        return Err(Error::NotSupported(None));
++    }
++
++    // Steps 11-12. Process the extensions.
++    let mut extension_results = ClientExtensionResults::default();
++    let mut requires_large_blob = false;
++    if let Some(extensions) = &options.extensions {
++        // The appid extension is for authentication only.
++        if extensions.appid.is_some() {
++            return Err(Error::NotSupported(None));
++        }
++        extension_results.credential_properties =
++            extensions.credProps.unwrap_or(false).then_some(None);
++        if let Some(inputs) = &extensions.prf {
++            if inputs.evalByCredential.is_some() {
++                return Err(Error::NotSupported(None));
++            }
++            extension_results.pseudo_random_function = Some(Some(false));
++        }
++        if let Some(inputs) = &extensions.largeBlob {
++            if inputs.read.is_some() || inputs.write.is_some() {
++                return Err(Error::NotSupported(None));
++            }
++            requires_large_blob = inputs
++                .support
++                .as_ref()
++                .is_some_and(|support| *support == "required");
++            extension_results.large_blob = Some(Some(false));
++        }
++    }
++    if requires_large_blob {
++        // No authenticator is eligible.
++        algorithms.clear();
++    }
++
++    // Step 20. Choose the authenticators by the selection criteria.
++    let mut attachment = None;
++    let mut resident_key = AuthenticatorRequirement::Discouraged;
++    let mut user_verification_requirement = AuthenticatorRequirement::Preferred;
++    if let Some(selection) = &options.authenticatorSelection {
++        attachment = selection
++            .authenticatorAttachment
++            .as_ref()
++            .and_then(|attachment| match &*attachment.str() {
++                "platform" => Some(AuthenticatorAttachment::Platform),
++                "cross-platform" => Some(AuthenticatorAttachment::CrossPlatform),
++                _ => None,
++            });
++        resident_key = selection
++            .residentKey
++            .as_ref()
++            .and_then(requirement)
++            .unwrap_or(if selection.requireResidentKey {
++                AuthenticatorRequirement::Required
++            } else {
++                AuthenticatorRequirement::Discouraged
++            });
++        user_verification_requirement = user_verification(&selection.userVerification);
++    }
++
++    Ok(Ceremony {
++        request: MakeCredentialRequest {
++            relying_party_id,
++            user_handle,
++            algorithms,
++            excluded_credentials: credential_ids(&options.excludeCredentials),
++            attachment,
++            resident_key,
++            user_verification: user_verification_requirement,
++            timeout: ceremony_timeout(options.timeout),
++        },
++        client_data_json: client_data_json(document, "webauthn.create", &options.challenge),
++        extension_results,
++    })
++}
++
++/// The steps before the authenticators are asked for an assertion.
++/// <https://w3c.github.io/webauthn/#sctn-getAssertion>
++pub(crate) fn prepare_assertion(
++    document: &Document,
++    options: &PublicKeyCredentialRequestOptions,
++) -> Fallible<Ceremony<GetAssertionRequest>> {
++    // Steps 5-7. Check the origin and the RP ID.
++    let relying_party_id = relying_party_id(document, options.rpId.as_ref())?;
++
++    // Steps 8-9. Process the extensions.
++    let mut extension_results = ClientExtensionResults::default();
++    if let Some(extensions) = &options.extensions {
++        // The credProps extension is for registration only.
++        if extensions.credProps.is_some() {
++            return Err(Error::NotSupported(None));
++        }
++        extension_results.appid = extensions.appid.as_ref().map(|_| false);
++        if let Some(inputs) = &extensions.prf {
++            if inputs.evalByCredential.is_some() && options.allowCredentials.is_empty() {
++                return Err(Error::NotSupported(None));
++            }
++            extension_results.pseudo_random_function = Some(None);
++        }
++        if let Some(inputs) = &extensions.largeBlob {
++            let writes_one = inputs.write.is_some() && options.allowCredentials.len() == 1;
++            if inputs.support.is_some() ||
++                (inputs.read.is_some() && inputs.write.is_some()) ||
++                (inputs.write.is_some() && !writes_one)
++            {
++                return Err(Error::NotSupported(None));
++            }
++            extension_results.large_blob = Some(None);
++        }
++    }
++
++    let client_data_json = client_data_json(document, "webauthn.get", &options.challenge);
++    Ok(Ceremony {
++        request: GetAssertionRequest {
++            relying_party_id,
++            client_data_json: client_data_json.clone(),
++            allowed_credentials: (!options.allowCredentials.is_empty())
++                .then(|| credential_ids(&options.allowCredentials)),
++            user_verification: user_verification(&options.userVerification),
++            timeout: ceremony_timeout(options.timeout),
++        },
++        client_data_json,
++        extension_results,
++    })
++}
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a17dbdfdc1608f6542e2da55d86778401e8c0573..49b3212edcd5b2fc39fca78fc7c4fa2976c4401b 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2946,6 +2946,14 @@ impl ScriptThread {
+                 group,
+                 sender,
+             ),
++            WebDriverScriptCommand::VirtualAuthenticator(command, reply) => {
++                webdriver_handlers::handle_virtual_authenticator(
++                    &documents,
++                    pipeline_id,
++                    command,
++                    reply,
++                )
++            },
+             WebDriverScriptCommand::DeleteCookie(name, reply) => {
+                 webdriver_handlers::handle_delete_cookie(&documents, pipeline_id, name, reply)
+             },
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index c9a7524226593bf39478c91ae34d63eba1f85d34..61bde1a3fe8517bb00bd35b31fab12a4215590d8 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -7,6 +7,9 @@ use std::ffi::CString;
+ use std::ptr::NonNull;
+ 
+ use cookie::Cookie;
++use embedder_traits::virtual_authenticator::{
++    VirtualAuthenticatorCommand, VirtualAuthenticatorResult,
++};
+ use embedder_traits::{
+     CustomHandlersAutomationMode, JSValue, JavaScriptEvaluationError,
+     JavaScriptEvaluationResultSerializationError, WebDriverFrameId, WebDriverJSResult,
+@@ -24,7 +27,9 @@ use js::rust::wrappers2::{
+ };
+ use js::rust::{HandleObject, HandleValue, IdVector};
+ use net_traits::CookieSource::{HTTP, NonHTTP};
++use net_traits::CoreResourceMsg;
+ use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
++use net_traits::authenticator::AuthenticatorMsg;
+ use script_bindings::codegen::GenericBindings::PermissionStatusBinding::{
+     PermissionName, PermissionState,
+ };
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 419a14e6db4e2854529763a3a93d6c0475cc1196..28fb6b61067001eb9a1c81a0cbdd04028023594e 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -204,7 +204,27 @@ DOMInterfaces = {
+ },
+ 
+ 'Credential': {
+-    'realm': ['IsConditionalMediationAvailable', 'WillRequestConditionalCreation'],
++    'realm': ['IsConditionalMediationAvailable'],
++},
++
++'PublicKeyCredential': {
++    'cx': ['GetRawId', 'ToJSON', 'ParseCreationOptionsFromJSON', 'ParseRequestOptionsFromJSON'],
++    'realm': [
++        'GetClientCapabilities', 'IsConditionalMediationAvailable',
++        'IsUserVerifyingPlatformAuthenticatorAvailable',
++    ],
++},
++
++'AuthenticatorResponse': {
++    'cx': ['GetClientDataJSON'],
++},
++
++'AuthenticatorAttestationResponse': {
++    'cx': ['GetAttestationObject', 'GetAuthenticatorData', 'GetPublicKey'],
++},
++
++'AuthenticatorAssertionResponse': {
++    'cx': ['GetAuthenticatorData', 'GetSignature', 'GetUserHandle'],
+ },
+ 
+ 'CredentialsContainer': {
+diff --git a/components/script_bindings/webidls/Credential.webidl b/components/script_bindings/webidls/Credential.webidl
+index 9cc8580e61e44988e6bdd4188dd6f57ac2faafab..78b1206147f2d356cf2a79b215881fc6f60b7b81 100644
+--- a/components/script_bindings/webidls/Credential.webidl
++++ b/components/script_bindings/webidls/Credential.webidl
+@@ -12,5 +12,4 @@ interface Credential {
+   readonly attribute USVString id;
+   readonly attribute DOMString type;
+   static Promise<boolean> isConditionalMediationAvailable();
+-  static Promise<undefined> willRequestConditionalCreation();
+ };
+diff --git a/components/script_bindings/webidls/CredentialsContainer.webidl b/components/script_bindings/webidls/CredentialsContainer.webidl
+index e9fd0e63fab608b7bd6df2c2c1396f24b59b6cac..63487ce7bf56e396176d7782a319eb375eb73fa0 100644
+--- a/components/script_bindings/webidls/CredentialsContainer.webidl
++++ b/components/script_bindings/webidls/CredentialsContainer.webidl
+@@ -27,6 +27,8 @@ dictionary CredentialRequestOptions {
+    // FIXME: This should be part of a partial dictionary, but that is not implemented yet
+    // From PasswordCredential.webidl
+    boolean password = false;
++   // From WebAuthentication.webidl
++   PublicKeyCredentialRequestOptions publicKey;
+ };
+ 
+ // https://www.w3.org/TR/credential-management-1/#dictdef-credentialcreationoptions
+@@ -36,6 +38,8 @@ dictionary CredentialCreationOptions {
+   // FIXME: This should be part of a partial dictionary, but that is not implemented yet
+   // From PasswordCredential.webidl
+   PasswordCredentialInit password;
++  // From WebAuthentication.webidl
++  PublicKeyCredentialCreationOptions publicKey;
+ };
+ 
+ // https://www.w3.org/TR/credential-management-1/#dictdef-credentialdata
+diff --git a/components/script_bindings/webidls/WebAuthentication.webidl b/components/script_bindings/webidls/WebAuthentication.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..f98a0c7d9aa9d6739be09a0ed0d3ffb1c7523aba
+--- /dev/null
++++ b/components/script_bindings/webidls/WebAuthentication.webidl
+@@ -0,0 +1,263 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++/*
++ * The origin of this IDL file is
++ * https://w3c.github.io/webauthn/
++ *
++ * Partial dictionaries are not implemented yet, so the extensions are listed in the dictionaries
++ * themselves.
++ */
++
++typedef DOMString Base64URLString;
++typedef long COSEAlgorithmIdentifier;
++
++// https://w3c.github.io/webauthn/#iface-pkcredential
++[Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
++interface PublicKeyCredential : Credential {
++  [SameObject, Throws] readonly attribute ArrayBuffer rawId;
++  [SameObject] readonly attribute AuthenticatorResponse response;
++  readonly attribute DOMString? authenticatorAttachment;
++  AuthenticationExtensionsClientOutputs getClientExtensionResults();
++  static Promise<boolean> isConditionalMediationAvailable();
++  [Throws] object toJSON();
++
++  static Promise<boolean> isUserVerifyingPlatformAuthenticatorAvailable();
++  static Promise<PublicKeyCredentialClientCapabilities> getClientCapabilities();
++  [Throws] static PublicKeyCredentialCreationOptions parseCreationOptionsFromJSON(
++      PublicKeyCredentialCreationOptionsJSON options);
++  [Throws] static PublicKeyCredentialRequestOptions parseRequestOptionsFromJSON(
++      PublicKeyCredentialRequestOptionsJSON options);
++};
++
++typedef record<DOMString, boolean> PublicKeyCredentialClientCapabilities;
++
++// https://w3c.github.io/webauthn/#iface-authenticatorresponse
++[Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
++interface AuthenticatorResponse {
++  [SameObject, Throws] readonly attribute ArrayBuffer clientDataJSON;
++};
++
++// https://w3c.github.io/webauthn/#iface-authenticatorattestationresponse
++[Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
++interface AuthenticatorAttestationResponse : AuthenticatorResponse {
++  [SameObject, Throws] readonly attribute ArrayBuffer attestationObject;
++  sequence<DOMString> getTransports();
++  [Throws] ArrayBuffer getAuthenticatorData();
++  [Throws] ArrayBuffer? getPublicKey();
++  COSEAlgorithmIdentifier getPublicKeyAlgorithm();
++};
++
++// https://w3c.github.io/webauthn/#iface-authenticatorassertionresponse
++[Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
++interface AuthenticatorAssertionResponse : AuthenticatorResponse {
++  [SameObject, Throws] readonly attribute ArrayBuffer authenticatorData;
++  [SameObject, Throws] readonly attribute ArrayBuffer signature;
++  [SameObject, Throws] readonly attribute ArrayBuffer? userHandle;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-registrationresponsejson
++dictionary RegistrationResponseJSON {
++  required DOMString id;
++  required Base64URLString rawId;
++  required AuthenticatorAttestationResponseJSON response;
++  DOMString authenticatorAttachment;
++  required AuthenticationExtensionsClientOutputs clientExtensionResults;
++  required DOMString type;
++};
++
++dictionary AuthenticatorAttestationResponseJSON {
++  required Base64URLString clientDataJSON;
++  required Base64URLString authenticatorData;
++  required sequence<DOMString> transports;
++  Base64URLString publicKey;
++  required COSEAlgorithmIdentifier publicKeyAlgorithm;
++  required Base64URLString attestationObject;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-authenticationresponsejson
++dictionary AuthenticationResponseJSON {
++  required DOMString id;
++  required Base64URLString rawId;
++  required AuthenticatorAssertionResponseJSON response;
++  DOMString authenticatorAttachment;
++  required AuthenticationExtensionsClientOutputs clientExtensionResults;
++  required DOMString type;
++};
++
++dictionary AuthenticatorAssertionResponseJSON {
++  required Base64URLString clientDataJSON;
++  required Base64URLString authenticatorData;
++  required Base64URLString signature;
++  Base64URLString userHandle;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialcreationoptionsjson
++dictionary PublicKeyCredentialCreationOptionsJSON {
++  required PublicKeyCredentialRpEntity rp;
++  required PublicKeyCredentialUserEntityJSON user;
++  required Base64URLString challenge;
++  required sequence<PublicKeyCredentialParameters> pubKeyCredParams;
++  unsigned long timeout;
++  sequence<PublicKeyCredentialDescriptorJSON> excludeCredentials = [];
++  AuthenticatorSelectionCriteria authenticatorSelection;
++  sequence<DOMString> hints = [];
++  DOMString attestation = "none";
++  sequence<DOMString> attestationFormats = [];
++  AuthenticationExtensionsClientInputsJSON extensions;
++};
++
++dictionary PublicKeyCredentialUserEntityJSON {
++  required Base64URLString id;
++  required DOMString name;
++  required DOMString displayName;
++};
++
++dictionary PublicKeyCredentialDescriptorJSON {
++  required DOMString type;
++  required Base64URLString id;
++  sequence<DOMString> transports;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialrequestoptionsjson
++dictionary PublicKeyCredentialRequestOptionsJSON {
++  required Base64URLString challenge;
++  unsigned long timeout;
++  DOMString rpId;
++  sequence<PublicKeyCredentialDescriptorJSON> allowCredentials = [];
++  DOMString userVerification = "preferred";
++  sequence<DOMString> hints = [];
++  AuthenticationExtensionsClientInputsJSON extensions;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialparameters
++dictionary PublicKeyCredentialParameters {
++  required DOMString type;
++  required COSEAlgorithmIdentifier alg;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialcreationoptions
++dictionary PublicKeyCredentialCreationOptions {
++  required PublicKeyCredentialRpEntity rp;
++  required PublicKeyCredentialUserEntity user;
++  required BufferSource challenge;
++  required sequence<PublicKeyCredentialParameters> pubKeyCredParams;
++  unsigned long timeout;
++  sequence<PublicKeyCredentialDescriptor> excludeCredentials = [];
++  AuthenticatorSelectionCriteria authenticatorSelection;
++  sequence<DOMString> hints = [];
++  DOMString attestation = "none";
++  sequence<DOMString> attestationFormats = [];
++  AuthenticationExtensionsClientInputs extensions;
++};
++
++dictionary PublicKeyCredentialEntity {
++  required DOMString name;
++};
++
++dictionary PublicKeyCredentialRpEntity : PublicKeyCredentialEntity {
++  DOMString id;
++};
++
++dictionary PublicKeyCredentialUserEntity : PublicKeyCredentialEntity {
++  required BufferSource id;
++  required DOMString displayName;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-authenticatorselectioncriteria
++dictionary AuthenticatorSelectionCriteria {
++  DOMString authenticatorAttachment;
++  DOMString residentKey;
++  boolean requireResidentKey = false;
++  DOMString userVerification = "preferred";
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialrequestoptions
++dictionary PublicKeyCredentialRequestOptions {
++  required BufferSource challenge;
++  unsigned long timeout;
++  DOMString rpId;
++  sequence<PublicKeyCredentialDescriptor> allowCredentials = [];
++  DOMString userVerification = "preferred";
++  sequence<DOMString> hints = [];
++  AuthenticationExtensionsClientInputs extensions;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-publickeycredentialdescriptor
++dictionary PublicKeyCredentialDescriptor {
++  required DOMString type;
++  required BufferSource id;
++  sequence<DOMString> transports;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-authenticationextensionsclientinputs
++dictionary AuthenticationExtensionsClientInputs {
++  DOMString appid;
++  boolean credProps;
++  AuthenticationExtensionsPRFInputs prf;
++  AuthenticationExtensionsLargeBlobInputs largeBlob;
++};
++
++dictionary AuthenticationExtensionsClientInputsJSON {
++  DOMString appid;
++  boolean credProps;
++  AuthenticationExtensionsPRFInputsJSON prf;
++  AuthenticationExtensionsLargeBlobInputsJSON largeBlob;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-authenticationextensionsclientoutputs
++//
++// No output holds binary data yet, so the JSON form is the same.
++dictionary AuthenticationExtensionsClientOutputs {
++  boolean appid;
++  CredentialPropertiesOutput credProps;
++  AuthenticationExtensionsPRFOutputs prf;
++  AuthenticationExtensionsLargeBlobOutputs largeBlob;
++};
++
++// https://w3c.github.io/webauthn/#dictdef-credentialpropertiesoutput
++dictionary CredentialPropertiesOutput {
++  boolean rk;
++};
++
++// https://w3c.github.io/webauthn/#prf-extension
++dictionary AuthenticationExtensionsPRFValues {
++  required BufferSource first;
++  BufferSource second;
++};
++
++dictionary AuthenticationExtensionsPRFValuesJSON {
++  required Base64URLString first;
++  Base64URLString second;
++};
++
++dictionary AuthenticationExtensionsPRFInputs {
++  AuthenticationExtensionsPRFValues eval;
++  record<DOMString, AuthenticationExtensionsPRFValues> evalByCredential;
++};
++
++dictionary AuthenticationExtensionsPRFInputsJSON {
++  AuthenticationExtensionsPRFValuesJSON eval;
++  record<DOMString, AuthenticationExtensionsPRFValuesJSON> evalByCredential;
++};
++
++dictionary AuthenticationExtensionsPRFOutputs {
++  boolean enabled;
++};
++
++// https://w3c.github.io/webauthn/#sctn-large-blob-extension
++dictionary AuthenticationExtensionsLargeBlobInputs {
++  DOMString support;
++  boolean read;
++  BufferSource write;
++};
++
++dictionary AuthenticationExtensionsLargeBlobInputsJSON {
++  DOMString support;
++  boolean read;
++  Base64URLString write;
++};
++
++dictionary AuthenticationExtensionsLargeBlobOutputs {
++  boolean supported;
++};
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 201586c425a223391652cf4010d54c1283c76971..fdaf40683a40460281210640e9f4e2ba815a661a 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -13,6 +13,7 @@ pub mod geolocation;
+ pub mod input_events;
+ pub mod resources;
+ pub mod user_contents;
++pub mod virtual_authenticator;
+ pub mod webdriver;
+ 
+ use std::collections::HashMap;
+diff --git a/components/shared/embedder/virtual_authenticator.rs b/components/shared/embedder/virtual_authenticator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f7b14a5bff470e4a501c93817fc5cd4e4fb970d
+--- /dev/null
++++ b/components/shared/embedder/virtual_authenticator.rs
+@@ -0,0 +1,42 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#![allow(missing_docs)]
++
++//! The virtual authenticators that a WebDriver client can control.
++//! <https://w3c.github.io/webauthn/#sctn-automation>
++
++use serde::{Deserialize, Serialize};
++use webdriver::command::AuthenticatorParameters;
++pub use webdriver::command::AuthenticatorTransport;
++use webdriver::common::Credentials;
++use webdriver::error::ErrorStatus;
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub enum VirtualAuthenticatorCommand {
++    /// <https://w3c.github.io/webauthn/#sctn-automation-add-virtual-authenticator>
++    Add(AuthenticatorParameters),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-remove-virtual-authenticator>
++    Remove(String),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-add-credential>
++    AddCredential(String, Credentials),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-get-credentials>
++    GetCredentials(String),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-remove-credential>
++    RemoveCredential(String, String),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-remove-all-credentials>
++    RemoveAllCredentials(String),
++    /// <https://w3c.github.io/webauthn/#sctn-automation-set-user-verified>
++    SetUserVerified(String, bool),
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub enum VirtualAuthenticatorResponse {
++    Done,
++    /// The identifier of the new authenticator.
++    Added(String),
++    Credentials(Vec<Credentials>),
++}
++
++pub type VirtualAuthenticatorResult = Result<VirtualAuthenticatorResponse, ErrorStatus>;
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 1a5d1cf02f6aa61235640b1732f7e4de2e9aece2..11ab650ae5bbd241bd58d5dbae5f439936012686 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -22,6 +22,7 @@ use url::Url;
+ use webdriver::command::SetPermissionState;
+ use webdriver::error::ErrorStatus;
+ 
++use crate::virtual_authenticator::{VirtualAuthenticatorCommand, VirtualAuthenticatorResult};
+ use crate::{InputEvent, JSValue, JavaScriptEvaluationError, LoadStatus, ScreenshotCaptureError};
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+@@ -194,6 +195,11 @@ pub enum WebDriverScriptCommand {
+         group: String,
+         sender: GenericSender<Result<(), ErrorStatus>>,
+     },
++    /// <https://w3c.github.io/webauthn/#sctn-automation>
++    VirtualAuthenticator(
++        VirtualAuthenticatorCommand,
++        GenericSender<VirtualAuthenticatorResult>,
++    ),
+     DeleteCookie(String, GenericSender<Result<(), ErrorStatus>>),
+     ElementClear(String, GenericSender<Result<(), ErrorStatus>>),
+     ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
+diff --git a/components/shared/net/authenticator.rs b/components/shared/net/authenticator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..04687736d8a18aaf49e597f1f6ea39a4066c0be6
+--- /dev/null
++++ b/components/shared/net/authenticator.rs
+@@ -0,0 +1,114 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Messages to the authenticators that make and use public key credentials.
++//! <https://w3c.github.io/webauthn/#sctn-authenticator-model>
++
++use std::time::Duration;
++
++use embedder_traits::virtual_authenticator::{
++    AuthenticatorTransport, VirtualAuthenticatorCommand, VirtualAuthenticatorResult,
++};
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::{GenericCallback, GenericSender};
++
++/// ECDSA on the curve P-256 with SHA-256.
++/// <https://www.iana.org/assignments/cose/cose.xhtml#algorithms>
++pub const COSE_ALGORITHM_ES256: i32 = -7;
++
++/// Both [`ResidentKeyRequirement`](https://w3c.github.io/webauthn/#enum-residentKeyRequirement)
++/// and
++/// [`UserVerificationRequirement`](https://w3c.github.io/webauthn/#enum-userVerificationRequirement).
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub enum AuthenticatorRequirement {
++    Required,
++    Preferred,
++    Discouraged,
++}
++
++/// <https://w3c.github.io/webauthn/#enum-attachment>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub enum AuthenticatorAttachment {
++    Platform,
++    CrossPlatform,
++}
++
++/// <https://w3c.github.io/webauthn/#sctn-op-make-cred>
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct MakeCredentialRequest {
++    pub relying_party_id: String,
++    pub user_handle: Vec<u8>,
++    /// The COSE algorithms that the relying party accepts, the preferred one first.
++    pub algorithms: Vec<i32>,
++    pub excluded_credentials: Vec<Vec<u8>>,
++    pub attachment: Option<AuthenticatorAttachment>,
++    pub resident_key: AuthenticatorRequirement,
++    pub user_verification: AuthenticatorRequirement,
++    /// How long to wait for an authenticator that can complete the request.
++    pub timeout: Duration,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct NewCredential {
++    pub id: Vec<u8>,
++    pub authenticator_data: Vec<u8>,
++    pub attestation_object: Vec<u8>,
++    /// The public key, as a `SubjectPublicKeyInfo` structure.
++    pub public_key: Vec<u8>,
++    pub algorithm: i32,
++    pub transport: AuthenticatorTransport,
++    pub attachment: AuthenticatorAttachment,
++    /// Whether the credential is discoverable, if the authenticator tells.
++    pub is_resident: Option<bool>,
++}
++
++/// <https://w3c.github.io/webauthn/#sctn-op-get-assertion>
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct GetAssertionRequest {
++    pub relying_party_id: String,
++    /// <https://w3c.github.io/webauthn/#collectedclientdata-json-compatible-serialization-of-client-data>
++    pub client_data_json: Vec<u8>,
++    /// The credentials that can be used, or none for any discoverable credential.
++    pub allowed_credentials: Option<Vec<Vec<u8>>>,
++    pub user_verification: AuthenticatorRequirement,
++    /// How long to wait for an authenticator that can complete the request.
++    pub timeout: Duration,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct Assertion {
++    pub credential_id: Vec<u8>,
++    pub authenticator_data: Vec<u8>,
++    pub signature: Vec<u8>,
++    pub user_handle: Option<Vec<u8>>,
++    pub attachment: AuthenticatorAttachment,
++}
++
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub enum AuthenticatorError {
++    /// The authenticator already holds one of the excluded credentials.
++    InvalidState,
++    /// No authenticator completed the request in time.
++    NotAllowed,
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++pub enum AuthenticatorMsg {
++    MakeCredential(
++        Box<MakeCredentialRequest>,
++        GenericCallback<Result<NewCredential, AuthenticatorError>>,
++    ),
++    GetAssertion(
++        Box<GetAssertionRequest>,
++        GenericCallback<Result<Assertion, AuthenticatorError>>,
++    ),
++    /// Whether an authenticator of this device can verify the user.
++    /// <https://w3c.github.io/webauthn/#sctn-isUserVerifyingPlatformAuthenticatorAvailable>
++    HasUserVerifyingPlatformAuthenticator(GenericCallback<bool>),
++    /// A command from a WebDriver client.
++    VirtualAuthenticator(
++        VirtualAuthenticatorCommand,
++        GenericSender<VirtualAuthenticatorResult>,
++    ),
++}
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 6266bac133f1bcaea2cae18294130e87b1cf6875..983083f9fc3c3cb40fa1689c0da8117d59b90696 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -40,6 +40,7 @@ use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+ use servo_url::ServoUrl;
+ use uuid::Uuid;
+ 
++use crate::authenticator::AuthenticatorMsg;
+ use crate::response::RedirectTaint;
+ 
+ /// Identifies a pending asynchronous cookie operation initiated by the embedder.
+@@ -62,6 +63,7 @@ use crate::webtransport::{
+     WebTransportConnectOptions, WebTransportDomAction, WebTransportNetworkEvent,
+ };
+ 
++pub mod authenticator;
+ pub mod blob_url_store;
+ pub mod connection_allowlist;
+ pub mod cookie_context;
+@@ -915,6 +917,8 @@ pub enum CoreResourceMsg {
+     ),
+     /// Fetch a document that a navigation is expected to need soon.
+     StartNavigationalPrefetch(Box<NavigationalPrefetch>),
++    /// Create or use a public key credential.
++    Authenticator(AuthenticatorMsg),
+     /// Discard these prefetches of the document, or all of them.
+     DiscardNavigationalPrefetches(PipelineId, Option<Vec<RequestId>>),
+     /// Store a cookie for a given originating URL.
+diff --git a/components/webdriver_server/capabilities.rs b/components/webdriver_server/capabilities.rs
+index a44677b19ade3cbcc6e9155e325abe96173f22b7..9011f758ff113b0dd504d45b37a9e2354069003f 100644
+--- a/components/webdriver_server/capabilities.rs
++++ b/components/webdriver_server/capabilities.rs
+@@ -92,7 +92,7 @@ impl BrowserCapabilities for ServoCapabilities {
+         &mut self,
+         _: &serde_json::Map<std::string::String, Value>,
+     ) -> Result<bool, WebDriverError> {
+-        Err(WebDriverError::new(ErrorStatus::UnsupportedOperation, ""))
++        Ok(true)
+     }
+ 
+     fn webauthn_extension_uvm(
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index 1af2a9b16cb8ff1a814e5267157cd28767398e34..97b90830f6d61a808e06d6e2aec1850c1a60f32d 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -26,6 +26,9 @@ use base64::Engine;
+ use capabilities::ServoCapabilities;
+ use cookie::{CookieBuilder, Expiration, SameSite};
+ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
++use embedder_traits::virtual_authenticator::{
++    VirtualAuthenticatorCommand, VirtualAuthenticatorResponse,
++};
+ use embedder_traits::{
+     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
+     JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, LoadStatus,
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 677b20ba831bb08481349200fb0e9d0ae926d78b..8ea2a5592f41947babb3c265856fc14412fb554e 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -37,6 +37,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_async_clipboard_enabled",
+     "dom_canvas_capture_enabled",
+     "dom_composition_event_enabled",
++    "dom_credential_management_enabled",
+     "dom_entries_api_enabled",
+     "dom_event_timing_enabled",
+     "dom_exec_command_enabled",

@@ -1,0 +1,258 @@
+Subject: [PATCH] servo: Unload the old document before the new one starts
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 9f0b1fe76c21c7fa7403bc6abdbe4dcf021001a0..7888200282e98b2ad47dbde552a79f0b7dcdd9b7 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -749,6 +749,13 @@ pub(crate) struct Document {
+     active_parser_was_aborted: Cell<bool>,
+     /// Whether the unload event has already been fired.
+     fired_unload: Cell<bool>,
++    /// The times before and after the unload event, if the document that replaces this one has
++    /// not received them yet.
++    #[no_trace]
++    unload_event_times: Cell<Option<(CrossProcessInstant, CrossProcessInstant)>>,
++    /// Whether this document or the one that contains it is unloading before another document
++    /// replaces it.
++    is_still_current_while_unloading: Cell<bool>,
+     /// List of responsive images
+     responsive_images: DomRefCell<Vec<Dom<HTMLImageElement>>>,
+ 
+@@ -1183,9 +1190,12 @@ impl Document {
+             // Step 4.2. Clear window's map of active timers.
+             self.timers.clear();
+ 
+-            // Ensure the constellation discards all bfcache information for this document.
+-            let msg = ScriptToConstellationMessage::DiscardDocument;
+-            let _ = global_scope.script_to_constellation_chan().send(msg);
++            // Ensure the constellation discards all bfcache information for this document. It has
++            // none until another document has replaced this one, and then unloads it again.
++            if !self.is_still_current_while_unloading.get() {
++                let msg = ScriptToConstellationMessage::DiscardDocument;
++                let _ = global_scope.script_to_constellation_chan().send(msg);
++            }
+         }
+ 
+         // If any element has requested to open a control, we should hide all of them
+@@ -3499,12 +3509,8 @@ impl Document {
+             }));
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
+-    pub(crate) fn check_if_unloading_is_cancelled(
+-        &self,
+-        cx: &mut JSContext,
+-        recursive_flag: bool,
+-    ) -> bool {
++    /// Fire `beforeunload` in this document alone, and return whether it can be unloaded.
++    pub(crate) fn fire_before_unload(&self, cx: &mut JSContext) -> bool {
+         // TODO: Step 1, increase the event loop's termination nesting level by 1.
+         // Step 2
+         self.incr_ignore_opens_during_unload_counter();
+@@ -3544,21 +3550,30 @@ impl Document {
+                 .ok()
+                 .is_none_or(|allowed| allowed == AllowOrDeny::Allow);
+         }
++        self.decr_ignore_opens_during_unload_counter();
++        can_unload
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
++    /// Return whether the user lets this document and all documents in it be unloaded.
++    pub(crate) fn check_if_unloading_is_cancelled(&self, cx: &mut JSContext) -> bool {
++        self.incr_ignore_opens_during_unload_counter();
++        let mut can_unload = self.fire_before_unload(cx);
+         // Step 9
+-        if !recursive_flag {
+-            // `check_if_unloading_is_cancelled` might cause futher modifications to the DOM so collecting here prevents
+-            // a double borrow if the `IFrameCollection` needs to be validated again.
+-            let iframes: Vec<_> = self.iframes().iter().collect();
+-            for iframe in &iframes {
+-                // TODO: handle the case of cross origin iframes.
+-                let document = iframe.owner_document();
+-                can_unload = document.check_if_unloading_is_cancelled(cx, true);
+-                if !document.salvageable() {
+-                    self.salvageable.set(false);
+-                }
+-                if !can_unload {
+-                    break;
+-                }
++        // `check_if_unloading_is_cancelled` might cause futher modifications to the DOM so collecting here prevents
++        // a double borrow if the `IFrameCollection` needs to be validated again.
++        let iframes: Vec<_> = self.iframes().iter().collect();
++        for iframe in &iframes {
++            if !can_unload {
++                break;
++            }
++            // TODO: handle the case of cross origin iframes.
++            let Some(document) = iframe.content_document() else {
++                continue;
++            };
++            can_unload = document.check_if_unloading_is_cancelled(cx);
++            if !document.salvageable() {
++                self.salvageable.set(false);
+             }
+         }
+         // Step 10
+@@ -3748,14 +3763,13 @@ impl Document {
+         self.unload(cx, false);
+     }
+ 
+-    /// Fire pagehide while the outgoing Document is still the target of
+-    /// the WindowProxy. The later unload message observes page_showing
+-    /// already cleared and continues with the remaining cleanup steps.
++    /// Unload the outgoing Document while it is still the target of the WindowProxy. The later
++    /// unload message does not fire the events again.
+     fn hide_for_replacement(&self, cx: &mut JSContext) {
+         if self.page_showing.get() {
+-            self.incr_ignore_opens_during_unload_counter();
+-            self.hide_page(cx);
+-            self.decr_ignore_opens_during_unload_counter();
++            self.is_still_current_while_unloading.set(true);
++            self.unload(cx, false);
++            self.is_still_current_while_unloading.set(false);
+         }
+     }
+ 
+@@ -3794,6 +3808,22 @@ impl Document {
+         window_proxy.with_browsing_context_restored(|| self.unload(cx, true));
+     }
+ 
++    /// The documents of this event loop in the frames of this one.
++    fn child_documents(&self) -> Vec<DomRoot<Document>> {
++        self.iframes()
++            .iter()
++            .filter_map(|iframe| iframe.content_document())
++            .collect()
++    }
++
++    /// Unload this document and those of this event loop in it, because its container was removed.
++    fn unload_for_removal_with_descendants(&self, cx: &mut JSContext) {
++        self.unload_for_removal(cx);
++        for document in self.child_documents() {
++            document.unload_for_removal_with_descendants(cx);
++        }
++    }
++
+     /// The document that replaces this one, if it can know when this one was unloaded.
+     /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
+     fn new_document_for_unload_timing(&self) -> Option<DomRoot<Document>> {
+@@ -3834,26 +3864,29 @@ impl Document {
+                 cx,
+                 self.window.upcast(),
+                 atom!("unload"),
+-                EventBubbles::Bubbles,
+-                EventCancelable::Cancelable,
++                EventBubbles::DoesNotBubble,
++                EventCancelable::NotCancelable,
+             );
+             event.set_trusted(true);
+             let event_target = self.window.upcast::<EventTarget>();
+             let has_listeners = event_target.has_listeners_for(&atom!("unload"));
+             self.window.dispatch_event_with_target_override(cx, &event);
+             self.fired_unload.set(true);
+-            if let Some(new_document) = self.new_document_for_unload_timing() {
+-                let timing = new_document.navigation_timing();
+-                timing.unload_event_start.set(Some(unload_event_start));
+-                timing
+-                    .unload_event_end
+-                    .set(Some(CrossProcessInstant::now()));
+-            }
++            self.unload_event_times
++                .set(Some((unload_event_start, CrossProcessInstant::now())));
+             // Step 9
+             if has_listeners {
+                 self.salvageable.set(false);
+             }
+         }
++        if let Some((start, end)) = self.unload_event_times.get() &&
++            let Some(new_document) = self.new_document_for_unload_timing()
++        {
++            self.unload_event_times.set(None);
++            let timing = new_document.navigation_timing();
++            timing.unload_event_start.set(Some(start));
++            timing.unload_event_end.set(Some(end));
++        }
+         // TODO: Step 8, decrease the event loop's termination nesting level by 1.
+ 
+         // Step 13
+@@ -3866,7 +3899,12 @@ impl Document {
+                 // flag so that pageshow can fire on reactivation.
+                 // TODO: handle the case of cross origin iframes.
+                 if let Some(document) = iframe.content_document() {
+-                    document.unload(cx, true);
++                    let is_still_current = self.is_still_current_while_unloading.get();
++                    document
++                        .is_still_current_while_unloading
++                        .set(is_still_current);
++                    document.unload(cx, false);
++                    document.is_still_current_while_unloading.set(false);
+                     if !document.salvageable() {
+                         self.salvageable.set(false);
+                     }
+@@ -6433,6 +6471,8 @@ impl Document {
+             salvageable: Cell::new(true),
+             active_parser_was_aborted: Cell::new(false),
+             fired_unload: Cell::new(false),
++            unload_event_times: Default::default(),
++            is_still_current_while_unloading: Default::default(),
+             responsive_images: Default::default(),
+             connected_embeds: Default::default(),
+             connected_clip_paths: Default::default(),
+@@ -9863,7 +9903,17 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         }
+ 
+         // Step 11. Replace all with null within document.
++        //
++        // Other browsers unload the frames that this removes before it returns.
++        let child_documents: Vec<_> = if compat!(compat_removed_frame_unload_enabled) {
++            self.child_documents()
++        } else {
++            Vec::new()
++        };
+         Node::replace_all(cx, None, self.upcast::<Node>());
++        for document in child_documents {
++            document.unload_for_removal_with_descendants(cx);
++        }
+ 
+         // Specs and tests are in a state of flux about whether
+         // we want to clear the selection when we remove the contents;
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 77d8b82b5a21d2552eb3cab65c1c795baa4e7feb..e20b46b2065bd8f6b6f5a09596d7f0eb56f31569 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -1618,7 +1618,7 @@ impl Navigation {
+             // The target has passed the constellation's origin and subtree
+             // checks. beforeunload runs before the noncancelable event.
+             let navigation = window.set_ongoing_navigation();
+-            if !window.Document().check_if_unloading_is_cancelled(cx, false) ||
++            if !window.Document().check_if_unloading_is_cancelled(cx) ||
+                 window.ongoing_navigation() != navigation ||
+                 history.traversal_entry(window, index, key).is_none()
+             {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index f2f3e364446fde9600f4ae3c685d0e24b17eb495..09d04f387d06270bc0caad2a89d1a30dc39cda6b 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1182,7 +1182,7 @@ impl Window {
+         //
+         // Implemented by passing `false` into the method below
+         // Step 2. If the result of checking if unloading is canceled for toUnload is not "continue", then return.
+-        if !document.check_if_unloading_is_cancelled(cx, false) {
++        if !document.check_if_unloading_is_cancelled(cx) {
+             return;
+         }
+         // Step 3. Append the following session history traversal steps to traversable:
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index ee31bba7ae5a6899d75db0d0d7adb1d580839855..a63daf776dfb80fc13d5f98498fbf0463a14cffe 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -1365,7 +1365,7 @@ pub(crate) fn navigate_with_source(
+ 
+     // Step 24.1. Let unloadPromptCanceled be the result of checking if unloading
+     // is canceled for navigable's active document's inclusive descendant navigables.
+-    let unload_prompt_canceled = document.check_if_unloading_is_cancelled(cx, false);
++    let unload_prompt_canceled = document.check_if_unloading_is_cancelled(cx);
+     // Step 24.2. If unloadPromptCanceled is not "continue",
+     // or navigable's ongoing navigation is no longer navigationId:
+     if navigate_event
