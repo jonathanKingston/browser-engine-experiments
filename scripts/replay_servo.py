@@ -181,6 +181,8 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         repo = out / name
         if not repo.exists():
             checkout(repo, sources / name if sources else url, pins[name])
+            # Each stage writes the index twice. Its checksum takes longer than the patch.
+            git(repo, "config", "index.skipHash", "true")
         trees[name] = git(repo, "write-tree")
 
     base = {name: git(out / name, "rev-parse", "HEAD^{tree}") for name in repos}
@@ -193,15 +195,14 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         verify(out / name, pins[name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
         # apply --index updates only the named repositories. Check this patch's
-        # whitespace against its parent and the complete set of tree IDs at
-        # every step, without rescanning all the other working directories.
+        # whitespace and the complete set of tree IDs at every step, without
+        # rescanning all the working directories.
         for name, patch in stage["files"].items():
             if patch in historical:
                 subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
                                cwd=out / name, input=historical[patch], check=True)
             else:
                 git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
-            git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
             raise ValueError(f"Wrong staged tree after {stage['name']}")
