@@ -2,8 +2,6 @@
 
 `blocksbelowfloats` is another part of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139). Ordinary blocks reuse their last layout if nothing in them changed. In a formatting context with a float, none of them did, however far away the float was. After one 20px float, any small change to a page of 8,000 sections laid out all of them again.
 
-The patch is not here yet. Its last WPT run is still to be done.
-
 ## How it works
 
 A layout next to floats reads them in few places. Each of them now notes how high up it looked. If a block without floats only looked below all of the floats that were there, its layout is the same as without floats, and it is kept. It can be used again if it would still only look below all floats from its new position.
@@ -38,6 +36,21 @@ Before is the series through `firstletterfloat` with `blockrebuild`, and after a
 - All 17,952 comparisons of the check page are equal, before and after.
 - On 3,600 fuzz pages from other seeds, the same two fail before and after. `canvas-4210` hangs and `dom-4357` has a stale layout.
 - `layout-2226` had a stale layout once in the checking build. With eight copies at once it fails in 5 of 1,195 runs before and 17 of 1,199 after. It has no floats and does not get to the new code. The cause is an image that finishes decoding between the two layouts that are compared. A page with only that image fails in 78 of 600 runs before and 80 of 600 after. When both pages wait for the image, neither fails in 400 runs on either build.
+
+- WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom` differs on four of 14,356 pages. The counts are from repeated runs, some of the page and some of its whole directory:
+
+| Page | Fails before | Fails after |
+|---|---:|---:|
+| `flexbox-align-self-baseline-horiz-001b.xhtml` | 3 of 32 | 2 of 32 |
+| `flexbox-align-self-horiz-001-block.xhtml` | 1 of 20 | 0 of 20 |
+| `iframe-document-preserve.window.html` | 6 of 12 | 5 of 12 |
+| `moveBefore-legend-input-crash.html` | 0 of 24 | 0 of 24 |
+
+The last one timed out once in the full run after. The browser refused a mouse action of the test there, which none of the passing runs show, and the cause is not known. The page has no floats and does not get to the new code.
+
+An earlier full run had six pages that differ. Two of the four are the same. The others fail some of the time on both builds, except for `scroll-marker-focus-scroll-crash.html`, which timed out once before and never after.
+
+The timings, the fuzz pages and the checking build used `usvg` from before `svgusecycle` on both sides. The WPT runs in the table and in the saved comparison use the one at the end of the series.
 
 ## Timings
 
