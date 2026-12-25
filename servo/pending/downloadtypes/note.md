@@ -1,0 +1,1 @@
+**Download resources that no document can show.** A navigation to an unknown type such as `application/octet-stream` showed its bytes as text. Text types never download, whatever parameters they have.

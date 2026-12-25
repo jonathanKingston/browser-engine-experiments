@@ -1,0 +1,1 @@
+**Open pop-ups with the requested size and position.** The `width`, `height`, `left` and `top` [features](https://html.spec.whatwg.org/multipage/#set-up-browsing-context-features) of `window.open()` had no effect, so the new window kept the default size until script resized it. Drop when upstream supports them.

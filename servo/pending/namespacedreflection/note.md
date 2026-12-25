@@ -1,0 +1,1 @@
+**Do not write to a namespaced attribute through a reflected property.** Setting `img.width` changed an existing `x:width` attribute with the same local name, and no plain `width` was added. Send upstream.

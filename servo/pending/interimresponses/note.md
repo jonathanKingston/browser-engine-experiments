@@ -1,0 +1,1 @@
+**Report when interim responses arrive.** Add `firstInterimResponseStart` and `finalResponseHeadersStart` to `PerformanceResourceTiming`. This changes `hyper`, which now tells when a 1xx response arrives.

@@ -1,0 +1,1 @@
+**Follow the URL Standard for files, paths and hosts.** Correct 66 cases that `url` lists as known failures. Most are about `file:` URLs with a host or several slashes, and about paths that look like an authority. A path without a host also loses trailing spaces before a query or fragment, and an ASCII host with an invalid Punycode label is valid. This changes `url`.

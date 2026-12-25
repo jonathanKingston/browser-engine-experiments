@@ -1,0 +1,1 @@
+**Do not crash when a script freezes `adoptedStyleSheets`.** `preventExtensions()` recorded its failure in a copy of the result, and `Object.isExtensible()` crashed the page. Ladybird fixed the same crash. [How this and the next 22 fixes were found](notes/browser-fix-check.md). Send upstream.

@@ -1,0 +1,1 @@
+**Do not detect UTF-8 in undeclared pages.** Other browsers show such a page in the default encoding, so that authors notice the missing declaration. Files are still detected, as the specification suggests.

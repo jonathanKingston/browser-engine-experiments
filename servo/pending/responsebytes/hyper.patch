@@ -1,0 +1,145 @@
+Subject: [PATCH] hyper: Accept the response headers that other browsers accept
+
+Copyright (c) 2014-2026 Sean McArthur
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+diff --git a/src/ext/h1_low_status_code.rs b/src/ext/h1_low_status_code.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..76f0a082b287fb5e9ac92af95d4a5cf94584e1df
+--- /dev/null
++++ b/src/ext/h1_low_status_code.rs
+@@ -0,0 +1,7 @@
++/// The status code of an HTTP/1 response whose code is below 100.
++///
++/// Such a code is not valid, and an `http::StatusCode` cannot hold it. The response a client gets
++/// has the status `500 Internal Server Error` instead, and the code the server sent is in the
++/// extensions of the response.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct LowStatusCode(pub u16);
+diff --git a/src/ext/mod.rs b/src/ext/mod.rs
+index ba6886b835d056e0ed477cf6a26feb16090ef5c3..3d0092b06d091242f8f7588c752d3d4c8e7d96a4 100644
+--- a/src/ext/mod.rs
++++ b/src/ext/mod.rs
+@@ -49,6 +49,11 @@ use std::collections::HashMap;
+ #[cfg(feature = "http2")]
+ use std::fmt;
+ 
++#[cfg(all(feature = "http1", feature = "client"))]
++mod h1_low_status_code;
++#[cfg(all(feature = "http1", feature = "client"))]
++pub use h1_low_status_code::LowStatusCode;
++
+ #[cfg(any(feature = "http1", feature = "ffi"))]
+ mod h1_reason_phrase;
+ #[cfg(any(feature = "http1", feature = "ffi"))]
+diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
+index cf8021ae30611619ca5c24a2b3f88ef4d1b74c44..08be600abb00fb59d4214231ffe4f04fbf2eb514 100644
+--- a/src/proto/h1/io.rs
++++ b/src/proto/h1/io.rs
+@@ -179,6 +179,7 @@ where
+     where
+         S: Http1Transaction,
+     {
++        let mut ended = false;
+         loop {
+             if let Some(msg) = super::role::parse_headers::<S>(
+                 &mut self.read_buf,
+@@ -221,7 +222,24 @@ where
+                     self.partial_len = None;
+                 }
+             }
+-            if ready!(self.poll_read_from_io(cx)).map_err(crate::Error::new_io)? == 0 {
++            let can_end = S::is_client() && !ended && !self.read_buf.is_empty();
++            let read = match ready!(self.poll_read_from_io(cx)) {
++                // Many servers end a TLS connection without a `close_notify` alert.
++                Err(error) if can_end && error.kind() == io::ErrorKind::UnexpectedEof => 0,
++                result => result.map_err(crate::Error::new_io)?,
++            };
++            if read == 0 {
++                // Browsers take the end of the connection as the end of a response's headers.
++                if can_end {
++                    trace!("parse eof, ending the headers");
++                    ended = true;
++                    if !self.read_buf.ends_with(b"\n") {
++                        self.read_buf.extend_from_slice(b"\r\n");
++                    }
++                    self.read_buf.extend_from_slice(b"\r\n");
++                    self.partial_len = None;
++                    continue;
++                }
+                 trace!("parse eof");
+                 return Poll::Ready(Err(crate::Error::new_incomplete()));
+             }
+diff --git a/src/proto/h1/role.rs b/src/proto/h1/role.rs
+index 6c05ad476316458ca5afefb530800b7235ce6157..eebe7fc6794485c68bcd3e08e3c06703ea7a90ce 100644
+--- a/src/proto/h1/role.rs
++++ b/src/proto/h1/role.rs
+@@ -1047,7 +1047,7 @@ impl Http1Transaction for Client {
+                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
+                 };
+-            let (len, status, reason, version, headers_len) = {
++            let (len, status, low_code, reason, version, headers_len) = {
+                 let mut headers: SmallVec<
+                     [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
+                 > = match ctx.h1_max_headers {
+@@ -1069,7 +1069,14 @@ impl Http1Transaction for Client {
+                                 return Err(Parse::TooLarge);
+                             }
+                         }
+-                        let status = StatusCode::from_u16(res.code.expect("httparse completed"))?;
++                        let code = res.code.expect("httparse completed");
++                        // RFC 9110 has a client treat an invalid status code as a 5xx one.
++                        let status = if code < 100 {
++                            StatusCode::INTERNAL_SERVER_ERROR
++                        } else {
++                            StatusCode::from_u16(code)?
++                        };
++                        let low_code = (code < 100).then_some(code);
+ 
+                         let reason = {
+                             let reason = res.reason.expect("httparse completed");
+@@ -1088,13 +1095,13 @@ impl Http1Transaction for Client {
+                         };
+                         record_header_indices(bytes, res.headers, &mut headers_indices)?;
+                         let headers_len = res.headers.len();
+-                        (len, status, reason, version, headers_len)
++                        (len, status, low_code, reason, version, headers_len)
+                     }
+                     Ok(httparse::Status::Partial) => return Ok(None),
+                     Err(httparse::Error::Version) if ctx.h09_responses => {
+                         trace!("Response.parse accepted HTTP/0.9 response");
+ 
+-                        (0, StatusCode::OK, None, Version::HTTP_09, 0)
++                        (0, StatusCode::OK, None, None, Version::HTTP_09, 0)
+                     }
+                     Err(e) => return Err(e.into()),
+                 }
+@@ -1183,6 +1190,10 @@ impl Http1Transaction for Client {
+                 extensions.insert(header_order);
+             }
+ 
++            if let Some(low_code) = low_code {
++                extensions.insert(crate::ext::LowStatusCode(low_code));
++            }
++
+             if let Some(reason) = reason {
+                 // Safety: httparse ensures that only valid reason phrase bytes are present in this
+                 // field.

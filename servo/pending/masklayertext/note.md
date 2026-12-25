@@ -1,0 +1,1 @@
+**Serialize every layer and box of `mask`.** The text ended at the first layer with only initial values, so `none, url(a.svg)` became `none`. `padding-box border-box` lost its second box, which clips differently, and `no-clip` got a needless `border-box`. Send upstream to Stylo.
