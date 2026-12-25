@@ -21,7 +21,7 @@ import sys
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from servo_score import PINS, RESULTS, reference, targets
+from servo_score import PINS, RESULTS, reference, settled, targets
 from setup import ROOT
 
 
@@ -114,8 +114,10 @@ def save_history(now, path=HISTORY):
     WPT gains tests all the time, so an older run lacks many of today's URLs. On the shared
     URLs a count only moves when a browser passes more of the same tests. Each run is also
     counted on the shared URLs of the priority set, the measure the dashboard leads with.
+    Tentative tests are left out, as in the rest of the dashboard.
     """
     inventory, browsers = reference()
+    inventory = settled(inventory)
     priority, _ = targets(browsers)
 
     def read(job):
@@ -165,7 +167,7 @@ def main():
         save_history(datetime.now(timezone.utc))
         return
     out = args.out
-    runs = build(reference()[0].keys())
+    runs = build(settled(reference()[0]).keys())
     if not runs:
         raise SystemExit("No public run could be read")
     out.mkdir(parents=True, exist_ok=True)

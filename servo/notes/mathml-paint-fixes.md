@@ -25,7 +25,7 @@ The entries were first built on the series through `quirksbodyscroll`, on Linux 
 
 One case is left. If author CSS overrides the hinted `height` and the attribute uses container units, a change of the container changes no style, nothing is repaired and the old ascent stays. `<mspace height="10cqh" style="height: 60px">` shows it.
 
-The same function resolves the lengths of `<mpadded>`, `linethickness` and the operator attributes. Those are stored when the box is built and nothing computes them again, so `<mpadded height="50cqh">` still uses the viewport after its first layout. This entry doesn't change that. It needs the same repair for math boxes and belongs in its own entry.
+The same function resolves the lengths of `<mpadded>`, `linethickness` and the operator attributes. Those are stored when the box is built and nothing computes them again, so `<mpadded height="50cqh">` still uses the viewport after its first layout. This entry doesn't change that. It needs the same repair for math boxes and belongs in its own entry. That entry is `mathcontainerlengths`, which also covers the `<mspace>` case above ([notes](math-container-lengths.md)).
 
 **`mathwidefraction`.** A fraction or a limit centers its content even when the content is wider than the box, so the content starts before the box. The line that holds the content was made as wide as the content and started at the box's edge. It reached past the content by as much as the content started early. The line now ends where the content ends.
 

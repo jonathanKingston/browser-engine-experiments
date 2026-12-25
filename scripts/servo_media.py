@@ -57,9 +57,10 @@ def counts(data, inventory, browsers):
     return [{"name": name, **{key: row[key] for key in keys}} for name, row in rows.items()]
 
 
-def load(inventory, browsers):
-    """Return the summary for the dashboard."""
+def load(inventory, browsers, keep=dict):
+    """Return the summary for the dashboard, which passes a filter to leave some tests out."""
     data = json.loads(gzip.decompress(MEDIA.read_bytes()))
+    data.update({backend: keep(data[backend]) for backend in BACKENDS})
     return {"stage": data["stage"], "os": data["platform"]["os"],
             "areas": counts(data, inventory, browsers)}
 

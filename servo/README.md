@@ -2091,6 +2091,8 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 2006. **Answer `checkVisibility({contentVisibilityAuto: true})` for skipped contents.** The step was left out of `checkvisibility` because nothing was skipped for `content-visibility: auto` then. Since `skippedauto` layout skips the contents of an `auto` element that the last rendering update did not find relevant to the user, and of one it has not checked yet. The method now returns false under such an ancestor. Drop when upstream implements the step.
 2007. **Show a hyphen where a word breaks at a soft hyphen.** Lines could already break at `&shy;`, but nothing was drawn there. Now the line ends with a hyphen, and a piece only stays on the line if its hyphen fits too. The hyphen counts as the soft hyphen character for selections and ranges. With `overflow-wrap`, a piece that fits exactly can still leave its hyphen outside. `hyphenate-character-001.html` only passed because nothing was drawn, and passes again with `hyphensproperty`. Drop when upstream draws the hyphen ([servo/servo#42641](https://github.com/servo/servo/issues/42641)).
 2008. **Support `hyphens` and `hyphenate-character`.** `hyphens: none` stops breaks at soft hyphens, and `hyphenate-character` replaces the hyphen that is drawn. There are no hyphenation dictionaries, so `auto` only breaks at soft hyphens, like `manual`. Set `layout_css_hyphens_enabled` to turn the properties on. It is on with experimental features. Drop when upstream supports them.
+2009. **Override only the inline styles that set `clip-path` in SVG images.** `svgclipshapes` gave every element without a clip a new `style` attribute when any inline style in the image had `clip-path`, each time the image was serialized. An inline style only affects its own element, so check each one by itself. A `<style>` element still affects them all. [Speedometer's stock chart](notes/speedometer-baseline.md#svgclipinline-and-capsgroupcheck) sets `clip-path` inline.
+2010. **Ask the font group for `font-variant-caps` before its fonts.** Since `fontvariantcaps`, choosing the font of a character read the value from each font it tried. Layout threads share the fonts, and [the TipTap editor in Speedometer](notes/speedometer-baseline.md#svgclipinline-and-capsgroupcheck) got slower. Every font of a group has the group's value, so skip the check when that is `normal`.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -2421,7 +2423,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. The Acid2 picture passes from stage 1741 on. Acid3 fails for [a cause outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
@@ -2448,7 +2450,7 @@ Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
-Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Add `--webrtc libwebrtc` to build with [libwebrtc](notes/webrtc-libwebrtc.md) instead of `rtc`, saved as `STAGE-libwebrtc`, and give `servo_wpt.py` the same option. Add `--optimized` to build with Servo's own release settings, which takes longer, and save the binary as `STAGE-optimized`. Use it for timings. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. From `rtclibnotices` on, builds use [libwebrtc](notes/webrtc-libwebrtc.md) for WebRTC. That downloads a prebuilt library, and on Linux `LIBWEBRTC_CXX` must name clang 21.1 or later. Add `--webrtc rtc` to build with `rtc` instead, saved as `STAGE-rtc`, and give `servo_wpt.py` the same option. Earlier stages, sanitizer builds and the build workflows still use `rtc`. Each report records libwebrtc, and a pair can’t mix the two, so a pair that starts before that stage needs `--webrtc rtc` for both. Add `--optimized` to build with Servo's own release settings, which takes longer, and save the binary as `STAGE-optimized`. Use it for timings. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
@@ -2810,6 +2812,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 `python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
+The dashboard leaves out every URL with "tentative" in its path, for all browsers. WPT uses that word for tests that no agreed specification covers. The reports and tables in `results/` still count them, so their totals are higher than the dashboard's. The checks for flaky pages and for several processes keep them too, because their samples were drawn from all pages.
+
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
 The Speed section compares Speedometer 3 times with unpatched Servo. It reads `speedometer-baseline.json` and the table beside it in [`bench/compare`](bench/compare/compare.md). The JSON file names the last stage in the timed build, so the page can say how many stages came later. Replace both files together after a new run. [The note](notes/speedometer-baseline.md) has the method.
@@ -2821,6 +2825,8 @@ A chart beside the other browsers follows each of them over a year, with our lat
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
+It also charts each year's Interop score, from 2021 on, the way wpt.fyi works it out. Our score comes from the full runs. The scores of the other browsers, the public Servo nightlies and the lines that wpt.fyi published are in `results/interop-scores.json.xz`. `python3 scripts/servo_interop.py --scores` rewrites that file. Do that after `--save`, after the WPT pin moves, and now and then to extend the lines. Unlike the rest of the dashboard, these scores count tentative tests, because the official ones do. `scripts/servo_interop_scores.py` lists the other differences.
 
 The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. A readiness check on the dashboard shows them. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
@@ -3125,10 +3131,10 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | `linestartspace` | `block-in-inline-nested-001`\*, `block-in-inline-remove-005`\* and its two references\*, `remove-from-split-inline-5-ref`\*, `split-inner-inline-1`\* | An older bug that now shows, see below. |
 | `navigationcorp` | Five variants of `anonymous-iframe/embedding.tentative`, two of them\* | [They expect `<iframe credentialless>`](notes/pending-assertion-losses.md), which Servo ignores. |
 | `floatnegativemargin`, `firstline` | `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` | [Known losses](notes/css2-focus.md) |
-| `firstline` | `first-line-first-letter-pseudo-elements-003` | A line break inside inline MathML gives the second line the `::first-line` style. This is a bug. |
+| `firstline` | `first-line-first-letter-pseudo-elements-003` | The line around inline MathML gets the `::first-line` style of its block, which [MathML Core](https://w3c.github.io/mathml-core/#css-styling) rules out. The pending entry [`mathfirstline`](pending/mathfirstline/note.md) fixes it. |
 | `capturedeviceids` | `MediaDevices-enumerateDevices-not-allowed-camera` and `-mic` | [They passed because the list was always empty](notes/media-capture.md). |
 | `linkheadermodulepreload`, `linkheaderprefetch` | `link_header_modulepreload_deny`, `link_header_prefetch_as_document_deny`\* | [Servo never made the request before](notes/headers-modules-and-canvases.md). |
-| `visibilityhandler` | `adoption-agency-pagehide-reentrant-write`\* | See above. |
+| `frameunload` and `blankpagehide` together | `adoption-agency-pagehide-reentrant-write`\* | See above. `parserunload`, pending, [fixes it](notes/removed-frame-unload.md#writing-to-a-page-that-is-still-being-parsed). |
 | `emptyselect` | `contain-layout-select-001` | It hides the arrow with `appearance`, which Servo doesn't support. |
 | `locationhandling` | `scripted_click_location_assign_during_load` | It expects a scripted click to add a history entry, which the specification doesn't do. |
 | `forceloadattop` | `scrollIntoView-stuck` | Lost in that pair. The cause was not looked at. |
@@ -3136,7 +3142,7 @@ We ran the 33 lost pages six times at stages 1210, 1504, 1522 and 1561, with six
 | Probably `inlineblockarea` | `perform_actions/pointer_origin` | It points at an inline link around a block. That stage changed the area of such a link. |
 | Not isolated | `multicol-span-all-016`\*, `colr-glyph-composition` | |
 
-Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests put the space inside nested inline boxes and render the same as before.
+Stage 1210 drew text a fraction of a pixel off after a collapsed space. `linestartspace` fixed that at the start of a line, which changed the reference pages. The tests have a block inside an inline box and render the same as before, because the space before the block still kerned with the text after it. The pending entry [`blocklineshaping`](pending/blocklineshaping/note.md) fixes that.
 
 The other six pages are not repeatable losses. `zh-Big5-late` passed all 24 runs. The other five, `mousemove-between`, `text-transform-upperlower-103`, `redirect-keepalive.https.any`, `the-history-interface/001` and `image-animation-paused-exact-frame`, passed and failed on builds of the same stage.
 
@@ -3167,6 +3173,65 @@ We ran the 19 pages with a lost page, a lost assertion or a new severe status si
 * `getBoundingClientRect-shy.html` loses the assertion that a range from 1 to 7 includes the hyphen, and gains five others. Before `rangetextrects`, a range returned the boxes of the elements after it.
 
 The other five lost pages passed again on both stages, except `send-redirect.htm`, which is unstable on both.
+
+## Full run through stage 1756
+
+The [topanchormode report](results/full/topanchormode.json.xz) records 108,120 passes out of 128,648 URLs (84.04%), a net gain of 731 over stage 1605. The Chrome and Safari priority group rose from 90,712 to 91,275 of 95,184 (95.89%). It is the first saved full run on Servo `158dd1a988`. The run at stage 1605 used `875075355c`, so the difference includes two days of upstream changes. The rest of the setup is the same. No shard was interrupted.
+
+The build came from the series at `9721a975`. Its Servo tree, `4cb42e5936`, differs from the pinned one by one line wrap in `element.rs`, and its `usvg` tree by one argument in a test. The report names the pinned trees.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 108,120 | 753 | 22 | 20,528 |
+| Both Firefox and Safari | 94,029 | 90,745 | 519 | 11 | 3,284 |
+| Either Firefox or Safari | 112,894 | 105,282 | 663 | 21 | 7,612 |
+| Firefox | 109,281 | 102,995 | 582 | 14 | 6,286 |
+| Safari | 97,642 | 93,032 | 600 | 18 | 4,610 |
+| Both Chrome and Safari | 95,184 | 91,275 | 574 | 11 | 3,909 |
+
+The comparison spans 151 stages. The largest gain is 386 pages in `css/css-view-transitions`. Next are 52 in `css/css-box`, 40 in `service-workers/service-worker` and 37 in `connection-allowlist/tentative`. Across all URLs, 3,805 assertions gained a pass and 58 lost one. Timeouts went from 1,203 to 1,075. No URL has a new crash.
+
+We ran the 39 pages with a lost page, a lost assertion or a new severe status six times on stages 1605 and 1756. 12 of the 22 lost pages passed every round at stage 1605 and failed every round at stage 1756. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| `clip-path-shape-circle-001.svg`\*, `-002.svg`\* and `-005.svg`\*, `preconnect-in-early-hints.h2`\* | [The move to the new Servo](notes/rebase-158dd1a988.md) |
+| `websockets/unload-a-document/002.html` in three variants and `004.html?default`; `traverse-after-crossorigin-redirect`, `traverse-keeps-own-activation` and `traverse-to-entry-initiated-by-crossorigin` with `?store` | They want the old document back from the history. [`reloadedframes` loads it again](notes/history-timeouts.md#pages-that-need-the-old-document). That note names three of them, and the others fail in the same way. |
+| `frame-ancestors-from-serviceworker-cross-site.https.sub` | [Partitioned service workers](notes/storage-partitioning.md) |
+
+The other ten are not repeatable losses. `bidi-box-model-005`, `position-absolute-in-inline-002` and `paste.https.html?white-space=pre` passed all twelve runs. The rest pass and fail on builds of stage 1605 or 1756.
+
+Ten of the 14 new timeouts and errors repeated in every round. Of those pages, only `frame-ancestors-from-serviceworker-cross-site` passed before. `table-attribute.html` loses 24 assertions every time, also from the move to the new Servo.
+
+## Full run through stage 2008
+
+The [hyphensproperty report](results/full/hyphensproperty.json.xz) records 109,128 passes out of 128,648 URLs (84.83%), a net gain of 1,008 over stage 1756. The Chrome and Safari priority group rose from 91,275 to 91,962 of 95,184 (96.61%). Both runs used Servo `158dd1a988`, WPT `c154e12b61`, macOS arm64, experimental features, dummy media and the `rtc` build. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 109,128 | 1,036 | 28 | 19,520 |
+| Both Firefox and Safari | 94,029 | 91,386 | 649 | 8 | 2,643 |
+| Either Firefox or Safari | 112,894 | 106,245 | 981 | 18 | 6,649 |
+| Firefox | 109,281 | 103,871 | 894 | 18 | 5,410 |
+| Safari | 97,642 | 93,760 | 736 | 8 | 3,882 |
+| Both Chrome and Safari | 95,184 | 91,962 | 695 | 8 | 3,222 |
+
+The comparison spans 252 stages. The largest gains are 102 pages in `html/cross-origin-opener-policy`, 80 in `html-ruby-extensions`, 62 in `css/css-sizing` and 48 in `css/css-ruby`. Across all URLs, 3,235 assertions gained a pass and 46 lost one. Timeouts went from 1,075 to 1,027. No URL has a new crash.
+
+We ran the 42 pages with a lost page, a lost assertion or a new severe status six times on stages 1756 and 2008. 24 of the 28 lost pages passed every round at stage 1756 and failed every round at stage 2008. An asterisk marks pages that Chrome and Safari both pass.
+
+| Lost pages | Cause |
+|---|---|
+| Twelve in `html/canvas/*/layers/` | They passed by accident. Servo has no `beginLayer()`, and could not draw the SVG image in the reference either. `svgcanvas` draws it. |
+| `ruby-intrinsic-isize-002`\*, `ruby-justification-001`\*, `pseudo-first-line`, `line-clamp-026` | [Ruby layout](notes/ruby.md) |
+| `__secure.header.https`, `cross-origin-cookie-set`, `stateful-client-bounce.sub.https`, `stateless-client-bounce.sub.https` | [Third-party cookies are withheld](notes/third-party-cookies.md). |
+| `position-sticky-table-thead-top`\* | `positionedoffsetparent` |
+| `href-use-element`\*, `xml-lang-attribute.svg`\* | [They passed because nothing was drawn](notes/oldest-platform.md). The pending `svgusexlink` fixes the first. |
+| `grouping-pre-reftest-001`\* | Servo looks for a font with a glyph for the invisible U+202E, which makes the line taller. The pending `bidicontrolfont` is meant to fix it, but has not been tried on macOS. |
+
+The other four are not repeatable losses. `align-content-multicol` passed all twelve runs. `embedded-svg-document-fragment-does-not-scroll-parent.tentative`, `for-await-resolution-and-error.test262` and `mousemove-between` pass and fail on both stages.
+
+Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
 
 ## Pending patches together
 
