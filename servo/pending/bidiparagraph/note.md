@@ -1,0 +1,1 @@
+**Reopen bidi embeddings after a forced line break.** The bidi algorithm ends every embedding, isolate and override with its paragraph. CSS [starts them again](https://drafts.csswg.org/css-writing-modes/#bidi-embedding-breaks) in the next one, which Servo didn’t. Drop when upstream does this.

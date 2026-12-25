@@ -1,0 +1,171 @@
+Subject: [PATCH] servo: Follow three newer line breaking rules
+
+diff --git a/components/layout/flow/inline/line_breaker.rs b/components/layout/flow/inline/line_breaker.rs
+index d9ffe7182e9aecc77c09eaaa658d5c325986da0c..80a47a33eddc57f4daf4b31befb67bcfb757e8fd 100644
+--- a/components/layout/flow/inline/line_breaker.rs
++++ b/components/layout/flow/inline/line_breaker.rs
+@@ -7,6 +7,7 @@ use std::mem;
+ use std::ops::Range;
+ 
+ use icu_locale_core::LanguageIdentifier;
++use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak as LineBreakClass};
+ use icu_segmenter::LineSegmenter;
+ use icu_segmenter::iterators::LineBreakIterator;
+ use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
+@@ -25,7 +26,126 @@ use super::hyphens::SOFT_HYPHEN;
+ struct LineBreakCursor<'text> {
+     strictness: LineBreakStrictness,
+     words: LineBreakWordOption,
++    breaks: Peekable<TailoredLineBreaks<'text>>,
++}
++
++/// The line breaks of the segmenter, which follows an older version of the Unicode line breaking
++/// algorithm, with some rules of the current one. All offsets are ascending.
++struct TailoredLineBreaks<'text> {
++    text: &'text str,
+     breaks: Peekable<LineBreakIterator<'static, 'text, Utf8>>,
++    additional_breaks: Peekable<std::vec::IntoIter<usize>>,
++    /// Whether to keep the conjuncts of Indic scripts whole, where words can break anywhere.
++    keeps_conjuncts: bool,
++}
++
++impl<'text> TailoredLineBreaks<'text> {
++    fn new(
++        text: &'text str,
++        breaks: LineBreakIterator<'static, 'text, Utf8>,
++        strictness: LineBreakStrictness,
++        words: LineBreakWordOption,
++    ) -> Self {
++        // Breaks are already possible everywhere with `line-break: anywhere`.
++        let is_anywhere = strictness == LineBreakStrictness::Anywhere;
++        let additional_breaks = if is_anywhere {
++            Vec::new()
++        } else {
++            additional_line_breaks(text)
++        };
++        Self {
++            text,
++            breaks: breaks.peekable(),
++            additional_breaks: additional_breaks.into_iter().peekable(),
++            keeps_conjuncts: !is_anywhere && words == LineBreakWordOption::BreakAll,
++        }
++    }
++}
++
++impl Iterator for TailoredLineBreaks<'_> {
++    type Item = usize;
++
++    fn next(&mut self) -> Option<usize> {
++        if self.keeps_conjuncts {
++            while self
++                .breaks
++                .next_if(|offset| is_inside_conjunct(self.text, *offset))
++                .is_some()
++            {}
++        }
++        match (
++            self.breaks.peek().copied(),
++            self.additional_breaks.peek().copied(),
++        ) {
++            (Some(offset), Some(additional_offset)) => {
++                if offset <= additional_offset {
++                    self.breaks.next();
++                }
++                if additional_offset <= offset {
++                    self.additional_breaks.next();
++                }
++                Some(offset.min(additional_offset))
++            },
++            (Some(_), None) => self.breaks.next(),
++            (None, _) => self.additional_breaks.next(),
++        }
++    }
++}
++
++/// The line breaks that the segmenter lacks:
++///
++/// - LB19 and LB19a allow a break before an opening quotation mark and after a closing one between
++///   East Asian characters.
++/// - LB21a only prevents a break after a hyphen that follows a Hebrew letter if something other
++///   than a Hebrew letter comes next. That matters for soft hyphens.
++///
++/// <https://www.unicode.org/reports/tr14/#LB19a>
++fn additional_line_breaks(text: &str) -> Vec<usize> {
++    let mut result = Vec::new();
++    for (offset, mark) in
++        text.match_indices(['\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', SOFT_HYPHEN])
++    {
++        let end = offset + mark.len();
++        let class_before = text[..offset]
++            .chars()
++            .next_back()
++            .map(LineBreakClass::for_char);
++        let class_after = text[end..].chars().next().map(LineBreakClass::for_char);
++        if mark.starts_with(SOFT_HYPHEN) {
++            if class_before == Some(LineBreakClass::HebrewLetter) &&
++                class_after == Some(LineBreakClass::HebrewLetter)
++            {
++                result.push(end);
++            }
++            continue;
++        }
++        let is_east_asian = |class| {
++            matches!(
++                class,
++                Some(LineBreakClass::Ideographic | LineBreakClass::H2 | LineBreakClass::H3)
++            )
++        };
++        if is_east_asian(class_before) && is_east_asian(class_after) {
++            let is_opening = mark.starts_with(['\u{2018}', '\u{201C}']);
++            result.push(if is_opening { offset } else { end });
++        }
++    }
++    result
++}
++
++/// Whether a consonant after a virama follows, which belongs to the same cluster as the letter
++/// before the virama. This is rule GB9c.
++///
++/// <https://www.unicode.org/reports/tr29/#GB9c>
++fn is_inside_conjunct(text: &str, offset: usize) -> bool {
++    let (before, after) = text.split_at(offset);
++    let is_linked = before.trim_end_matches('\u{200D}').ends_with([
++        '\u{94D}', '\u{9CD}', '\u{ACD}', '\u{B4D}', '\u{C4D}', '\u{D4D}',
++    ]);
++    is_linked &&
++        after.starts_with(|character| {
++            GeneralCategory::for_char(character) == GeneralCategory::OtherLetter
++        })
+ }
+ 
+ /// Use at most one cursor per combination of CSS line breaking rules. The
+@@ -164,7 +284,7 @@ impl<'text> LineBreaker<'text> {
+             self.breakers.push(LineBreakCursor {
+                 strictness,
+                 words,
+-                breaks: breaks.peekable(),
++                breaks: TailoredLineBreaks::new(self.text, breaks, strictness, words).peekable(),
+             });
+             self.breakers.len() - 1
+         });
+@@ -213,6 +333,20 @@ mod test {
+         assert_eq!(breakers.breakers.len(), 2);
+     }
+ 
++    #[test]
++    fn quotation_marks_and_hebrew_hyphens() {
++        let in_text = |text: &str, option| {
++            let mut breakers = LineBreaker::new(text, None);
++            breaks(&mut breakers, option, 0..text.len() as u32)
++        };
++        let normal = LineBreakWordOption::Normal;
++        assert_eq!(in_text("中”中", normal), [6]);
++        assert_eq!(in_text("中“中", normal), [3]);
++        assert!(in_text("a”中", normal).is_empty());
++        assert_eq!(in_text("א\u{AD}ב", normal), [4]);
++        assert_eq!(in_text("हिन्दी", LineBreakWordOption::BreakAll), [6]);
++    }
++
+     #[test]
+     fn switching_back_skips_intervening_breaks() {
+         let mut breakers = LineBreaker::new("abc def ghi", None);
