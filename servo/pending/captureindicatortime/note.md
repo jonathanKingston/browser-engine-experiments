@@ -1,0 +1,1 @@
+**Show the capture indicator for at least three seconds.** A page could open a camera and stop it again before anyone saw the indicator. It also stays when the tab closes in that time. See [the notes](notes/media-capture.md).

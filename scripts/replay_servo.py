@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,8 @@ from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
 WEBRTC = ("rtc", "libwebrtc")
+# Completes the libwebrtc backend, which builds have used by default since.
+LIBWEBRTC_STAGE = "rtclibnotices"
 HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
 
 
@@ -74,6 +77,8 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
+                  "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
 
 
@@ -243,8 +248,24 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def binary_name(stage, webrtc="rtc"):
-    return stage if webrtc == "rtc" else f"{stage}-{webrtc}"
+def default_webrtc(stage, pins=PINS, sanitizer=None):
+    names = ["base", *(item["name"] for item in pins["patches"])]
+    # Sanitizers can't check a prebuilt library.
+    if sanitizer or stage not in names or LIBWEBRTC_STAGE not in names[:names.index(stage) + 1]:
+        return "rtc"
+    return "libwebrtc"
+
+
+def binary_name(stage, webrtc=None, pins=PINS, optimized=False, sanitizer=None):
+    """Name a build after its stage, and after its WebRTC backend if that is not the default."""
+    backend = "" if webrtc in (None, default_webrtc(stage, pins, sanitizer)) else f"-{webrtc}"
+    return stage + backend + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else "")
+
+
+def built_webrtc(binary):
+    """Read the backend from a build. Only libwebrtc has the names of its field trials."""
+    with binary.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return "libwebrtc" if data.find(b"WebRTC-Bwe-") >= 0 else "rtc"
 
 
 def webrtc_features(webrtc):
@@ -266,8 +287,9 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
                         *webrtc_features(webrtc), "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc="rtc"):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None):
     engine = out / "servo"
+    webrtc = webrtc or default_webrtc(name, pins, sanitizer)
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
     # A quick build is enough to run tests. Timings need Servo's own release settings.
@@ -289,8 +311,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
     if sanitizer:
         # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
         built = engine / "target" / triple / "release"
-    binary = target / (binary_name(name, webrtc)
-                       + ("-optimized" if optimized else f"-{sanitizer}" if sanitizer else ""))
+    binary = target / binary_name(name, webrtc, pins, optimized, sanitizer)
     shutil.copy2(built / "servoshell", binary)
     print(binary)
 
@@ -318,8 +339,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
-    parser.add_argument("--webrtc", choices=WEBRTC, default="rtc",
-                        help="WebRTC backend to build. libwebrtc saves STAGE-libwebrtc")
+    parser.add_argument("--webrtc", choices=WEBRTC,
+                        help=f"WebRTC backend to build, by default libwebrtc from {LIBWEBRTC_STAGE} on and rtc "
+                             "before it. The other one is saved as STAGE-rtc or STAGE-libwebrtc")
     args = parser.parse_args()
     if args.sanitizer and args.optimized:
         parser.error("--sanitizer has its own build settings")
@@ -335,7 +357,7 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history, data)
     if args.lint:
-        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack, args.webrtc)
+        lint(out, source_pins(pins)[stage], args.jobs, pins, args.media_stack, args.webrtc or "rtc")
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized, sanitizer=args.sanitizer,
               webrtc=args.webrtc)

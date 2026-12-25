@@ -124,7 +124,7 @@ Then the gaps that nobody has claimed, starting with those that break navigation
 8. **`adoptedStyleSheets`.** Done by `adoptedstylesheets` (#432) in `servo/pending`. Page: `adopted-stylesheets`.
 9. **Number and range inputs with the keyboard.** Patched by `numberkeys` and `rangekeys`. Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
 10. **Closed `<select>` with the keyboard.** Patched by `selectkeys`. Pages: `select-type-letters`, `select-arrow-key`, `select-choice-is-valid`. Needs a WPT page.
-11. **Positions and hit testing of shapes inside `<svg>`.** Patched by the [eight entries](#shapes-inside-svg) that end in `svgintersection`. Pages: `svg-shape-rect`, `svg-shape-hit`.
+11. **Positions and hit testing of shapes inside `<svg>`.** Patched by the [eight entries](#shapes-inside-svg) that end in `svgintersection`. Pages: `svg-shape-rect`, `svg-shape-hit`. Text is patched by [five more entries](#text-inside-svg) in `servo/pending`.
 
 Then the gaps that one library or test suite showed:
 
@@ -243,7 +243,6 @@ We also compared 11 pages with Chromium at 5,929 points each. Six match at every
 
 These still differ from Chromium:
 
-* Text in an SVG has no rectangle and can’t be hit, because script can’t measure it.
 * The content of `foreignObject` isn’t laid out, so only its own box can be hit.
 * A shape drawn by `<use>` keeps the paint of the original element. A `fill` or `stroke` that it should inherit from the `<use>` doesn’t change where it can be hit.
 * A click on a link that is drawn by `<use>` doesn’t follow it. Links outside `<use>` work.
@@ -253,6 +252,36 @@ These still differ from Chromium:
 * A shape can’t be hit in the padding of the outer `<svg>`, where Servo doesn’t draw it.
 * Chromium limits enormous coordinates to about 33 million pixels. Servo doesn’t.
 * WebDriver refuses to click an `<a>` or `<g>` inside an SVG. It can click the shapes in them.
+
+## Text inside SVG
+
+Five entries in `servo/pending` cover the part of item 11 that was left: `svgtextanchor`, `svgpagefont`, `svgtextlength`, `svgtextbounds` and `svgtexthit`. They are one batch, built on `svgpagestyle`.
+
+SVG text was drawn at 16px in the default font whatever the page’s CSS said, and script couldn’t measure it. The first two entries draw it with the page’s fonts and `text-anchor`. The others ask the renderer that draws the text where each character is, and use the answer for the methods that measure text, for rectangles and for hit testing. Each `<text>` keeps its last layout, with everything it was made from, so a change to any of it measures again.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| WPT pages passed, of 3,106 with SVG | 2,205 | 2,246 |
+| WPT assertions passed on those pages | 19,923 | 24,178 |
+
+Of the new assertions, 3,996 are in one page, `pointer-events-fill-stroke-hittest.html`. Four pages are lost. All of them passed because something was missing on both sides of a comparison:
+
+* `use-element-animations.html` and `use-element-web-animations.html` need a separate animation in the copy that a `<use>` draws.
+* `text-font-face-load-image.html` needs `@font-face` inside an SVG image.
+* `getBoundingClientRect-svg.html` needs rectangles for a `Range` in SVG text.
+
+In 720 random changes to SVG text from script, no measurement or hit differed from new elements with the same content. Fourteen changes of style were drawn the same as a fresh page. `servo_fuzz.py --relayout` found the same two failures before and after, on 240 pages. We didn’t run the library apps again. Speedometer’s `React-Stockcharts-SVG` and `Charts-observable-plot` stay within the spread of ten runs.
+
+Two more entries follow. With `svgpagefont`, text whose page CSS names only fonts that are missing or still loading disappeared. That was our regression, and `svgfontfallback` fixes it. `svginheritstyle` leaves font properties that an element inherits out of the copy that is drawn. Drawing is still slower than before the text entries. With 1,000 labels and the `font` shorthand, a draw takes 75 ms of CPU without them, 95 ms with them, and 89 ms with `svginheritstyle`.
+
+In a quick build, measuring 1,000 labels takes about 0.2 seconds the first time. A hit test over them takes about 6 ms, from about 1 ms.
+
+These still differ from Chromium:
+
+* `text-transform`, `direction`, `text-orientation` and the sideways writing modes have no effect on SVG text. The renderer doesn’t support them.
+* `selectSubString()`, and `textLength` and `lengthAdjust` in script, are missing.
+* An animation of `startOffset` or `path` on a `<textPath>` has no effect.
+* With `textLength`, each chunk of text gets the length, not the whole element.
 
 ## Run it again
 
