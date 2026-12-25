@@ -734,3 +734,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [checkvisibilityauto](focused/checkvisibilityauto.json.gz) on `skippedauto` (recorded trees) | 1,806 / 2,198 (82.17%) | 1,811 / 2,198 (82.39%) | 5 | 0 | 2 | 0 | 10 | 0 | 0 | 0 | 0 | 0 |
 | [softhyphen](focused/softhyphen.json.gz) on `topanchormode` (recorded trees) | 15,658 / 18,507 (84.61%) | 15,673 / 18,507 (84.69%) | 16 | 1 | 13 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [hyphensproperty](focused/hyphensproperty.json.gz) on `softhyphen` (recorded trees) | 15,673 / 18,507 (84.69%) | 15,689 / 18,507 (84.77%) | 16 | 0 | 11 | 0 | 278 | 0 | 0 | 0 | 0 | 0 |
+| [svgclipinline – capsgroupcheck](focused/capsgroupcheck.json.gz) | 2,577 / 3,512 (73.38%) | 2,578 / 3,512 (73.41%) | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
