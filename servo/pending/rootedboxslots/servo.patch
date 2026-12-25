@@ -1,0 +1,171 @@
+Subject: [PATCH] servo: Root a boxed value in constant time
+
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 6a20ee27f9b95e8ab4018cf56b29ad9c9de8b49c..1010a3c22360b46b08a3f34d115ed49f0809ea08 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -81,6 +81,7 @@ use crate::dom::bindings::refcounted::{
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::trace_roots;
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::trace_rooted_boxes;
+ use crate::dom::bindings::utils::DOM_CALLBACKS;
+ use crate::dom::bindings::{principals, settings_stack};
+ use crate::dom::console::{Console, stringify_handle_value};
+@@ -1030,6 +1031,7 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
+ 
+     unsafe {
+         trace_roots(tr);
++        trace_rooted_boxes(tr);
+         trace_refcounted_objects(tr);
+         settings_stack::trace(tr);
+     }
+diff --git a/components/script_bindings/trace.rs b/components/script_bindings/trace.rs
+index 6fa7cd983a6e359275d3942b16b0066f2920f24c..a5cf8835bbae603fefd457c8a8ad1bea5ac5b9d6 100644
+--- a/components/script_bindings/trace.rs
++++ b/components/script_bindings/trace.rs
+@@ -2,12 +2,13 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::OnceCell;
++use std::cell::{OnceCell, RefCell};
+ use std::fmt::Display;
+ use std::hash::{BuildHasher, Hash};
+ use std::marker::PhantomData;
+ use std::mem;
+ use std::ops::{Deref, DerefMut};
++use std::ptr::NonNull;
+ 
+ use atomic_refcell::AtomicRefCell;
+ use crossbeam_channel::Sender;
+@@ -348,32 +349,90 @@ unsafe impl<Sink: XmlTokenSink + JSTraceable> CustomTraceable for XmlTokenizer<S
+ /// If you have an arbitrary number of DomObjects to root, use rooted_vec!.
+ /// If your needs are not covered by the previous options, use RootedTraceableBox.
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
+-pub struct RootedTraceableBox<T: JSTraceable + 'static>(js::gc::RootedTraceableBox<T>);
++pub struct RootedTraceableBox<T: JSTraceable + 'static> {
++    contents: NonNull<T>,
++    /// The index of `contents` in the [`RootedTraceables`] of this thread.
++    slot: usize,
++}
++
++/// The contents of every [`RootedTraceableBox`] of a thread. Bindings can make one for each item of
++/// a sequence, and drop them in any order, so adding and removing one takes constant time.
++#[derive(Default)]
++struct RootedTraceables {
++    slots: Vec<Option<NonNull<dyn JSTraceable>>>,
++    free_slots: Vec<usize>,
++}
++
++thread_local!(static ROOTED_TRACEABLES: RefCell<RootedTraceables> = RefCell::default());
++
++impl RootedTraceables {
++    fn add(&mut self, traceable: NonNull<dyn JSTraceable>) -> usize {
++        if let Some(slot) = self.free_slots.pop() {
++            self.slots[slot] = Some(traceable);
++            return slot;
++        }
++        self.slots.push(Some(traceable));
++        self.slots.len() - 1
++    }
++
++    fn remove(&mut self, slot: usize) {
++        self.slots[slot] = None;
++        self.free_slots.push(slot);
++    }
++}
++
++/// Trace the contents of every [`RootedTraceableBox`] of this thread.
++///
++/// # Safety
++/// tracer must point to a valid, non-null JS tracer object.
++pub unsafe fn trace_rooted_boxes(tracer: *mut JSTracer) {
++    ROOTED_TRACEABLES.with_borrow(|traceables| {
++        for traceable in traceables.slots.iter().flatten() {
++            unsafe { traceable.as_ref().trace(tracer) };
++        }
++    });
++}
+ 
+ unsafe impl<T: JSTraceable + 'static> JSTraceable for RootedTraceableBox<T> {
+     unsafe fn trace(&self, tracer: *mut JSTracer) {
+-        unsafe { self.0.trace(tracer) };
++        unsafe { (**self).trace(tracer) };
+     }
+ }
+ 
+ impl<T: JSTraceable + 'static> RootedTraceableBox<T> {
+     /// DomRoot a JSTraceable thing for the life of this RootedTraceableBox
+     pub fn new(traceable: T) -> RootedTraceableBox<T> {
+-        Self(js::gc::RootedTraceableBox::new(traceable))
++        Self::from_box(Box::new(traceable))
+     }
+ 
+     /// Consumes a boxed JSTraceable and roots it for the life of this RootedTraceableBox.
+     pub fn from_box(boxed_traceable: Box<T>) -> RootedTraceableBox<T> {
+-        Self(js::gc::RootedTraceableBox::from_box(boxed_traceable))
++        let contents = NonNull::from(Box::leak(boxed_traceable));
++        let slot = ROOTED_TRACEABLES.with_borrow_mut(|traceables| traceables.add(contents));
++        Self { contents, slot }
+     }
+ 
+     pub fn into_box(self) -> Box<T> {
+-        self.0.into_box()
++        let this = mem::ManuallyDrop::new(self);
++        unsafe { this.unroot() }
+     }
+ 
+     pub fn into_inner(self) -> T {
+         *self.into_box()
+     }
++
++    /// # Safety
++    /// This box must not be used or dropped afterwards.
++    unsafe fn unroot(&self) -> Box<T> {
++        ROOTED_TRACEABLES.with_borrow_mut(|traceables| traceables.remove(self.slot));
++        unsafe { Box::from_raw(self.contents.as_ptr()) }
++    }
++}
++
++impl<T: JSTraceable + 'static> Drop for RootedTraceableBox<T> {
++    fn drop(&mut self) {
++        drop(unsafe { self.unroot() });
++    }
+ }
+ 
+ impl<T> RootedTraceableBox<Heap<T>>
+@@ -382,7 +441,7 @@ where
+     T: GCMethods + Copy,
+ {
+     pub fn handle(&self) -> Handle<'_, T> {
+-        self.0.handle()
++        unsafe { Handle::from_raw((**self).handle()) }
+     }
+ }
+ 
+@@ -390,7 +449,7 @@ impl<T: JSTraceable + MallocSizeOf> MallocSizeOf for RootedTraceableBox<T> {
+     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+         // Briefly resurrect the real Box value so we can rely on the existing calculations.
+         // Then immediately forget about it again to avoid dropping the box.
+-        let inner = unsafe { Box::from_raw(self.0.ptr()) };
++        let inner = unsafe { Box::from_raw(self.contents.as_ptr()) };
+         let size = inner.size_of(ops);
+         mem::forget(inner);
+         size
+@@ -406,13 +465,13 @@ impl<T: JSTraceable + Default> Default for RootedTraceableBox<T> {
+ impl<T: JSTraceable> Deref for RootedTraceableBox<T> {
+     type Target = T;
+     fn deref(&self) -> &T {
+-        self.0.deref()
++        unsafe { self.contents.as_ref() }
+     }
+ }
+ 
+ impl<T: JSTraceable> DerefMut for RootedTraceableBox<T> {
+     fn deref_mut(&mut self) -> &mut T {
+-        self.0.deref_mut()
++        unsafe { self.contents.as_mut() }
+     }
+ }
+ 

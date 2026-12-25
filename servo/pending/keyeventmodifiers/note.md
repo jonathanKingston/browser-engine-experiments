@@ -1,0 +1,1 @@
+**Use the specified names of modifiers in event constructors.** They are `modifierCapsLock` and so on, and were `keyModifierStateCapsLock`. `getModifierState()` also knows `Hyper` and `Super`. Send upstream.
