@@ -367,7 +367,7 @@ What to know:
 * **GStreamer was only tested in its crate.** Two new tests there play frames through its player pipeline. All results here come from the dummy backend, and no browser was built with GStreamer.
 * **Opus is decoded as stereo.** The page can’t tell from the description whether stereo will come, and Chrome’s own test wants two channels.
 * **Simulcast** works with VP8. From a picture of 640×480, libwebrtc makes two streams at most, and from 1280×720 it makes three. With VP9 and AV1 it sends one, because Servo has no `scalabilityMode`.
-* **H.264 is not here.** The entry `rtch264` adds it on its own. With H.264 as well, 275 of the 430 pages passed. That was a trial on Linux, with the two adapters of libwebrtc and not with that entry.
+* **H.264 is not here.** [`rtch264`](webrtc-libwebrtc-platforms.md#h264) adds it, and gains seven more pages.
 * **Sample rates.** Servo accepts any `sampleRate` for an `AudioContext`. libwebrtc aborts when 10 ms of sound do not fit into its buffer, so sound above 192 kHz is not sent. Outside 3 to 768 kHz, Web Audio gets silence from a track, because its resampler panics at 0 Hz.
 
 These step 5 pages still fail:
@@ -376,8 +376,8 @@ These step 5 pages still fail:
 | --- | --- |
 | `RTCPeerConnection-capture-video.https.html` | `captureStream()` of a media element. |
 | `RTCPeerConnection-videoDetectorTest.html` | `requestVideoFrameCallback()`. |
-| `protocol/rtp-demuxing.html` | H.264. |
-| `protocol/h264-fmtp-modifies-level.https.html`, both parts of `protocol/h264-profile-levels.https.html` | H.264 and `requestVideoFrameCallback()`. |
+| `protocol/rtp-demuxing.html` | H.264. It passes with `rtch264`. |
+| `protocol/h264-fmtp-modifies-level.https.html`, both parts of `protocol/h264-profile-levels.https.html` | `requestVideoFrameCallback()`, once `rtch264` has added H.264. |
 | `RTCPeerConnection-remote-track-mute.https.html` | A track that mutes when the other side stops or closes without a new description. libwebrtc does not tell us. |
 | `RTCRtpSender-getStats.https.html` | Statistics of a stopped sender until the next description. libwebrtc drops them at once. |
 | `RTCRtpSender-maxFramerate.https.html` | `VideoTrackGenerator`. |

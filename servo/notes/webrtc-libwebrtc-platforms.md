@@ -118,29 +118,29 @@ What each build has, by its symbols:
 | Profiles | Baseline, Constrained Baseline and Main, and High 4:4:4 to receive | Constrained Baseline and High |
 | Packetization modes | 0 and 1 | 1 |
 | Also linked | FFmpeg’s decoders for AAC, MP3, FLAC, Vorbis, Opus and PCM, which its list of codecs names | All of libwebrtc’s Objective-C SDK, with H.265 and capturers for cameras and screens |
-| Release binary | 289.6 MB to 292.8 MB | 240.7 MB to 242.8 MB, without debug information |
+| Release binary | 290.0 MB to 293.2 MB | 240.7 MB to 242.8 MB, without debug information |
 
 * **Nothing uses what is also linked.** WebRTC only asks for H.264, and no code in Servo creates a capturer of the SDK. The other FFmpeg decoders cannot be left out without another archive, and the SDK is a single object file.
 * **macOS has no other decoder.** The archive has an adapter for FFmpeg there that offers H.264, but not the decoder behind it, so frames could never be shown.
 * **`servo:license`** shows the whole `LICENSE.md` of the archive with each choice. It has the notices of OpenH264 and FFmpeg, also for a build that has neither.
 
-The same 774 pages as for [the default](#default), before and after `rtch264`, on Linux x86_64 unless a row says macOS:
+The same 774 pages as for [the default](#default), before and after `rtch264`. It follows [the entries for audio and video](webrtc-gap-tracks.md#step-5-audio-and-video), so pictures are really sent:
 
 | Build | Pages | Assertions | Timeouts | Crashes |
 | --- | ---: | ---: | ---: | ---: |
-| Before | 443 / 774 | 4,938 / 6,733 | 46 | 0 |
-| H.264 on | 446 / 774 | 4,946 / 6,733 | 50 | 0 |
-| H.264 off | 443 / 774 | 4,938 / 6,733 | 46 | 0 |
-| macOS arm64, H.264 on | 446 / 774 | 4,945 / 6,733 | 50 | 0 |
-| macOS arm64, H.264 off | 443 / 774 | 4,938 / 6,733 | 46 | 0 |
+| Linux x86_64, before | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
+| Linux x86_64, H.264 on | 490 / 774 | 5,283 / 6,733 | 15 | 0 |
+| Linux x86_64, H.264 off | 483 / 774 | 5,271 / 6,733 | 15 | 0 |
 
-* **Gained:** `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`, `protocol/codecs-subsequent-offer.https.html` and `protocol/video-codecs.https.html`. Chrome and Safari pass all three. One more check passes in `protocol/h264-unidirectional-codec-offer.https.html`.
-* **Lost:** nothing. The four new timeouts are pages that used to stop because there was no H.264, and now wait for pictures. No media is sent yet.
+* **Gained:** `RTCRtpParameters-codec.html?interop-2026`, `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`, `protocol/additional-codecs.html`, `protocol/codecs-subsequent-offer.https.html`, `protocol/rtp-demuxing.html`, `protocol/video-codecs.https.html` and `simulcast/h264.https.html`. Chrome and Safari pass all seven.
+* **Lost:** nothing.
 * **Off:** every page and every assertion is as before.
-* **On macOS:** the same pages gain and time out, on a GitHub runner with macOS 15. VideoToolbox sends and receives the same profiles, so the check in `h264-unidirectional-codec-offer` finds nothing to test.
-* **Not from H.264:** a second run with H.264 passed the same 446 pages, but `RTCRtpTransceiver.https.html?interop-2026` timed out and took five checks with it. It waits for an ICE state of `connected`, which is sometimes `completed` by then. In a loop of the same steps, that happened about as often in the build before.
+* **Still failing:** `protocol/h264-fmtp-modifies-level.https.html` and both parts of `protocol/h264-profile-levels.https.html` need `requestVideoFrameCallback()`.
 
-Those pages negotiate H.264 but send no pictures. To test the codec, a separate program encoded and decoded 30 frames through the same adapters, at 1280×720, 640×360, 320×180 and 322×182, for each profile that can be sent. All of them came back, with luma off by less than 1 of 255 on average, on Linux x86_64 and on macOS arm64.
+What to know:
+
+* **VP8 stays first.** Pages only get H.264 if they or the other side prefer it.
+* **OpenH264 has limits.** It sends no picture with a side under 16 pixels, or with more than 9,437,184 pixels, where VP8 does. It writes an error to the terminal for each one. Odd sizes lose a row or a column. The next picture that fits is sent again.
 
 ## Default
 
