@@ -2482,6 +2482,19 @@ The [Servo build workflow](../.github/workflows/servo-build.yml) runs these step
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
+The [full WPT workflow](../.github/workflows/servo-full.yml) runs all six shards on two versions of the series, on GitHub's Linux runners. It takes hours, so keep it for changes that focused pairs can't cover:
+
+* Add the `servo-full` label to a pull request that lands many stages. It compares the last stage on the target branch with the last one on the pull request. Pending entries are not built, so land them on the branch first. Remove the label and add it again to repeat the run after a push.
+* Every Sunday it compares the last stage of eight days ago with the newest on `main`. To start from another stage, or from `base`, start it by hand.
+
+Both versions use the current Servo pin and the same runner. Every page with a loss then runs once more on both. The run summary lists the losses that repeated apart from those that did not, and neither fails the run. The reports are kept for 30 days. Compare them only with each other: the saved full runs come from macOS and the unmodified WPT server, so `servo_full.py --save` rejects these. To compare two builds made elsewhere, name the reports `STAGE-N.json` and pass their folder:
+
+```sh
+python3 scripts/servo_full.py --compare BEFORE AFTER DIR
+```
+
+With losses, the folder also needs `STAGE-N-again.json` for both builds. `--lost` prints the pages that shard N has to repeat.
+
 WPT's HTTP/2 server stalls once a page, or a connection shared by several pages, has sent it 65,535 bytes. Which pages then time out depends on the order of the run. New focused comparisons should use the [server fix](harness/README.md#http2-uploads-that-stall) on both sides, as the build workflow does:
 
 ```sh
