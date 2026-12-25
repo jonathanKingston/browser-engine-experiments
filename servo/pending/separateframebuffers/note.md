@@ -1,0 +1,1 @@
+**Keep the read and draw framebuffers of WebGL 2 apart.** Binding a framebuffer for reading and then for drawing changed what it was bound to, and deleting one that was bound for reading left it bound. Send upstream.
