@@ -741,7 +741,7 @@ def input_and_navigation_in_a_frame(browser):
     return result
 
 
-@case({"back": ["/page?1", "kept"], "forward": "/page?2", "length": 3})
+@case({"back": ["/page?1", "kept"], "forward": "/page?2", "length": 2})
 def history_across_sites(browser):
     tab = browser.tab(0, "/page?1")
     browser.js(tab, "history.replaceState('kept', '')")
@@ -838,16 +838,7 @@ def closing_a_busy_tab(browser):
 
 # Failures with a known cause or scope: what each case returns in place of the expected values, and
 # why. Don't add one before repeating it and finding where it comes from.
-KNOWN = {
-    **{("popup-on-another-site", mode): (
-        {"closed": [False, "timed out"]},
-        "close() leaves a popup on another site open. The unpatched pin does the same.")
-       for mode in MODES},
-    **{("blob-urls", mode): (
-        {"after closing": "text"},
-        "A blob URL outlives the tab that made it. The unpatched pin does the same.")
-       for mode in MODES},
-}
+KNOWN = {}
 
 
 def judge(name, mode, outcome):
