@@ -1,0 +1,1 @@
+**Place Arabic and Hebrew marks on a base without a script.** The shaper only positions marks from right to left if it knows such a script. Text like a dotted circle with a vowel sign has none, so the script now comes from the mark. Drop when upstream does this.

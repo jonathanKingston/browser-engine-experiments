@@ -1,0 +1,1 @@
+**Add letter spacing between whole letters only.** A letter with combining marks got the space more than once, or between its parts. It now goes after the last glyph of each grapheme cluster. Drop when upstream does this.

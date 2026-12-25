@@ -1,0 +1,1 @@
+**Continue iterating over highlights that change.** A `for` loop over `CSS.highlights` or a `Highlight` skipped or repeated entries if its body deleted some. Each entry now has a stable identifier that an iterator continues after. Drop when upstream does this.

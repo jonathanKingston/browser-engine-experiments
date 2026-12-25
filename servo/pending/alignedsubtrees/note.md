@@ -1,0 +1,1 @@
+**Align whole subtrees with `vertical-align: top` and `bottom`.** Contents that were raised or lowered inside such an inline box didn’t count for its height, so they could leave the line. Their height is now that of the [aligned subtree](https://drafts.csswg.org/css2/#aligned-subtree). Drop when upstream does this.

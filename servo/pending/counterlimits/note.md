@@ -1,0 +1,1 @@
+**Ignore a counter increment that goes past the limits.** The counter stopped at the largest or smallest integer. [CSS Lists](https://drafts.csswg.org/css-lists-3/#counter-properties) says that such an increment has no effect. Drop when upstream does this.
