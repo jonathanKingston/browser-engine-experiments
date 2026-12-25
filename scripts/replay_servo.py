@@ -85,6 +85,8 @@ CRATES = {
                    "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"),
     "url": Crate("https://github.com/servo/rust-url.git", "url", "2.5.9",
                  "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a", "url"),
+    "idna": Crate("https://github.com/servo/rust-url.git", "idna", "1.1.0",
+                  "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de", "idna"),
 }
 
 

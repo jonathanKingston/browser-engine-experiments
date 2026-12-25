@@ -1,0 +1,1 @@
+**End capture in every document of the origin when a permission is revoked.** `permissions.revoke()` and WebDriver only reached one document, so a frame or another tab kept its camera or microphone. An earlier “no” stays. See [the notes](notes/media-capture.md).
