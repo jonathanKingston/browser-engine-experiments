@@ -126,7 +126,6 @@ These entries come after steps 4 and 5 and fix part of [issue 475](https://githu
 
 What is left out:
 
-* Only the document that calls `permissions.revoke()` loses the permission. Another document of the same origin keeps its own answer, as everywhere in this Servo. The indicator’s button reaches them all.
 * There is no indicator on Android and OpenHarmony, whose shells have their own interface, or in headless mode. An embedder other than servoshell has to show the state itself.
 * If a script thread crashes, the indicator stays until the tab closes. In one process, the device can still be open then.
 * The button is not available in fullscreen. Escape brings the toolbar back.
@@ -147,6 +146,26 @@ What was checked besides:
 * Three new embedding tests cover the state that the embedder sees, stopping from the embedder, and a prompt whose page goes away. Each passed four times. All 41 tests of that file pass, each in its own process because Servo can only start once in one.
 * servoshell was run in a window under Xvfb. The indicator showed in the toolbar, on the tab and in fullscreen, and a click on it ended both tracks. A prompt closed when its page navigated. Without the entries it stayed over the next page.
 * A new unit test covers exact values for GStreamer. No real device was used.
+
+## Privacy gaps
+
+These entries fix what was left of the first list in [issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475). Everything was tried with fake devices and test signals only.
+
+### Revoking and the indicator
+
+* **`capturerevokeorigin`.** Revoking a permission now ends the capture in every document of the origin: frames, other tabs and other content processes. Before, only the document that called `permissions.revoke()`, or the one that WebDriver talks to, lost it. The others kept their own answer and went on. The specification [ends every live track](https://w3c.github.io/mediacapture-main/#track-ended) whose permission was revoked, and the [key of a permission](https://w3c.github.io/permissions/#dfn-permission-key) is the origin. Only a “yes” is taken back. A document in which the user said no keeps that answer.
+* **`captureindicatorredraw`.** servoshell only drew its toolbar again when something else in the window changed. A tab in the background could turn the camera on while the active page was idle, and **no indicator appeared at all**. It also stayed after the capture had ended. Now each change repaints the window.
+* **`captureindicatortime`.** The indicator stays for at least three seconds, also when the page stops the device at once or the tab closes. The specification [requires](https://w3c.github.io/mediacapture-main/#privacy-indicator-requirements) that the user can notice each time a device turns on, and suggests that time.
+
+The same 2,161 WPT pages ran on `hyphensproperty` and after each entry: `mediacapture-streams`, `mediacapture-record`, `permissions`, `webrtc`, and every other page that uses `getUserMedia` or shares code with it. Seven pages differed between some two runs. Repeated five times on three of the builds, five give one result everywhere, and `permissions-policy-opaque-origin-history` and `RTCRtpSender-maxFramerate` vary from run to run. So no result changed because of an entry. Four runs lost a page or a few when the machine ran out of memory, in the pages that open many windows. Three were made again. The new run of `captureclonesource` lost one page too, `played-loop.html`, which its comparison lists as a crash. `hyphensproperty` alone reaches 4.7 GB on those pages. WPT does not cover what the entries fix: we found no page that looks at revocation in another document, and none can see the browser’s window. The 404 pages of the [multiprocess check](multiprocess.md) give the same results in one process and in several.
+
+Checked besides, on `hyphensproperty` and with the entries, in one process and with `--multiprocess`:
+
+* Two tabs and a frame of one origin and a tab of another all capture. Script in one tab revokes the camera. Without the entries, the frame and the second tab go on, and `permissions.query()` still says “granted” there. With them, all three stop, each track gets `ended` once, the microphones go on, and the other origin is not affected. WebDriver does the same.
+* Navigating away, removing the frame and closing a tab leave the capture of the other tabs alone.
+* servoshell ran in a window under Xvfb. A tab in the background turned the fake camera on, stopped it, and used the microphone for an instant. Without the entries, the toolbar showed nothing until the tabs were switched, and then stayed on “Camera on” to the end. With them, each change showed, and the short capture was visible for three seconds.
+* A new embedding test covers revocation across tabs, and unit tests cover the minimum time.
+
 ## How the permission check works
 
 * `getUserMedia` asks for the microphone and then the camera, and opens nothing until both are allowed. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
@@ -175,7 +194,7 @@ The same pages also ran on a build with the GStreamer backend. It denied every r
 
 ## Still unsafe with real devices
 
-The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, and stays that way for now, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way. [Issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475) tracks the list below, and [five pending entries](#showing-and-stopping-capture) have shortened it.
+The preference `dom_media_devices_enabled` is what keeps pages away from real devices. It is still off by default with the entries for steps 4 and 5. **The experimental configuration turns it on**, and stays that way for now, so servoshell with `--enable-experimental-web-platform-features` can open a real camera or microphone once the user allows it. A crash used to stop captured video from playing with GStreamer. The pending entry `streamencoder` fixes it, so it no longer stands in the way. [Issue 475](https://github.com/jonathanKingston/browser-engine-experiments/issues/475) tracks the list below, and [later entries](#privacy-gaps) have shortened it.
 
 * **`enabled = false` does not turn the device off, and clones can defeat it.** With `trackenabled`, a disabled microphone is silent and a disabled camera is black. The device stays open and its light stays on. With GStreamer, a track and its clones share one source. If a page keeps an enabled clone, for example for a volume meter, the disabled original still carries sound. This was only tried with test signals. What was captured just before still arrives.
 * **`muted` is always false**, and no `mute` or `unmute` events fire. A device that is unplugged does not end its tracks either.
