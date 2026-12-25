@@ -1,0 +1,1 @@
+**Serialize `repeat()` in the `grid` shorthand with auto-flow.** With `auto-flow` on one axis, the shorthand wrote the explicit tracks of the other axis with no text when they contain `repeat()`. Drop when upstream Stylo serializes these.

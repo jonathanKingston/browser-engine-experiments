@@ -1,0 +1,1 @@
+**Let WebCodecs read and write shared memory.** The constructors and `copyTo()` methods of frames and chunks, and the `description` of a decoder, take a `SharedArrayBuffer` or a view on one. Its bytes are copied with atomics, because other threads can change them at any time. `SharedArrayBuffer` only exists in a cross-origin isolated page, see `crossoriginisolated`.

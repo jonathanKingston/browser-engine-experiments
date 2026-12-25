@@ -1,0 +1,1 @@
+**Load WOFF2 fonts with a small `totalSfntSize`.** The field is only a hint for the size of the buffer, but the font sanitizer rejects the font when the value is below the size of the table directory. The field is raised before the font is checked. Drop when the sanitizer ignores the field.

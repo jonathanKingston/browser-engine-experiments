@@ -1,0 +1,783 @@
+Subject: [PATCH] servo: Add ScriptProcessorNode
+
+diff --git a/components/media/audio/audio_node.rs b/components/media/audio/audio_node.rs
+index 92ffbdd3c922c13f61f9acda2c0b8b9f4bc90ea1..2722b5eda386a82e68cfcc5ba4acc2b4c4fd0277 100644
+--- a/components/media/audio/audio_node.rs
++++ b/components/media/audio/audio_node.rs
+@@ -27,6 +27,7 @@ use crate::media_element_source_node::MediaElementSourceNodeMessage;
+ use crate::oscillator_node::{OscillatorNodeMessage, OscillatorNodeOptions};
+ use crate::panner_node::{PannerNodeMessage, PannerNodeOptions};
+ use crate::param::{Param, ParamRate, ParamType, UserAutomationEvent};
++use crate::script_processor_node::{ScriptProcessorNodeMessage, ScriptProcessorNodeOptions};
+ use crate::stereo_panner::StereoPannerOptions;
+ use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
+ 
+@@ -51,7 +52,7 @@ pub enum AudioNodeInit {
+     OscillatorNode(OscillatorNodeOptions),
+     PannerNode(PannerNodeOptions),
+     PeriodicWave,
+-    ScriptProcessorNode,
++    ScriptProcessorNode(ScriptProcessorNodeOptions),
+     StereoPannerNode(StereoPannerOptions),
+     WaveShaperNode(WaveShaperNodeOptions),
+ }
+@@ -235,6 +236,11 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
+         false
+     }
+ 
++    /// Whether an offline context has to wait for script before it goes on.
++    fn is_waiting_for_script(&self) -> bool {
++        false
++    }
++
+     /// If we're the destination node, extract the contained data
+     fn destination_data(&mut self) -> Option<Chunk> {
+         None
+@@ -262,6 +268,7 @@ pub enum AudioNodeMessage {
+     MediaElementSourceNode(MediaElementSourceNodeMessage),
+     OscillatorNode(OscillatorNodeMessage),
+     PannerNode(PannerNodeMessage),
++    ScriptProcessorNode(ScriptProcessorNodeMessage),
+     SetChannelCount(u8),
+     SetChannelMode(ChannelCountMode),
+     SetChannelInterpretation(ChannelInterpretation),
+diff --git a/components/media/audio/lib.rs b/components/media/audio/lib.rs
+index ff3976fbb3b1d4295dcf6e8ec395fa0cd6c57b8d..40fd02b255c410cf154d2f66afa1e8ccc55c4dfc 100644
+--- a/components/media/audio/lib.rs
++++ b/components/media/audio/lib.rs
+@@ -48,6 +48,7 @@ pub mod panner_node;
+ pub mod param;
+ pub mod periodic_wave;
+ pub mod render_thread;
++pub mod script_processor_node;
+ pub mod sink;
+ pub mod stereo_panner;
+ pub mod wave_shaper_node;
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 546a93b1c70089a64a96fcede890ba7da7a1738f..dcc6e484337977b7abc6e82a407399f572519c5f 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -31,6 +31,7 @@ use crate::media_stream_source_node::MediaStreamSourceNode;
+ use crate::offline_sink::OfflineAudioSink;
+ use crate::oscillator_node::OscillatorNode;
+ use crate::panner_node::PannerNode;
++use crate::script_processor_node::ScriptProcessorNode;
+ use crate::sink::{AudioSink, AudioSinkError};
+ use crate::stereo_panner::StereoPannerNode;
+ use crate::wave_shaper_node::WaveShaperNode;
+@@ -164,6 +165,7 @@ pub struct AudioRenderThread {
+     pub muted: bool,
+     /// Suspensions from `OfflineAudioContext.suspend()`, by frame.
+     pub scheduled_suspends: BTreeMap<Tick, SuspendCallback>,
++    script_processors: Vec<NodeId>,
+     /// The source nodes that play. These end at some time, even if nothing is connected to them.
+     playing_sources: Vec<NodeId>,
+ }
+@@ -204,6 +206,7 @@ impl AudioRenderThread {
+             output_position,
+             muted: false,
+             scheduled_suspends: BTreeMap::new(),
++            script_processors: Vec::new(),
+             playing_sources: Vec::new(),
+         })
+     }
+@@ -249,6 +252,7 @@ impl AudioRenderThread {
+     fn create_node(&mut self, node_type: AudioNodeInit, ch: ChannelInfo) -> Option<NodeId> {
+         let mut needs_listener = false;
+         let mut is_dest = false;
++        let mut is_script_processor = false;
+         let node: Box<dyn AudioNodeEngine> = match node_type {
+             AudioNodeInit::AnalyserNode(input) => {
+                 // > The output may be left unconnected.
+@@ -277,6 +281,10 @@ impl AudioRenderThread {
+                 let reader = (self.reader_factory)(id, self.sample_rate);
+                 Box::new(MediaStreamSourceNode::new(reader.ok()?, ch))
+             },
++            AudioNodeInit::ScriptProcessorNode(options) => {
++                is_script_processor = true;
++                Box::new(ScriptProcessorNode::new(options, ch))
++            },
+             AudioNodeInit::OscillatorNode(options) => Box::new(OscillatorNode::new(options, ch)),
+             AudioNodeInit::ChannelMergerNode(options) => {
+                 Box::new(ChannelMergerNode::new(options, ch))
+@@ -308,6 +316,9 @@ impl AudioRenderThread {
+         if is_dest {
+             self.graph.add_extra_dest(id);
+         }
++        if is_script_processor {
++            self.script_processors.push(id);
++        }
+         Some(id)
+     }
+ 
+@@ -337,6 +348,15 @@ impl AudioRenderThread {
+         chunk
+     }
+ 
++    /// Whether script has to answer first. A device can't wait for script, but an offline context
++    /// can, so that its result doesn't depend on how long script takes.
++    fn is_waiting_for_script(&self) -> bool {
++        matches!(self.sink, Sink::Offline(_)) &&
++            self.script_processors
++                .iter()
++                .any(|id| self.graph.node_mut(*id).is_waiting_for_script())
++    }
++
+     fn set_mute(&mut self, val: bool) {
+         self.muted = val;
+     }
+@@ -418,7 +438,10 @@ impl AudioRenderThread {
+         };
+ 
+         'event_loop: loop {
+-            if self.sink.has_enough_data() || self.state == ProcessingState::Suspended {
++            if self.sink.has_enough_data() ||
++                self.state == ProcessingState::Suspended ||
++                self.is_waiting_for_script()
++            {
+                 // If we are not processing audio or
+                 // if we have already pushed enough data into the audio sink
+                 // we wait for messages coming from the control thread or
+diff --git a/components/media/audio/script_processor_node.rs b/components/media/audio/script_processor_node.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..621be6076361372257bffb043b1c1f5f8326d839
+--- /dev/null
++++ b/components/media/audio/script_processor_node.rs
+@@ -0,0 +1,163 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::any::Any;
++use std::collections::VecDeque;
++
++use malloc_size_of_derive::MallocSizeOf;
++
++use crate::audio_node::{AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo};
++use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
++
++/// The input of one `audioprocess` event.
++pub struct ScriptProcessorInput {
++    /// The number of the buffer, which its [`ScriptProcessorNodeMessage::SetOutput`] must have.
++    pub index: u64,
++    /// When the output is played, in seconds.
++    pub playback_time: f64,
++    pub channels: Vec<Vec<f32>>,
++}
++
++/// Gives script the input. It has to reply with [`ScriptProcessorNodeMessage::SetOutput`].
++pub type ScriptProcessorCallback = Box<dyn Fn(ScriptProcessorInput) + Send>;
++
++#[derive(MallocSizeOf)]
++pub struct ScriptProcessorNodeOptions {
++    /// The number of frames in each event. This is a multiple of the render quantum size.
++    pub buffer_size: usize,
++    pub input_channels: u8,
++    pub output_channels: u8,
++    #[ignore_malloc_size_of = "Fn"]
++    pub callback: ScriptProcessorCallback,
++}
++
++#[derive(MallocSizeOf)]
++pub enum ScriptProcessorNodeMessage {
++    /// The channels that script made from the input with the same index.
++    SetOutput(u64, Vec<Vec<f32>>),
++}
++
++/// The number of buffers after which the output of a buffer is played. One is for collecting the
++/// input, and the other gives script the time to process it.
++const LATENCY: u64 = 2;
++
++/// <https://webaudio.github.io/web-audio-api/#scriptprocessornode>
++#[derive(AudioNodeCommon)]
++pub(crate) struct ScriptProcessorNode {
++    channel_info: ChannelInfo,
++    options: ScriptProcessorNodeOptions,
++    /// The number of the buffer that is being filled and played.
++    index: u64,
++    /// The number of frames of that buffer that were processed.
++    offset: usize,
++    input: Vec<Vec<f32>>,
++    outputs: VecDeque<(u64, Vec<Vec<f32>>)>,
++    /// The number of events that script did not reply to yet.
++    pending: usize,
++}
++
++impl ScriptProcessorNode {
++    pub(crate) fn new(options: ScriptProcessorNodeOptions, channel_info: ChannelInfo) -> Self {
++        Self {
++            channel_info,
++            index: 0,
++            offset: 0,
++            input: Self::new_input(&options),
++            options,
++            outputs: VecDeque::new(),
++            pending: 0,
++        }
++    }
++
++    fn new_input(options: &ScriptProcessorNodeOptions) -> Vec<Vec<f32>> {
++        vec![Vec::with_capacity(options.buffer_size); options.input_channels as usize]
++    }
++
++    fn handle_message(&mut self, message: ScriptProcessorNodeMessage, _: f32) {
++        match message {
++            ScriptProcessorNodeMessage::SetOutput(index, channels) => {
++                self.pending = self.pending.saturating_sub(1);
++                self.outputs.push_back((index, channels));
++            },
++        }
++    }
++
++    /// The part of the output that is played now, which is silent if script was too slow.
++    fn current_output(&mut self) -> Block {
++        while self
++            .outputs
++            .front()
++            .is_some_and(|(index, _)| index + LATENCY < self.index)
++        {
++            self.outputs.pop_front();
++        }
++        let Some((_, channels)) = self
++            .outputs
++            .front()
++            .filter(|(index, _)| index + LATENCY == self.index)
++        else {
++            return Block::default();
++        };
++        let mut samples =
++            Vec::with_capacity(self.options.output_channels as usize * FRAMES_PER_BLOCK_USIZE);
++        for index in 0..self.options.output_channels as usize {
++            let end = samples.len() + FRAMES_PER_BLOCK_USIZE;
++            if let Some(part) = channels
++                .get(index)
++                .and_then(|channel| channel.get(self.offset..self.offset + FRAMES_PER_BLOCK_USIZE))
++            {
++                samples.extend_from_slice(part);
++            }
++            samples.resize(end, 0.);
++        }
++        if samples.is_empty() {
++            return Block::default();
++        }
++        Block::for_vec(samples)
++    }
++}
++
++impl AudioNodeEngine for ScriptProcessorNode {
++    fn node_type(&self) -> AudioNodeType {
++        AudioNodeType::ScriptProcessorNode
++    }
++
++    fn process(&mut self, inputs: Chunk, info: &BlockInfo) -> Chunk {
++        let block = &inputs.blocks[0];
++        for (index, channel) in self.input.iter_mut().enumerate() {
++            if block.is_silence() || index >= block.chan_count() as usize {
++                channel.resize(channel.len() + FRAMES_PER_BLOCK_USIZE, 0.);
++            } else {
++                channel.extend_from_slice(block.data_chan(index as u8));
++            }
++        }
++        let output = self.current_output();
++
++        self.offset += FRAMES_PER_BLOCK_USIZE;
++        if self.offset >= self.options.buffer_size {
++            // The output starts one whole buffer after the end of this one.
++            let start = info.frame.0 + (FRAMES_PER_BLOCK_USIZE + self.options.buffer_size) as u64;
++            let input = Self::new_input(&self.options);
++            self.pending += 1;
++            (self.options.callback)(ScriptProcessorInput {
++                index: self.index,
++                playback_time: start as f64 / info.sample_rate as f64,
++                channels: std::mem::replace(&mut self.input, input),
++            });
++            self.index += 1;
++            self.offset = 0;
++        }
++        Chunk::new(output)
++    }
++
++    fn is_waiting_for_script(&self) -> bool {
++        self.pending > 0
++    }
++
++    make_message_handler!(ScriptProcessorNode: handle_message);
++
++    fn into_any(self: Box<Self>) -> Box<dyn Any> {
++        self
++    }
++}
+diff --git a/components/script/dom/audio/audionode.rs b/components/script/dom/audio/audionode.rs
+index 7f4535e306aaf91700cc2d056a659b61c7a172bf..657a6246c5098326b47686701144d2e2cd851a2e 100644
+--- a/components/script/dom/audio/audionode.rs
++++ b/components/script/dom/audio/audionode.rs
+@@ -371,6 +371,13 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+                     "Cannot change channel count of a ChannelSplitterNode".into(),
+                 )));
+             },
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ScriptProcessorNode)
++                if value != self.channel_count.get() =>
++            {
++                return Err(Error::NotSupported(Some(
++                    "Cannot change the channel count of a ScriptProcessorNode".into(),
++                )));
++            },
+             // XXX We do not support any of the other AudioNodes with
+             // constraints yet. Add more cases here as we add support
+             // for new AudioNodes.
+@@ -437,6 +444,13 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+                     "Cannot change channel count mode of a ChannelSplitterNode".into(),
+                 )));
+             },
++            EventTargetTypeId::AudioNode(AudioNodeTypeId::ScriptProcessorNode)
++                if value != ChannelCountMode::Explicit =>
++            {
++                return Err(Error::NotSupported(Some(
++                    "Cannot change the channel count mode of a ScriptProcessorNode".into(),
++                )));
++            },
+             // XXX We do not support any of the other AudioNodes with
+             // constraints yet. Add more cases here as we add support
+             // for new AudioNodes.
+diff --git a/components/script/dom/audio/audioprocessingevent.rs b/components/script/dom/audio/audioprocessingevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ea8c2a363963fb7263cdd57f6e0d44ab5c9ae87
+--- /dev/null
++++ b/components/script/dom/audio/audioprocessingevent.rs
+@@ -0,0 +1,115 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::audio::audiobuffer::AudioBuffer;
++use crate::dom::bindings::codegen::Bindings::AudioProcessingEventBinding::{
++    AudioProcessingEventInit, AudioProcessingEventMethods,
++};
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::window::Window;
++
++/// <https://webaudio.github.io/web-audio-api/#AudioProcessingEvent>
++#[dom_struct]
++pub(crate) struct AudioProcessingEvent {
++    event: Event,
++    playback_time: f64,
++    input_buffer: Dom<AudioBuffer>,
++    output_buffer: Dom<AudioBuffer>,
++}
++
++impl AudioProcessingEvent {
++    /// An `audioprocess` event for a `ScriptProcessorNode`.
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        playback_time: f64,
++        input_buffer: &AudioBuffer,
++        output_buffer: &AudioBuffer,
++    ) -> DomRoot<AudioProcessingEvent> {
++        let event =
++            Self::new_with_proto(cx, window, None, playback_time, input_buffer, output_buffer);
++        event
++            .upcast::<Event>()
++            .init_event(Atom::from("audioprocess"), false, false);
++        event
++    }
++
++    fn new_with_proto(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        playback_time: f64,
++        input_buffer: &AudioBuffer,
++        output_buffer: &AudioBuffer,
++    ) -> DomRoot<AudioProcessingEvent> {
++        reflect_dom_object_with_proto(
++            cx,
++            Box::new(AudioProcessingEvent {
++                event: Event::new_inherited(),
++                playback_time,
++                input_buffer: Dom::from_ref(input_buffer),
++                output_buffer: Dom::from_ref(output_buffer),
++            }),
++            window,
++            proto,
++        )
++    }
++}
++
++impl AudioProcessingEventMethods<crate::DomTypeHolder> for AudioProcessingEvent {
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioprocessingevent-audioprocessingevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &AudioProcessingEventInit,
++    ) -> DomRoot<AudioProcessingEvent> {
++        let event = Self::new_with_proto(
++            cx,
++            window,
++            proto,
++            *init.playbackTime,
++            &init.inputBuffer,
++            &init.outputBuffer,
++        );
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioprocessingevent-playbacktime>
++    fn PlaybackTime(&self) -> Finite<f64> {
++        Finite::wrap(self.playback_time)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioprocessingevent-inputbuffer>
++    fn InputBuffer(&self) -> DomRoot<AudioBuffer> {
++        DomRoot::from_ref(&self.input_buffer)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-audioprocessingevent-outputbuffer>
++    fn OutputBuffer(&self) -> DomRoot<AudioBuffer> {
++        DomRoot::from_ref(&self.output_buffer)
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index 6bb50288a52a2e3ae9e7bf37716b0d4fb7fb9b79..cdea1239ebf00d4405098507835702413c6b5c13 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -64,6 +64,7 @@ use crate::dom::audio::offlineaudiocontext::OfflineAudioContext;
+ use crate::dom::audio::oscillatornode::OscillatorNode;
+ use crate::dom::audio::pannernode::PannerNode;
+ use crate::dom::audio::periodicwave::PeriodicWave;
++use crate::dom::audio::scriptprocessornode::ScriptProcessorNode;
+ use crate::dom::audio::stereopannernode::StereoPannerNode;
+ use crate::dom::audio::waveshapernode::WaveShaperNode;
+ use crate::dom::bindings::buffer_source::HeapBufferSource;
+@@ -506,6 +507,24 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+         )
+     }
+ 
++    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createscriptprocessor>
++    fn CreateScriptProcessor(
++        &self,
++        cx: &mut JSContext,
++        buffer_size: u32,
++        number_of_input_channels: u32,
++        number_of_output_channels: u32,
++    ) -> Fallible<DomRoot<ScriptProcessorNode>> {
++        ScriptProcessorNode::new(
++            cx,
++            self.global().as_window(),
++            self,
++            buffer_size,
++            number_of_input_channels,
++            number_of_output_channels,
++        )
++    }
++
+     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner>
+     fn CreatePanner(&self, cx: &mut JSContext) -> Fallible<DomRoot<PannerNode>> {
+         PannerNode::Constructor(
+diff --git a/components/script/dom/audio/mod.rs b/components/script/dom/audio/mod.rs
+index 642bea211065935a7338dc141a8df5b4e393aaab..7eb50dea1f3525e4f8e2c145b6f1b252323426a3 100644
+--- a/components/script/dom/audio/mod.rs
++++ b/components/script/dom/audio/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod audiodestinationnode;
+ pub(crate) mod audiolistener;
+ pub(crate) mod audionode;
+ pub(crate) mod audioparam;
++pub(crate) mod audioprocessingevent;
+ pub(crate) mod audioscheduledsourcenode;
+ pub(crate) mod audiotrack;
+ pub(crate) mod audiotracklist;
+@@ -32,5 +33,6 @@ pub(crate) mod offlineaudiocontext;
+ pub(crate) mod oscillatornode;
+ pub(crate) mod pannernode;
+ pub(crate) mod periodicwave;
++pub(crate) mod scriptprocessornode;
+ pub(crate) mod stereopannernode;
+ pub(crate) mod waveshapernode;
+diff --git a/components/script/dom/audio/scriptprocessornode.rs b/components/script/dom/audio/scriptprocessornode.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..86cdfcece44b8ba784afdda38f5f89bb50ea1217
+--- /dev/null
++++ b/components/script/dom/audio/scriptprocessornode.rs
+@@ -0,0 +1,191 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::{Arc, Mutex};
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::reflect_dom_object;
++use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage};
++use servo_media::audio::graph::NodeId;
++use servo_media::audio::script_processor_node::{
++    ScriptProcessorInput, ScriptProcessorNodeMessage, ScriptProcessorNodeOptions,
++};
++
++use crate::dom::audio::audiobuffer::AudioBuffer;
++use crate::dom::audio::audionode::{AudioNode, MAX_CHANNEL_COUNT, UnwrappedAudioNodeOptions};
++use crate::dom::audio::audioprocessingevent::AudioProcessingEvent;
++use crate::dom::audio::baseaudiocontext::BaseAudioContext;
++use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
++    AudioNodeMethods, ChannelCountMode, ChannelInterpretation,
++};
++use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContextMethods;
++use crate::dom::bindings::codegen::Bindings::ScriptProcessorNodeBinding::ScriptProcessorNodeMethods;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::event::Event;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::window::Window;
++
++/// The buffer size if script leaves the choice to us. Like other browsers, prefer that there are no
++/// glitches over a low latency.
++const DEFAULT_BUFFER_SIZE: u32 = 2048;
++
++/// <https://webaudio.github.io/web-audio-api/#scriptprocessornode>
++#[dom_struct]
++pub(crate) struct ScriptProcessorNode {
++    node: AudioNode,
++    buffer_size: u32,
++    number_of_output_channels: u32,
++}
++
++impl ScriptProcessorNode {
++    fn new_inherited(
++        node_id: Option<NodeId>,
++        context: &BaseAudioContext,
++        node_options: UnwrappedAudioNodeOptions,
++        buffer_size: u32,
++        number_of_output_channels: u32,
++    ) -> Self {
++        ScriptProcessorNode {
++            node: AudioNode::new_inherited(
++                node_id,
++                context,
++                node_options,
++                1, // inputs
++                1, // outputs
++            ),
++            buffer_size,
++            number_of_output_channels,
++        }
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createscriptprocessor>
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        context: &BaseAudioContext,
++        buffer_size: u32,
++        number_of_input_channels: u32,
++        number_of_output_channels: u32,
++    ) -> Fallible<DomRoot<ScriptProcessorNode>> {
++        // > If it’s not passed in, or if the value is 0, then the implementation will choose the
++        // > best buffer size for the given environment. If the value of this parameter is not one of
++        // > the allowed power-of-2 values listed above, an IndexSizeError MUST be thrown.
++        let buffer_size = match buffer_size {
++            0 => DEFAULT_BUFFER_SIZE,
++            256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 => buffer_size,
++            _ => {
++                return Err(Error::IndexSize(Some(
++                    "The buffer size must be a power of two between 256 and 16384".into(),
++                )));
++            },
++        };
++        // > It is invalid for both numberOfInputChannels and numberOfOutputChannels to be zero. In
++        // > this case an IndexSizeError MUST be thrown.
++        if (number_of_input_channels == 0 && number_of_output_channels == 0) ||
++            number_of_input_channels > MAX_CHANNEL_COUNT ||
++            number_of_output_channels > MAX_CHANNEL_COUNT
++        {
++            return Err(Error::IndexSize(Some("Channel count not supported".into())));
++        }
++
++        let node_options = UnwrappedAudioNodeOptions {
++            // A connection is still mixed to something if script doesn't want the input.
++            count: number_of_input_channels.max(1),
++            mode: ChannelCountMode::Explicit,
++            interpretation: ChannelInterpretation::Speakers,
++        };
++        let task_source = window
++            .as_global_scope()
++            .task_manager()
++            .media_element_task_source()
++            .to_sendable();
++        // The rendering thread needs the callback before there is a node.
++        let this = Arc::new(Mutex::new(None::<Trusted<ScriptProcessorNode>>));
++        let callback_this = this.clone();
++        let init = AudioNodeInit::ScriptProcessorNode(ScriptProcessorNodeOptions {
++            buffer_size: buffer_size as usize,
++            input_channels: number_of_input_channels as u8,
++            output_channels: number_of_output_channels as u8,
++            callback: Box::new(move |input| {
++                // Nothing is connected to the node before script has it.
++                let Some(this) = callback_this.lock().unwrap().clone() else {
++                    return;
++                };
++                task_source.queue(task!(fire_audioprocess: move |cx| {
++                    this.root().process(cx, input);
++                }));
++            }),
++        });
++        let node_id = AudioNode::generate_audio_node_id(cx, &node_options, init, context);
++        let node = reflect_dom_object(
++            cx,
++            Box::new(ScriptProcessorNode::new_inherited(
++                node_id,
++                context,
++                node_options,
++                buffer_size,
++                number_of_output_channels,
++            )),
++            window,
++        );
++        *this.lock().unwrap() = Some(Trusted::new(&*node));
++        Ok(node)
++    }
++
++    /// Fire an `audioprocess` event, and give the output to the rendering thread.
++    fn process(&self, cx: &mut JSContext, input: ScriptProcessorInput) {
++        let global = self.global();
++        let window = global.as_window();
++        let sample_rate = *self.node.Context().SampleRate();
++        let input_buffer = AudioBuffer::new(
++            cx,
++            window,
++            input.channels.len() as u32,
++            self.buffer_size,
++            sample_rate,
++            Some(&input.channels),
++        );
++        let output_buffer = AudioBuffer::new(
++            cx,
++            window,
++            self.number_of_output_channels,
++            self.buffer_size,
++            sample_rate,
++            None,
++        );
++        AudioProcessingEvent::new(
++            cx,
++            window,
++            input.playback_time,
++            &input_buffer,
++            &output_buffer,
++        )
++        .upcast::<Event>()
++        .fire(cx, self.upcast::<EventTarget>());
++
++        let output = (self.number_of_output_channels > 0)
++            .then(|| output_buffer.get_channels(cx))
++            .flatten()
++            .map(|output| output.buffers.clone())
++            .unwrap_or_default();
++        self.node.message(AudioNodeMessage::ScriptProcessorNode(
++            ScriptProcessorNodeMessage::SetOutput(input.index, output),
++        ));
++    }
++}
++
++impl ScriptProcessorNodeMethods<crate::DomTypeHolder> for ScriptProcessorNode {
++    // https://webaudio.github.io/web-audio-api/#dom-scriptprocessornode-onaudioprocess
++    event_handler!(audioprocess, GetOnaudioprocess, SetOnaudioprocess);
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-scriptprocessornode-buffersize>
++    fn BufferSize(&self) -> i32 {
++        self.buffer_size as i32
++    }
++}
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index d20e26ebdbd11291b3ea736c9669bbabefe8ac14..c7b1b8f67612dd6220583e41c8803619b746ce61 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -81,7 +81,7 @@ DOMInterfaces = {
+ },
+ 
+ 'BaseAudioContext': {
+-    'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateDynamicsCompressor', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateStereoPanner', 'CreateWaveShaper', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
++    'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateDynamicsCompressor', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateScriptProcessor', 'CreateStereoPanner', 'CreateWaveShaper', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
+     'realm': ['DecodeAudioData', 'Resume'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/AudioProcessingEvent.webidl b/components/script_bindings/webidls/AudioProcessingEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ab1fdd035c202f58595db37dcdbb838cff97f0f
+--- /dev/null
++++ b/components/script_bindings/webidls/AudioProcessingEvent.webidl
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://webaudio.github.io/web-audio-api/#AudioProcessingEvent
++[Exposed=Window]
++interface AudioProcessingEvent : Event {
++  constructor(DOMString type, AudioProcessingEventInit eventInitDict);
++  readonly attribute double playbackTime;
++  readonly attribute AudioBuffer inputBuffer;
++  readonly attribute AudioBuffer outputBuffer;
++};
++
++dictionary AudioProcessingEventInit : EventInit {
++  required double playbackTime;
++  required AudioBuffer inputBuffer;
++  required AudioBuffer outputBuffer;
++};
+diff --git a/components/script_bindings/webidls/BaseAudioContext.webidl b/components/script_bindings/webidls/BaseAudioContext.webidl
+index fab1ed74b66521287404402f21921642c2b36068..3a2aa88be7ae2571c49cc9a50d5e32c3599cd623 100644
+--- a/components/script_bindings/webidls/BaseAudioContext.webidl
++++ b/components/script_bindings/webidls/BaseAudioContext.webidl
+@@ -42,6 +42,10 @@ interface BaseAudioContext : EventTarget {
+   [Throws] IIRFilterNode createIIRFilter(sequence<double> feedforward,
+                                 sequence<double> feedback);
+   [Throws] WaveShaperNode createWaveShaper();
++  [Throws] ScriptProcessorNode createScriptProcessor(
++      optional unsigned long bufferSize = 0,
++      optional unsigned long numberOfInputChannels = 2,
++      optional unsigned long numberOfOutputChannels = 2);
+   [Throws] PannerNode createPanner();
+   [Throws] StereoPannerNode createStereoPanner();
+   [Throws] ConvolverNode createConvolver();
+diff --git a/components/script_bindings/webidls/ScriptProcessorNode.webidl b/components/script_bindings/webidls/ScriptProcessorNode.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5706e022034c52c871e6e336485740a923b8eba
+--- /dev/null
++++ b/components/script_bindings/webidls/ScriptProcessorNode.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://webaudio.github.io/web-audio-api/#ScriptProcessorNode
++[Exposed=Window]
++interface ScriptProcessorNode : AudioNode {
++  attribute EventHandler onaudioprocess;
++  readonly attribute long bufferSize;
++};
