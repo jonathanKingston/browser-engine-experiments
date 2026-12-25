@@ -2,7 +2,7 @@
 
 Servo and Firefox 153.8 use the same SpiderMonkey, so Firefox shows what that engine can do. Of Servo's gap to Chrome in JetStream 3, about 40% is in how Servo builds and uses SpiderMonkey. The rest is SpiderMonkey itself.
 
-Three causes on Servo's side were found. Fixing all three gained 12% in both rounds and closed about half of the gap to Firefox. The fixes were a trial: none is in the series as a patch, and WPT has not been run on them.
+Three causes on Servo's side were found. Fixing all three in a trial build gained 12% in both rounds and closed about half of the gap to Firefox. The library this project publishes avoids the first, and the entries `nestedcheckpoint` and `backgroundsweep` fix the other two.
 
 ## JetStream 3
 
@@ -38,15 +38,41 @@ Clang's code is right. [The library this project publishes](spidermonkey.md) is 
 
 ### 2. Every promise job asks for a new checkpoint
 
-After each job, `run_a_script` calls `perform_a_microtask_checkpoint`. That collects the global of every document, and then finds that a checkpoint is running already. Returning first, and keeping the root of the global from one job to the next, takes `doxbee-promise` from 33.6 to 42.3 in five rounds. Firefox has 59.6.
+After each job, `run_a_script` calls `perform_a_microtask_checkpoint`. That roots the global of every document, and then finds that a checkpoint is running already. `nestedcheckpoint` looks first.
+
+The gain depends on how many documents are open. These are medians of nanoseconds for one `then()` in a long chain:
+
+| Other documents | Before | After |
+|---:|---:|---:|
+| 0 | 584 | 598 |
+| 5 | 593 | 458 |
+| 20 | 891 | 547 |
+
+Each row is from five or six rounds, and the rows ran at different times, so compare only across. `await` takes the same time in both. JetStream shows little of it: `doxbee-promise` went from 36.5 to 40.7 in one set of four rounds and from 28.5 to 28.6 in another, and `doxbee-async` didn't gain.
+
+The trial build also kept the root of the global from one job to the next. That gained nothing that could be measured, so it isn't in the patch.
 
 ### 3. Garbage is swept on the page's thread
 
 SpiderMonkey only sweeps on a helper thread if a collection is incremental. Servo has `js_mem_gc_incremental_enabled` off, because it has [no pre-barriers yet](https://github.com/servo/servo/issues/7621). If script runs between the slices of a collection, the collection can miss a live object and corrupt memory.
 
-`js_mem_gc_incremental_enabled=true` with `js_mem_gc_incremental_slice_ms=99999` marks and sweeps in one slice, so no script runs between them. The log of a run of `splay` and `pdfjs` shows that. `splay` goes from 103 to 171, and `pdfjs` from 87 to 109, in three rounds.
+`backgroundsweep` turns incremental collections on, and gives a slice 49 days to finish. So marking and sweeping happen in one slice, as before, and only the last step runs beside script: a helper thread frees what is already known to be dead. With the final patch, in four rounds beside a build without it, `splay` went from 88 to 146 and `pdfjs` from 44 to 60. The preference `js_mem_gc_off_thread_sweeping_enabled` turns it off.
 
-A slice limit is a time and not a promise: a collection that takes longer than 99 seconds would still be split, and so might one that something else interrupts. That needs a look before these become defaults.
+Why it needs no pre-barriers:
+
+* Between slices, script can run while a helper thread clears old mark bits, before marking starts, and while it frees dead objects, after all marking is done. In `GCRuntime::incrementalSlice`, only the time limit can end a slice in between.
+* If the heap grows too fast, SpiderMonkey finishes the collection without a limit, as it did before.
+* Every finalizer in Servo's own code still runs on the page's thread. All its classes have `JSCLASS_FOREGROUND_FINALIZE`, and its proxies return false from `finalizeInBackground`. The one callback that can run on the helper thread frees the memory of a WebGPU buffer. It only drops an `Arc`, and was written for that.
+* Compacting, which moves objects, is off.
+
+It was checked in a build with AddressSanitizer and the debug assertions of Servo and SpiderMonkey, with thresholds of 1 MB so that it collects far more often:
+
+* [A page](../bench/collections.html) made elements, frames, workers and buffers for 40 and 70 seconds, dropped most of them, and checked that the rest hadn't changed. There was no error and no damaged object. SpiderMonkey's log has more than 300 incremental collections, and none of them stopped between the start of marking and the end of sweeping.
+* 1,199 WPT pages had no memory error. One failed an assertion in `selector_dependencies`, which reads the page for layout without saying so to the assertion. That is not related to collections, and an ordinary build has no such assertion.
+
+## WPT
+
+Both entries were compared on 7,665 pages that use promises, collections, workers, frames and the like. No page got worse because of them. With `nestedcheckpoint` 3 pages differed, and with `backgroundsweep` 4. All of them are pages whose result also changes between runs without the patch: `redirect-keepalive.https.any.html`, `clients-get.https.html` and `iframe-loading-lazy-reload-location-reload.html`, which the saved comparison lists as lost, each failed at least once in six runs without `backgroundsweep` too.
 
 ## What helped little or not at all
 
@@ -63,19 +89,16 @@ The same build ran with and without `--multiprocess`.
 | Link within the site, to the first frame | 11 ms | 13 ms |
 | Speedometer 3 | 5.89 | 5.63 |
 
-JetStream is in the first table and shows no loss. The links are medians of 100 each, between small local pages at 25 addresses of `127.0.0.0/8`, in a new browser every 25 links. So the new process costs about 15 ms per new site. On a real page the network and the page's own work are far larger. Speedometer is the median of four rounds of five iterations. It was 3 to 7% lower with a process per site in each of them, but 4% higher in a single trial round before. So the loss is about 4% at most, and not certain. With the three fixes and one process, the median was 6.29. [The multiprocess note](multiprocess.md) has memory and start-up.
+JetStream is in the first table and shows no loss. The links are medians of 100 each, between small local pages at 25 addresses of `127.0.0.0/8`, in a new browser every 25 links. So the new process costs about 15 ms per new site. On a real page the network and the page's own work are far larger. Speedometer is the median of four rounds of five iterations. It was 3 to 7% lower with a process per site in each of them, but 4% higher in a single trial round before. So there may be a loss of about 4%, and it isn't certain. With the three fixes and one process, the median was 6.29. [The multiprocess note](multiprocess.md) has memory and start-up.
 
-## What to do next
+## What is left
 
-1. Use the Clang library. It comes with the patched SpiderMonkey.
-2. Make a patch of the microtask fix. It is a few lines in `script_thread.rs` and `job_queue.rs`.
-3. Make a patch of the two garbage collection settings, after a WPT run with debug assertions. Pre-barriers would allow true incremental collection.
-4. Leave out profile-guided optimization for now.
-
-The rest needs work on SpiderMonkey itself, mostly on promises.
+* Pre-barriers would allow true incremental collection. That shortens pauses. In the trial `splay` was as fast with it as with `backgroundsweep`, and `pdfjs` a little faster.
+* Profile-guided optimization isn't worth its upkeep for now.
+* The rest needs work on SpiderMonkey itself, mostly on promises.
 
 ## Not checked
 
-* WPT with any of the fixes.
+* The speed of the published library, and of the two entries together with it.
 * An Arm processor, macOS, or an AMD processor. The first cause can't affect Arm.
 * Real sites over a network in both modes.
