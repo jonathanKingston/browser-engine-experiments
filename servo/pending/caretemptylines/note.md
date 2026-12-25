@@ -1,0 +1,1 @@
+**Let the caret stop at empty lines and beside uneditable content.** Moving by character or line skipped a line that only has a `<br>`, and jumped over uneditable text at the start of a block. The arrow keys need `caretkeys` for this. Send upstream.
