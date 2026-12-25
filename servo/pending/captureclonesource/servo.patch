@@ -1,0 +1,441 @@
+diff --git a/components/media/backends/gstreamer/capture_device.rs b/components/media/backends/gstreamer/capture_device.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..911b6f61b4d0c8ced86b67363bb65c9c53faa4e5
+--- /dev/null
++++ b/components/media/backends/gstreamer/capture_device.rs
+@@ -0,0 +1,143 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! A camera or microphone that several streams share.
++
++use std::sync::{Arc, Mutex};
++
++use gstreamer::prelude::*;
++use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
++use servo_media_streams::MediaStreamType;
++
++use super::BACKEND_BASE_TIME;
++
++/// How many buffers a stream can hold back before it misses the next ones. A paused stream must not
++/// stop the others, or use more and more memory.
++const MAX_QUEUED_VIDEO_BUFFERS: u64 = 4;
++const MAX_QUEUED_AUDIO_BUFFERS: u64 = 100;
++
++type Outputs = Arc<Mutex<Vec<AppSrc>>>;
++
++/// A capture device in a pipeline of its own, which hands every buffer to each stream. The streams
++/// can then be in different pipelines, and change the media without affecting each other.
++pub struct CaptureDevice {
++    type_: MediaStreamType,
++    outputs: Outputs,
++    state: Mutex<State>,
++}
++
++struct State {
++    /// The element for the device. `None` once the device was stopped for good.
++    source: Option<gstreamer::Element>,
++    /// The pipeline of the device. `None` until a consumer attaches to one of the streams.
++    pipeline: Option<gstreamer::Pipeline>,
++}
++
++impl CaptureDevice {
++    pub fn new(type_: MediaStreamType, source: gstreamer::Element) -> Arc<Self> {
++        Arc::new(Self {
++            type_,
++            outputs: Default::default(),
++            state: Mutex::new(State {
++                source: Some(source),
++                pipeline: None,
++            }),
++        })
++    }
++
++    /// Create a source element that provides the media of the device to one stream.
++    pub fn add_output(&self) -> AppSrc {
++        let output = AppSrc::builder()
++            .format(gstreamer::Format::Time)
++            .is_live(true)
++            .max_bytes(0)
++            .build();
++        self.outputs.lock().unwrap().push(output.clone());
++        output
++    }
++
++    /// Stop providing media to one stream. The device stops for good with the last one.
++    pub fn remove_output(&self, output: &gstreamer::Element) {
++        let mut outputs = self.outputs.lock().unwrap();
++        outputs.retain(|other| other.upcast_ref::<gstreamer::Element>() != output);
++        if !outputs.is_empty() {
++            return;
++        }
++        drop(outputs);
++
++        let mut state = self.state.lock().unwrap();
++        let source = state.source.take();
++        if let Some(pipeline) = state.pipeline.take() {
++            // This waits for the streaming thread of the device, so do it on another thread.
++            pipeline.call_async(move |pipeline| {
++                let _ = pipeline.set_state(gstreamer::State::Null);
++                if let Some(source) = source {
++                    let _ = pipeline.remove(&source);
++                }
++            });
++        }
++    }
++
++    /// Open the device, unless it is open or was stopped for good.
++    pub fn start(&self) {
++        let mut state = self.state.lock().unwrap();
++        let Some(source) = &state.source else {
++            return;
++        };
++        if state.pipeline.is_some() {
++            return;
++        }
++        let pipeline = self.create_pipeline(source);
++        if let Err(error) = pipeline.set_state(gstreamer::State::Playing) {
++            log::warn!("Could not start a capture device: {error}");
++        }
++        state.pipeline = Some(pipeline);
++    }
++
++    /// Create a pipeline that hands the media of `source` to the streams.
++    fn create_pipeline(&self, source: &gstreamer::Element) -> gstreamer::Pipeline {
++        let format = match self.type_ {
++            MediaStreamType::Audio => "audio/x-raw",
++            MediaStreamType::Video => "video/x-raw",
++        };
++        let max_queued = match self.type_ {
++            MediaStreamType::Audio => MAX_QUEUED_AUDIO_BUFFERS,
++            MediaStreamType::Video => MAX_QUEUED_VIDEO_BUFFERS,
++        };
++        let outputs = self.outputs.clone();
++        let sink = AppSink::builder()
++            .caps(&gstreamer::Caps::new_empty_simple(format))
++            .sync(false)
++            .callbacks(
++                AppSinkCallbacks::builder()
++                    .new_sample(move |sink| {
++                        let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
++                        let size = sample.buffer().map_or(0, |buffer| buffer.size() as u64);
++                        for output in outputs.lock().unwrap().iter() {
++                            if output.current_level_bytes() <= max_queued * size {
++                                // This fails while nothing plays the stream.
++                                let _ = output.push_sample(&sample);
++                            }
++                        }
++                        Ok(gstreamer::FlowSuccess::Ok)
++                    })
++                    .build(),
++            )
++            .build();
++
++        // The buffers keep their times, so the clock has to be that of the pipelines that play the
++        // streams.
++        let pipeline = gstreamer::Pipeline::new();
++        pipeline.set_start_time(gstreamer::ClockTime::NONE);
++        pipeline.set_base_time(*BACKEND_BASE_TIME);
++        pipeline.use_clock(Some(&gstreamer::SystemClock::obtain()));
++        pipeline
++            .add_many([source, sink.upcast_ref()])
++            .expect("The elements are not in another pipeline");
++        if let Err(error) = source.link(&sink) {
++            log::warn!("Could not link a capture device: {error}");
++        }
++        pipeline
++    }
++}
+diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
+index 561a8b19484baa02f0513ed1d3b281d2b5f5c404..6ee1451b4edd9e2c80ebae39ff98ed1bae928e10 100644
+--- a/components/media/backends/gstreamer/lib.rs
++++ b/components/media/backends/gstreamer/lib.rs
+@@ -5,6 +5,7 @@
+ pub mod audio_decoder;
+ pub mod audio_sink;
+ pub mod audio_stream_reader;
++mod capture_device;
+ mod datachannel;
+ mod device_monitor;
+ pub mod media_capture;
+diff --git a/components/media/backends/gstreamer/media_stream.rs b/components/media/backends/gstreamer/media_stream.rs
+index cfcbd1ac9b6e4e1c87c95fba35bc50375f904db5..9fd7baa7857ed4e690a8b17700b384e2ae66d02b 100644
+--- a/components/media/backends/gstreamer/media_stream.rs
++++ b/components/media/backends/gstreamer/media_stream.rs
+@@ -16,6 +16,7 @@ use servo_media_streams::registry::{
+ use servo_media_streams::{MediaOutput, MediaSocket, MediaStream, MediaStreamType};
+ 
+ use super::BACKEND_BASE_TIME;
++use crate::capture_device::CaptureDevice;
+ 
+ pub static RTP_CAPS_OPUS: LazyLock<gstreamer::Caps> = LazyLock::new(|| {
+     gstreamer::Caps::builder("application/x-rtp")
+@@ -31,6 +32,12 @@ pub static RTP_CAPS_VP8: LazyLock<gstreamer::Caps> = LazyLock::new(|| {
+         .build()
+ });
+ 
++/// The formats that `videobalance` can change.
++const BLACKENED_FORMATS: [&str; 20] = [
++    "I420", "YV12", "NV12", "NV21", "YUY2", "UYVY", "YVYU", "Y41B", "Y42B", "Y444", "AYUV", "RGB",
++    "BGR", "RGBx", "BGRx", "xRGB", "xBGR", "RGBA", "BGRA", "ARGB",
++];
++
+ pub struct GStreamerMediaStream {
+     id: Option<MediaStreamId>,
+     type_: MediaStreamType,
+@@ -39,8 +46,10 @@ pub struct GStreamerMediaStream {
+     /// The name of the capture device. Empty for other sources.
+     label: String,
+     stopped: bool,
+-    /// The element that silences a capture device or makes it black.
++    /// The element that silences this stream of a capture device or makes it black.
+     disabler: Option<gstreamer::Element>,
++    /// The capture device, which other streams can share. The first element gets its media.
++    device: Option<Arc<CaptureDevice>>,
+ }
+ 
+ impl MediaStream for GStreamerMediaStream {
+@@ -90,6 +99,9 @@ impl MediaStream for GStreamerMediaStream {
+         // Keep the downstream elements available to consumers, but remove the
+         // source permanently so that attaching a new consumer cannot reopen it.
+         let source = self.elements.remove(0);
++        if let Some(device) = self.device.take() {
++            device.remove_output(&source);
++        }
+         let mut pads: Vec<_> = self
+             .elements
+             .iter()
+@@ -114,6 +126,15 @@ impl MediaStream for GStreamerMediaStream {
+             }
+         });
+     }
++
++    fn try_clone(&self) -> Option<MediaStreamId> {
++        let device = self.device.clone()?;
++        Some(Self::create_from_device(
++            self.type_,
++            device,
++            self.label.clone(),
++        ))
++    }
+ }
+ 
+ impl GStreamerMediaStream {
+@@ -126,6 +147,7 @@ impl GStreamerMediaStream {
+             label: String::new(),
+             stopped: false,
+             disabler: None,
++            device: None,
+         }
+     }
+ 
+@@ -135,6 +157,15 @@ impl GStreamerMediaStream {
+         source: gstreamer::Element,
+         label: String,
+     ) -> MediaStreamId {
++        Self::create_from_device(type_, CaptureDevice::new(type_, source), label)
++    }
++
++    fn create_from_device(
++        type_: MediaStreamType,
++        device: Arc<CaptureDevice>,
++        label: String,
++    ) -> MediaStreamId {
++        let source = device.add_output().upcast();
+         let (mut elements, disabler) = match type_ {
+             MediaStreamType::Audio => (Self::audio_elements(source), "volume"),
+             MediaStreamType::Video => (Self::video_elements(source), "videobalance"),
+@@ -143,9 +174,21 @@ impl GStreamerMediaStream {
+         // supports.
+         let disabler = gstreamer::ElementFactory::make(disabler).build().unwrap();
+         elements.insert(elements.len() - 1, disabler.clone());
++        if type_ == MediaStreamType::Video {
++            // The element lets other formats pass, but can't make them black.
++            let caps = gstreamer::Caps::builder("video/x-raw")
++                .field("format", gstreamer::List::new(BLACKENED_FORMATS))
++                .build();
++            let filter = gstreamer::ElementFactory::make("capsfilter")
++                .property("caps", caps)
++                .build()
++                .unwrap();
++            elements.insert(elements.len() - 2, filter);
++        }
+         let mut stream = Self::new(type_, elements);
+         stream.label = label;
+         stream.disabler = Some(disabler);
++        stream.device = Some(device);
+         register_stream(Arc::new(Mutex::new(stream)))
+     }
+ 
+@@ -184,6 +227,9 @@ impl GStreamerMediaStream {
+             element.sync_state_with_parent().unwrap();
+         }
+         self.pipeline = Some(pipeline.clone());
++        if let Some(device) = &self.device {
++            device.start();
++        }
+     }
+ 
+     pub fn pipeline_or_new(&mut self) -> gstreamer::Pipeline {
+@@ -411,6 +457,41 @@ mod tests {
+         })
+     }
+ 
++    /// Play a stream into a sink that converts the media to `format`.
++    fn play(
++        stream: &mut GStreamerMediaStream,
++        format: &str,
++    ) -> (gstreamer::Pipeline, gstreamer_app::AppSink) {
++        let convert = match stream.type_ {
++            MediaStreamType::Audio => "audioconvert",
++            MediaStreamType::Video => "videoconvert",
++        };
++        let convert = gstreamer::ElementFactory::make(convert).build().unwrap();
++        let caps = gstreamer::Caps::from_str(format).unwrap();
++        let sink = gstreamer_app::AppSink::builder()
++            .caps(&caps)
++            .sync(false)
++            .max_buffers(1)
++            .build();
++        let pipeline = gstreamer::Pipeline::new();
++        pipeline
++            .add_many([&convert, sink.upcast_ref::<gstreamer::Element>()])
++            .unwrap();
++        stream.attach_to_pipeline(&pipeline);
++        stream.src_element().link(&convert).unwrap();
++        convert.link(&sink).unwrap();
++        pipeline.set_state(gstreamer::State::Playing).unwrap();
++        (pipeline, sink)
++    }
++
++    fn is_silent(sink: &gstreamer_app::AppSink) -> bool {
++        let sample = sink
++            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
++            .expect("The stream provides no media");
++        let buffer = sample.buffer().unwrap().map_readable().unwrap();
++        buffer.iter().all(|byte| *byte == 0)
++    }
++
+     #[test]
+     fn stopping_a_stream_removes_its_source_only_once() {
+         gstreamer::init().unwrap();
+@@ -540,31 +621,8 @@ mod tests {
+                 .as_mut_any()
+                 .downcast_mut::<GStreamerMediaStream>()
+                 .unwrap();
+-            let convert = match type_ {
+-                MediaStreamType::Audio => "audioconvert",
+-                MediaStreamType::Video => "videoconvert",
+-            };
+-            let convert = gstreamer::ElementFactory::make(convert).build().unwrap();
+-            let caps = gstreamer::Caps::from_str(format).unwrap();
+-            let sink = gstreamer_app::AppSink::builder()
+-                .caps(&caps)
+-                .sync(false)
+-                .max_buffers(1)
+-                .build();
+-            let pipeline = gstreamer::Pipeline::new();
+-            pipeline
+-                .add_many([&convert, sink.upcast_ref::<gstreamer::Element>()])
+-                .unwrap();
+-            stream.attach_to_pipeline(&pipeline);
+-            stream.src_element().link(&convert).unwrap();
+-            convert.link(&sink).unwrap();
+-            pipeline.set_state(gstreamer::State::Playing).unwrap();
+-
+-            let is_silent = || {
+-                let sample = sink.pull_sample().unwrap();
+-                let buffer = sample.buffer().unwrap().map_readable().unwrap();
+-                buffer.iter().all(|byte| *byte == 0)
+-            };
++            let (pipeline, sink) = play(stream, format);
++            let is_silent = || is_silent(&sink);
+             // Media from before a change can still be in the queues.
+             let becomes = |silent| (0..1000).any(|_| is_silent() == silent);
+             assert!(becomes(false));
+@@ -577,4 +635,71 @@ mod tests {
+             unregister_stream(&id);
+         }
+     }
++
++    #[test]
++    fn clones_share_a_capture_device_but_not_its_media() {
++        gstreamer::init().unwrap();
++        for (type_, factory, format) in [
++            (
++                MediaStreamType::Audio,
++                "audiotestsrc",
++                "audio/x-raw,format=S16LE",
++            ),
++            (
++                MediaStreamType::Video,
++                "videotestsrc",
++                "video/x-raw,format=RGB",
++            ),
++        ] {
++            let source = gstreamer::ElementFactory::make(factory)
++                .property("is-live", true)
++                .build()
++                .unwrap();
++            let id = GStreamerMediaStream::create_capture_from(type_, source.clone(), "x".into());
++            let original = get_stream(&id).unwrap();
++            let clone_id = original.lock().unwrap().try_clone().unwrap();
++            let clone = get_stream(&clone_id).unwrap();
++            assert_eq!(clone.lock().unwrap().label(), "x");
++            // Nothing plays the streams, so the device is still off.
++            assert!(source.parent().is_none());
++
++            let [
++                (original_pipeline, original_sink),
++                (clone_pipeline, clone_sink),
++            ] = [&original, &clone].map(|stream| {
++                let mut stream = stream.lock().unwrap();
++                play(stream.as_mut_any().downcast_mut().unwrap(), format)
++            });
++            let becomes = |sink, silent| (0..100).any(|_| is_silent(sink) == silent);
++            assert!(becomes(&original_sink, false) && becomes(&clone_sink, false));
++
++            original.lock().unwrap().set_enabled(false);
++            assert!(becomes(&original_sink, true));
++            for _ in 0..20 {
++                assert!(is_silent(&original_sink));
++            }
++            assert!(becomes(&clone_sink, false));
++
++            original.lock().unwrap().set_enabled(true);
++            clone.lock().unwrap().set_enabled(false);
++            assert!(becomes(&original_sink, false) && becomes(&clone_sink, true));
++
++            // The device stays open for the clone, and closes with it.
++            original.lock().unwrap().stop();
++            clone.lock().unwrap().set_enabled(true);
++            assert!(becomes(&clone_sink, false));
++            assert!(source.parent().is_some());
++            clone.lock().unwrap().stop();
++            assert!(wait_until(|| source.parent().is_none()));
++            assert_eq!(source.current_state(), gstreamer::State::Null);
++            // It can't be cloned any more.
++            assert!(clone.lock().unwrap().try_clone().is_none());
++
++            for pipeline in [original_pipeline, clone_pipeline] {
++                pipeline.set_state(gstreamer::State::Null).unwrap();
++            }
++            unregister_stream(&id);
++            unregister_stream(&clone_id);
++        }
++    }
+ }
+diff --git a/components/script/dom/media/mediastreamtrack.rs b/components/script/dom/media/mediastreamtrack.rs
+index 60a11da7e767b297a77f524afe70f4f1454f632e..99e0ffd45e8bf95c89c4802a813b70a09bd1b560 100644
+--- a/components/script/dom/media/mediastreamtrack.rs
++++ b/components/script/dom/media/mediastreamtrack.rs
+@@ -321,7 +321,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-enabled>
+     fn SetEnabled(&self, enabled: bool) {
+         // TODO: Replace the media of a disabled track with silence or black frames if its source is
+-        // not a capture device, or if an enabled clone shares the source.
++        // not a capture device.
+         if self.enabled.replace(enabled) != enabled {
+             self.update_source_enabled();
+         }
