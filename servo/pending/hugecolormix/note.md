@@ -1,0 +1,1 @@
+**Keep a color when the animation progress is huge.** A timing function can give a progress of millions. The two weights then lost their sum of 1 to rounding, and the color became transparent. One weight is now moved to the next float in that case. Drop when upstream interpolates colors with such a progress.

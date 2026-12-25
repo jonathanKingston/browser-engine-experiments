@@ -1,0 +1,1 @@
+**Turn on `light-dark()` for images.** Stylo has parsed images in `light-dark()` behind a preference that Servo never set, and computes them for the used color scheme. Drop when upstream sets the preference.
