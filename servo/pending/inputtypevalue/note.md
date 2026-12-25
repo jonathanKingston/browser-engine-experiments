@@ -1,0 +1,1 @@
+**Sanitize the `value` attribute when the type changes.** Changing the type of an `<input>` sanitized what the old type had made of the value. If the user or script has not changed the value, the new type now starts from the attribute. Drop when upstream does this.
