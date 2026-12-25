@@ -1,0 +1,1 @@
+**Return all three values for an initial `list-style`.** The computed value is `outside none disc`, as in Chrome and Safari. The specification asks for the shortest equivalent text and doesn’t say which value that is, so `compat_computed_list_style_enabled` turns this off. Drop when upstream does this.

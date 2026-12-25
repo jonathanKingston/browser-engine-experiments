@@ -1,0 +1,1 @@
+**Resolve the style of a `::before` or `::after` that doesn’t exist.** `getComputedStyle()` returned the initial values for them. It now gives the style that the pseudo-element would have, like other browsers. Drop when `missingpseudostyle` lands, which covers every pseudo-element.

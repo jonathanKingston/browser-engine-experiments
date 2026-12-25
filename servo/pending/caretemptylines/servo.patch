@@ -1,0 +1,225 @@
+Subject: [PATCH] servo: Let the caret stop at empty lines and beside uneditable content
+
+diff --git a/components/script/dom/selection/modify.rs b/components/script/dom/selection/modify.rs
+index 7d9ea00324536c944f2dbef8785498e1d8a2f892..890af44ae969e742998ec90575ed389c98124c70 100644
+--- a/components/script/dom/selection/modify.rs
++++ b/components/script/dom/selection/modify.rs
+@@ -12,6 +12,7 @@ use script_bindings::inheritance::Castable;
+ use servo_base::text::Utf32CodeUnitsOrNodeOffset;
+ use style::computed_values::unicode_bidi::T as UnicodeBidi;
+ use style::computed_values::visibility::T as Visibility;
++use style::values::specified::box_::DisplayOutside;
+ use unicode_bidi::{BidiClass, bidi_class};
+ 
+ use super::{Direction, Selection, UsedUserSelect};
+@@ -145,6 +146,18 @@ impl Selection {
+     }
+ }
+ 
++/// Whether this is an element with a box that is not inline.
++fn is_block(node: &Node) -> bool {
++    node.downcast::<Element>()
++        .and_then(Element::style_without_reflow)
++        .is_some_and(|style| {
++            !matches!(
++                style.get_box().display.outside(),
++                DisplayOutside::Inline | DisplayOutside::None | DisplayOutside::InternalRuby
++            )
++        })
++}
++
+ impl Boundary {
+     fn is_rtl(&self, no_gc: &NoGC, unit: Granularity) -> bool {
+         // Left/right by character and word follow the text run. Whole-line
+@@ -268,9 +281,19 @@ impl<'a> Navigation<'a> {
+             )
+         };
+         let mut crossed_break = false;
+-        let mut outside_editable = None;
+         for node in nodes {
+             if node.is::<HTMLBRElement>() {
++                // The caret also stops at an empty line, which has no text.
++                if self.editing &&
++                    self.is_empty_line(&node) &&
++                    let Some(parent) = node.get_parent_node_unrooted(no_gc)
++                {
++                    let position =
++                        Boundary::new_with_utf16_offset(parent.as_rooted(), node.index());
++                    if position != *from && **node != *from.container && self.selectable(&node) {
++                        return Some((position, true));
++                    }
++                }
+                 crossed_break = true;
+             }
+             if !node.is::<Text>() {
+@@ -286,23 +309,110 @@ impl<'a> Navigation<'a> {
+             if self.selectable(&node) {
+                 return Some((if forward { start } else { end }, crossed_break));
+             }
+-            if self.editing && outside_editable.is_none() {
+-                for ancestor in node.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
+-                    let Some(parent) = ancestor.get_parent_node_unrooted(no_gc) else {
+-                        break;
+-                    };
+-                    if parent.editing_host_of().as_deref() == Some(self.root) {
+-                        outside_editable = Some(Boundary::new_with_utf16_offset(
+-                            parent.as_rooted(),
+-                            ancestor.index() + u32::from(forward),
+-                        ));
+-                        crossed_break = true;
+-                        break;
+-                    }
++            if self.editing &&
++                let Some(position) =
++                    self.beside_uneditable_node(from, &node, forward, crossed_break)
++            {
++                return Some((position, true));
++            }
++        }
++        None
++    }
++
++    /// The next position for the caret if it reaches `node`, which is not editable, from `from`.
++    fn beside_uneditable_node(
++        &self,
++        from: &Boundary,
++        node: &Node,
++        forward: bool,
++        crossed_break: bool,
++    ) -> Option<Boundary> {
++        let no_gc = self.no_gc;
++        // The outermost uneditable ancestor that is a child of something in the editing host.
++        let mut uneditable = UnrootedDom::from_ref(node, no_gc);
++        let parent = loop {
++            let parent = uneditable.get_parent_node_unrooted(no_gc)?;
++            if parent.editing_host_of().as_deref() == Some(self.root) {
++                break parent;
++            }
++            uneditable = parent;
++        };
++        // Stop in front of the node if it is in another line or block, and otherwise go past it.
++        let is_in_front = crossed_break || self.block_of(&from.container) != self.block_of(&parent);
++        if !is_in_front {
++            let sibling = if forward {
++                uneditable.get_next_sibling_unrooted(no_gc)
++            } else {
++                uneditable.get_previous_sibling_unrooted(no_gc)
++            };
++            if let Some((start, end)) =
++                sibling
++                    .filter(|sibling| sibling.is::<Text>())
++                    .and_then(|sibling| {
++                        self.window.query_text_segment_without_reflow(
++                            &sibling,
++                            Utf32CodeUnitsOrNodeOffset(0),
++                            TextSegmentQuery::TextRun,
++                        )
++                    })
++            {
++                return Some(if forward { start } else { end });
++            }
++        }
++        Some(Boundary::new_with_utf16_offset(
++            parent.as_rooted(),
++            uneditable.index() + u32::from(forward != is_in_front),
++        ))
++    }
++
++    /// The nearest ancestor of `node`, or `node` itself, that is not inline.
++    fn block_of(&self, node: &Node) -> Option<UnrootedDom<'a, Node>> {
++        node.inclusive_ancestors_unrooted(self.no_gc, ShadowIncluding::No)
++            .find(|ancestor| ***ancestor == *self.root || is_block(ancestor))
++    }
++
++    /// Whether this `<br>` is the only thing in its line.
++    fn is_empty_line(&self, br: &Node) -> bool {
++        let no_gc = self.no_gc;
++        let mut node = UnrootedDom::from_ref(br, no_gc);
++        loop {
++            let Some(mut previous) = node.get_previous_sibling_unrooted(no_gc) else {
++                let Some(parent) = node.get_parent_node_unrooted(no_gc) else {
++                    return true;
++                };
++                if **parent == *self.root || is_block(&parent) {
++                    return true;
+                 }
++                node = parent;
++                continue;
++            };
++            // Look at what an inline element ends with.
++            while !is_block(&previous) {
++                let last_child = previous.descending_last_children_unrooted(no_gc).next();
++                let Some(last_child) = last_child else {
++                    break;
++                };
++                previous = last_child;
++            }
++            if previous.is::<HTMLBRElement>() || is_block(&previous) {
++                return true;
++            }
++            let is_displayed = if previous.is::<Text>() {
++                self.window
++                    .query_text_segment_without_reflow(
++                        &previous,
++                        Utf32CodeUnitsOrNodeOffset(0),
++                        TextSegmentQuery::TextRun,
++                    )
++                    .is_some()
++            } else {
++                previous.is::<Element>() && previous.is_being_rendered(None)
++            };
++            if is_displayed {
++                return false;
+             }
++            node = previous;
+         }
+-        outside_editable.map(|edge| (edge, true))
+     }
+ 
+     fn root_boundary(&mut self, end: bool) -> Option<Boundary> {
+@@ -326,6 +436,13 @@ impl<'a> Navigation<'a> {
+                 Granularity::ParagraphBoundary
+         );
+         let mut position = focus.clone();
++        if unit == Granularity::Line && self.is_in_empty_line(focus) {
++            let (next, _) = self.adjacent(focus, forward)?;
++            return match self.segment(&next, TextSegmentQuery::VisualLine) {
++                Some((start, _)) if self.selectable(&start.container) => Some(start),
++                _ => Some(next),
++            };
++        }
+         if !focus.container.is::<Text>() {
+             let start = if is_line {
+                 focus.offset < focus.container.len()
+@@ -379,6 +496,21 @@ impl<'a> Navigation<'a> {
+         Some(edge)
+     }
+ 
++    /// Whether `position` is in an empty line of editable content.
++    fn is_in_empty_line(&self, position: &Boundary) -> bool {
++        if !self.editing {
++            return false;
++        }
++        if position.container.is::<HTMLBRElement>() {
++            return self.is_empty_line(&position.container);
++        }
++        position
++            .container
++            .children_unrooted(self.no_gc)
++            .nth(position.offset as usize)
++            .is_some_and(|child| child.is::<HTMLBRElement>() && self.is_empty_line(&child))
++    }
++
+     fn adjacent_line(
+         &mut self,
+         position: &Boundary,
+@@ -425,6 +557,9 @@ impl<'a> Navigation<'a> {
+             line
+         } else {
+             let (next, _) = self.adjacent(edge, forward)?;
++            if !next.container.is::<Text>() {
++                return Some(next);
++            }
+             self.segment(&next, query)?
+         };
+         if !self.selectable(&next_start.container) {

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, locked_crate, prepare, verify
+from replay_servo import CRATES, SOURCES, STYLO, build, engine_variables, local_lock, locked_crate, prepare, verify
 from servo_results import HEADER, comparisons, encode, load_pair, main, read, render, save_pair, summary
 from servo_score import DATA, PINS, REBASES, RESULTS, archived_pins
 from setup import git
@@ -201,14 +201,44 @@ class ServoResultsTests(unittest.TestCase):
         for key in CRATES:
             crate = locked_crate(key)
             with self.subTest(key=key):
-                package = crate.header() + crate.source()
+                # The parts of a crate lose their source with it.
+                parts = [f'\nname = "{part}"\nversion = "1.0.0"\n'.encode() for part in crate.parts]
+                package = crate.header() + crate.source() + b"".join(part + crate.source() for part in parts)
+                local = crate.header() + b"".join(parts)
                 other = b'\nname = "example"\nversion = "1.0.0"\n' + crate.source()
                 self.assertEqual(local_lock(prefix + package + other), package + other)
-                self.assertEqual(local_lock(prefix + package + other, [key]), crate.header() + other)
+                self.assertEqual(local_lock(prefix + package + other, [key]), local + other)
                 for invalid in (b"", package * 2, package.replace(crate.version.encode(), b"wrong"),
                                 package.replace(b"checksum", b"unexpected")):
                     with self.assertRaisesRegex(ValueError, crate.package):
                         local_lock(prefix + invalid, [key])
+
+    def test_engine_library_needs_the_same_patches_and_system(self):
+        out = self.directory
+        self.assertEqual(engine_variables(out, ["usvg"]), {})
+        raw = b"library"
+        library = {"tree": "patched", "system": "x86_64-Linux", "url": "https://example.org/library",
+                   "sha256": hashlib.sha256(raw).hexdigest()}
+        path = out / "mozjs-library" / f"{library['sha256']}.tar.gz"
+        with patch("replay_servo.DATA", out), patch("replay_servo.git", return_value="patched") as tree, \
+                patch("replay_servo.platform.machine", return_value="x86_64"), \
+                patch("replay_servo.platform.system", return_value="Linux") as system, \
+                patch("replay_servo.urlopen", side_effect=lambda url: io.BytesIO(raw)) as fetch:
+            self.assertEqual(engine_variables(out, ["mozjs"]), {"MOZJS_FROM_SOURCE": "1"})
+            (out / "mozjs-library.json").write_text(json.dumps(library))
+            for _ in range(2):
+                self.assertEqual(engine_variables(out, ["mozjs"]), {"MOZJS_ARCHIVE": str(path)})
+            self.assertEqual(path.read_bytes(), raw)
+            fetch.assert_called_once_with(library["url"])
+            tree.return_value = "other"
+            self.assertEqual(engine_variables(out, ["mozjs"]), {"MOZJS_FROM_SOURCE": "1"})
+            tree.return_value, system.return_value = "patched", "Darwin"
+            self.assertEqual(engine_variables(out, ["mozjs"]), {"MOZJS_FROM_SOURCE": "1"})
+            system.return_value, raw = "Linux", b"changed"
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "hash"):
+                engine_variables(out, ["mozjs"])
+            self.assertFalse(path.exists())
 
     def test_build_uses_nested_crate_paths_and_restores_lock(self):
         out = self.directory

@@ -1,0 +1,1 @@
+**Trim the first and last line in nested blocks and columns.** `text-box-trim` only worked if the lines were directly in the trimmed block. It now reaches the first and last formatted line in its first and last child, in fragments and in inline boxes, where it moves the edges of the box without changing the line. Drop when upstream does this.

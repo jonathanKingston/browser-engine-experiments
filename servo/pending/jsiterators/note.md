@@ -1,0 +1,1 @@
+**Turn on the newer iterator helpers.** Add `Iterator.prototype.chunks()`, `windows()`, `join()` and `includes()`, which were limited to Nightly builds of Firefox, with the later corrections from there.

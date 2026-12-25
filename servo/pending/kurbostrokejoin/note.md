@@ -1,0 +1,1 @@
+**Keep the joins of short segments.** The inner side of a stroke join now always goes through the corner itself. A direct line there covered an area outside the stroke if a segment was shorter than the stroke is wide. This patch carries the MIT and Apache 2.0 license of [kurbo](https://github.com/linebender/kurbo).
