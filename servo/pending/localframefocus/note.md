@@ -1,0 +1,1 @@
+**Focus the document of a frame at once.** `iframe.focus()` told a frame in the same process about the focus only after a round trip, so its `focus` event could come after a message that was sent later. The frame now updates in the same step, and ignores older focus messages. Makes `focus-event-after-focusing-iframes.html` pass every time. Send upstream.

@@ -1,0 +1,1 @@
+**Do not click what a tap uncovers.** If a touch event listener hid the touched element, the element under it got the `click`. The [click](https://w3c.github.io/pointerevents/#event-dispatch) now goes to the closest common ancestor of the two, as it does with a mouse. Drop when upstream does this for touch.

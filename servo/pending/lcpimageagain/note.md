@@ -1,0 +1,1 @@
+**Consider an image again after another one replaced it.** An `<img>` that changed its source and then went back to the first one was not reported as the largest paint the second time. Fixes `multiple-redirects-TAO.html`. Send upstream.
