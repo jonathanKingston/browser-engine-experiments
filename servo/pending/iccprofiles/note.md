@@ -1,0 +1,1 @@
+**Convert images with an ICC profile to sRGB.** Pixels of an image with an embedded profile were used as if they were sRGB, so wide gamut photos looked dull. `moxcms`, which the `image` crate already needs, converts them while decoding. An image with a broken profile, or one for CMYK, is left as it is. Drop when upstream applies embedded color profiles.

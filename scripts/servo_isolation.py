@@ -38,12 +38,21 @@ SEPARATION = {
     "sandboxed frame": 1,
     "http page with an https frame": 1,
     "same tab, next site": 1,
+    "redirect to another site": 1,
+    "frame redirected to another site": 1,
 }
 PROTECTION = ("system call filter", "no new privileges", "own network", "own process list", "own file system root")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        path, _, target = self.path.partition("?to=")
+        if path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = b"<!doctype html><title>page</title><p>page</p>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -230,6 +239,9 @@ def separation(browser, plain, secure):
         "sandboxed frame": lambda host: browser.frame(f"http://{host}:{plain}/frame", True),
         "http page with an https frame": lambda host: browser.frame(f"https://{host}:{secure}/"),
         "same tab, next site": lambda host: browser.go(new()),
+        "redirect to another site": lambda host: browser.go(f"http://{host}:{plain}/redirect?to={new()}"),
+        "frame redirected to another site": lambda host: browser.frame(
+            f"http://{host}:{plain}/redirect?to={new()}"),
     }
     added, errors = {}, {}
     for name, step in steps.items():

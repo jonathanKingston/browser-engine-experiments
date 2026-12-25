@@ -1,0 +1,1 @@
+**Give list boxes no `::picker(select)`.** `getComputedStyle(select, "::picker(select)")` returned the style of a picker for a `select` with `multiple` or a `size`. Those render as a list box and have no picker. Drop when upstream checks how the element renders.

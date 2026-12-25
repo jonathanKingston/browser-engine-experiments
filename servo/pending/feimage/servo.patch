@@ -1,0 +1,792 @@
+diff --git a/components/layout/display_list/filter.rs b/components/layout/display_list/filter.rs
+--- a/components/layout/display_list/filter.rs
++++ b/components/layout/display_list/filter.rs
+@@ -32,6 +32,14 @@ use crate::display_list::conversions::FilterToWebRender;
+ pub(super) struct WebRenderFilters {
+     pub operations: Vec<FilterOp>,
+     pub data: Vec<FilterData>,
++    /// What to draw instead of the box, before these filters.
++    pub image: Option<FilterImage>,
++}
++
++/// The output of a filter that does not use its input, as an SVG document to draw in an area.
++pub(super) struct FilterImage {
++    pub source: String,
++    pub area: LayoutRect,
+ }
+ 
+ impl WebRenderFilters {
+@@ -57,6 +65,7 @@ impl WebRenderFilters {
+                 .map(|filter| FilterToWebRender::to_webrender(filter, style))
+                 .collect(),
+             data: Vec::new(),
++            image: None,
+         }
+     }
+ }
+@@ -125,6 +134,22 @@ fn write_filters(
+     Some((functions, definitions))
+ }
+ 
++const NAMESPACES: &str =
++    "xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"";
++
++/// Whether the output of a filter depends on what it applies to.
++fn uses_source(filter: &Filter) -> bool {
++    let mut results: Vec<bool> = Vec::with_capacity(filter.nodes().len());
++    for primitive in filter.nodes() {
++        let uses_source = primitive.inputs.iter().any(|input| match input {
++            Input::SourceGraphic | Input::SourceAlpha => true,
++            Input::Result(index) => results[*index],
++        });
++        results.push(uses_source);
++    }
++    results.last().copied().unwrap_or_default()
++}
++
+ struct FilterGraph {
+     filters: WebRenderFilters,
+     origin: LayoutPoint,
+@@ -149,10 +174,13 @@ impl FilterGraph {
+         }
+         let (width, height) = (border_box.width() / zoom, border_box.height() / zoom);
+         let (viewport_width, viewport_height) = (width.max(1.0), height.max(1.0));
++        let content = format!(
++            "<defs>{definitions}</defs>\
++             <g filter=\"{functions}\"><rect width=\"{width}\" height=\"{height}\"/></g>"
++        );
+         let source = format!(
+-            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+-             width=\"{viewport_width}\" height=\"{viewport_height}\"><defs>{definitions}</defs>\
+-             <g filter=\"{functions}\"><rect width=\"{width}\" height=\"{height}\"/></g></svg>"
++            "<svg {NAMESPACES} width=\"{viewport_width}\" height=\"{viewport_height}\">\
++             {content}</svg>"
+         );
+         let tree = usvg::Tree::from_str(
+             &source,
+@@ -176,9 +204,33 @@ impl FilterGraph {
+         };
+         let mut source = None;
+         for filter in group.filters() {
+-            source = Some(graph.add_filter(filter, source)?);
++            source = graph.add_filter(filter, source);
++            if source.is_none() {
++                break;
++            }
++        }
++        if source.is_some() && graph.filters.operations.len() < SVGFE_GRAPH_MAX {
++            return Some(graph);
+         }
+-        (graph.filters.operations.len() < SVGFE_GRAPH_MAX).then_some(graph)
++        if group.filters().iter().all(|filter| uses_source(filter)) {
++            return None;
++        }
++        // The box does not matter, so an image can have the output of the filters.
++        let area = graph.rect(group.filters().last()?.region).round_out();
++        let origin = border_box.min - area.min;
++        let (area_width, area_height) = (area.width(), area.height());
++        graph.filters = WebRenderFilters {
++            image: Some(FilterImage {
++                source: format!(
++                    "<svg {NAMESPACES} width=\"{area_width}\" height=\"{area_height}\">\
++                     <g transform=\"translate({} {}) scale({zoom})\">{content}</g></svg>",
++                    origin.x, origin.y
++                ),
++                area,
++            }),
++            ..Default::default()
++        };
++        Some(graph)
+     }
+ 
+     fn push(&mut self, operation: FilterOp) -> i16 {
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, LazyLock};
+ 
+ use app_units::{AU_PER_PX, Au};
++use base64::Engine;
++use base64::engine::general_purpose::STANDARD;
+ pub(crate) use clip::ClipId;
+ use clip::{Clip, ClipMask, MaskPath};
+ use contour::{Contour, CornerShapes};
+@@ -81,7 +83,7 @@ use wr::units::LayoutVector2D;
+ use crate::context::{ImageResolver, ResolveImageError, ResolvedImage};
+ use crate::display_list::background::{BackgroundLayers, BackgroundPainter};
+ pub(crate) use crate::display_list::conversions::ToWebRender;
+-use crate::display_list::filter::WebRenderFilters;
++use crate::display_list::filter::{FilterImage, WebRenderFilters};
+ use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+ use crate::fieldset::LegendGap;
+ use crate::flow::inline::TypesetOrientation;
+@@ -1033,9 +1035,9 @@ impl DisplayListBuilder<'_> {
+     fn push_webrender_stacking_context_if_necessary(
+         &mut self,
+         stacking_context: &StackingContext,
+-    ) -> bool {
++    ) -> usize {
+         if stacking_context.context_type == StackingContextType::StackingContainer {
+-            return false;
++            return 0;
+         }
+ 
+         let is_blend_container = stacking_context.children.iter().any(|child| {
+@@ -1047,6 +1049,7 @@ impl DisplayListBuilder<'_> {
+         let mix_blend_mode;
+         let mut filters: Vec<_>;
+         let filter_data;
++        let mut filter_image = None;
+         let mut stacking_context_flags = StackingContextFlags::empty();
+         let mut needs_backdrop_root_surface = false;
+         let mut filters_need_clip = false;
+@@ -1081,7 +1084,7 @@ impl DisplayListBuilder<'_> {
+                     style.get_svg().clip_path == ComputedClipPath::None &&
+                     !mask::MaskImage::has_mask(&style)
+                 {
+-                    return false;
++                    return 0;
+                 }
+ 
+                 // Create the filter pipeline.
+@@ -1092,6 +1095,7 @@ impl DisplayListBuilder<'_> {
+                 WebRenderFilters {
+                     operations: filters,
+                     data: filter_data,
++                    image: filter_image,
+                 } = WebRenderFilters::new(
+                     &effects.filter.0,
+                     &style,
+@@ -1121,7 +1125,7 @@ impl DisplayListBuilder<'_> {
+                 filters = Vec::new();
+                 filter_data = Vec::new();
+             },
+-            _ => return false,
++            _ => return 0,
+         };
+ 
+         if is_blend_container {
+@@ -1180,7 +1184,24 @@ impl DisplayListBuilder<'_> {
+             None, // snapshot
+         );
+ 
+-        true
++        let Some(image) = filter_image else {
++            return 1;
++        };
++        // The box is only an input that the filter does not use, so it stays invisible.
++        self.draw_filter_image(stacking_context, image, spatial_id);
++        self.wr().push_stacking_context(
++            spatial_id,
++            PrimitiveFlags::default(),
++            None,
++            TransformStyle::Flat,
++            MixBlendMode::Normal,
++            &[wr::FilterOp::Opacity(0.0.into(), 0.0)],
++            &[],
++            wr::RasterSpace::Screen,
++            StackingContextFlags::empty(),
++            None, // snapshot
++        );
++        2
+     }
+ 
+     /// Ask for the files that have the filters, clips and masks of a box.
+@@ -1210,6 +1231,45 @@ impl DisplayListBuilder<'_> {
+         self.image_resolver.svg_references.lock().extend(references);
+     }
+ 
++    fn draw_filter_image(
++        &mut self,
++        stacking_context: &StackingContext,
++        image: FilterImage,
++        spatial_id: SpatialId,
++    ) {
++        let Some(tag) = stacking_context
++            .fragment()
++            .and_then(|fragment| fragment.base.tag)
++        else {
++            return;
++        };
++        if image.area.is_empty() {
++            return;
++        }
++        let url = format!(
++            "data:image/svg+xml;base64,{}",
++            STANDARD.encode(image.source)
++        );
++        // This is called again when the image has loaded.
++        let Ok((key, area)) = self.svg_mask_image(tag.node, &url, image.area) else {
++            return;
++        };
++        let common = wr::CommonItemProperties {
++            clip_rect: area,
++            spatial_id,
++            clip_chain_id: ClipChainId::INVALID,
++            flags: PrimitiveFlags::default(),
++        };
++        self.wr().push_image(
++            &common,
++            area,
++            wr::ImageRendering::Auto,
++            wr::AlphaType::PremultipliedAlpha,
++            key,
++            ColorF::WHITE,
++        );
++    }
++
+     fn common_properties(
+         &self,
+         state: &TraversalState,
+@@ -1560,9 +1620,8 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+         {
+             stacking_contexts_pushed += 1;
+         }
+-        if self.push_webrender_stacking_context_if_necessary(stacking_context) {
+-            stacking_contexts_pushed += 1;
+-        }
++        stacking_contexts_pushed +=
++            self.push_webrender_stacking_context_if_necessary(stacking_context);
+         (
+             stacking_contexts_pushed,
+             old_reference_frame,
+diff --git a/components/script/dom/element/create.rs b/components/script/dom/element/create.rs
+--- a/components/script/dom/element/create.rs
++++ b/components/script/dom/element/create.rs
+@@ -113,6 +113,7 @@ use crate::dom::svg::svgfefuncbelement::SVGFEFuncBElement;
+ use crate::dom::svg::svgfefuncgelement::SVGFEFuncGElement;
+ use crate::dom::svg::svgfefuncrelement::SVGFEFuncRElement;
+ use crate::dom::svg::svgfegaussianblurelement::SVGFEGaussianBlurElement;
++use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::svg::svgfemergeelement::SVGFEMergeElement;
+ use crate::dom::svg::svgfemergenodeelement::SVGFEMergeNodeElement;
+ use crate::dom::svg::svgfemorphologyelement::SVGFEMorphologyElement;
+@@ -199,6 +200,7 @@ fn create_svg_element(
+         local_name!("feFuncG") => make!(SVGFEFuncGElement),
+         local_name!("feFuncR") => make!(SVGFEFuncRElement),
+         local_name!("feGaussianBlur") => make!(SVGFEGaussianBlurElement),
++        local_name!("feImage") => make!(SVGFEImageElement),
+         local_name!("feMerge") => make!(SVGFEMergeElement),
+         local_name!("feMergeNode") => make!(SVGFEMergeNodeElement),
+         local_name!("feMorphology") => make!(SVGFEMorphologyElement),
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -73,6 +73,8 @@ use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, U
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::Promise;
+ use crate::dom::srcset::{SourceSet, starts_with_auto_size};
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::svg::svgimageelement::SVGImageElement;
+ use crate::dom::window::Window;
+ use crate::dom::{RootedPromise, TracedPromise};
+@@ -143,7 +145,7 @@ pub(crate) struct HTMLImageElement {
+     #[no_trace]
+     lazy_load_resumption_url: DomRefCell<Option<ServoUrl>>,
+     /// The SVG `image` element that uses this element to load its image, if any.
+-    svg_image_host: MutNullableDom<SVGImageElement>,
++    svg_image_host: MutNullableDom<SVGElement>,
+     /// The width of this image when it was last measured for `sizes=auto`.
+     #[no_trace]
+     last_auto_size: Cell<Option<Au>>,
+@@ -587,12 +589,16 @@ impl HTMLImageElement {
+ 
+     fn notify_svg_image_host_of_new_image(&self, no_gc: &NoGC) {
+         if let Some(host) = self.svg_image_host.get() {
+-            host.image_changed(no_gc);
++            if let Some(host) = host.downcast::<SVGImageElement>() {
++                host.image_changed(no_gc);
++            } else if let Some(host) = host.downcast::<SVGFEImageElement>() {
++                host.image_changed(no_gc);
++            }
+         }
+     }
+ 
+-    /// Load the image of an SVG `image` element, which receives the events.
+-    pub(crate) fn set_svg_image_host(&self, host: &SVGImageElement) {
++    /// Load the image of an SVG `image` or `feImage` element, which receives the events.
++    pub(crate) fn set_svg_image_host(&self, host: &SVGElement) {
+         self.svg_image_host.set(Some(host));
+     }
+ 
+diff --git a/components/script/dom/node/virtualmethods.rs b/components/script/dom/node/virtualmethods.rs
+--- a/components/script/dom/node/virtualmethods.rs
++++ b/components/script/dom/node/virtualmethods.rs
+@@ -101,6 +101,7 @@ use crate::dom::svg::svgfefuncbelement::SVGFEFuncBElement;
+ use crate::dom::svg::svgfefuncgelement::SVGFEFuncGElement;
+ use crate::dom::svg::svgfefuncrelement::SVGFEFuncRElement;
+ use crate::dom::svg::svgfegaussianblurelement::SVGFEGaussianBlurElement;
++use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::svg::svgfemergeelement::SVGFEMergeElement;
+ use crate::dom::svg::svgfemergenodeelement::SVGFEMergeNodeElement;
+ use crate::dom::svg::svgfemorphologyelement::SVGFEMorphologyElement;
+@@ -607,6 +608,9 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
+         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEFloodElement)) => {
+             node.downcast::<SVGFEFloodElement>().unwrap() as &dyn VirtualMethods
+         },
++        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFEImageElement)) => {
++            node.downcast::<SVGFEImageElement>().unwrap() as &dyn VirtualMethods
++        },
+         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGFETileElement)) => {
+             node.downcast::<SVGFETileElement>().unwrap() as &dyn VirtualMethods
+         },
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -53,6 +53,7 @@ pub(crate) mod svgfefuncbelement;
+ pub(crate) mod svgfefuncgelement;
+ pub(crate) mod svgfefuncrelement;
+ pub(crate) mod svgfegaussianblurelement;
++pub(crate) mod svgfeimageelement;
+ pub(crate) mod svgfemergeelement;
+ pub(crate) mod svgfemergenodeelement;
+ pub(crate) mod svgfemorphologyelement;
+diff --git a/components/script/dom/svg/svgfeimageelement.rs b/components/script/dom/svg/svgfeimageelement.rs
+new file mode 100644
+--- /dev/null
++++ b/components/script/dom/svg/svgfeimageelement.rs
+@@ -0,0 +1,175 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::rc::Rc;
++
++use dom_struct::dom_struct;
++use html5ever::{LocalName, Prefix, local_name, ns};
++use js::context::{JSContext, NoGC};
++use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
++
++use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
++use crate::dom::bindings::codegen::Bindings::SVGFEImageElementBinding::SVGFEImageElementMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::bindings::str::USVString;
++use crate::dom::document::Document;
++use crate::dom::element::attributes::storage::AttrRef;
++use crate::dom::element::{AttributeMutation, Element, ElementCreator};
++use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{Node, NodeDamage, NodeTraits};
++use crate::dom::svg::filter::standard_attributes;
++use crate::dom::svg::svganimatedlength::SVGAnimatedLength;
++use crate::dom::svg::svganimatedstring::{SVGAnimatedString, animated_string_getter};
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svgimageelement::encode_image;
++
++/// <https://drafts.csswg.org/filter-effects-1/#feImageElement>
++#[dom_struct]
++pub(crate) struct SVGFEImageElement {
++    svgelement: SVGElement,
++    href: MutNullableDom<SVGAnimatedString>,
++    animated_lengths: MutNullableDom<SVGAnimatedLength>,
++    result: MutNullableDom<SVGAnimatedString>,
++    loader: MutNullableDom<HTMLImageElement>,
++    /// The loaded image as a `data:` URL, for the copies of the filter.
++    embedded_image: DomRefCell<Option<String>>,
++}
++
++impl SVGFEImageElement {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        local_name: LocalName,
++        prefix: Option<Prefix>,
++        document: &Document,
++        proto: Option<HandleObject>,
++    ) -> DomRoot<SVGFEImageElement> {
++        Node::reflect_weak_referenceable_node_with_proto(
++            cx,
++            Rc::new(SVGFEImageElement {
++                svgelement: SVGElement::new_inherited(local_name, prefix, document),
++                href: Default::default(),
++                animated_lengths: Default::default(),
++                result: Default::default(),
++                loader: Default::default(),
++                embedded_image: Default::default(),
++            }),
++            document,
++            proto,
++        )
++    }
++
++    /// The value of the `href` attribute, without white space around it.
++    fn href_value(&self) -> Option<String> {
++        self.upcast::<Element>()
++            .href_attribute()
++            .map(|href| href.value().trim().to_owned())
++    }
++
++    /// The ID of the element in this document that the filter draws.
++    pub(super) fn referenced_id(&self) -> Option<String> {
++        Some(self.href_value()?.strip_prefix('#')?.to_owned())
++    }
++
++    fn update_image(&self, cx: &mut JSContext) {
++        // An inert document never loads images. Adoption starts the load instead.
++        if !self.owner_document().has_browsing_context() {
++            return;
++        }
++        // The decoder reads `data:` URLs itself.
++        let url = self
++            .href_value()
++            .filter(|href| !href.is_empty() && !href.starts_with('#') && !is_data_url(href));
++        let Some(url) = url else {
++            if let Some(loader) = self.loader.get() {
++                loader
++                    .upcast::<Element>()
++                    .remove_attribute(cx, &ns!(), &local_name!("src"));
++            }
++            return;
++        };
++        let loader = self.loader.or_init(|| {
++            let loader = HTMLImageElement::new(
++                cx,
++                local_name!("img"),
++                None,
++                &self.owner_document(),
++                None,
++                ElementCreator::ScriptCreated,
++            );
++            loader.set_svg_image_host(self.upcast());
++            loader
++        });
++        loader.SetSrc(cx, USVString(url));
++    }
++
++    /// The loader has another image, or none. Draw every filter with it again.
++    pub(crate) fn image_changed(&self, no_gc: &NoGC) {
++        self.embedded_image.safe_borrow_mut(no_gc).take();
++        let node = self.upcast::<Node>();
++        node.rev_version_after_mutation(no_gc);
++        node.dirty(no_gc, NodeDamage::Other);
++    }
++
++    /// The decoder of a serialized filter cannot fetch, so give its copy of this element
++    /// the loaded image.
++    pub(super) fn embed_image(&self, cx: &mut JSContext, copy: &Element) {
++        if self.embedded_image.borrow().is_none() {
++            let url = self
++                .loader
++                .get()
++                .and_then(|loader| loader.image_data_unless_broken())
++                .and_then(|image| encode_image(&self.owner_window(), image, false));
++            *self.embedded_image.safe_borrow_mut(cx.no_gc()) = url;
++        }
++        let Some(url) = self.embedded_image.borrow().clone() else {
++            return;
++        };
++        copy.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
++        copy.set_attribute(cx, &local_name!("href"), url.into());
++    }
++}
++
++fn is_data_url(url: &str) -> bool {
++    url.get(..5)
++        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
++}
++
++impl SVGFEImageElementMethods<crate::DomTypeHolder> for SVGFEImageElement {
++    standard_attributes!();
++    animated_string_getter!(Href, href, "href");
++}
++
++impl VirtualMethods for SVGFEImageElement {
++    fn super_type(&self) -> Option<&dyn VirtualMethods> {
++        Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
++    }
++
++    fn attribute_mutated(
++        &self,
++        cx: &mut JSContext,
++        attr: AttrRef<'_>,
++        mutation: AttributeMutation,
++    ) {
++        self.super_type()
++            .unwrap()
++            .attribute_mutated(cx, attr, mutation);
++        if attr.local_name() == &local_name!("href") &&
++            matches!(attr.namespace(), &ns!() | &ns!(xlink))
++        {
++            self.update_image(cx);
++        }
++    }
++
++    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
++        self.super_type().unwrap().adopting_steps(cx, old_doc);
++        if let Some(loader) = self.loader.get() {
++            Node::adopt(cx, loader.upcast(), &self.owner_document());
++        } else {
++            self.update_image(cx);
++        }
++    }
++}
+diff --git a/components/script/dom/svg/svgfilterelement.rs b/components/script/dom/svg/svgfilterelement.rs
+--- a/components/script/dom/svg/svgfilterelement.rs
++++ b/components/script/dom/svg/svgfilterelement.rs
+@@ -11,12 +11,14 @@ use js::context::JSContext;
+ use js::rust::HandleObject;
+ use script_bindings::cell::DomRefCell;
+ use style::attr::AttrValue;
++use stylo_atoms::Atom;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGFilterElementBinding::SVGFilterElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+ use crate::dom::element::Element;
++use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
+ use crate::dom::svg::svganimatedenumeration::{
+@@ -24,6 +26,7 @@ use crate::dom::svg::svganimatedenumeration::{
+ };
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::xmlserialization::serialize_node;
+ 
+ #[dom_struct]
+@@ -31,10 +34,10 @@ pub(crate) struct SVGFilterElement {
+     svgelement: SVGElement,
+     animated_enumerations: MutNullableDom<SVGAnimatedEnumeration>,
+     animated_lengths: MutNullableDom<SVGAnimatedLength>,
+-    /// The markup for layout, and the version of the subtree that it came from.
++    /// The markup for layout, and the versions of the subtrees that it came from.
+     #[ignore_malloc_size_of = "Shared with layout"]
+     #[no_trace]
+-    markup: DomRefCell<Option<(u64, Arc<str>)>>,
++    markup: DomRefCell<Option<(Vec<u64>, Arc<str>)>>,
+ }
+ 
+ impl SVGFilterElement {
+@@ -71,16 +74,34 @@ impl SVGFilterElement {
+     /// This element as XML, with the ID that layout expects.
+     pub(crate) fn markup(&self, cx: &mut JSContext) -> Option<Arc<str>> {
+         let node = self.upcast::<Node>();
+-        let version = node.inclusive_descendants_version();
+-        if let Some((markup_version, markup)) = &*self.markup.borrow() &&
+-            *markup_version == version
++        let images: Vec<DomRoot<SVGFEImageElement>> = node
++            .traverse_preorder(ShadowIncluding::No)
++            .filter_map(DomRoot::downcast)
++            .collect();
++        let document = self.owner_document();
++        // > If the href references an element, the element is rendered like a use element
++        let referenced: Vec<DomRoot<Element>> = images
++            .iter()
++            .filter_map(|image| image.referenced_id())
++            .filter_map(|id| document.get_element_by_id(cx.no_gc(), &Atom::from(id)))
++            .filter(|element| {
++                element.is_svg_element() &&
++                    !element
++                        .upcast::<Node>()
++                        .is_inclusive_ancestor_of(cx.no_gc(), node)
++            })
++            .collect();
++        let versions: Vec<u64> = std::iter::once(node)
++            .chain(referenced.iter().map(|element| element.upcast()))
++            .map(Node::inclusive_descendants_version)
++            .collect();
++        if let Some((markup_versions, markup)) = &*self.markup.borrow() &&
++            *markup_versions == versions
+         {
+             return Some(markup.clone());
+         }
+         // An inert document keeps the copy from loading resources.
+-        let inert_document = self
+-            .owner_document()
+-            .appropriate_template_contents_owner_document(cx);
++        let inert_document = document.appropriate_template_contents_owner_document(cx);
+         let copy = Node::clone(
+             cx,
+             node,
+@@ -93,9 +114,27 @@ impl SVGFilterElement {
+             &local_name!("id"),
+             AttrValue::from_atomic(layout_api::SVG_FILTER_ID.to_owned()),
+         );
+-        // TODO: Resolve the styles and references that come from outside of the element.
+-        let markup: Arc<str> = String::from(serialize_node(cx, &copy, false).ok()?).into();
+-        *self.markup.borrow_mut() = Some((version, markup.clone()));
++        let copied_images: Vec<DomRoot<SVGFEImageElement>> = copy
++            .traverse_preorder(ShadowIncluding::No)
++            .filter_map(DomRoot::downcast)
++            .collect();
++        for (image, copy) in images.iter().zip(&copied_images) {
++            image.embed_image(cx, copy.upcast());
++        }
++        // TODO: Resolve the other styles and references that come from outside of the element.
++        let mut markup = String::from(serialize_node(cx, &copy, false).ok()?);
++        for element in referenced {
++            let copy = Node::clone(
++                cx,
++                element.upcast(),
++                Some(&inert_document),
++                CloneChildrenFlag::CloneChildren,
++                None,
++            );
++            markup.push_str(&String::from(serialize_node(cx, &copy, false).ok()?));
++        }
++        let markup: Arc<str> = markup.into();
++        *self.markup.borrow_mut() = Some((versions, markup.clone()));
+         Some(markup)
+     }
+ }
+diff --git a/components/script/dom/svg/svgimageelement.rs b/components/script/dom/svg/svgimageelement.rs
+--- a/components/script/dom/svg/svgimageelement.rs
++++ b/components/script/dom/svg/svgimageelement.rs
+@@ -40,6 +40,7 @@ use crate::dom::svg::svganimatedpreserveaspectratio::{
+ use crate::dom::svg::svganimatedstring::{SVGAnimatedString, animated_string_getter};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
++use crate::dom::window::Window;
+ 
+ /// <https://svgwg.org/svg2-draft/embedded.html#Placement>
+ const DEFAULT_WIDTH: u32 = 300;
+@@ -104,7 +105,7 @@ impl SVGImageElement {
+                 None,
+                 ElementCreator::ScriptCreated,
+             );
+-            loader.set_svg_image_host(self);
++            loader.set_svg_image_host(self.upcast());
+             loader
+         })
+     }
+@@ -191,7 +192,7 @@ impl SVGImageElement {
+                 .loader
+                 .get()
+                 .and_then(|loader| loader.image_data_unless_broken())
+-                .and_then(|image| self.encode_image(image, unoriented));
++                .and_then(|image| encode_image(&self.owner_window(), image, unoriented));
+             *self.embedded_image.safe_borrow_mut(cx.no_gc()) = url.map(|url| (url, unoriented));
+         }
+         let Some((url, _)) = self.embedded_image.borrow().clone() else {
+@@ -200,7 +201,9 @@ impl SVGImageElement {
+         copy.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
+         copy.set_attribute(cx, &local_name!("href"), url.into());
+     }
++}
+ 
++impl SVGImageElement {
+     /// The used size, which has the ratio of the image if only one side is automatic.
+     /// <https://svgwg.org/svg2-draft/geometry.html#Sizing>
+     pub(super) fn used_image_size(&self, width: Option<f64>, height: Option<f64>) -> (f64, f64) {
+@@ -246,30 +249,31 @@ impl SVGImageElement {
+             (None, None) => (size.width, size.height),
+         }
+     }
++}
+ 
+-    fn encode_image(&self, image: Image, unoriented: bool) -> Option<String> {
+-        let image_cache = self.owner_window().image_cache();
+-        let (mime, data) = match image {
+-            Image::Raster(mut image) => {
+-                // Decoding already applied the orientation.
+-                if unoriented {
+-                    image = image_cache.image_without_exif_orientation(image);
+-                }
+-                let mut png = Vec::new();
+-                image
+-                    .as_snapshot()
+-                    .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
+-                    .ok()?;
+-                ("image/png", png)
+-            },
+-            Image::Vector(image) => (
+-                "image/svg+xml",
+-                image_cache.vector_image_source(image.id)?.to_vec(),
+-            ),
+-        };
+-        let data = base64::engine::general_purpose::STANDARD.encode(data);
+-        Some(format!("data:{mime};base64,{data}"))
+-    }
++/// A loaded image as a `data:` URL.
++pub(super) fn encode_image(window: &Window, image: Image, unoriented: bool) -> Option<String> {
++    let image_cache = window.image_cache();
++    let (mime, data) = match image {
++        Image::Raster(mut image) => {
++            // Decoding already applied the orientation.
++            if unoriented {
++                image = image_cache.image_without_exif_orientation(image);
++            }
++            let mut png = Vec::new();
++            image
++                .as_snapshot()
++                .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
++                .ok()?;
++            ("image/png", png)
++        },
++        Image::Vector(image) => (
++            "image/svg+xml",
++            image_cache.vector_image_source(image.id)?.to_vec(),
++        ),
++    };
++    let data = base64::engine::general_purpose::STANDARD.encode(data);
++    Some(format!("data:{mime};base64,{data}"))
+ }
+ 
+ impl SVGImageElementMethods<crate::DomTypeHolder> for SVGImageElement {
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -81,6 +81,7 @@ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_gett
+ use crate::dom::svg::svganimatedpreserveaspectratio::SVGAnimatedPreserveAspectRatio;
+ use crate::dom::svg::svganimatedrect::{SVGAnimatedRect, fit_to_view_box_getters};
+ use crate::dom::svg::svgelement::{SVGElement, transform_attribute};
++use crate::dom::svg::svgfeimageelement::SVGFEImageElement;
+ use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgimageelement::SVGImageElement;
+@@ -554,6 +555,8 @@ impl SVGSVGElement {
+             }
+             if let Some(image) = original.downcast::<SVGImageElement>() {
+                 image.embed_image(cx, element, self);
++            } else if let Some(image) = original.downcast::<SVGFEImageElement>() {
++                image.embed_image(cx, element);
+             }
+             let has_motion = animated &&
+                 original
+@@ -837,6 +840,8 @@ impl SVGSVGElement {
+             };
+             if let Some(image) = original.downcast::<SVGImageElement>() {
+                 image.embed_image(cx, copy, self);
++            } else if let Some(image) = original.downcast::<SVGFEImageElement>() {
++                image.embed_image(cx, copy);
+             }
+             let animated = original
+                 .downcast::<SVGElement>()
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1718,6 +1718,11 @@ DOMInterfaces = {
+     'cx': ['X', 'Y', 'Z', 'PointsAtX', 'PointsAtY', 'PointsAtZ', 'SpecularExponent', 'LimitingConeAngle'],
+ },
+ 
++'SVGFEImageElement': {
++    'weakReferenceable': True,
++    'cx': ['Href', 'X', 'Y', 'Width', 'Height', 'Result'],
++},
++
+ 'SVGFETileElement': {
+     'weakReferenceable': True,
+     'cx': ['In1', 'X', 'Y', 'Width', 'Height', 'Result'],
+diff --git a/components/script_bindings/webidls/SVGFEImageElement.webidl b/components/script_bindings/webidls/SVGFEImageElement.webidl
+new file mode 100644
+--- /dev/null
++++ b/components/script_bindings/webidls/SVGFEImageElement.webidl
+@@ -0,0 +1,13 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/filter-effects-1/#InterfaceSVGFEImageElement
++[Exposed=Window]
++interface SVGFEImageElement : SVGElement {
++  // readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
++  // readonly attribute SVGAnimatedString crossOrigin;
++};
++
++SVGFEImageElement includes SVGURIReference;
++SVGFEImageElement includes SVGFilterPrimitiveStandardAttributes;
