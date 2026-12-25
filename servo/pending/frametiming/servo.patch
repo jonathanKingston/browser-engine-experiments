@@ -1,0 +1,439 @@
+Subject: [PATCH] servo: Report frames in Resource Timing
+
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 57f064330df9abe457ef6470e70cb6b7392821b5..1e242d68ae0bf22da6859872d9f778e5550f4eaa 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -1025,6 +1025,7 @@ impl CoreResourceManager {
+                 Some(res_init) => {
+                     let mut timing = ResourceFetchTiming::new(request.timing_type());
+                     timing.redirect_start = res_init.redirect_start;
++                    timing.container_redirect = res_init.container_redirect;
+                     let response = Response::from_init(res_init, timing_type);
+ 
+                     let mut fetch_params = FetchParams::new(request, timing.into());
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+index dbd757f9d92eb177e0e7ec7b6528680c64f63059..e29d314b1b020cb25850ae318c781cb1968da088 100644
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -315,6 +315,7 @@ fn follow_navigation_redirect(
+         referrer: None,
+         location_url: Some(Ok((**location).clone())),
+         redirect_start: None,
++        container_redirect: Default::default(),
+     };
+ 
+     let (callback, receiver) = GenericCallback::new_blocking().unwrap();
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index 8d6eea4108f5b8b7414f779b6da1da15b9b264cf..7ab9e2da195180603ccffd65c116142aea519fc7 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -110,7 +110,7 @@ pub(super) struct ChildNavigable {
+     pub(super) load_blocker: DomRefCell<Option<LoadBlocker>>,
+     /// <https://html.spec.whatwg.org/multipage/#pending-resource-timing-start-time>
+     #[no_trace]
+-    pending_resource_timing: DomRefCell<Option<IframeContext>>,
++    pending_resource_timing: DomRefCell<Option<ContainerTimingContext>>,
+     #[conditional_malloc_size_of]
+     script_window_proxies: Rc<ScriptWindowProxies>,
+     /// Suppress the initial blank document's load event if a navigation
+@@ -643,12 +643,16 @@ impl HTMLElement {
+         // Step 3 of https://html.spec.whatwg.org/multipage/#navigate-an-iframe-or-frame
+         // Only report container-initiated requests. Capture the requested URL now:
+         // src and the document base URL can both change before the fetch completes.
+-        let is_container_fetch = load_data.destination == Destination::IFrame &&
+-            matches!(load_data.url.scheme(), "http" | "https");
++        // An object element reports the request that selects what it represents.
++        let is_container_fetch = matches!(
++            load_data.destination,
++            Destination::IFrame | Destination::Frame | Destination::Embed
++        ) && matches!(load_data.url.scheme(), "http" | "https");
+         *self
+             .child_navigable()
+             .pending_resource_timing
+-            .safe_borrow_mut(cx.no_gc()) = is_container_fetch.then(|| IframeContext {
++            .safe_borrow_mut(cx.no_gc()) = is_container_fetch.then(|| ContainerTimingContext {
++            container: self.upcast::<Element>().local_name().clone(),
+             url: load_data.url.clone(),
+             start_time: CrossProcessInstant::now(),
+         });
+@@ -916,6 +920,42 @@ impl HTMLIFrameElement {
+ }
+ 
+ impl HTMLElement {
++    /// A successful same-thread fetch can report timing before the load event.
++    /// An old response must not consume a subsequent navigation's timing.
++    pub(crate) fn take_pending_resource_timing(
++        &self,
++        pipeline_id: PipelineId,
++    ) -> Option<ContainerTimingContext> {
++        if self.child_navigable().pending_pipeline_id.get() != Some(pipeline_id) {
++            return None;
++        }
++        self.child_navigable().pending_resource_timing.take()
++    }
++
++    /// Step 4 of <https://html.spec.whatwg.org/multipage/#iframe-load-event-steps>
++    fn report_fallback_timing(&self, cx: &mut JSContext) {
++        let Some(context) = self.child_navigable().pending_resource_timing.take() else {
++            return;
++        };
++
++        // Only use times available to the container, never the response URL,
++        // redirects, or connection details of an inaccessible child.
++        let mut timing = ResourceFetchTiming::new(ResourceTimingType::Resource);
++        timing.mark_timing_check_failed();
++        timing.start_time = Some(context.start_time);
++        timing.fetch_start = Some(context.start_time);
++        timing.response_end = Some(CrossProcessInstant::now());
++
++        let (initiator_type, url) = context.resource_timing_information();
++        network_listener::submit_timing_data(
++            cx,
++            &self.owner_global(),
++            url,
++            initiator_type,
++            &timing,
++        );
++    }
++
+     /// Step 2.7. of <https://html.spec.whatwg.org/multipage/#process-the-iframe-attributes>
+     pub(super) fn navigate_to_the_src_resource(
+         &self,
+@@ -1301,6 +1341,7 @@ impl HTMLElement {
+         if self.is::<HTMLEmbedElement>() || self.is::<HTMLFrameElement>() {
+             // The embed setup steps fire a load event even for a network error.
+             if !initial_about_blank {
++                self.report_fallback_timing(cx);
+                 self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+             }
+             if Some(loaded_pipeline) == self.child_navigable().pending_pipeline_id.get() {
+@@ -1312,7 +1353,7 @@ impl HTMLElement {
+             .downcast::<HTMLIFrameElement>()
+             .expect("iframe container");
+         if aborted {
+-            iframe.report_fallback_timing(cx);
++            self.report_fallback_timing(cx);
+             let blocker = &self.child_navigable().load_blocker;
+             LoadBlocker::terminate(cx, blocker);
+             // Nothing is pending now, so a history traversal can fire its load event.
+@@ -1358,7 +1399,7 @@ impl HTMLIFrameElement {
+         }
+ 
+         // Step 4. If element's pending resource-timing start time is not null, then:
+-        self.report_fallback_timing(cx);
++        self.htmlelement.report_fallback_timing(cx);
+ 
+         // Step 6. Fire an event named load at element.
+         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+@@ -1372,42 +1413,6 @@ impl HTMLIFrameElement {
+         }
+     }
+ 
+-    /// A successful same-thread fetch can report timing before the load event.
+-    /// An old response must not consume a subsequent navigation's timing.
+-    pub(crate) fn take_pending_resource_timing(
+-        &self,
+-        pipeline_id: PipelineId,
+-    ) -> Option<IframeContext> {
+-        if self.child.pending_pipeline_id.get() != Some(pipeline_id) {
+-            return None;
+-        }
+-        self.child.pending_resource_timing.take()
+-    }
+-
+-    /// Step 4 of <https://html.spec.whatwg.org/multipage/#iframe-load-event-steps>
+-    fn report_fallback_timing(&self, cx: &mut JSContext) {
+-        let Some(context) = self.child.pending_resource_timing.take() else {
+-            return;
+-        };
+-
+-        // Only use times available to the container, never the response URL,
+-        // redirects, or connection details of an inaccessible child.
+-        let mut timing = ResourceFetchTiming::new(ResourceTimingType::Resource);
+-        timing.mark_timing_check_failed();
+-        timing.start_time = Some(context.start_time);
+-        timing.fetch_start = Some(context.start_time);
+-        timing.response_end = Some(CrossProcessInstant::now());
+-
+-        let (initiator_type, url) = context.resource_timing_information();
+-        network_listener::submit_timing_data(
+-            cx,
+-            &self.owner_global(),
+-            url,
+-            initiator_type,
+-            &timing,
+-        );
+-    }
+-
+     /// Parse the `sandbox` attribute value given the [`Attr`]. This sets the `sandboxing_flag_set`
+     /// property or clears it is the value isn't specified. Notably, an unspecified sandboxing
+     /// attribute (no sandboxing) is different from an empty one (full sandboxing).
+@@ -1850,14 +1855,18 @@ impl VirtualMethods for HTMLIFrameElement {
+ 
+ /// Resource timing of a container-initiated navigation awaiting a response.
+ #[derive(MallocSizeOf)]
+-pub(crate) struct IframeContext {
++pub(crate) struct ContainerTimingContext {
++    container: LocalName,
+     url: ServoUrl,
+     start_time: CrossProcessInstant,
+ }
+ 
+-impl ResourceTimingListener for IframeContext {
++impl ResourceTimingListener for ContainerTimingContext {
+     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
+-        (InitiatorType::LocalName("iframe".into()), self.url.clone())
++        (
++            InitiatorType::LocalName(self.container.clone()),
++            self.url.clone(),
++        )
+     }
+ }
+ 
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index de3d561a29a050147022723b84189e789decc4b1..19aa42a46c16da7c93a6f9764c04d52f6ac02641 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1405,11 +1405,9 @@ impl ParserContext {
+                 "<html><body><p>Unknown content type ({}).</p></body></html>",
+                 mime_type,
+             );
+-            self.load_inline_unknown_content(
+-                cx,
+-                parser.expect("Must have a parser for unknown content"),
+-                page,
+-            );
++            let parser = parser.expect("Must have a parser for unknown content");
++            Self::discard_container_timing(&parser.document);
++            self.load_inline_unknown_content(cx, parser, page);
+             return;
+         };
+         match media_type {
+@@ -1445,11 +1443,9 @@ impl ParserContext {
+                     "<html><body><p>Unable to load font with content type ({}).</p></body></html>",
+                     mime_type,
+                 );
+-                self.load_inline_unknown_content(
+-                    cx,
+-                    parser.expect("Must have a parser for inline unknown"),
+-                    page,
+-                );
++                let parser = parser.expect("Must have a parser for inline unknown");
++                Self::discard_container_timing(&parser.document);
++                self.load_inline_unknown_content(cx, parser, page);
+                 return;
+             },
+         };
+@@ -1597,6 +1593,17 @@ impl ParserContext {
+         self.process_link_headers_in_media_phase_with_task(&parser.document);
+     }
+ 
++    /// Other browsers download a response that they can't show, and don't tell script about it.
++    fn discard_container_timing(document: &Document) {
++        if let Some(proxy) = document.browsing_context() &&
++            let Some(container) = proxy
++                .frame_element()
++                .and_then(|element| element.downcast::<HTMLElement>())
++        {
++            container.take_pending_resource_timing(document.window().pipeline_id());
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
+     fn load_inline_unknown_content(
+         &mut self,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 931f298cff92691c1b3d024f9a5361e5aa32dd86..4893d53b6c9325cfd2d7915a78d36be0b952ce6c 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3864,6 +3864,17 @@ impl ScriptThread {
+             {
+                 document.unblock_rendering_after_abort();
+             }
++            // Like in other browsers, script does not learn about the download of a frame.
++            if !metadata.status.in_range(204..=205) &&
++                let Some(proxy) = self
++                    .window_proxies
++                    .find_window_proxy(load.browsing_context_id) &&
++                let Some(container) = proxy
++                    .frame_element()
++                    .and_then(|element| element.downcast::<HTMLElement>())
++            {
++                container.take_pending_resource_timing(pipeline_id);
++            }
+             // No document will own this provisional load. Stop the fetch, unless
+             // it is a download, which belongs to the embedder now.
+             load.controller.abort();
+@@ -5233,17 +5244,14 @@ impl ScriptThread {
+             // Timing-disallowed or failed navigations use the container's fallback
+             // timing when the iframe finishes loading.
+             if eof.is_ok() &&
+-                timing.timing_check_passed &&
++                let Some(mut resource_timing) = timing.to_container_timing() &&
+                 let Some(window_proxy) = context
+                     .get_document()
+                     .and_then(|document| document.browsing_context()) &&
+                 let Some(frame_element) = window_proxy.frame_element() &&
+-                let Some(iframe) = frame_element.downcast::<HTMLIFrameElement>() &&
+-                let Some(iframe_ctx) = iframe.take_pending_resource_timing(id)
++                let Some(container) = frame_element.downcast::<HTMLElement>() &&
++                let Some(container_context) = container.take_pending_resource_timing(id)
+             {
+-                // submit_timing will only accept timing that is of type ResourceTimingType::Resource
+-                let mut resource_timing = timing.clone();
+-                resource_timing.timing_type = ResourceTimingType::Resource;
+                 let same_origin = context.get_document().is_some_and(|document| {
+                     document.url().origin() == *frame_element.owner_document().origin().immutable()
+                 });
+@@ -5253,7 +5261,7 @@ impl ScriptThread {
+                 submit_timing(
+                     cx,
+                     &frame_element.owner_global(),
+-                    &iframe_ctx,
++                    &container_context,
+                     &eof,
+                     &resource_timing,
+                 );
+@@ -5403,6 +5411,7 @@ impl ScriptThread {
+                 .map(|code| code.as_u16())
+                 .unwrap_or(200),
+             redirect_start,
++            container_redirect: metadata.container_redirect,
+         });
+ 
+         incomplete_load.controller = FetchController::new(
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 691b8b3b408f1e01e2b009af51dc9ee8b4dc9d5e..21aa01b360492165b7149b8386ba7cc46b4d4770 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -83,9 +83,9 @@ pub mod service_workers;
+ pub mod storage_key;
+ pub mod webtransport;
+ pub use resource_fetch_timing::{
+-    ConnectionTimingInfo, RedirectEndValue, RedirectStartValue, ResourceAttribute,
+-    ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
+-    ResponseBodyInfo,
++    ConnectionTimingInfo, ContainerRedirect, RedirectEndValue, RedirectStartValue,
++    ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue,
++    ResourceTimingType, ResponseBodyInfo,
+ };
+ 
+ /// <https://fetch.spec.whatwg.org/#document-accept-header-value>
+@@ -1317,6 +1317,8 @@ pub struct Metadata {
+     pub timing_allow_passed: bool,
+     /// The time when the first request of a navigation that this response redirects started.
+     pub redirect_start: Option<CrossProcessInstant>,
++    /// What the container of a navigation that this response redirects may know about its timing.
++    pub container_redirect: ContainerRedirect,
+     /// The service worker that controls the document or worker that is created from the response.
+     pub service_worker_controller: Option<ServiceWorkerController>,
+     /// The policies of the environment that created the blob URL of the response.
+@@ -1342,6 +1344,7 @@ impl Metadata {
+             request_includes_credentials: true,
+             timing_allow_passed: true,
+             redirect_start: None,
++            container_redirect: ContainerRedirect::None,
+             service_worker_controller: None,
+             blob_url_policy_container: None,
+         }
+diff --git a/components/shared/net/resource_fetch_timing.rs b/components/shared/net/resource_fetch_timing.rs
+index ee5c76ed30e25e5e936c188aee5daf9a35a10786..8b4147560a57a0a9a79956188c6fe0419c8d6be9 100644
+--- a/components/shared/net/resource_fetch_timing.rs
++++ b/components/shared/net/resource_fetch_timing.rs
+@@ -56,6 +56,19 @@ pub struct ResourceFetchTiming {
+     /// hide it.
+     /// <https://fetch.spec.whatwg.org/#response-body-info-content-type>
+     pub content_type: String,
++    pub container_redirect: ContainerRedirect,
++}
++
++/// What the timing of a navigation tells its container about the redirects before the last
++/// request. A navigation follows its redirects one at a time, and each gets its own timing.
++#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum ContainerRedirect {
++    #[default]
++    None,
++    /// The timing allow check passed for all redirects. The first request started at this time.
++    Allowed(CrossProcessInstant),
++    /// The timing allow check failed for a redirect.
++    Hidden,
+ }
+ 
+ /// <https://fetch.spec.whatwg.org/#response-body-info>
+@@ -137,6 +150,7 @@ impl ResourceFetchTiming {
+             body_info: None,
+             response_status: 0,
+             content_type: String::new(),
++            container_redirect: ContainerRedirect::None,
+         }
+     }
+ 
+@@ -265,6 +279,36 @@ impl ResourceFetchTiming {
+         self.body_info = None;
+     }
+ 
++    /// What the container of a navigation may know after this response redirected it.
++    pub fn next_container_redirect(&self) -> ContainerRedirect {
++        match (self.container_redirect, self.fetch_start) {
++            _ if !self.timing_check_passed => ContainerRedirect::Hidden,
++            (ContainerRedirect::None, Some(start)) => ContainerRedirect::Allowed(start),
++            (ContainerRedirect::None, None) => ContainerRedirect::Hidden,
++            (container_redirect, _) => container_redirect,
++        }
++    }
++
++    /// The timing of a navigation as its container may see it, or `None` if a timing allow check
++    /// failed.
++    pub fn to_container_timing(&self) -> Option<ResourceFetchTiming> {
++        if !self.timing_check_passed {
++            return None;
++        }
++        let mut timing = self.clone();
++        timing.timing_type = ResourceTimingType::Resource;
++        match self.container_redirect {
++            ContainerRedirect::None => {},
++            ContainerRedirect::Allowed(start) => {
++                timing.redirect_start = Some(start);
++                timing.redirect_end = timing.fetch_start;
++                timing.start_time = Some(start);
++            },
++            ContainerRedirect::Hidden => return None,
++        }
++        Some(timing)
++    }
++
+     /// Hide what an embedder may not know about a document or an image of another origin,
+     /// even if the timing allow check passed.
+     pub fn hide_response(&mut self) {
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+index 59ac6f62f99b076407456cc1c54fa7da75ef5469..5a2bd37ee62b9b0ef2d459142d0e10df0f671949 100644
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -20,7 +20,9 @@ use tokio::sync::watch;
+ use crate::fetch::headers::extract_mime_type_as_mime;
+ use crate::http_status::HttpStatus;
+ use crate::policy_container::PolicyContainer;
+-use crate::resource_fetch_timing::{ResourceFetchTimingContainer, ResourceTimingType};
++use crate::resource_fetch_timing::{
++    ContainerRedirect, ResourceFetchTimingContainer, ResourceTimingType,
++};
+ use crate::service_workers::ServiceWorkerController;
+ use crate::{
+     FetchMetadata, FilteredMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+@@ -130,6 +132,7 @@ pub struct ResponseInit {
+     pub location_url: Option<Result<ServoUrl, String>>,
+     /// The time when the first request of the redirected navigation started.
+     pub redirect_start: Option<CrossProcessInstant>,
++    pub container_redirect: ContainerRedirect,
+ }
+ 
+ /// A [Response](https://fetch.spec.whatwg.org/#concept-response) as defined by the Fetch spec
+@@ -461,6 +464,7 @@ impl Response {
+             if response.location_url.is_some() {
+                 let timing = response.get_resource_timing().inner();
+                 metadata.redirect_start = timing.redirect_start.or(timing.fetch_start);
++                metadata.container_redirect = timing.next_container_redirect();
+             }
+             metadata
+         }

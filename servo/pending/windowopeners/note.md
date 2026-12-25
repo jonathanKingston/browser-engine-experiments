@@ -1,0 +1,1 @@
+**Set the opener when `open()` uses an existing window.** The window kept the opener that it had. `_self`, `_parent` and `_top` do not change it, as in other browsers. `compat_own_window_opener_enabled` turns that exception off.

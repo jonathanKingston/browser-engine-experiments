@@ -1,0 +1,1 @@
+**Match the groups of `URLPattern` as ECMAScript does.** An optional group that matched nothing was an empty string and not undefined. Patterns could also use groups that only the regular expression engine knows, such as `(?P<name>…)`, which now throw. This changes `urlpattern`.

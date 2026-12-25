@@ -1,0 +1,1 @@
+**Follow redirects to URLs with bytes outside ASCII.** A `Location` header with such bytes was ignored. Each byte is escaped by itself, as other browsers do. The specification does not cover this, see [whatwg/fetch#883](https://github.com/whatwg/fetch/issues/883).

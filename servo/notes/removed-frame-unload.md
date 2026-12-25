@@ -39,6 +39,8 @@ This is still not during the removal, as in Chromium 159, but the text goes into
 
 The specification avoids the problem because it fires no events. Firing them during the removal would match Chromium in every row, but `insertion-removing-steps-iframe.window.html` forbids it.
 
+`document.open()` is different. WPT `unloading-documents/002.html` expects the frames that it removes to be unloaded before it returns, and no page forbids that. `unloadorder`, pending, does so. It only covers documents of the same origin and event loop.
+
 [removed-frame-write.html](../bench/removed-frame-write.html) covers the first two rows, nested frames, several frames, a handler that removes another frame, `document.open()` and `document.close()` in the handler, and a parser that script created. Chromium passes all of its checks.
 
 ## Turning the events off
