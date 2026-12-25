@@ -317,6 +317,16 @@ def targets(browsers):
     return chrome & safari, chrome | safari | browsers["firefox"]
 
 
+def settled(tests):
+    """Leave out the tests that WPT marks as tentative, because no agreed specification covers them.
+
+    WPT puts the word in the file name or in a folder's name.
+    """
+    if isinstance(tests, dict):
+        return {test: row for test, row in tests.items() if "tentative" not in test}
+    return {test for test in tests if "tentative" not in test}
+
+
 def passing(results):
     return {test for test, status in results.items() if status == "PASS"}
 

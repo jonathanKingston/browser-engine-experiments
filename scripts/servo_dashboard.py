@@ -3,6 +3,9 @@
 The page reads only files in this repository: the reference results, the full
 runs, the focused pairs, the patch notes, the recurring crash list and the
 saved Speedometer comparison.
+
+Tests that WPT marks as tentative are left out for every browser. The saved results
+and the tables made from them keep those tests.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -40,7 +43,7 @@ from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
-    reference, targets,
+    reference, settled, targets,
 )
 from setup import ROOT
 
@@ -198,7 +201,7 @@ def by_removal(data, inventory, priority, ahead, browsers):
         return {"urls": len(tests), "expected": len(tests & ahead), "priority_left": len((tests & priority) - ahead),
                 **{product: len(tests & browsers[product]) for product in MAJOR}}
 
-    features = [(feature, set(feature["tests"]) & inventory) for feature in data["features"]]
+    features = [(feature, tests) for feature in data["features"] if (tests := set(feature["tests"]) & inventory)]
     every = set().union(*(tests for _, tests in features))
     # A test can belong to two features, so the total counts it once.
     return {"checked": data["checked"], "source": data["source"], "total": row(every),
@@ -537,12 +540,12 @@ def run_summary(name, results, browsers, groups, previous=None):
     return summary, passed
 
 
-def focused(index, priority, inventory):
+def focused(index, priority, inventory, keep=dict):
     """Count URL, assertion and crash changes for each measured build, and keep its changed statuses."""
     rows = []
     statuses = []
     for previous, measured in comparisons(focused_stages()):
-        before, after = load_pair(previous, measured[-1], inventory)
+        before, after = map(keep, load_pair(previous, measured[-1], inventory))
         delta = transitions(before, after, priority)
         statuses.append({test: right for test, _, occurrence, _, right in changes(before, after)
                          if not occurrence})
@@ -576,9 +579,10 @@ def estimate(results, start, end, measured, statuses):
     return results
 
 
-def combined_run(found, browsers, groups):
+def combined_run(found, browsers, groups, keep=dict):
     """Summarize the matched full pair that applied the pending entries together."""
-    index, data, before, after = found
+    index, data, *pair = found
+    before, after = map(keep, pair)
     statuses = [{test: row[0] for test, row in rows.items()} for rows in (before, after)]
     left, passed = run_summary(data["stages"][0], statuses[0], browsers, groups)
     right, _ = run_summary(data["stages"][1], statuses[1], browsers, groups, passed)
@@ -604,19 +608,24 @@ def recurring_crashes(rows, latest):
                     "observation": row[f"{stage}_observation"], "evidence": row[f"{stage}_evidence"]} for row in rows]
 
 
-def build():
-    servo, browsers = reference()
+def build(tentative=False):
+    """Collect the page's data. The saved tables count tentative tests too, so a check against them asks for those."""
+    keep = (lambda tests: tests) if tentative else settled
+    inventory, browsers = reference()
+    servo = keep(inventory)
+    browsers = {product: keep(passed) for product, passed in browsers.items()}
     index = stages()
     priority, broader = targets(browsers)
     two, three = agreement(browsers)
     both, _ = firefox_safari(browsers)
     nightly_runs, nightlies = servo_latest.nightlies(priority)
+    nightlies = keep(nightlies)
     groups = {"priority": priority, "broader": broader, "nightlies": nightlies, "firefox_safari": both,
               "two": two, "three": three,
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     tests = set(servo)
 
-    measured, changed = focused(index, priority, servo)
+    measured, changed = focused(index, priority, inventory, keep)
     nightly, nightly_passed = run_summary("nightly", servo, browsers, groups)
     runs = []
     passes = {}
@@ -625,7 +634,7 @@ def build():
     full = list(local_runs())
     for entry, platform, rows in full:
         name = entry["stage"]
-        statuses = {test: row[0] for test, row in rows.items()}
+        statuses = {test: row[0] for test, row in keep(rows).items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
         summary["stage"] = index[name]
         summary["servo"] = full_revision(name)
@@ -644,7 +653,7 @@ def build():
     # Patches can affect each other and URLs outside their pairs. This is not a score.
     landed = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
     expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
-    waiting = list(entries(servo))
+    waiting = [(name, keep(plus), keep(minus), paired) for name, plus, minus, paired in entries(inventory)]
     batches = Counter(measured_with().values())
     found = servo_combined.load(runs=full)
     together = None
@@ -652,7 +661,7 @@ def build():
     if covered := servo_combined.coverage(found[0]) if found else None:
         # One run of everything replaces the separate results of the patches it covers,
         # both pending and landed since. Other stages keep their own pairs.
-        together, gained, lost = combined_run(found, browsers, groups)
+        together, gained, lost = combined_run(found, browsers, groups, keep)
         done, still, extra = covered
         start = index[together["before"]["name"]]
         together.update(stage=start, landed=len(done), waiting=len(still))
@@ -731,12 +740,13 @@ def build():
         })
 
     with (RESULTS / "recurring.csv").open() as stream:
-        examined, recurring = recurring_crashes(list(csv.DictReader(stream)), latest_rows)
+        examined, recurring = recurring_crashes(
+            [row for row in csv.DictReader(stream) if row["url"] in latest_rows], latest_rows)
     crashes = [{"url": test, "nightly": servo[test], "estimate": landed[test],
                 "browsers": [product for product in PRODUCTS if test in browsers[product]]}
                for test in sorted(latest_rows) if latest_rows[test] == "CRASH"]
     with (RESULTS / "blitz-overlap.csv").open() as stream:
-        overlap = {row["url"]: row for row in csv.DictReader(stream)}
+        overlap = keep({row["url"]: row for row in csv.DictReader(stream)})
     # The overlap list also keeps one focused stage that no full run covers.
     blitz = {"urls": len(overlap), "nightly": len(overlap.keys() & nightly_passed),
              "runs": [[name, index[name], len(overlap.keys() & passed)] for name, passed in passes.items()],
@@ -744,8 +754,10 @@ def build():
                          sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
     # The media backends are shown side by side and never added to a score.
-    media = servo_media.load(servo, browsers)
+    media = servo_media.load(inventory, browsers, keep)
 
+    features = {name: {**row, "tests": sorted(keep(set(row["tests"])))}
+                for name, row in servo_baseline.load()["features"].items()}
     timed = speed(index)
     # The WebGL suite is outside the WPT inventory. It has its own section and one readiness check.
     webgl = webgl_suite(servo_extra_results.load(servo_extra_results.EXTRA / "webgl.tsv.gz"),
@@ -775,7 +787,7 @@ def build():
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
-        "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
+        "baseline": baseline_measure(features, {"servo": latest, **browsers}),
         "jetstream": benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
         "motionmark": benchmark_tests_measure(json.loads(servo_benchmarks.SAVED.read_text()), "motionmark"),
         "flaky": flaky_measure(servo_flaky.load(), index),
@@ -812,7 +824,8 @@ def build():
         "previous_servo": PREVIOUS["servo"],
         "patches": len(PINS["patches"]),
         "platform": platform,
-        "totals": {"urls": len(tests), "priority": len(priority), "broader": len(broader),
+        "totals": {"urls": len(tests), "tentative": len(inventory) - len(tests),
+                   "priority": len(priority), "broader": len(broader),
                    "nightlies": len(nightlies),
                    "firefox_safari": len(both), "two": len(two), "three": len(three),
                    "every": len(groups["every"]),
