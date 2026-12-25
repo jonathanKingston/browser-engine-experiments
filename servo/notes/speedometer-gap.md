@@ -1,0 +1,77 @@
+# Where Speedometer 3 spends its time
+
+At stage 2961 Servo scores 6.1 in Speedometer 3 where Chrome 159 scores 19.7, on one 4-core Linux container without a GPU. With the six entries below it scores 7.0. On a Mac at stage 2030 it scored 25.9 and Safari 59.6.
+
+## Each suite
+
+Time in ms, lower is better. Medians of three rounds of four iterations each. The browsers took turns.
+
+| Suite | Before | After | Ratio | Chrome |
+|---|---:|---:|---:|---:|
+| TodoMVC-JavaScript-ES5 | 227 | 160 | 0.70 | 50 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 375 | 252 | 0.67 | 44 |
+| TodoMVC-WebComponents | 48 | 45 | 0.92 | 19 |
+| TodoMVC-React-Complex-DOM | 140 | 134 | 0.96 | 53 |
+| TodoMVC-React-Redux | 121 | 114 | 0.94 | 50 |
+| TodoMVC-Backbone | 121 | 103 | 0.85 | 33 |
+| TodoMVC-Angular-Complex-DOM | 158 | 157 | 0.99 | 47 |
+| TodoMVC-Vue | 78 | 71 | 0.92 | 29 |
+| TodoMVC-jQuery | 1207 | 696 | 0.58 | 152 |
+| TodoMVC-Preact-Complex-DOM | 79 | 81 | 1.02 | 17 |
+| TodoMVC-Svelte-Complex-DOM | 75 | 74 | 0.98 | 15 |
+| TodoMVC-Lit-Complex-DOM | 87 | 87 | 1.01 | 22 |
+| NewsSite-Next | 455 | 454 | 1.00 | 128 |
+| NewsSite-Nuxt | 395 | 380 | 0.96 | 105 |
+| Editor-CodeMirror | 65 | 63 | 0.98 | 38 |
+| Editor-TipTap | 256 | 146 | 0.57 | 129 |
+| Charts-observable-plot | 137 | 132 | 0.97 | 64 |
+| Charts-chartjs | 136 | 126 | 0.93 | 97 |
+| React-Stockcharts-SVG | 245 | 239 | 0.98 | 117 |
+| Perf-Dashboard | 227 | 218 | 0.96 | 99 |
+| Geometric mean | 165 | 143 | 0.87 | 51 |
+
+Two runs of nearly the same build differ by up to 4% on the shorter suites, so only the ratios below about 0.95 say something.
+
+## The causes
+
+**`innerHTML` was a page load.** It took 90% of the time of the jQuery suite, which sets the markup of a whole list for each new item. Each call made a document, a window's worth of state, a tokenizer and a tree builder, and then moved the nodes out of that document. `simplemarkup` scans the markup once and creates the nodes directly if the markup is simple. ES5 uses `DOMParser` in the same way.
+
+**An `input` made its inner elements at once.** Each item of a to-do list has two of them, and most were replaced before a layout. `lateinputtrees` waits for the layout.
+
+These two take the jQuery suite from 1230 ms to 612 ms in a run of their own.
+
+**Fonts were looked up for each character.** That was 22% of the TipTap suite, which lays out a long text. `letterfonts` keeps the answer for ASCII.
+
+**Hidden parts were painted.** Six suites have a page of 6,600 elements around the list, and 4,900 of them are hidden. `hiddencontexts` leaves those out of the display list. The React, Preact, Svelte and Lit suites, in ten rounds of ten iterations, take 5% less time with this and `letterfonts` than without.
+
+`inputconstraints` and `typeidtable` are small: each saves 1 to 3% of the jQuery suite in the profile, which is too little to see in the timings.
+
+## Checks
+
+* 12,006 WPT pages about markup, forms, the DOM, custom elements, fonts, text, painting, positions and transforms give the same results, apart from seven. All seven vary between runs without the entries too, or pass on both builds when repeated five times: `at-font-face-font-matching.html`, `hide-before-reveal.html` and `select-appearance-button-after-option.html` are the ones that lost something in the single run.
+* [`simple-markup.html`](../bench/simple-markup.html) parses random markup with and without the short cut, through `innerHTML` on connected and disconnected elements and shadow roots, `outerHTML`, `insertAdjacentHTML` and `DOMParser`. It compares the nodes, their attributes and the state of inputs. 140,000 results have no difference.
+* 700 random pages of nested boxes with `visibility`, `z-index`, transforms, filters, opacity and scrolling have the same picture on both builds. In half of them a script changes `visibility` after the first frames. On two pages WebRender smooths some letters in another way.
+
+## What is left
+
+Shares of the time of the suites, on average, with the entries:
+
+| | |
+|---|---:|
+| Script | 16% |
+| Style | 6% |
+| Box tree | 5% |
+| Layout | 5% |
+| Stacking context tree | 5% |
+| Display list | 3% |
+
+The rest is spread over DOM calls, garbage collection and the kernel, and no single function has more than 2%. In the Complex-DOM and NewsSite suites, style, layout and painting take 45 to 60%. There each step builds the whole stacking context tree and display list again. [Reusing plain boxes](stacking-context-reuse.md) helps little, because many of these boxes are positioned, clip their contents or have a `z-index`.
+
+Smaller ones that were found but not changed:
+
+* SpiderMonkey makes compiled code writable and executable in turn, which takes 2.4% on Linux. Firefox turns that off in its content processes with `javascript.options.content_process_write_protect_code`. It is a defence against exploits, and Macs with Apple's processors don't pay for it.
+* `HTMLSelectElement::update_option_labels` computes the style of every option before a layout. That is 8% of Perf-Dashboard.
+* Moving nodes out of a fragment runs the removal steps for each of them, about 6% of the jQuery suite.
+* Inline SVG is serialized and parsed again after each change, 13% of observable-plot.
+
+Only the time inside the `-sync` and `-async` measures counts for the score. A profile of the whole run mostly shows the preparation of each suite. Use release settings with one codegen unit and without incremental compilation, or calls between units that are normally inlined take over the profile.
