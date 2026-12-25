@@ -194,6 +194,33 @@ Each preference was then turned off once, and changed these pages:
 
 `storagekeysites` adds the partitioning one. With it off, the 340 `/service-workers/` pages, which include Cache Storage, give the results of the build without these patches. Only the `User Timing` check of `performance-timeline.https.html` differs, and it varies on every build.
 
+`maxageswitch` to `traversedframeswitch` add the 13 preferences at the end of the table, for stages that had none. The [saved pair](../pending/tidyspechosts/focused.json.gz) covers them and the ten entries after them, which change comments, error messages and Servo's `tidy` list, as one batch. It runs 4,340 pages of the directories they touch on Linux x86_64 with four processes. With the defaults, 3,697 pages pass before and after. Seven pages differ, and none of those differences held up:
+
+- Six service worker pages gave the same results on both builds in three more runs of each.
+- `unloading-documents/005.html` times out or fails on either build, from one run to the next.
+
+A second run of the same pages on both builds differed on four other pages. Two runs of one build differ on seven. 4,328 pages gave the same result in all four runs.
+
+Each preference was then turned off once, on the pages of its own directories:
+
+| Preference | Pages run | Pages that change |
+|---|---:|---|
+| `compat_preflight_negative_max_age_enabled` | 80 | `cors/preflight-cache.htm` fails "age = -1, should not be cached" |
+| `compat_mousewheel_event_enabled` | 218 | The ten `mousewheel` pages of `non-cancelable-when-passive` fail |
+| `compat_math_stretch_stack_gap_enabled` | 61 | `underover-parameters-2` and `underover-parameters-and-embellished-operator-2` fail both `StretchStackGap` checks |
+| `compat_repeated_traversal_error_enabled` | 283 | `navigate-history-traversal-during-onnavigate-should-reject` times out |
+| `compat_space_active_target_only_enabled` | 85 | `the-button-element/active-onblur` fails |
+| `compat_rtc_description_type_first_enabled` | 32 | `RTCPeerConnection-setLocalDescription-answer` loses two checks and `-pranswer` one |
+| `compat_image_orientation_cross_origin_enabled` | 39 | The four `image-orientation-none-cross-origin` pages fail |
+| `compat_svg_current_scale_root_only_enabled` | 202 | `currentScale-change-repaint` fails |
+| `compat_web_font_load_event_enabled` | 83 | No steady change. `mo-lspace-rspace-with-positive-scriptlevel` passed in three of four runs with it off and in none of four with it on |
+| `compat_area_focus_links_only_enabled` | 281 | None |
+| `compat_preferred_sheet_document_order_enabled` | 476 | None |
+| `compat_empty_cue_text_node_enabled` | 26 | None |
+| `compat_traversed_frame_load_event_enabled` | 139 | None |
+
+[Local pages](../bench/compat-switches.py) show the last five. With the preference off, `load` no longer waits 1.5 seconds for a slow font, an `area` without `href` takes focus, the style sheet that arrives first names the preferred set, an empty cue gives a fragment without children, and a frame's container gets no `load` for a document that was kept. A frame's document is only kept when a frame inside it has history. Any other is loaded again by the traversal and fires `load` either way.
+
 ## Without a preference yet
 
 | Stage | Specification | What the patch does | Why |
