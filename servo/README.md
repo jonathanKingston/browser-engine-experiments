@@ -2470,7 +2470,7 @@ Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
-Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. From `rtclibnotices` on, builds use [libwebrtc](notes/webrtc-libwebrtc.md) for WebRTC. That downloads a prebuilt library, and on Linux `LIBWEBRTC_CXX` must name clang 21.1 or later. Add `--webrtc rtc` to build with `rtc` instead, saved as `STAGE-rtc`, and give `servo_wpt.py` the same option. Earlier stages, sanitizer builds and the build workflows still use `rtc`. Each report records libwebrtc, and a pair can’t mix the two, so a pair that starts before that stage needs `--webrtc rtc` for both. Add `--optimized` to build with Servo's own release settings, which takes longer, and save the binary as `STAGE-optimized`. Use it for timings. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs, saved as `STAGE-gstreamer`, and give `servo_wpt.py` the same option. On macOS, `--gstreamer DIR` names an unpacked `GStreamer.framework/Versions/1.0` to use without installing it. From `rtclibnotices` on, builds use [libwebrtc](notes/webrtc-libwebrtc.md) for WebRTC. That downloads a prebuilt library, and on Linux `LIBWEBRTC_CXX` must name clang 21.1 or later. Add `--webrtc rtc` to build with `rtc` instead, saved as `STAGE-rtc`, and give `servo_wpt.py` the same option. Earlier stages, sanitizer builds and the build workflows still use `rtc`. Each report records libwebrtc, and a pair can’t mix the two, so a pair that starts before that stage needs `--webrtc rtc` for both. Add `--optimized` to build with Servo's own release settings, which takes longer, and save the binary as `STAGE-optimized`. Use it for timings. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
@@ -2838,6 +2838,10 @@ python3 scripts/blitz_overlap.py
 python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
+
+From `hyphensproperty` on, build full runs with `--media-stack gstreamer` and the default libwebrtc, so that pages with audio, video and calls can pass. The tests use fake cameras and microphones, never real ones. Focused pairs can stay on dummy media, but only compare builds with the same backends.
+
+A full run can repeat the stage of the run before it when the setup changes: the WebRTC backend, the media backend or `--multiprocess`. The repeat is saved as the stage and what is new, such as `hyphensproperty-gstreamer`. The two runs share their patches, so their difference is what the setup alone changes. The dashboard marks the place on its chart. Older runs are not converted, because that needs a new build and run of each stage. Do this whenever the setup changes, before scoring new patches on it.
 
 The import verifies the WPT pin, product, stage, platform, duplicates and exact URL inventory. The compressed baseline retains every normalized URL status and ordered assertion name and status. Later files store complete replacement rows only where the outcomes changed. Each file identifies the Servo and Stylo source commits for base or all active source trees for patched builds and pins its predecessor by hash. The index uses SHA-256 of the uncompressed JSON. This keeps the table reproducible without publishing timestamps, console output or per-test diagnostics.
 
@@ -3269,6 +3273,27 @@ We ran the 42 pages with a lost page, a lost assertion or a new severe status si
 The other four are not repeatable losses. `align-content-multicol` passed all twelve runs. `embedded-svg-document-fragment-does-not-scroll-parent.tentative`, `for-await-resolution-and-error.test262` and `mousemove-between` pass and fail on both stages.
 
 Two of the three new timeouts repeated, `sourceElement-shadow-tree` and `a.target-dynamic-update`. Neither page passed before. A click on a `<use>` is now accepted, but doesn't navigate. The third, `permissions-policy-opaque-origin-history.https`, timed out in every round at stage 1756 too.
+
+## Stage 2008 on real media
+
+The runs before this one used dummy media, which plays nothing, and `rtc`, which connects peers but sends no audio or video. Most media and WebRTC pages could not pass on them. Two more full runs of stage 2008 change only that, on the same Mac and with the same patches. The [first](results/full/hyphensproperty-libwebrtc.json.xz) uses libwebrtc, and the [second](results/full/hyphensproperty-gstreamer.json.xz) GStreamer 1.22.3 as well. Later full runs use both.
+
+These counts leave out tentative tests, as the dashboard does:
+
+| Pages | URLs | `rtc`, dummy media | libwebrtc, dummy media | libwebrtc, GStreamer |
+|---|---:|---:|---:|---:|
+| All | 123,550 | 107,554 | 107,683 | 107,906 |
+| Those that Chrome and Safari both pass | 94,145 | 91,093 | 91,198 | 91,318 |
+| `webrtc*` | 330 | 70 | 179 | 179 |
+| `webrtc*` that Chrome and Safari both pass | 194 | 51 | 137 | 137 |
+| Media elements that both pass | 258 | 177 | 177 | 254 |
+| `webcodecs` that both pass | 123 | 49 | 49 | 79 |
+| `mediacapture*` that both pass | 107 | 79 | 101 | 99 |
+
+* **libwebrtc:** 133 pages gained and 4 lost.
+* **GStreamer:** 243 gained and 20 lost. Eleven of the lost pages are in `mediacapture-streams`, where the fake camera and microphone of a GStreamer build ignored the settings that a page asks for. Timeouts went from 843 to 536. One page newly crashed, `seeking/seek-to-negative-time.htm`.
+* **Repeats:** three more runs of each build show 13 real losses: the 11 capture pages, and `video-default-object-width-constrained-by-max-height.html` and `video-default-object-height-constrained-by-max-width.html`, which give a PNG to a `<video>`. The other losses and the crash didn’t repeat.
+* **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them.
 
 ## Pending patches together
 

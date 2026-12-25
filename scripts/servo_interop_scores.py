@@ -24,7 +24,7 @@ from urllib.request import urlopen
 from compare import outcomes
 from parity import changes
 from servo_latest import API, fetch, newest
-from servo_score import BROWSERS, PINS, RESULTS
+from servo_score import BROWSERS, PINS, RESULTS, run_name
 
 SCORES = RESULTS / "interop-scores.json.xz"
 OFFICIAL = "https://wpt.fyi/static/interop-{}-stable.csv"
@@ -193,7 +193,7 @@ def load(data, full, steps=(), path=SCORES):
     for entry, _, rows in full:
         scores = local_scores(rows)
         latest = {year: area_scores(scores, found) for year, found in years.items()}
-        runs.append({"name": entry["stage"], "scores": {year: year_score(found) for year, found in latest.items()}})
+        runs.append({"name": run_name(entry), "scores": {year: year_score(found) for year, found in latest.items()}})
     tests = scored_tests(years)
     ahead = {test: row for test, row in rows.items() if test in tests}
     for step in steps:

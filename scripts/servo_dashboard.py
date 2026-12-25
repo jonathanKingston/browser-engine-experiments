@@ -44,8 +44,8 @@ from servo_peers import firefox_safari
 from servo_pending import combine, measured_with, reports
 from servo_results import comparisons, load_pair, transitions
 from servo_score import (
-    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
-    reference, settled, targets,
+    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, SETUP, focused_stages, full_revision, local_runs,
+    reference, run_name, settled, targets,
 )
 from setup import ROOT
 
@@ -573,13 +573,13 @@ def run_summary(name, results, browsers, groups, previous=None):
 
 
 def focused(index, priority, inventory, keep=dict):
-    """Count URL, assertion and crash changes for each measured build, and keep its changed statuses."""
+    """Count URL, assertion and crash changes for each measured build, and keep its changed statuses, before and after."""
     rows = []
     statuses = []
     for previous, measured in comparisons(focused_stages()):
         before, after = map(keep, load_pair(previous, measured[-1], inventory))
         delta = transitions(before, after, priority)
-        statuses.append({test: right for test, _, occurrence, _, right in changes(before, after)
+        statuses.append({test: (left, right) for test, _, occurrence, left, right in changes(before, after)
                          if not occurrence})
         rows.append({
             "first": measured[0]["name"], "last": measured[-1]["name"],
@@ -602,12 +602,15 @@ def estimate(results, start, end, measured, statuses):
     """Apply the URL changes from the pairs after a full run, in series order.
 
     Pairs may use another platform or an earlier base, so a URL that one leaves
-    unchanged says nothing new. Repeated gains count once.
+    unchanged says nothing new. Repeated gains count once. A pass in the full run
+    stays if the page fails in another way after a pair and didn't pass before it either.
+    Such a pair can have used a backend that never passes the page.
     """
     results = results.copy()
     for row, changed in zip(measured, statuses):
         if start < row["from"] and row["to"] <= end:
-            results.update(changed)
+            results.update({test: right for test, (left, right) in changed.items()
+                            if results.get(test) != "PASS" or "PASS" in (left, right)})
     return results
 
 
@@ -685,16 +688,21 @@ def build(tentative=False):
     passes = {}
     previous = None
     latest_rows = None
+    last_platform = None
     full = list(local_runs())
     for entry, platform, rows in full:
-        name = entry["stage"]
+        name = run_name(entry)
         statuses = {test: row[0] for test, row in keep(rows).items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
-        summary["stage"] = index[name]
-        summary["servo"] = full_revision(name)
+        summary["stage"] = index[entry["stage"]]
+        summary["servo"] = full_revision(entry["stage"])
+        # The page marks a run whose score also moved because its setup is another one.
+        summary["setup"] = {key: platform.get(key) for key in SETUP}
+        summary["changed"] = [key for key in SETUP if last_platform and platform.get(key) != last_platform.get(key)]
+        last_platform = platform
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
         if runs:
-            expected = estimate(latest_rows, runs[-1]["stage"], index[name], measured, changed)
+            expected = estimate(latest_rows, runs[-1]["stage"], summary["stage"], measured, changed)
             expected, _ = run_summary(name, expected, browsers, groups)
             summary["estimated"] = {key: expected[key] for key in ("passed", "priority")}
         runs.append(summary)
@@ -737,7 +745,7 @@ def build(tentative=False):
     steps = interop_steps(interop_tests, inventory, index, last_full["stage"], unlanded, found, covered)
 
     dates = first_added()
-    old = burndown(dates, priority, [*((name, index[name], passed) for name, passed in passes.items()),
+    old = burndown(dates, priority, [*((run["name"], run["stage"], passes[run["name"]]) for run in runs),
                                      ("landed", len(PINS["patches"]), landed_passed), ("pending", None, ahead)])
 
     fixed, dropped = priority_changes(priority, latest, ahead)
@@ -808,7 +816,7 @@ def build(tentative=False):
         overlap = keep({row["url"]: row for row in csv.DictReader(stream)})
     # The overlap list also keeps one focused stage that no full run covers.
     blitz = {"urls": len(overlap), "nightly": len(overlap.keys() & nightly_passed),
-             "runs": [[name, index[name], len(overlap.keys() & passed)] for name, passed in passes.items()],
+             "runs": [[run["name"], run["stage"], len(overlap.keys() & passes[run["name"]])] for run in runs],
              "focused": [STAGE, index[STAGE],
                          sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
