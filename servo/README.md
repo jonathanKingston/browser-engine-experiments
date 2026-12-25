@@ -2482,6 +2482,19 @@ The [Servo build workflow](../.github/workflows/servo-build.yml) runs these step
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
+The [full WPT workflow](../.github/workflows/servo-full.yml) runs all six shards on two versions of the series, on GitHub's Linux runners. It takes hours, so keep it for changes that focused pairs can't cover:
+
+* Add the `servo-full` label to a pull request that lands many stages. It compares the last stage on the target branch with the last one on the pull request. Pending entries are not built, so land them on the branch first. Remove the label and add it again to repeat the run after a push.
+* Every Sunday it compares the last stage of eight days ago with the newest on `main`. To start from another stage, or from `base`, start it by hand.
+
+Both versions use the current Servo pin and the same runner. Every page with a loss then runs once more on both. The run summary lists the losses that repeated apart from those that did not, and neither fails the run. The reports are kept for 30 days. Compare them only with each other: the saved full runs come from macOS and the unmodified WPT server, so `servo_full.py --save` rejects these. To compare two builds made elsewhere, name the reports `STAGE-N.json` and pass their folder:
+
+```sh
+python3 scripts/servo_full.py --compare BEFORE AFTER DIR
+```
+
+With losses, the folder also needs `STAGE-N-again.json` for both builds. `--lost` prints the pages that shard N has to repeat.
+
 WPT's HTTP/2 server stalls once a page, or a connection shared by several pages, has sent it 65,535 bytes. Which pages then time out depends on the order of the run. New focused comparisons should use the [server fix](harness/README.md#http2-uploads-that-stall) on both sides, as the build workflow does:
 
 ```sh
@@ -2865,6 +2878,8 @@ The dashboard shows how much of WPT Firefox and Safari could pass, given the pos
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
 The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows text on it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. A crash or a hang counts on those sites only, because a recording of a site that kept Chrome out can redirect to itself. A recording has no body for a first page that a script replaced at once, so the proxy redirects that address to the page that came next. A site with no text in Chrome has nothing to compare and doesn't count. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
+
+`python3 scripts/servo_safari.py` loads the same 100 pages in Servo and in Safari's engine on a Mac, and compares where each element is. [The note](notes/safari-sites.md) has the figures and what still differs. No score uses them.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
