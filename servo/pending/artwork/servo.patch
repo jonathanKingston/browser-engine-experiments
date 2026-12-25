@@ -1,0 +1,348 @@
+Subject: [PATCH] servo: Fetch the artwork of a media session
+
+diff --git a/components/script/dom/media/artwork.rs b/components/script/dom/media/artwork.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48556a94d788a4450bf630ea03c14336f780cbee
+--- /dev/null
++++ b/components/script/dom/media/artwork.rs
+@@ -0,0 +1,182 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The images of <https://w3c.github.io/mediasession/#the-mediametadata-interface>, which the
++//! embedder can show next to its media controls.
++
++use std::sync::Arc;
++
++use bytes::Bytes;
++use embedder_traits::Image as EmbedderImage;
++use js::context::JSContext;
++use net_traits::image_cache::{
++    Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
++};
++use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestId};
++use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
++use servo_base::generic_channel::GenericSharedMemory;
++use servo_url::ServoUrl;
++
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::csp::{GlobalCspReporting, Violation};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediasession::MediaSession;
++use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::fetch::fetch::RequestWithGlobalScope;
++use crate::fetch::network_listener::{
++    FetchResponseListener, ResourceTimingListener, submit_timing,
++};
++use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
++
++/// Fetch an artwork image and give it to the media session.
++///
++/// <https://w3c.github.io/mediasession/#fetch-image-algorithm>
++pub(crate) fn fetch_artwork(session: &MediaSession, url: ServoUrl) {
++    let global = session.global();
++    let window = global.as_window();
++    let image_cache = window.image_cache();
++    match image_cache.get_cached_image_status(url.clone(), window.origin().immutable(), None) {
++        ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { image, .. }) => {
++            set_artwork(session, &url, &image);
++        },
++        ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
++        ImageCacheResult::Pending(id) => wait_for_image(session, url, id),
++        ImageCacheResult::ReadyForRequest(id) => {
++            wait_for_image(session, url.clone(), id);
++            // > Create a new request whose URL is image's src, origin is the entry settings
++            // > object's origin, destination is "image", mode is "no-cors", credentials mode is
++            // > "include", and whose use-URL-credentials flag is set.
++            let request = RequestBuilder::new(
++                Some(window.webview_id()),
++                ensure_blob_referenced_by_url_is_kept_alive(&global, url.clone()),
++                global.get_referrer(),
++            )
++            .destination(Destination::Image)
++            .credentials_mode(CredentialsMode::Include)
++            .use_url_credentials(true)
++            .with_global_scope(&global);
++            let context = ArtworkFetchContext {
++                image_cache,
++                id,
++                url,
++            };
++            let task_source = global.task_manager().networking_task_source().to_sendable();
++            global.fetch(request, context, task_source);
++        },
++        ImageCacheResult::FailedToLoadOrDecode => {},
++    }
++}
++
++fn wait_for_image(session: &MediaSession, url: ServoUrl, id: PendingImageId) {
++    let session = Trusted::new(session);
++    let global = session.root().global();
++    global
++        .as_window()
++        .register_image_cache_listener(id, move |response, _| {
++            let ImageResponse::Loaded(image, _) = response.response else {
++                return;
++            };
++            let (session, url) = (session.clone(), url.clone());
++            let global = session.root().global();
++            global
++                .task_manager()
++                .networking_task_source()
++                .queue(task!(artwork_loaded: move || {
++                    set_artwork(&session.root(), &url, &image);
++                }));
++        });
++}
++
++fn set_artwork(session: &MediaSession, url: &ServoUrl, image: &Image) {
++    // TODO: Rasterize vector images.
++    let Image::Raster(image) = image else {
++        return;
++    };
++    let frame = image.first_frame();
++    session.set_artwork(
++        url,
++        EmbedderImage::new(
++            frame.width,
++            frame.height,
++            Arc::new(GenericSharedMemory::from_arc_vec(image.bytes.clone())),
++            image.frames[0].byte_range.clone(),
++            image.format,
++        ),
++    );
++}
++
++struct ArtworkFetchContext {
++    image_cache: Arc<dyn ImageCache>,
++    id: PendingImageId,
++    url: ServoUrl,
++}
++
++impl FetchResponseListener for ArtworkFetchContext {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        request_id: RequestId,
++        metadata: Result<FetchMetadata, NetworkError>,
++    ) {
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessResponse(request_id, metadata),
++        );
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        request_id: RequestId,
++        chunk: Bytes,
++    ) {
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessResponseChunk(request_id, chunk),
++        );
++    }
++
++    fn process_response_eof(
++        self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        request_id: RequestId,
++        response: Result<(), NetworkError>,
++        timing: ResourceFetchTiming,
++    ) {
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
++        );
++        submit_timing(cx, global, &self, &response, &timing);
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        violations: Vec<Violation>,
++    ) {
++        global.report_csp_violations(cx, violations, None, None);
++    }
++
++    fn process_content_length(&mut self, request_id: RequestId, size: usize) {
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessContentLength(request_id, size),
++        );
++    }
++}
++
++impl ResourceTimingListener for ArtworkFetchContext {
++    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
++        (InitiatorType::Other, self.url.clone())
++    }
++}
+diff --git a/components/script/dom/media/mediametadata.rs b/components/script/dom/media/mediametadata.rs
+index e24a12b7edd20b8de4f9791ab128768d4eba54fb..19374dac341ff0589d785e11b3cc2039f35f71ea 100644
+--- a/components/script/dom/media/mediametadata.rs
++++ b/components/script/dom/media/mediametadata.rs
+@@ -120,6 +120,10 @@ impl MediaMetadata {
+         if self.session.get().is_none() {}
+     }
+ 
++    pub(crate) fn first_artwork_url(&self) -> Option<ServoUrl> {
++        Some(self.artwork_images.borrow().first()?.src.clone())
++    }
++
+     pub(crate) fn set_session(&self, session: &MediaSession) {
+         self.session.set(Some(session));
+     }
+diff --git a/components/script/dom/media/mediasession.rs b/components/script/dom/media/mediasession.rs
+index 6a0f0eb26ae6e123ca9d6b51491fd99e51ada65a..27ec8fb26242168605141cfc118591a349d80fcc 100644
+--- a/components/script/dom/media/mediasession.rs
++++ b/components/script/dom/media/mediasession.rs
+@@ -4,14 +4,15 @@
+ 
+ use dom_struct::dom_struct;
+ use embedder_traits::{
+-    MediaMetadata as EmbedderMediaMetadata, MediaPositionState as EmbedderMediaPositionState,
+-    MediaSessionActionType, MediaSessionEvent,
++    Image as EmbedderImage, MediaMetadata as EmbedderMediaMetadata,
++    MediaPositionState as EmbedderMediaPositionState, MediaSessionActionType, MediaSessionEvent,
+ };
+ use js::context::JSContext;
+ use rustc_hash::FxBuildHasher;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_constellation_traits::ScriptToConstellationMessage;
++use servo_url::ServoUrl;
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+@@ -28,6 +29,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::trace::HashMapTracedValues;
+ use crate::dom::html::htmlmediaelement::{HTMLMediaElement, MediaElementWeakRef};
++use crate::dom::media::artwork::fetch_artwork;
+ use crate::dom::media::mediametadata::MediaMetadata;
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
+@@ -38,6 +40,9 @@ pub(crate) struct MediaSession {
+     /// <https://w3c.github.io/mediasession/#dom-mediasession-metadata>
+     #[no_trace]
+     metadata: DomRefCell<Option<EmbedderMediaMetadata>>,
++    /// The artwork image that the embedder is given when it has loaded.
++    #[no_trace]
++    artwork_url: DomRefCell<Option<ServoUrl>>,
+     /// <https://w3c.github.io/mediasession/#dom-mediasession-playbackstate>
+     playback_state: DomRefCell<MediaSessionPlaybackState>,
+     /// <https://w3c.github.io/mediasession/#supported-media-session-actions>
+@@ -58,6 +63,7 @@ impl MediaSession {
+         MediaSession {
+             reflector_: Reflector::new(),
+             metadata: DomRefCell::new(None),
++            artwork_url: Default::default(),
+             playback_state: DomRefCell::new(MediaSessionPlaybackState::None),
+             action_handlers: DomRefCell::new(HashMapTracedValues::new_fx()),
+             media_instance: DomRefCell::new(None),
+@@ -123,6 +129,20 @@ impl MediaSession {
+         ));
+     }
+ 
++    /// An artwork image was loaded. It is ignored when the page has other artwork by now.
++    pub(crate) fn set_artwork(&self, url: &ServoUrl, image: EmbedderImage) {
++        if self.artwork_url.borrow().as_ref() != Some(url) {
++            return;
++        }
++        let Some(metadata) = self.metadata.borrow_mut().as_mut().map(|metadata| {
++            metadata.artwork = Some(image);
++            metadata.clone()
++        }) else {
++            return;
++        };
++        self.send_event(MediaSessionEvent::SetMetadata(metadata));
++    }
++
+     pub(crate) fn update_title(&self, title: String) {
+         let mut metadata = self.metadata.borrow_mut();
+         if let Some(ref mut metadata) = *metadata {
+@@ -175,6 +195,7 @@ impl MediaSessionMethods<crate::DomTypeHolder> for MediaSession {
+                     title,
+                     artist: m.Artist().into(),
+                     album: m.Album().into(),
++                    artwork: None,
+                 }
+             },
+             None => EmbedderMediaMetadata::new(window.get_url().into_string()),
+@@ -183,6 +204,13 @@ impl MediaSessionMethods<crate::DomTypeHolder> for MediaSession {
+         *self.metadata.borrow_mut() = Some(_metadata.clone());
+ 
+         self.send_event(MediaSessionEvent::SetMetadata(_metadata));
++
++        // TODO: Choose the image by its size and type.
++        let artwork_url = metadata.and_then(|metadata| metadata.first_artwork_url());
++        self.artwork_url.borrow_mut().clone_from(&artwork_url);
++        if let Some(artwork_url) = artwork_url {
++            fetch_artwork(self, artwork_url);
++        }
+     }
+ 
+     /// <https://w3c.github.io/mediasession/#dom-mediasession-playbackstate>
+diff --git a/components/script/dom/media/mod.rs b/components/script/dom/media/mod.rs
+index dc6e91d2d2a5103bac9bf340f37a82987336f30a..1ea65b324825e4740e167c32dd461412757a2e4b 100644
+--- a/components/script/dom/media/mod.rs
++++ b/components/script/dom/media/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod artwork;
+ pub(crate) mod audiosession;
+ pub(crate) mod blobevent;
+ pub(crate) mod constraints;
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 4554bec3d68d3dfef18cb13a7200a93724bc1f80..9cd2737f568399c0df3fda50912e8403260c6555 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -449,6 +449,17 @@ impl Image {
+     }
+ }
+ 
++impl Debug for Image {
++    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result<(), Error> {
++        formatter
++            .debug_struct("Image")
++            .field("width", &self.width)
++            .field("height", &self.height)
++            .field("format", &self.format)
++            .finish_non_exhaustive()
++    }
++}
++
+ /// The severity level of a message logged by page content.
+ #[derive(Clone, Copy, Debug, Deserialize, Serialize, MallocSizeOf)]
+ #[serde(rename_all = "lowercase")]
+@@ -713,6 +724,9 @@ pub struct MediaMetadata {
+     pub artist: String,
+     /// Album
+     pub album: String,
++    /// The first of the [artwork images](https://w3c.github.io/mediasession/#mediametadata-artwork-images).
++    /// The metadata is sent again when the image has loaded.
++    pub artwork: Option<Image>,
+ }
+ 
+ impl MediaMetadata {
+@@ -721,6 +735,7 @@ impl MediaMetadata {
+             title,
+             artist: String::new(),
+             album: String::new(),
++            artwork: None,
+         }
+     }
+ }

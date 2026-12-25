@@ -1,0 +1,990 @@
+Subject: [PATCH] servo: Let WebCodecs read and write shared memory
+
+diff --git a/components/script/dom/bindings/mod.rs b/components/script/dom/bindings/mod.rs
+index af45d6951c50193340452cd37e6106779970aa23..764cbfc0b66fa6fb2178ca1babeebdd4eeb8f127 100644
+--- a/components/script/dom/bindings/mod.rs
++++ b/components/script/dom/bindings/mod.rs
+@@ -136,10 +136,11 @@
+ 
+ pub(crate) mod buffer_source {
+     pub(crate) use script_bindings::buffer_source::{
+-        Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
++        Constructor, HeapBufferSource, MaybeSharedBytes, byte_size, create_array_buffer_with_size,
+         create_buffer_source, create_buffer_source_with_constructor,
+-        create_heap_buffer_source_with_length, get_buffer_source_copy, get_buffer_source_mut_slice,
+-        get_buffer_source_slice, is_buffer_source_detached,
++        create_heap_buffer_source_with_length, create_maybe_shared_buffer_source,
++        get_buffer_source_copy, get_buffer_source_slice, get_maybe_shared_buffer_source_copy,
++        is_maybe_shared_buffer_source_detached,
+     };
+ }
+ pub(crate) mod cell;
+diff --git a/components/script/dom/webcodecs/audiodata.rs b/components/script/dom/webcodecs/audiodata.rs
+index 8a13b7f0579e4138b58d54b335597f369df933a6..8535b229c5a483bc91d452b6c632583d9072212e 100644
+--- a/components/script/dom/webcodecs/audiodata.rs
++++ b/components/script/dom/webcodecs/audiodata.rs
+@@ -16,11 +16,11 @@ use script_bindings::structuredclone::StructuredData;
+ use servo_base::id::{AudioDataId, AudioDataIndex};
+ use servo_constellation_traits::{AudioSampleType, SerializableAudioData};
+ 
+-use crate::dom::bindings::buffer_source::{get_buffer_source_mut_slice, get_buffer_source_slice};
++use crate::dom::bindings::buffer_source::MaybeSharedBytes;
+ use crate::dom::bindings::codegen::Bindings::AudioDataBinding::{
+     AudioDataCopyToOptions, AudioDataInit, AudioDataMethods, AudioSampleFormat,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -117,8 +117,12 @@ impl AudioDataMethods<crate::DomTypeHolder> for AudioData {
+             init.numberOfChannels as usize,
+             sample_type,
+         )
+-        .and_then(|size| get_buffer_source_slice(&init.data, cx.no_gc()).get(..size))
+-        .map(Bytes::copy_from_slice);
++        .and_then(|size| {
++            MaybeSharedBytes::new(&init.data, cx.no_gc())
++                .to_bytes()
++                .get(..size)
++                .map(Bytes::copy_from_slice)
++        });
+         let Some(data) = data else {
+             return Err(Error::Type(
+                 c"data is too small for numberOfFrames and numberOfChannels".to_owned(),
+@@ -230,7 +234,7 @@ impl AudioDataMethods<crate::DomTypeHolder> for AudioData {
+     fn CopyTo(
+         &self,
+         no_gc: &NoGC,
+-        mut destination: ArrayBufferViewOrArrayBuffer,
++        destination: AllowSharedBufferSource,
+         options: &AudioDataCopyToOptions,
+     ) -> ErrorResult {
+         // Step 1. If [[Detached]] is true, throw an InvalidStateError DOMException.
+@@ -247,20 +251,17 @@ impl AudioDataMethods<crate::DomTypeHolder> for AudioData {
+ 
+         // Step 6. If the product of multiplying bytesPerSample by copyElementCount is greater
+         // than destination.byteLength, throw a RangeError.
+-        let Some(destination) = copy
+-            .byte_size()
+-            .and_then(|size| get_buffer_source_mut_slice(&mut destination, no_gc).get_mut(..size))
+-        else {
+-            return Err(Error::Range(
+-                c"The destination is smaller than the samples to copy".to_owned(),
+-            ));
+-        };
+-
+         // Step 7. Let resource be the media resource referenced by [[resource reference]].
+         // Step 8. Let planeFrames be the region of resource corresponding to options.planeIndex.
+         // Step 9. Copy elements of planeFrames into destination.
+-        copy.run(media, destination);
+-        Ok(())
++        copy.byte_size()
++            .and_then(|size| {
++                MaybeSharedBytes::new(&destination, no_gc)
++                    .write(size, |destination| copy.run(media, destination))
++            })
++            .ok_or_else(|| {
++                Error::Range(c"The destination is smaller than the samples to copy".to_owned())
++            })
+     }
+ 
+     /// <https://www.w3.org/TR/webcodecs/#dom-audiodata-clone>
+diff --git a/components/script/dom/webcodecs/audiodecoder.rs b/components/script/dom/webcodecs/audiodecoder.rs
+index 86857e93d7889f5d85cd6e79019bda254a1806e3..374310bd35babf66bd63be0b7354ab2177f973c1 100644
+--- a/components/script/dom/webcodecs/audiodecoder.rs
++++ b/components/script/dom/webcodecs/audiodecoder.rs
+@@ -5,10 +5,8 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
+-use js::jsapi::JSObject;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+-use js::typedarray::ArrayBufferU8;
+ use script_bindings::callback::{ExceptionHandling, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+@@ -22,13 +20,13 @@ use stylo_atoms::Atom;
+ 
+ use crate::dom::audiodata::AudioData;
+ use crate::dom::bindings::buffer_source::{
+-    create_buffer_source, get_buffer_source_copy, is_buffer_source_detached,
++    create_maybe_shared_buffer_source, get_maybe_shared_buffer_source_copy,
++    is_maybe_shared_buffer_source_detached,
+ };
+ use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
+     AudioDataOutputCallback, AudioDecoderConfig, AudioDecoderInit, AudioDecoderMethods,
+     AudioDecoderSupport, CodecState, WebCodecsErrorCallback,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+@@ -64,7 +62,7 @@ impl ActiveConfig {
+     /// Returns `None` if the configuration is not supported.
+     ///
+     /// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
+-    fn new(config: &AudioDecoderConfig) -> Option<Self> {
++    fn new(no_gc: &NoGC, config: &AudioDecoderConfig) -> Option<Self> {
+         let codec = config.codec.str();
+         if let Some(decoder) = PcmDecoder::new(&codec, config.sampleRate, config.numberOfChannels) {
+             return Some(Self::Pcm(decoder));
+@@ -76,7 +74,7 @@ impl ActiveConfig {
+             description: config
+                 .description
+                 .as_ref()
+-                .map(|description| get_buffer_source_copy(description.into()).into()),
++                .map(|description| get_maybe_shared_buffer_source_copy(description, no_gc).into()),
+         };
+         ServoMedia::get()
+             .is_audio_decoder_supported(&config)
+@@ -479,7 +477,7 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
+         // Step 3. Set [[state]] to "configured".
+         // Step 4. Set [[key chunk required]] to true.
+         // Step 5. Queue a control message to configure the decoder with config.
+-        self.queue.configure(ActiveConfig::new(config))?;
++        self.queue.configure(ActiveConfig::new(cx.no_gc(), config))?;
+ 
+         // Step 6. Process the control message queue.
+         self.process_control_message_queue();
+@@ -546,7 +544,7 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
+ 
+         // Step 4.1. Let supported be the result of running the Check Configuration Support
+         // algorithm with config.
+-        let supported = ActiveConfig::new(config).is_some();
++        let supported = ActiveConfig::new(cx.no_gc(), config).is_some();
+ 
+         // Step 4.2. Queue a task to run the following steps
+         // NOTE: The members of config are copied now, since script can change the description
+@@ -557,7 +555,7 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
+         let description = config
+             .description
+             .as_ref()
+-            .map(|description| get_buffer_source_copy(description.into()));
++            .map(|description| get_maybe_shared_buffer_source_copy(description, cx.no_gc()));
+         let trusted_promise = TrustedPromise::new(&promise);
+         global.task_manager().codec_task_source().queue(
+             task!(resolve_is_config_supported: move |cx| {
+@@ -570,14 +568,11 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
+                 // algorithm with config.
+                 let description = match description {
+                     Some(bytes) => {
+-                        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
+-                        let Ok(buffer) =
+-                            create_buffer_source::<ArrayBufferU8>(cx, &bytes, buffer.handle_mut())
+-                        else {
++                        let Ok(description) = create_maybe_shared_buffer_source(cx, &bytes) else {
+                             promise.reject_error(cx, Error::JSFailed);
+                             return;
+                         };
+-                        Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer))
++                        Some(description)
+                     },
+                     None => None,
+                 };
+@@ -617,7 +612,7 @@ fn check_valid_config(cx: &mut JSContext, config: &AudioDecoderConfig) -> ErrorR
+ 
+     // Step 2. If description is detached, return false.
+     if let Some(description) = &config.description &&
+-        is_buffer_source_detached(cx, description)
++        is_maybe_shared_buffer_source_detached(cx, description)
+     {
+         return Err(Error::Type(c"description must not be detached".to_owned()));
+     }
+diff --git a/components/script/dom/webcodecs/encodedaudiochunk.rs b/components/script/dom/webcodecs/encodedaudiochunk.rs
+index 8625c079dc47cb8c5c8fe79c000bcec29bb6e356..2ca58243179f7f5e22286a9f4bfac97cba7c2602 100644
+--- a/components/script/dom/webcodecs/encodedaudiochunk.rs
++++ b/components/script/dom/webcodecs/encodedaudiochunk.rs
+@@ -13,11 +13,11 @@ use script_bindings::structuredclone::StructuredData;
+ use servo_base::id::{EncodedChunkId, EncodedChunkIndex};
+ use servo_constellation_traits::SerializableEncodedChunk;
+ 
+-use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::buffer_source::get_maybe_shared_buffer_source_copy;
+ use crate::dom::bindings::codegen::Bindings::EncodedAudioChunkBinding::{
+     EncodedAudioChunkInit, EncodedAudioChunkMethods, EncodedAudioChunkType,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
+ use crate::dom::bindings::error::{ErrorResult, Fallible};
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::globalscope::GlobalScope;
+@@ -77,7 +77,7 @@ impl EncodedAudioChunkMethods<crate::DomTypeHolder> for EncodedAudioChunk {
+ 
+         // Step 3. Let chunk be a new EncodedAudioChunk object, initialized as follows
+         // NOTE: The data is copied even if its buffer is in init.transfer, as step 3.5 allows.
+-        let data = get_buffer_source_copy((&init.data).into());
++        let data = get_maybe_shared_buffer_source_copy(&init.data, cx.no_gc());
+         check_encoded_chunk_length(&data)?;
+         let chunk = Self::new_with_proto(
+             cx,
+@@ -124,7 +124,7 @@ impl EncodedAudioChunkMethods<crate::DomTypeHolder> for EncodedAudioChunk {
+     }
+ 
+     /// <https://www.w3.org/TR/webcodecs/#dom-encodedaudiochunk-copyto>
+-    fn CopyTo(&self, no_gc: &NoGC, destination: ArrayBufferViewOrArrayBuffer) -> ErrorResult {
++    fn CopyTo(&self, no_gc: &NoGC, destination: AllowSharedBufferSource) -> ErrorResult {
+         copy_encoded_chunk_to(no_gc, &self.chunk, destination)
+     }
+ }
+diff --git a/components/script/dom/webcodecs/encodedvideochunk.rs b/components/script/dom/webcodecs/encodedvideochunk.rs
+index b525505dcd80919fa4303d93b9accca9b77fd5db..3492d1be4331c3eb06129b254a3ac068510c000a 100644
+--- a/components/script/dom/webcodecs/encodedvideochunk.rs
++++ b/components/script/dom/webcodecs/encodedvideochunk.rs
+@@ -13,11 +13,11 @@ use script_bindings::structuredclone::StructuredData;
+ use servo_base::id::{EncodedChunkId, EncodedChunkIndex};
+ use servo_constellation_traits::SerializableEncodedChunk;
+ 
+-use crate::dom::bindings::buffer_source::get_buffer_source_copy;
++use crate::dom::bindings::buffer_source::get_maybe_shared_buffer_source_copy;
+ use crate::dom::bindings::codegen::Bindings::EncodedVideoChunkBinding::{
+     EncodedVideoChunkInit, EncodedVideoChunkMethods, EncodedVideoChunkType,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
+ use crate::dom::bindings::error::{ErrorResult, Fallible};
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::globalscope::GlobalScope;
+@@ -85,7 +85,7 @@ impl EncodedVideoChunkMethods<crate::DomTypeHolder> for EncodedVideoChunk {
+ 
+         // Step 3. Let chunk be a new EncodedVideoChunk object, initialized as follows
+         // NOTE: The data is copied even if its buffer is in init.transfer, as step 3.5 allows.
+-        let data = get_buffer_source_copy((&init.data).into());
++        let data = get_maybe_shared_buffer_source_copy(&init.data, cx.no_gc());
+         check_encoded_chunk_length(&data)?;
+         let chunk = Self::new_with_proto(
+             cx,
+@@ -132,7 +132,7 @@ impl EncodedVideoChunkMethods<crate::DomTypeHolder> for EncodedVideoChunk {
+     }
+ 
+     /// <https://www.w3.org/TR/webcodecs/#dom-encodedvideochunk-copyto>
+-    fn CopyTo(&self, no_gc: &NoGC, destination: ArrayBufferViewOrArrayBuffer) -> ErrorResult {
++    fn CopyTo(&self, no_gc: &NoGC, destination: AllowSharedBufferSource) -> ErrorResult {
+         copy_encoded_chunk_to(no_gc, &self.chunk, destination)
+     }
+ }
+diff --git a/components/script/dom/webcodecs/mod.rs b/components/script/dom/webcodecs/mod.rs
+index 5576d196cd80840bc47aae6dfc01ea6b6187883f..2c2a120c91fd4d85b35816e6230ff80878d00cc6 100644
+--- a/components/script/dom/webcodecs/mod.rs
++++ b/components/script/dom/webcodecs/mod.rs
+@@ -21,8 +21,8 @@ use rustc_hash::FxHashSet;
+ use script_bindings::trace::RootedTraceableBox;
+ use servo_constellation_traits::SerializableEncodedChunk;
+ 
+-use crate::dom::bindings::buffer_source::{HeapBufferSource, get_buffer_source_mut_slice};
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::buffer_source::{HeapBufferSource, MaybeSharedBytes};
++use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ 
+ /// The `transfer` member of the init dictionaries.
+@@ -112,19 +112,14 @@ fn check_encoded_chunk_length(data: &[u8]) -> ErrorResult {
+ fn copy_encoded_chunk_to(
+     no_gc: &NoGC,
+     chunk: &SerializableEncodedChunk,
+-    mut destination: ArrayBufferViewOrArrayBuffer,
++    destination: AllowSharedBufferSource,
+ ) -> ErrorResult {
+     // Step 1. If the [[byte length]] of this chunk is greater than in destination,
+     // throw a TypeError.
+-    let Some(destination) =
+-        get_buffer_source_mut_slice(&mut destination, no_gc).get_mut(..chunk.data.len())
+-    else {
+-        return Err(Error::Type(
+-            c"The destination is smaller than the chunk".to_owned(),
+-        ));
+-    };
+-
+     // Step 2. Copy the [[internal data]] into destination.
+-    destination.copy_from_slice(&chunk.data);
+-    Ok(())
++    MaybeSharedBytes::new(&destination, no_gc)
++        .write(chunk.data.len(), |destination| {
++            destination.copy_from_slice(&chunk.data)
++        })
++        .ok_or_else(|| Error::Type(c"The destination is smaller than the chunk".to_owned()))
+ }
+diff --git a/components/script/dom/webcodecs/videodecoder.rs b/components/script/dom/webcodecs/videodecoder.rs
+index 2c253f3b6968e8a304d81ac4b9745e4981646731..ca4381039a5d83ed555c0420bf30be3e846e2419 100644
+--- a/components/script/dom/webcodecs/videodecoder.rs
++++ b/components/script/dom/webcodecs/videodecoder.rs
+@@ -9,10 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use euclid::default::Size2D;
+-use js::context::JSContext;
+-use js::jsapi::JSObject;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+-use js::typedarray::ArrayBufferU8;
+ use rustc_hash::FxHashMap;
+ use script_bindings::callback::{ExceptionHandling, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+@@ -26,7 +24,8 @@ use stylo_atoms::Atom;
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::buffer_source::{
+-    create_buffer_source, get_buffer_source_copy, is_buffer_source_detached,
++    create_maybe_shared_buffer_source, get_maybe_shared_buffer_source_copy,
++    is_maybe_shared_buffer_source_detached,
+ };
+ use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
+     CodecState, WebCodecsErrorCallback,
+@@ -35,7 +34,6 @@ use crate::dom::bindings::codegen::Bindings::VideoDecoderBinding::{
+     HardwareAcceleration, VideoDecoderConfig, VideoDecoderInit, VideoDecoderMethods,
+     VideoDecoderSupport, VideoFrameOutputCallback,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+@@ -464,7 +462,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+         // Step 3. Set [[state]] to "configured".
+         // Step 4. Set [[key chunk required]] to true.
+         // Step 5. Queue a control message to configure the decoder with config.
+-        let config = parse_config(config);
++        let config = parse_config(cx.no_gc(), config);
+         let chunk_config = config.as_ref().map(|config| config.decoder.clone());
+         self.queue.configure(config)?;
+         *self.chunk_config.borrow_mut() = chunk_config;
+@@ -538,7 +536,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+ 
+         // Step 4.1. Let supported be the result of running the Check Configuration Support
+         // algorithm with config.
+-        let supported = parse_config(config)
++        let supported = parse_config(cx.no_gc(), config)
+             .is_some_and(|config| ServoMedia::get().is_video_decoder_supported(&config.decoder));
+ 
+         // Step 4.2. Queue a task to run the following steps
+@@ -548,7 +546,7 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+         let description = config
+             .description
+             .as_ref()
+-            .map(|description| get_buffer_source_copy(description.into()));
++            .map(|description| get_maybe_shared_buffer_source_copy(description, cx.no_gc()));
+         let coded_width = config.codedWidth;
+         let coded_height = config.codedHeight;
+         let display_aspect_width = config.displayAspectWidth;
+@@ -571,14 +569,11 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+                 // algorithm with config.
+                 let description = match description {
+                     Some(bytes) => {
+-                        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
+-                        let Ok(buffer) =
+-                            create_buffer_source::<ArrayBufferU8>(cx, &bytes, buffer.handle_mut())
+-                        else {
++                        let Ok(description) = create_maybe_shared_buffer_source(cx, &bytes) else {
+                             promise.reject_error(cx, Error::JSFailed);
+                             return;
+                         };
+-                        Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer))
++                        Some(description)
+                     },
+                     None => None,
+                 };
+@@ -675,7 +670,7 @@ fn check_valid_config(cx: &mut JSContext, config: &VideoDecoderConfig) -> ErrorR
+ 
+     // Step 6. If description is detached, return false.
+     if let Some(description) = &config.description &&
+-        is_buffer_source_detached(cx, description)
++        is_maybe_shared_buffer_source_detached(cx, description)
+     {
+         return Err(Error::Type(c"description must not be detached".to_owned()));
+     }
+@@ -697,11 +692,11 @@ fn is_valid_size(width: Option<u32>, height: Option<u32>) -> bool {
+ /// whether the rest is supported.
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
+-fn parse_config(config: &VideoDecoderConfig) -> Option<ActiveConfig> {
++fn parse_config(no_gc: &NoGC, config: &VideoDecoderConfig) -> Option<ActiveConfig> {
+     let CodecString { codec, format, .. } = parse_codec_string(&config.codec.str())?;
+     let description = match (codec, &config.description) {
+         (VideoCodec::H264, Some(description)) => {
+-            let description = Bytes::from(get_buffer_source_copy(description.into()));
++            let description = Bytes::from(get_maybe_shared_buffer_source_copy(description, no_gc));
+             avc_length_size(&description)?;
+             Some(description)
+         },
+diff --git a/components/script/dom/webcodecs/videoencoder.rs b/components/script/dom/webcodecs/videoencoder.rs
+index cbc2be9e6e6c27e0255dace83d276fd1ee086352..f58732f5f9bbf086c3a98dd2b51594dd38674d37 100644
+--- a/components/script/dom/webcodecs/videoencoder.rs
++++ b/components/script/dom/webcodecs/videoencoder.rs
+@@ -10,9 +10,7 @@ use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use euclid::default::Size2D;
+ use js::context::JSContext;
+-use js::jsapi::JSObject;
+ use js::rust::HandleObject;
+-use js::typedarray::ArrayBufferU8;
+ use rustc_hash::FxHashMap;
+ use script_bindings::callback::{ExceptionHandling, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+@@ -26,7 +24,7 @@ use servo_media::video_codec::{self, EncodedVideoFrame, RawVideoFrame, VideoCode
+ use stylo_atoms::Atom;
+ 
+ use crate::conversions::Convert;
+-use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::buffer_source::create_maybe_shared_buffer_source;
+ use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
+     CodecState, WebCodecsErrorCallback,
+ };
+@@ -40,7 +38,6 @@ use crate::dom::bindings::codegen::Bindings::VideoEncoderBinding::{
+     VideoEncoderSupport,
+ };
+ use crate::dom::bindings::codegen::Bindings::VideoFrameBinding::{AlphaOption, VideoFrameMethods};
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+@@ -742,12 +739,7 @@ impl OutputConfig {
+         metadata: &mut EncodedVideoChunkMetadata,
+     ) -> Result<(), ()> {
+         let description = match &self.description {
+-            Some(description) => {
+-                rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
+-                Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(
+-                    create_buffer_source::<ArrayBufferU8>(cx, description, buffer.handle_mut())?,
+-                ))
+-            },
++            Some(description) => Some(create_maybe_shared_buffer_source(cx, description)?),
+             None => None,
+         };
+         metadata.decoderConfig = Some(VideoDecoderConfig {
+diff --git a/components/script/dom/webcodecs/videoframe.rs b/components/script/dom/webcodecs/videoframe.rs
+index ee66ae408a30790076afad31a5ef24ee35509d7f..daf6a89411530e4eb633728b910f340f771aec3f 100644
+--- a/components/script/dom/webcodecs/videoframe.rs
++++ b/components/script/dom/webcodecs/videoframe.rs
+@@ -20,7 +20,7 @@ use servo_base::id::{VideoFrameId, VideoFrameIndex};
+ use servo_constellation_traits::SerializableVideoFrame;
+ 
+ use crate::conversions::Convert;
+-use crate::dom::bindings::buffer_source::get_buffer_source_slice;
++use crate::dom::bindings::buffer_source::MaybeSharedBytes;
+ use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
+     CanvasImageSource, PredefinedColorSpace,
+ };
+@@ -30,7 +30,7 @@ use crate::dom::bindings::codegen::Bindings::VideoFrameBinding::{
+     AlphaOption, PlaneLayout, VideoFrameBufferInit, VideoFrameCopyToOptions, VideoFrameInit,
+     VideoFrameMetadata, VideoFrameMethods, VideoPixelFormat,
+ };
+-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer as AllowSharedBufferSource;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::TrustedPromise;
+@@ -173,7 +173,7 @@ impl VideoFrame {
+     fn copy_to_buffer_source(
+         &self,
+         no_gc: &NoGC,
+-        destination: &mut ArrayBufferViewOrArrayBuffer,
++        destination: &AllowSharedBufferSource,
+         options: &VideoFrameCopyToOptions,
+     ) -> Fallible<Vec<VideoPlaneLayout>> {
+         // Step 1. If [[Detached]] is true, return a promise rejected with an InvalidStateError.
+@@ -189,16 +189,8 @@ impl VideoFrame {
+ 
+         // Step 5. If destination.byteLength is less than combinedLayout's allocationSize, return a
+         // promise rejected with a TypeError.
+-        let destination = match destination {
+-            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.as_mut_slice_safe(no_gc),
+-            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_mut_slice_safe(no_gc),
+-        }
+-        .unwrap_or(&mut []);
+-        if destination.len() < layout.allocation_size() as usize {
+-            return Err(Error::Type(c"The destination is too small".to_owned()));
+-        }
+-
+-        match options.format {
++        let destination = MaybeSharedBytes::new(destination, no_gc);
++        let copy = |destination: &mut [u8]| match options.format {
+             // Step 6. If options.format is equal to one of RGBA, RGBX, BGRA, BGRX then convert the
+             // frame to that format before copying it.
+             Some(format) => {
+@@ -212,11 +204,17 @@ impl VideoFrame {
+                 )
+                 .ok_or(Error::Operation(Some(
+                     "The frame could not be converted".to_owned(),
+-                )))?;
++                )))
+             },
+             // Steps 10.1 - 10.4. Copy the planes.
+-            None => data.copy_to(&layout, destination),
+-        }
++            None => {
++                data.copy_to(&layout, destination);
++                Ok(())
++            },
++        };
++        destination
++            .write(layout.allocation_size() as usize, copy)
++            .ok_or_else(|| Error::Type(c"The destination is too small".to_owned()))??;
+         Ok(layout.planes().collect())
+     }
+ }
+@@ -539,7 +537,7 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         proto: Option<HandleObject>,
+-        data: ArrayBufferViewOrArrayBuffer,
++        data: AllowSharedBufferSource,
+         init: &VideoFrameBufferInit,
+     ) -> Fallible<DomRoot<VideoFrame>> {
+         let transfer = TransferList::new(cx, &init.transfer)?;
+@@ -571,9 +569,7 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+ 
+         // Step 11. If data.byteLength is less than combinedLayout's allocationSize, throw a
+         // TypeError.
+-        let buffer_too_small =
+-            get_buffer_source_slice(&data, cx.no_gc()).len() < layout.allocation_size() as usize;
+-        if buffer_too_small {
++        if MaybeSharedBytes::new(&data, cx.no_gc()).len() < layout.allocation_size() as usize {
+             return Err(Error::Type(c"The data is too small".to_owned()));
+         }
+ 
+@@ -593,7 +589,7 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+             None => pixels::VideoColorSpace::REC709,
+         };
+         let mut frame_data = VideoFrameData::from_buffer(
+-            get_buffer_source_slice(&data, cx.no_gc()),
++            &MaybeSharedBytes::new(&data, cx.no_gc()).to_bytes(),
+             format,
+             &layout,
+             visible_rect,
+@@ -779,7 +775,7 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+     fn CopyTo(
+         &self,
+         realm: &mut CurrentRealm,
+-        mut destination: ArrayBufferViewOrArrayBuffer,
++        destination: AllowSharedBufferSource,
+         options: &VideoFrameCopyToOptions,
+     ) -> RootedPromise {
+         // Step 7. Let p be a new Promise.
+@@ -788,7 +784,7 @@ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+         // Steps 1 - 6, and 10.1 - 10.4.
+         // Note: The copy is not done in parallel, because destination can only be accessed from
+         // this thread.
+-        let planes = match self.copy_to_buffer_source(realm.no_gc(), &mut destination, options) {
++        let planes = match self.copy_to_buffer_source(realm.no_gc(), &destination, options) {
+             Ok(planes) => planes,
+             Err(error) => {
+                 promise.reject_error(realm, error);
+diff --git a/components/script_bindings/buffer_source.rs b/components/script_bindings/buffer_source.rs
+index 8168157547053ad115f2fc08d51cbce1af335e38..db6b7d9c2b561e2c9165f4282fbfce7c8fe3c8c2 100644
+--- a/components/script_bindings/buffer_source.rs
++++ b/components/script_bindings/buffer_source.rs
+@@ -4,14 +4,20 @@
+ 
+ #![expect(unsafe_code)]
+ 
++use std::borrow::Cow;
+ use std::marker::PhantomData;
+-use std::ptr;
++use std::mem::MaybeUninit;
++use std::ptr::{self, NonNull};
++use std::slice;
++use std::sync::atomic::{AtomicU8, Ordering};
+ 
+ use js::context::{JSContext, NoGC};
+ use js::jsapi::{
+-    GetArrayBufferByteLength, Heap, IsArrayBufferObject, IsDetachedArrayBufferObject,
++    GetArrayBufferByteLength, GetArrayBufferMaybeSharedLengthAndData,
++    GetArrayBufferViewLengthAndData, Heap, IsArrayBufferObject, IsDetachedArrayBufferObject,
+     JS_GetArrayBufferViewByteLength, JS_GetArrayBufferViewByteOffset, JS_GetArrayBufferViewType,
+     JS_GetTypedArrayLength, JS_IsArrayBufferViewObject, JS_IsTypedArrayObject, JSObject, Type,
++    UnwrapArrayBufferMaybeShared, UnwrapArrayBufferView,
+ };
+ use js::jsval::{ObjectValue, UndefinedValue};
+ use js::rust::wrappers2::{
+@@ -33,7 +39,9 @@ use js::typedarray::{
+     TypedArrayElementCreator,
+ };
+ 
+-use crate::codegen::GenericUnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::codegen::GenericUnionTypes::{
++    ArrayBufferViewOrArrayBuffer, MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
++};
+ use crate::error::{Error, Fallible};
+ use crate::trace::RootedTraceableBox;
+ 
+@@ -169,6 +177,202 @@ pub fn is_buffer_source_detached(
+         .is_detached_buffer(cx)
+ }
+ 
++/// A byte that other threads may write at any time, so it can't be read through a reference.
++#[derive(Clone, Copy)]
++#[repr(transparent)]
++pub struct MaybeSharedByte(#[expect(dead_code)] MaybeUninit<u8>);
++
++macro_rules! maybe_shared_element {
++    ($(#[$doc:meta])* $name:ident, $heap_name:ident, $unwrap:ident, $length_and_data:ident) => {
++        $(#[$doc])*
++        pub struct $name;
++
++        impl TypedArrayElement for $name {
++            type Element = MaybeSharedByte;
++
++            unsafe fn unwrap_array(object: *mut JSObject) -> *mut JSObject {
++                unsafe { $unwrap(object) }
++            }
++
++            unsafe fn length_and_data(object: *mut JSObject) -> Option<NonNull<[MaybeSharedByte]>> {
++                let mut length = 0;
++                let mut is_shared = false;
++                let mut data = ptr::null_mut();
++                unsafe { $length_and_data(object, &mut length, &mut is_shared, &mut data) };
++                NonNull::new(data.cast()).map(|data| NonNull::slice_from_raw_parts(data, length))
++            }
++        }
++
++        pub type $heap_name = TypedArray<$name, Box<Heap<*mut JSObject>>>;
++    };
++}
++
++maybe_shared_element!(
++    /// An `[AllowShared] ArrayBuffer`, which can also be a `SharedArrayBuffer`.
++    MaybeSharedArrayBufferU8,
++    HeapMaybeSharedArrayBuffer,
++    UnwrapArrayBufferMaybeShared,
++    GetArrayBufferMaybeSharedLengthAndData
++);
++maybe_shared_element!(
++    /// An `[AllowShared] ArrayBufferView`, which can also be a view on a `SharedArrayBuffer`.
++    MaybeSharedArrayBufferViewU8,
++    HeapMaybeSharedArrayBufferView,
++    UnwrapArrayBufferView,
++    GetArrayBufferViewLengthAndData
++);
++
++/// The bytes of an `AllowSharedBufferSource`. There are none if it is detached.
++///
++/// <https://webidl.spec.whatwg.org/#AllowSharedBufferSource>
++pub struct MaybeSharedBytes<'a> {
++    data: NonNull<[u8]>,
++    is_shared: bool,
++    phantom: PhantomData<&'a NoGC>,
++}
++
++impl<'a> MaybeSharedBytes<'a> {
++    pub fn new(
++        source: &MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
++        _no_gc: &'a NoGC,
++    ) -> MaybeSharedBytes<'a> {
++        let mut length = 0;
++        let mut is_shared = false;
++        let mut data = ptr::null_mut();
++        // SAFETY: The objects were unwrapped when they were converted.
++        unsafe {
++            match source {
++                MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBufferView(view) => {
++                    GetArrayBufferViewLengthAndData(
++                        view.underlying_object().get(),
++                        &mut length,
++                        &mut is_shared,
++                        &mut data,
++                    )
++                },
++                MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBuffer(buffer) => {
++                    GetArrayBufferMaybeSharedLengthAndData(
++                        buffer.underlying_object().get(),
++                        &mut length,
++                        &mut is_shared,
++                        &mut data,
++                    )
++                },
++            }
++        }
++        let data = match NonNull::new(data) {
++            Some(data) => NonNull::slice_from_raw_parts(data, length),
++            None => NonNull::slice_from_raw_parts(NonNull::dangling(), 0),
++        };
++        MaybeSharedBytes {
++            data,
++            is_shared,
++            phantom: PhantomData,
++        }
++    }
++
++    pub fn len(&self) -> usize {
++        self.data.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.data.is_empty()
++    }
++
++    /// The bytes as atomics, because other threads can access shared ones at the same time.
++    fn atomics(&self) -> &'a [AtomicU8] {
++        // SAFETY: An `AtomicU8` has the layout of an `u8`. The memory can't move or go away while
++        // there is a `NoGC`.
++        unsafe { slice::from_raw_parts(self.data.cast::<AtomicU8>().as_ptr(), self.data.len()) }
++    }
++
++    /// The bytes themselves, or a copy if they are shared.
++    pub fn to_bytes(&self) -> Cow<'a, [u8]> {
++        if self.is_shared {
++            Cow::Owned(
++                self.atomics()
++                    .iter()
++                    .map(|byte| byte.load(Ordering::Relaxed))
++                    .collect(),
++            )
++        } else {
++            // SAFETY: Only this thread can write the memory, and not while there is a `NoGC`.
++            Cow::Borrowed(unsafe { self.data.as_ref() })
++        }
++    }
++
++    /// Let a function write the first `length` bytes. If the bytes are shared, then it writes a
++    /// copy of them, which is written back after that.
++    ///
++    /// Returns `None` if there are fewer bytes.
++    pub fn write<R>(mut self, length: usize, write: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
++        if length > self.len() {
++            return None;
++        }
++        if !self.is_shared {
++            // SAFETY: As in `to_bytes()`. This has the only reference, because it takes `self`.
++            return Some(write(unsafe { &mut self.data.as_mut()[..length] }));
++        }
++        let bytes = &self.atomics()[..length];
++        let before: Vec<u8> = bytes
++            .iter()
++            .map(|byte| byte.load(Ordering::Relaxed))
++            .collect();
++        let mut after = before.clone();
++        let result = write(&mut after);
++        for ((byte, before), after) in bytes.iter().zip(before).zip(after) {
++            // Don't undo what another thread wrote between the planes of a frame, for example.
++            if before != after {
++                byte.store(after, Ordering::Relaxed);
++            }
++        }
++        Some(result)
++    }
++}
++
++/// <https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy>
++pub fn get_maybe_shared_buffer_source_copy(
++    source: &MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
++    no_gc: &NoGC,
++) -> Vec<u8> {
++    MaybeSharedBytes::new(source, no_gc).to_bytes().into_owned()
++}
++
++/// <https://webidl.spec.whatwg.org/#buffersource-detached>
++pub fn is_maybe_shared_buffer_source_detached(
++    cx: &mut JSContext,
++    source: &MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
++) -> bool {
++    if MaybeSharedBytes::new(source, cx.no_gc()).is_shared {
++        return false;
++    }
++    // SAFETY: The object is rooted before anything can move it.
++    rooted!(&in(cx) let object = unsafe {
++        match source {
++            MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBufferView(view) => {
++                view.underlying_object().get()
++            },
++            MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBuffer(buffer) => {
++                buffer.underlying_object().get()
++            },
++        }
++    });
++    RootedTraceableBox::new(HeapBufferSource::<ArrayBufferU8>::new(object.handle()))
++        .is_detached_buffer(cx)
++}
++
++/// Create an `ArrayBuffer` for a member that is an `AllowSharedBufferSource`.
++pub fn create_maybe_shared_buffer_source(
++    cx: &mut JSContext,
++    data: &[u8],
++) -> Result<MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer, ()> {
++    rooted!(&in(cx) let mut object = ptr::null_mut::<JSObject>());
++    create_buffer_source::<ArrayBufferU8>(cx, data, object.handle_mut())?;
++    TypedArray::from(object.get())
++        .map(RootedTraceableBox::new)
++        .map(MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBuffer)
++}
++
+ pub fn create_heap_buffer_source_with_length<T>(
+     cx: &mut JSContext,
+     len: u32,
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index d9ecddd7fa9e8d433e02c936d97507e58b696cb4..4fed54ec78c691264e75df7949038999dabed0c4 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -1113,6 +1113,15 @@ def getJSToNativeConversionInfo(
+         else:
+             map_call = ""
+ 
++        # The bytes of these can only be read through types that expect them to
++        # change at any time.
++        maybeShared = type.hasAllowShared() and (type.isArrayBuffer() or type.isArrayBufferView())
++        if maybeShared:
++            if not require_heap_root:
++                raise TypeError(f"Can't handle an [AllowShared] {type.unroll().name} outside of a union yet")
++            typeName = f"HeapMaybeShared{type.unroll().name}"
++        rustModule = "crate::buffer_source" if maybeShared else "typedarray"
++
+         # Only types with [AllowShared] accept a view on shared memory. The check
+         # comes after the type has matched, so it throws instead of trying
+         # another overload or union member. An ArrayBuffer is never shared.
+@@ -1133,7 +1142,7 @@ def getJSToNativeConversionInfo(
+ 
+         templateBody = fill(
+             f"""
+-            match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
++            match {rustModule}::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
+                 $*{{sharedCheck}}
+                 Ok(val) => val,
+                 Err(()) => {{
+@@ -1146,7 +1155,7 @@ def getJSToNativeConversionInfo(
+             failureCode=f"{unwrapFailureCode}\n",
+         )
+ 
+-        declType = CGGeneric(f"typedarray::{typeName}")
++        declType = CGGeneric(f"{rustModule}::{typeName}")
+         if require_heap_root:
+             declType = CGWrapper(declType, pre="RootedTraceableBox<", post=">")
+ 
+@@ -6239,7 +6248,10 @@ def getUnionTypeTemplateVars(type: IDLType, descriptorProvider: DescriptorProvid
+         typeName = "Heap<*mut JSObject>"
+     elif is_typed_array(type):
+         name = type.name
+-        typeName = f"typedarray::Heap{name}"
++        if type.hasAllowShared() and (type.isArrayBuffer() or type.isArrayBufferView()):
++            typeName = f"crate::buffer_source::HeapMaybeShared{name}"
++        else:
++            typeName = f"typedarray::Heap{name}"
+     elif type.isCallback():
+         name = type.name
+         typeName = f"{name}<D>"
+diff --git a/components/script_bindings/webidls/AudioData.webidl b/components/script_bindings/webidls/AudioData.webidl
+index ffaac371983e00a2f705116ea1d8d0ecdd3ad206..0a5f380e89e08fb77a5f07cc1413f27f2945bc6f 100644
+--- a/components/script_bindings/webidls/AudioData.webidl
++++ b/components/script_bindings/webidls/AudioData.webidl
+@@ -16,7 +16,7 @@ interface AudioData {
+   readonly attribute long long timestamp;          // microseconds
+ 
+   [Throws] unsigned long allocationSize(AudioDataCopyToOptions options);
+-  [Throws] undefined copyTo(/*AllowShared*/BufferSource destination, AudioDataCopyToOptions options);
++  [Throws] undefined copyTo(AllowSharedBufferSource destination, AudioDataCopyToOptions options);
+   [Throws] AudioData clone();
+   undefined close();
+ };
+@@ -27,7 +27,7 @@ dictionary AudioDataInit {
+   required [EnforceRange] unsigned long numberOfFrames;
+   required [EnforceRange] unsigned long numberOfChannels;
+   required [EnforceRange] long long timestamp;  // microseconds
+-  required /*AllowShared*/BufferSource data;
++  required AllowSharedBufferSource data;
+   sequence</*ArrayBuffer*/object> transfer = [];
+ };
+ 
+diff --git a/components/script_bindings/webidls/AudioDecoder.webidl b/components/script_bindings/webidls/AudioDecoder.webidl
+index 6baa69ab0b79d4cc04f26c53edd410edc3e91b0d..ae87849b58ed58f14b6c7bfa07eaa00f5942f04e 100644
+--- a/components/script_bindings/webidls/AudioDecoder.webidl
++++ b/components/script_bindings/webidls/AudioDecoder.webidl
+@@ -39,7 +39,7 @@ dictionary AudioDecoderConfig {
+   required DOMString codec;
+   required [EnforceRange] unsigned long sampleRate;
+   required [EnforceRange] unsigned long numberOfChannels;
+-  /*AllowShared*/BufferSource description;
++  AllowSharedBufferSource description;
+ };
+ 
+ // https://www.w3.org/TR/webcodecs/#enumdef-codecstate
+diff --git a/components/script_bindings/webidls/BufferSource.webidl b/components/script_bindings/webidls/BufferSource.webidl
+index c2afcaa0a5067be092429d65cc6fd70fc68aafca..abebad77c28b9dbe743fc151a66275fc1ae8d773 100644
+--- a/components/script_bindings/webidls/BufferSource.webidl
++++ b/components/script_bindings/webidls/BufferSource.webidl
+@@ -4,3 +4,7 @@
+ 
+ // https://webidl.spec.whatwg.org/#BufferSource
+ typedef (ArrayBufferView or ArrayBuffer) BufferSource;
++
++// https://webidl.spec.whatwg.org/#AllowSharedBufferSource
++// `[AllowShared] ArrayBuffer` stands for `ArrayBuffer or SharedArrayBuffer`.
++typedef ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer) AllowSharedBufferSource;
+diff --git a/components/script_bindings/webidls/EncodedAudioChunk.webidl b/components/script_bindings/webidls/EncodedAudioChunk.webidl
+index f6d9120bc1c49473ebaf57a4b48533da5b439528..b09f250e0fc35a7d185b054c7fb9c88ecf64010e 100644
+--- a/components/script_bindings/webidls/EncodedAudioChunk.webidl
++++ b/components/script_bindings/webidls/EncodedAudioChunk.webidl
+@@ -12,14 +12,14 @@ interface EncodedAudioChunk {
+   readonly attribute unsigned long long? duration; // microseconds
+   readonly attribute unsigned long byteLength;
+ 
+-  [Throws] undefined copyTo(/*AllowShared*/BufferSource destination);
++  [Throws] undefined copyTo(AllowSharedBufferSource destination);
+ };
+ 
+ dictionary EncodedAudioChunkInit {
+   required EncodedAudioChunkType type;
+   required [EnforceRange] long long timestamp;    // microseconds
+   [EnforceRange] unsigned long long duration;     // microseconds
+-  required /*AllowShared*/BufferSource data;
++  required AllowSharedBufferSource data;
+   sequence</*ArrayBuffer*/object> transfer = [];
+ };
+ 
+diff --git a/components/script_bindings/webidls/EncodedVideoChunk.webidl b/components/script_bindings/webidls/EncodedVideoChunk.webidl
+index f48882daff4dc97c2962bb7917f7f78abfc2c559..67cd3a82c0b36da7384e389a15a4d76e29a86fb1 100644
+--- a/components/script_bindings/webidls/EncodedVideoChunk.webidl
++++ b/components/script_bindings/webidls/EncodedVideoChunk.webidl
+@@ -12,14 +12,14 @@ interface EncodedVideoChunk {
+   readonly attribute unsigned long long? duration; // microseconds
+   readonly attribute unsigned long byteLength;
+ 
+-  [Throws] undefined copyTo(/*AllowShared*/BufferSource destination);
++  [Throws] undefined copyTo(AllowSharedBufferSource destination);
+ };
+ 
+ dictionary EncodedVideoChunkInit {
+   required EncodedVideoChunkType type;
+   required [EnforceRange] long long timestamp;    // microseconds
+   [EnforceRange] unsigned long long duration;     // microseconds
+-  required /*AllowShared*/BufferSource data;
++  required AllowSharedBufferSource data;
+   sequence</*ArrayBuffer*/object> transfer = [];
+ };
+ 
+diff --git a/components/script_bindings/webidls/VideoDecoder.webidl b/components/script_bindings/webidls/VideoDecoder.webidl
+index 4a953e669e3199d8c99b5f05a7f069cf76b3716d..3656f20c8335a8360c9cbbbacce1f02995ddc59c 100644
+--- a/components/script_bindings/webidls/VideoDecoder.webidl
++++ b/components/script_bindings/webidls/VideoDecoder.webidl
+@@ -37,7 +37,7 @@ dictionary VideoDecoderSupport {
+ // https://www.w3.org/TR/webcodecs/#video-decoder-config
+ dictionary VideoDecoderConfig {
+   required DOMString codec;
+-  /*AllowShared*/BufferSource description;
++  AllowSharedBufferSource description;
+   [EnforceRange] unsigned long codedWidth;
+   [EnforceRange] unsigned long codedHeight;
+   [EnforceRange] unsigned long displayAspectWidth;
+diff --git a/components/script_bindings/webidls/VideoFrame.webidl b/components/script_bindings/webidls/VideoFrame.webidl
+index 0fb62e64fa2772fd0af694c3cc1d2b29091038cf..e2bc0e1e45950fdf1879b0576894ec683c88848c 100644
+--- a/components/script_bindings/webidls/VideoFrame.webidl
++++ b/components/script_bindings/webidls/VideoFrame.webidl
+@@ -7,8 +7,7 @@
+ [Exposed=(Window,DedicatedWorker), Serializable, Transferable, Pref="dom_webcodecs_enabled"]
+ interface VideoFrame {
+   [Throws] constructor(CanvasImageSource image, optional VideoFrameInit init = {});
+-  // data is an AllowSharedBufferSource in the spec.
+-  [Throws] constructor(BufferSource data, VideoFrameBufferInit init);
++  [Throws] constructor(AllowSharedBufferSource data, VideoFrameBufferInit init);
+ 
+   readonly attribute VideoPixelFormat? format;
+   readonly attribute unsigned long codedWidth;
+@@ -27,9 +26,8 @@ interface VideoFrame {
+ 
+   [Throws] unsigned long allocationSize(
+       optional VideoFrameCopyToOptions options = {});
+-  // destination is an AllowSharedBufferSource in the spec.
+   Promise<sequence<PlaneLayout>> copyTo(
+-      BufferSource destination,
++      AllowSharedBufferSource destination,
+       optional VideoFrameCopyToOptions options = {});
+   [Throws] VideoFrame clone();
+   undefined close();

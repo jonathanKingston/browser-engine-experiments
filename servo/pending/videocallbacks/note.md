@@ -1,0 +1,1 @@
+**Add `requestVideoFrameCallback()` and `getVideoPlaybackQuality()`.** The callback runs in the rendering update that shows the frame. Frames of Y′CbCr video are converted by Servo, as the converter of GStreamer turned white into light gray. See [the results](../../notes/safari-gap-media.md#media-elements).
