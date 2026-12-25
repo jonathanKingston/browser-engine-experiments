@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
 from servo_full import compare, record, since
 from servo_results import encode
-from servo_score import PINS, local_runs, run_name
+from servo_score import PINS, full_scores, local_runs, run_name
 
 
 class FullRunTests(unittest.TestCase):
@@ -95,6 +95,24 @@ class FullRunTests(unittest.TestCase):
                          ["base", "selectors", "selectors-libwebrtc", "selectors-gstreamer", "selectors-multiprocess",
                           "gridaxes"])
         self.assertEqual([len(rows["1"][1]) for _, _, rows in runs], [2, 2, 2, 1, 2, 2])
+
+    def test_the_default_process_mode_is_the_one_that_scores(self):
+        default = patch("servo_score.MULTIPROCESS_STAGE", "selectors")
+        default.start()
+        self.addCleanup(default.stop)
+        record("base", self.reports("base"), self.folder)
+        full_scores({}, self.folder)
+        record("selectors", self.reports("selectors"), self.folder)
+        with self.assertRaisesRegex(ValueError, "Repeat selectors with --multiprocess"):
+            full_scores({}, self.folder)
+        with self.assertRaisesRegex(ValueError, "Repeat selectors with --multiprocess"):
+            record("gridaxes", self.reports("gridaxes", multiprocess=True), self.folder)
+        record("selectors", self.reports("selectors", multiprocess=True), self.folder)
+        self.assertIn("selectors-multiprocess", full_scores({}, self.folder)[-1][0])
+        with self.assertRaisesRegex(ValueError, "Run gridaxes with --multiprocess"):
+            record("gridaxes", self.reports("gridaxes"), self.folder)
+        record("gridaxes", self.reports("gridaxes", multiprocess=True), self.folder)
+        self.assertEqual(len(full_scores({}, self.folder)), 5)
 
     def test_an_archive_must_name_the_pinned_sources(self):
         record("base", self.reports("base"), self.folder)
