@@ -40,11 +40,21 @@ These pages passed before and fail now. None shows a mistake in the patches.
 
 * `css/css-view-transitions/navigation/prerender-removed-during-navigation.html` and `transition-to-prerender.html` passed because nothing supported speculation rules. They need prerendering. Safari fails both.
 * `cookies/name/name-ctl.html` and `cookies/value/value-ctl.html` lose the tests for a line feed and a carriage return in a cookie that HTTP sets. A header line that is not valid is skipped now, which is what the other pages for HTTP parsing need.
-* `html/browsers/browsing-the-web/navigating-across-documents/plugin-document.historical.html` puts a PDF file in a frame. Servo has no viewer, so the file is a download now, and the frame keeps its `about:blank`. Other browsers fail it too.
-* `abort-document-window-stop.sub.window.html`, in the same directory, expects that the new page is current while the old one gets `unload`. That is the opposite order of the specification, and other browsers time out.
+* `html/browsers/browsing-the-web/navigating-across-documents/plugin-document.historical.html` puts a PDF file in a frame. Servo has no viewer, so the file is a download now, and the frame keeps its `about:blank`. Safari and Chrome fail it too. Firefox passes, as its viewer has an origin of its own.
+* `abort-document-window-stop.sub.window.html`, in the same directory, expects that the new page is current while the old one gets `unload`. That is the opposite order of the specification, and Safari, Chrome and Firefox fail it.
 * `html/syntax/charset/xhr.html` goes from 11 to 15 tests out of 22, but loses the ones with a `<meta charset>` in a script, a style sheet or a title. Other browsers skip these elements when they look for it.
+* `html/anonymous-iframe/embedding.tentative.https.window.html?3-3`, `5-5`, `7-7` and `9-9`, and `require-corp-embed-anonymous-iframe.tentative.https.window.html` passed because a page with an embedder policy did not check frames of its own origin. Now they need the `credentialless` attribute of frames. Firefox fails all of them. Safari passes `5-5` and `9-9`.
+* `fetch/h1-parsing/h1-parsing.tentative.html` and `lone-cr.window.html` want an error for lines that are not valid. Servo skips many of them now. Safari, Chrome and Firefox fail these pages too, most of them with fewer passes than Servo.
+* `html/webappapis/user-prompts/print-during-unload.html` calls `window.print()` in an `unload` listener, and Servo has no such function yet. The page sees the error now, because the event fires before the next document loads, as in the specification.
+* `mimesniff/mime-types/parsing.any.html` and its worker variant go from 942 to 1032 passes out of 1904, as many as Firefox, but lose one test each. It wants no space before the parameters of the type that a `Response` gives to its `Blob`.
+* `subresource-integrity/integrity-policy/tentative/signature.https.html` runs a script that has a signature instead of a hash. Servo doesn't check signatures, so `Integrity-Policy` blocks the script. Safari and Firefox fail the page too.
 
 ## Pages that Servo doesn't follow
 
-* `navigation-timing/response-start-after-coop-bcg-switch-no-tao.tentative.https.html` hides a redirect from the page that started the navigation. HTML shows it if that page has the same origin as the redirect.
-* `service-workers/service-worker/update-recovery.https.html` expects no `load` event for a frame that failed to load. HTML fires it.
+* `navigation-timing/response-start-after-coop-bcg-switch-no-tao.tentative.https.html` hides a redirect from the page that started the navigation. HTML shows it if that page has the same origin as the redirect. Only Safari passes.
+* `navigation-api/ordering-and-transition/currententrychange-before-popstate-intercept.html` wants `popstate` before `finished` settles, after `intercept()` without a handler. `navigate-event/intercept-popstate-no-handler.html` wants the opposite, and so does HTML. Only Safari passes the first, and only Chrome and Firefox pass the second.
+
+## Known gaps
+
+* `content-security-policy/img-src/{css-filter,svg-use}-blocked.tentative.html` need external SVG filters and `<use>` targets.
+* `service-workers/service-worker/update-recovery.https.html` expects no `load` event for a frame whose service worker rejected the request. Servo shows an error page and fires the event.
