@@ -32,6 +32,7 @@ import servo_latest
 import servo_media
 import servo_modes
 import servo_pageload
+import servo_positions
 import servo_privacy
 import servo_releases
 import servo_sanitizer
@@ -851,6 +852,8 @@ def build(tentative=False):
         "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
         # The official scores count tentative tests, so these do too.
         "interop_scores": servo_interop_scores.load(interop(), full),
+        "positions": servo_positions.summary(servo_positions.load(), features, tests,
+                                             {"servo": ahead, **{product: browsers[product] for product in MAJOR}}, inventory),
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
