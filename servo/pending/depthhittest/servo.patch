@@ -1,0 +1,231 @@
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -21,7 +21,9 @@ use style::values::computed::Overflow;
+ use style::values::computed::ui::{CursorImage, CursorKind};
+ use style_traits::CSSPixel;
+ use webrender_api::BorderRadius;
+-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, RectExt};
++use webrender_api::units::{
++    LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D, RectExt,
++};
+ 
+ use crate::display_list::clip::{Clip, ClipId, MaskPath};
+ use crate::display_list::contour::{Contour, CornerShapes};
+@@ -62,6 +64,34 @@ pub(crate) struct HitTest<'a> {
+     captured_ancestors: usize,
+     /// Whether to leave out the boxes whose bounds do not contain the point.
+     skips_boxes: bool,
++    /// For each of [`Self::items`], how near its plane in a 3D rendering context is.
++    item_depths: Vec<i64>,
++    /// The depth of the plane that the visited boxes are in.
++    plane_depth: i64,
++}
++
++/// What to restore after visiting a stacking context.
++pub(crate) struct StackingContextState {
++    captured_clips: usize,
++    captured_ancestors: usize,
++    /// How many items there were before the stacking context.
++    items: usize,
++    /// The depth of the plane around the stacking context.
++    plane_depth: i64,
++    plane: PlaneKind,
++}
++
++/// How a stacking context takes part in a 3D rendering context.
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum PlaneKind {
++    /// It is in the plane of its parent.
++    None,
++    /// Its contents are flattened into its own plane.
++    Flat,
++    /// Its contents are other planes of the 3D rendering context of its parent.
++    Extends,
++    /// Its contents are the planes of a new 3D rendering context.
++    Establishes,
+ }
+ 
+ impl<'a> HitTest<'a> {
+@@ -82,6 +112,8 @@ impl<'a> HitTest<'a> {
+             captured_clips: Default::default(),
+             captured_ancestors: 0,
+             skips_boxes,
++            item_depths: Vec::new(),
++            plane_depth: 0,
+         };
+ 
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
+@@ -157,6 +189,20 @@ impl<'a> HitTest<'a> {
+         result
+     }
+ 
++    /// How near a plane is where the hit test location is on it. Nearly equal depths have to
++    /// be the same, because then the paint order counts.
++    fn depth_in_spatial_node(&mut self, scroll_tree_node_id: ScrollTreeNodeId) -> i64 {
++        let Some((point, _)) = self.location_in_spatial_node(scroll_tree_node_id) else {
++            return 0;
++        };
++        let depth = self
++            .stacking_context_tree
++            .paint_info
++            .scroll_tree
++            .depth_in_3d_rendering_context(scroll_tree_node_id, point);
++        (depth * 1024.) as i64
++    }
++
+     /// Get the hit test location in the coordinate system of the given spatial node,
+     /// returning `None` if the transformation is uninvertible or the point cannot be
+     /// projected into the spatial node.
+@@ -179,7 +225,14 @@ impl<'a> HitTest<'a> {
+             .scroll_tree
+             .cumulative_root_to_node_transform(scroll_tree_node_id)?;
+ 
+-        let projected_point = transform.project_point2d(self.point_to_test)?;
++        let mut point_to_test = self.point_to_test;
++        let matrix = transform.to_transform();
++        if !matrix.is_2d() || matrix.m12 != 0. || matrix.m21 != 0. {
++            // The edges of a transformed plane cross CSS pixels. What is mostly painted at
++            // the location depends on what is at the center of its pixel.
++            point_to_test = point_to_test.floor() + LayoutVector2D::new(0.5, 0.5);
++        }
++        let projected_point = transform.project_point2d(point_to_test)?;
+ 
+         self.projected_point_to_test = Some((scroll_tree_node_id, projected_point, transform));
+         Some((projected_point, transform))
+@@ -187,14 +240,36 @@ impl<'a> HitTest<'a> {
+ }
+ 
+ impl PaintTraversalHandler for HitTest<'_> {
+-    /// Number of captured clips and ancestors before entering the stacking context.
+-    type StackingContextState = (usize, usize);
++    type StackingContextState = StackingContextState;
+ 
+     fn visit_stacking_context(
+         &mut self,
+         stacking_context: &StackingContext,
+     ) -> Self::StackingContextState {
+-        let old_state = (self.captured_clips.len(), self.captured_ancestors);
++        let extends = stacking_context.fragment().is_some_and(|fragment| {
++            fragment
++                .style()
++                .establishes_or_extends_3d_rendering_context(fragment.base.flags)
++        });
++        let plane = match (
++            stacking_context.participates_in_a_3d_rendering_context,
++            extends,
++        ) {
++            (false, false) => PlaneKind::None,
++            (true, false) => PlaneKind::Flat,
++            (true, true) => PlaneKind::Extends,
++            (false, true) => PlaneKind::Establishes,
++        };
++        let old_state = StackingContextState {
++            captured_clips: self.captured_clips.len(),
++            captured_ancestors: self.captured_ancestors,
++            items: self.items.len(),
++            plane_depth: self.plane_depth,
++            plane,
++        };
++        if plane != PlaneKind::None {
++            self.plane_depth = self.depth_in_spatial_node(stacking_context.scroll_tree_node_id);
++        }
+         // Only the images take part in hit testing. The root element is the exception, because
+         // pages can let events pass through the pseudo-elements.
+         if stacking_context
+@@ -221,10 +296,31 @@ impl PaintTraversalHandler for HitTest<'_> {
+     fn leave_stacking_context(
+         &mut self,
+         _: &TraversalState,
+-        (clips, ancestors): Self::StackingContextState,
++        old_state: Self::StackingContextState,
+     ) {
+-        self.captured_clips.truncate(clips);
+-        self.captured_ancestors = ancestors;
++        self.captured_clips.truncate(old_state.captured_clips);
++        self.captured_ancestors = old_state.captured_ancestors;
++
++        let first = old_state.items;
++        match old_state.plane {
++            PlaneKind::None | PlaneKind::Extends => {},
++            PlaneKind::Flat => self.item_depths[first..].fill(self.plane_depth),
++            PlaneKind::Establishes => {
++                // <https://drafts.csswg.org/css-transforms-2/#3d-rendering-contexts>
++                // > the depth order of the planes decides what is in front, and the painting
++                // > order decides for planes with the same depth.
++                let mut items: Vec<_> = self
++                    .item_depths
++                    .drain(first..)
++                    .zip(self.items.drain(first..))
++                    .collect();
++                items.sort_by_key(|(depth, _)| *depth);
++                self.items.extend(items.into_iter().map(|(_, item)| item));
++                self.item_depths
++                    .resize(self.items.len(), old_state.plane_depth);
++            },
++        }
++        self.plane_depth = old_state.plane_depth;
+     }
+ 
+     fn skips_box(&mut self, state: &TraversalState, fragment: &BoxFragment) -> bool {
+@@ -387,6 +483,7 @@ impl Fragment {
+                     );
+ 
+                 let (named_cursor, custom_cursors) = cursor(style, auto_cursor);
++                hit_test.item_depths.push(hit_test.plane_depth);
+                 hit_test.items.push(HitTestResultItem {
+                     node: tag.node,
+                     point_in_target,
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -906,6 +906,49 @@ impl ScrollTree {
+             .then_translate(scroll_offset)
+     }
+ 
++    /// How near a point in the plane of a node is, in the 3D rendering context that the node
++    /// is part of.
++    ///
++    /// <https://drafts.csswg.org/css-transforms-2/#3d-rendering-contexts>
++    pub fn depth_in_3d_rendering_context(&self, id: ScrollTreeNodeId, point: LayoutPoint) -> f32 {
++        // Reference frames are placed relative to the document, and `point` to its frame.
++        let point = point + self.reference_frame_offset(id).to_vector();
++        let mut transform = FastLayoutTransform::Offset(LayoutVector2D::zero());
++        let mut current = Some(id);
++        while let Some(id) = current {
++            let node = self.get_node(id);
++            let (node_to_parent_transform, is_flattened) = match &node.info {
++                SpatialTreeNodeInfo::ReferenceFrame(info) => {
++                    let offset = info.frame_origin_for_query.to_vector();
++                    let sticky_offsets = node
++                        .parent
++                        .map(|parent| self.cumulative_sticky_offsets(parent))
++                        .unwrap_or_default();
++                    let transform = self
++                        .reference_frame_transform(node, info, sticky_offsets)
++                        .pre_translate(-offset)
++                        .then_translate(offset);
++                    (transform, self.is_flattened_into_parent(node))
++                },
++                SpatialTreeNodeInfo::Scroll(info) => {
++                    (FastLayoutTransform::Offset(-info.offset), false)
++                },
++                SpatialTreeNodeInfo::Sticky(_) => {
++                    (FastLayoutTransform::Offset(LayoutVector2D::zero()), false)
++                },
++            };
++            transform = transform.then(&node_to_parent_transform);
++            if is_flattened {
++                break;
++            }
++            current = node.parent;
++        }
++        transform
++            .to_transform()
++            .transform_point3d(point.extend(0.))
++            .map_or(0., |point| point.z)
++    }
++
+     /// Traverse a scroll node to its root to calculate the transform.
+     #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform_inner", skip_all)]
+     fn cumulative_node_transform_inner(

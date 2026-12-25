@@ -1,0 +1,1 @@
+**Dither gradients by their own position.** The dither pattern of a gradient started at its place in a texture atlas, so the same gradient could change by one step between two frames, or differ from another copy. It now starts at the origin of the picture task. Drop when upstream does this in WebRender.

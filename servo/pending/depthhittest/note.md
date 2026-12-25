@@ -1,0 +1,1 @@
+**Hit test 3D rendering contexts by depth.** `elementFromPoint()` and mouse events used the paint order, so they reached a box behind another one that WebRender draws in front. Boxes in a 3D rendering context are now sorted by their depth at that point. For transformed boxes the test uses the center of the pixel. Drop when upstream hit tests boxes in depth order.

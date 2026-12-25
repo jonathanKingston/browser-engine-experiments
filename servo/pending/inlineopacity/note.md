@@ -1,0 +1,1 @@
+**Apply opacity to a split inline element as one group.** Each part of an inline element that a line break or block splits had its own opacity group, so overlapping parts showed through each other. The parts are now one group, if opacity is their only effect. Drop when upstream groups the parts of an inline element.

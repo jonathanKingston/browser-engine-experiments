@@ -1,0 +1,1 @@
+**Match `:lang()` with a list of ranges.** `:lang(en, "*-FR")` was stored as one string with commas, which serialized without spaces, and a quoted range that had a comma matched as two. The ranges are now parsed separately, and an empty range only matches an element without a language. Drop when upstream stores the ranges as a list.

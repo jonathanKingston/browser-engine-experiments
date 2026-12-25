@@ -1,0 +1,1 @@
+**Return a caret position for points after a line.** `caretPositionFromPoint()` returned null, or a position in the wrong line, for a point in the box to the right of its last character. It now returns the end of the closest line, as other browsers do. Drop when upstream returns the end of a line from `caretPositionFromPoint()`.

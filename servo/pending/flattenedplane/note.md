@@ -1,0 +1,1 @@
+**Flatten nested 3D rendering contexts.** A box with `transform-style: preserve-3d` inside a flat box in a 3D scene joined the outer scene. It now gets a reference frame of its own, because WebRender only flattens at those. Drop when upstream flattens at each box without `preserve-3d`.
