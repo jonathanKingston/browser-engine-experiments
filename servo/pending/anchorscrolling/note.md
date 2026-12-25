@@ -1,0 +1,1 @@
+**Combine scroll anchoring with scrolling by the user.** Paint can scroll while a layout runs. Layout now sends the distance of an adjustment instead of a new position, and Paint adds it to its own. The reverse direction carries the epoch of the display list, so layout can add what Paint did not know about yet. [Results](notes/scroll-anchoring.md#scrolling-by-the-user).

@@ -869,7 +869,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 784. **Select the legacy listener list on fallback.** Look up legacy listeners separately when dispatching a trusted event without a matching modern listener.
 785. **Check wheel listener options before dispatch.** Consult the existing listener bucket without invoking script.
 786. **Route trusted wheel events to legacy handlers.** Use the trusted event fallback for mousewheel listeners.
-787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch.
+787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch. [One popover page expects the opposite](notes/inactive-event-targets.md).
 788. **Associate click activation with its pointer.** Carry the initiating device information through activation and context menu handling.
 789. **Preserve the pointer source for mouse compatibility events.** Keep the pointer identifier and type on clicks produced by the mouse compatibility path.
 790. **Dispatch auxiliary clicks for the secondary button.** Include the secondary button among the non-primary click sources.
@@ -2839,6 +2839,8 @@ The pages whose result changes between runs of one build are in `results/flaky/`
 The WPT pages of each Baseline web feature are in `results/baseline.json.xz`. `python3 scripts/servo_baseline.py` counts the features that Servo and the other browsers pass. A readiness check on the dashboard shows them. Rewrite the file when the WPT pin or the reference results change. [The note](notes/baseline-features.md) has the figures, the rule and the commands.
 
 The dashboard's WebGL section counts the pages of the Khronos WebGL suite that pass, from [`results/extra/webgl.tsv.gz`](results/extra/webgl.tsv.gz). It has one line for the pages outside `deqp` and one for `deqp`. A page passes when every run of it passes. These pages are outside the WPT inventory, so no score includes them, and only the readiness check for WebGL reads them. [`results/extra/webgl.json`](results/extra/webgl.json) holds the date and the renderer of the run, so change it with each new run. [The note](notes/extra-suites.md) has the method.
+
+The dashboard shows how much of WPT Firefox and Safari could pass, given the positions that Mozilla and WebKit have published on new features. The positions and the pages they cover are in [`results/standards-positions.json`](results/standards-positions.json), and [`position-links.json`](position-links.json) holds the links made by hand. `python3 scripts/servo_positions.py` prints the counts. Refresh the saved copy now and then, and after the WPT pin moves. [The note](notes/standards-positions.md) has the rules, the figures and the command.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 

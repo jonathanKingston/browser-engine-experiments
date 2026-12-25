@@ -1,0 +1,1 @@
+**Repaint servoshell when capture starts or stops.** A page in a background tab could turn a camera or microphone on without anything else changing in the window, so the indicator only appeared with the next repaint. See [the notes](notes/media-capture.md).

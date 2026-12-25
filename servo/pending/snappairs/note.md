@@ -1,0 +1,1 @@
+**Snap to the closest pair of areas when both axes are mandatory.** Each axis took its closest area at the destination. If snapping both axes brings a closer pair into view, the container now goes there. Two different areas only count as visible together if more than an edge shows. Drop when upstream Servo has scroll snap.
