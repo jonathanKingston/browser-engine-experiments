@@ -1,1 +1,0 @@
-**Keep the window proxy of a frame whose ancestor navigated.** A document that is still active in its own frame became a cross-origin window when an ancestor went to another page. Drop when upstream compares the frame alone.

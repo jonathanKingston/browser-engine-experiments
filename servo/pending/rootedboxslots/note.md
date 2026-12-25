@@ -1,1 +1,0 @@
-**Root a boxed value in constant time.** Removing a root searched all of them, so a list of N strings or dictionaries took N² steps to convert and drop. A page that passed 100,000 items to an API could hang. Send upstream.

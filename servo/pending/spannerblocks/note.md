@@ -1,1 +1,0 @@
-**Use the multicol container as the containing block of what is in a column spanner.** The boxes between a spanner and its multicol container no longer are containing blocks for positioned boxes in the spanner, clip it, or are its `offsetParent`, and an anchor in the spanner is only acceptable outside of them. Drop when upstream Servo does this.

@@ -1,1 +1,0 @@
-**Fix what the rooting lint finds in the batch before this one.** A garbage collection could move or free the focusable area that a label finds while it takes the focus. The other changes only help the lint. Fold this into `labelclickfocus`, `webshare`, `manualslotassignment` and `paymentrequest`.

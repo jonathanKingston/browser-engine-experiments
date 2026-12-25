@@ -1,1 +1,0 @@
-**Break positioned boxes whose containing block is an inline box over columns.** Such a box is a child of the last fragment of the inline box, while its placeholder can be in an earlier line, so it was not found and disappeared. Drop when upstream Servo has CSS fragmentation.

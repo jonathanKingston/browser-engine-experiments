@@ -1,1 +1,0 @@
-**Decode images with `ImageDecoder`.** Pages and dedicated workers can get the frames of a GIF, PNG, JPEG, WebP, AVIF, JPEG XL or other supported image as `VideoFrame` objects, with their timestamps and the orientation from Exif. The data can be a buffer or a stream. A stream is decoded once all of it has arrived. `dom_webcodecs_enabled` turns this on, like the rest of WebCodecs.

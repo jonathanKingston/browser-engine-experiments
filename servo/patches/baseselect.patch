@@ -1,0 +1,2180 @@
+Subject: [PATCH] servo: Support appearance: base-select
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index cf541ecb30acc6f8877ceef6af43921e2317c279..e7daab1a29b368beac417c102460dab9044df1b9 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -49,6 +49,10 @@ pub fn set(preferences: Preferences) {
+ 
+     // Map between Stylo preference names and Servo preference names.
+     stylo_static_prefs::set_pref!("layout.threads", preferences.layout_threads as i32);
++    stylo_static_prefs::set_pref!(
++        "dom.select.customizable_select.enabled",
++        preferences.dom_select_customizable_select_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.anchor-positioning.enabled",
+         preferences.layout_css_anchor_positioning_enabled
+@@ -481,6 +485,8 @@ pub struct Preferences {
+     pub dom_storage_access_enabled: bool,
+     pub dom_storage_manager_api_enabled: bool,
+     // feature: ServiceWorker | #36538 | Web/API/Service_Worker_API
++    /// Whether `appearance: base-select` is supported on `<select>` and `::picker(select)`.
++    pub dom_select_customizable_select_enabled: bool,
+     pub dom_serviceworker_enabled: bool,
+     pub dom_serviceworker_timeout_seconds: u64,
+     // feature: SharedWorker | #7458 | Web/API/SharedWorker
+@@ -870,6 +876,7 @@ impl Preferences {
+             dom_script_asynch: false,
+             dom_storage_access_enabled: true,
+             dom_storage_manager_api_enabled: false,
++            dom_select_customizable_select_enabled: false,
+             dom_serviceworker_enabled: false,
+             dom_serviceworker_timeout_seconds: 60,
+             dom_sharedworker_enabled: true,
+diff --git a/components/layout/counters.rs b/components/layout/counters.rs
+index 31b28d7c28daf316843bf809e31070a8e37f9ef0..e183398f8250b0ee66faa59e35c37838d9c57ed3 100644
+--- a/components/layout/counters.rs
++++ b/components/layout/counters.rs
+@@ -522,12 +522,14 @@ impl CounterPass<'_> {
+             establishes_scope && style.effective_containment().contains(Contain::STYLE);
+         let boundary = if contains_style { depth } else { boundary };
+         let mut changed = display.is_list_item() && self.marker(node, depth, boundary);
++        changed |= self.pseudo(node, PseudoElement::Checkmark, depth, boundary);
+         changed |= self.pseudo(node, PseudoElement::Before, depth, boundary);
+         let mut descendants = false;
+         for child in node.flat_tree_children().filter(|child| child.is_element()) {
+             descendants |= self.visit(child, depth, boundary);
+         }
+         changed |= self.pseudo(node, PseudoElement::After, depth, boundary);
++        changed |= self.pseudo(node, PseudoElement::PickerIcon, depth, boundary);
+         if establishes_scope {
+             self.state.unwind(mark);
+         }
+diff --git a/components/layout/dom_traversal.rs b/components/layout/dom_traversal.rs
+index a0b9d3244bc32edf4d310780529178f47503f824..373edca937eb19f90321dd0654282943d44c2ee0 100644
+--- a/components/layout/dom_traversal.rs
++++ b/components/layout/dom_traversal.rs
+@@ -223,10 +223,29 @@ fn traverse_children_of<'dom>(
+ 
+     let is_element = parent_element_info.pseudo_element_chain().is_empty();
+     if is_element {
++        // <https://drafts.csswg.org/css-forms-1/#checkmark>
++        // > The ::checkmark pseudo-element is [...] placed before the ::before pseudo-element.
++        traverse_eager_pseudo_element(
++            PseudoElement::Checkmark,
++            parent_element_info,
++            context,
++            handler,
++        );
+         traverse_eager_pseudo_element(PseudoElement::Before, parent_element_info, context, handler);
+     }
+ 
+-    for child in parent_element_info.node.flat_tree_children() {
++    // <https://html.spec.whatwg.org/multipage/#concept-option-label>
++    let label = is_element
++        .then(|| parent_element_info.node.base_option_label())
++        .flatten();
++    let children = label
++        .is_none()
++        .then(|| parent_element_info.node.flat_tree_children());
++    if let Some(label) = label {
++        handler.handle_text(parent_element_info, label.into());
++    }
++
++    for child in children.into_iter().flatten() {
+         if child.is_text_node() {
+             let text = child.text_content();
+             // <https://w3c.github.io/mathml-core/#layout-of-mrow>
+@@ -254,6 +273,14 @@ fn traverse_children_of<'dom>(
+ 
+     if is_element {
+         traverse_eager_pseudo_element(PseudoElement::After, parent_element_info, context, handler);
++        // <https://drafts.csswg.org/css-forms-1/#picker-icon>
++        // > The ::picker-icon pseudo-element is [...] placed after the ::after pseudo-element.
++        traverse_eager_pseudo_element(
++            PseudoElement::PickerIcon,
++            parent_element_info,
++            context,
++            handler,
++        );
+     }
+ }
+ 
+diff --git a/components/layout/flexbox/layout.rs b/components/layout/flexbox/layout.rs
+index 35a0d6f2c0c6ba1f7c4947e6bda1a4889ac26069..e8234f4f715867dbcc9bf6ee7502914d5fa6ca03 100644
+--- a/components/layout/flexbox/layout.rs
++++ b/components/layout/flexbox/layout.rs
+@@ -2712,12 +2712,23 @@ impl FlexItemBox {
+             }
+             .clamp_below_max(content_max_main_size)
+         };
+-        let content_min_main_size = content_main_sizes.min.resolve_for_min(
+-            get_automatic_minimum_size,
+-            stretch_size.main,
+-            &main_content_sizes,
+-            is_table,
+-        );
++        // The style sheet should have `calc-size(auto, max(size, 24px))`, but Stylo doesn't support
++        // that. It has 24px instead.
++        let least_minimum_size =
++            if style.has_default_minimum_size_of_select(main_axis_in_item_writing_mode) {
++                get_automatic_minimum_size()
++            } else {
++                Au::zero()
++            };
++        let content_min_main_size = content_main_sizes
++            .min
++            .resolve_for_min(
++                get_automatic_minimum_size,
++                stretch_size.main,
++                &main_content_sizes,
++                is_table,
++            )
++            .max(least_minimum_size);
+ 
+         FlexItem {
+             box_: self,
+diff --git a/components/layout/fragment_tree/base_fragment.rs b/components/layout/fragment_tree/base_fragment.rs
+index 2ccb4c3354caa157e825d8fa9bfe38d71ec6c72a..3368999cea50f4857986a7915cf6aa0e614c6c67 100644
+--- a/components/layout/fragment_tree/base_fragment.rs
++++ b/components/layout/fragment_tree/base_fragment.rs
+@@ -224,7 +224,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
+                 &local_name!("button") => {
+                     flags.insert(FragmentFlags::IS_BUTTON);
+                 },
+-                &local_name!("select") => {
++                &local_name!("select") if !node.is_in_appearance_base_subtree() => {
+                     flags.insert(if node.select_list_box_rows().is_some() {
+                         FragmentFlags::IS_LIST_BOX
+                     } else {
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index eb397383729a0fb286b7434eaca8bc9b3317071b..4224b85179cdb9608eae2af5ff45c83c86ab92f5 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -136,12 +136,16 @@ impl DisplayGeneratingBox {
+             // unlike Gecko. See <https://github.com/w3c/csswg-drafts/issues/14187>
+             Self::OutsideInside { outside, inside }
+                 // Buttons only support flex and grid, so an `inline-table` one is an
+-                // `inline-block`.
++                // `inline-block`. The same goes for a select with the base appearance.
+                 // <https://html.spec.whatwg.org/multipage/#button-layout>
+-                if !matches!(inside, DisplayInside::Flex | DisplayInside::Grid) || info.node.type_id() !=
+-                    Some(LayoutNodeType::Element(
+-                        LayoutElementType::HTMLButtonElement,
+-                    )) =>
++                if !matches!(inside, DisplayInside::Flex | DisplayInside::Grid) ||
++                    !match info.node.type_id() {
++                        Some(LayoutNodeType::Element(LayoutElementType::HTMLButtonElement)) => true,
++                        Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
++                            info.node.is_in_appearance_base_subtree()
++                        },
++                        _ => false,
++                    } =>
+             {
+                 DisplayGeneratingBox::OutsideInside {
+                     outside: *outside,
+@@ -405,6 +409,12 @@ pub(crate) trait ComputedValuesExt {
+         &self,
+         containing_block_writing_mode: WritingMode,
+     ) -> LogicalVec2<Size<LengthPercentage>>;
++    /// Whether this is the style of a select element that has the base appearance and that isn't a
++    /// list box.
++    fn is_drop_down_with_base_appearance(&self) -> bool;
++    /// Whether the minimum size of a select element with the base appearance is the one from the
++    /// user agent style sheet.
++    fn has_default_minimum_size_of_select(&self, axis: LogicalAxis) -> bool;
+     fn max_box_size(
+         &self,
+         containing_block_writing_mode: WritingMode,
+@@ -602,6 +612,33 @@ impl ComputedValuesExt for ComputedValues {
+         )
+     }
+ 
++    fn has_default_minimum_size_of_select(&self, axis: LogicalAxis) -> bool {
++        if !self.is_drop_down_with_base_appearance() {
++            return false;
++        }
++        let position = self.get_position();
++        let minimum = if self.writing_mode.is_horizontal() == (axis == LogicalAxis::Inline) {
++            position.get_min_width()
++        } else {
++            position.get_min_height()
++        };
++        // Keep this in sync with `servo.css`.
++        let Size::Numeric(minimum) = Size::<LengthPercentage>::from(minimum) else {
++            return false;
++        };
++        minimum
++            .to_length()
++            .is_some_and(|minimum| minimum.px() == self.effective_zoom.zoom(24.0))
++    }
++
++    fn is_drop_down_with_base_appearance(&self) -> bool {
++        // List boxes and the picker can have another `field-sizing`.
++        *self.get_box().get_appearance() == stylo::Appearance::BaseSelect &&
++            *self.get_box().get__moz_default_appearance() == stylo::Appearance::Menulist &&
++            *self.get_field_sizing() == FieldSizing::Content &&
++            self.pseudo().is_none()
++    }
++
+     fn max_box_size(
+         &self,
+         containing_block_writing_mode: WritingMode,
+diff --git a/components/layout/stylesheets/servo.css b/components/layout/stylesheets/servo.css
+index 66e0d88f0ec1e0c2f5a9df82a793dae17593608e..ea0bc1f02b9d8b39ec4ab0b9562efd91b9bb1d29 100644
+--- a/components/layout/stylesheets/servo.css
++++ b/components/layout/stylesheets/servo.css
+@@ -159,6 +159,20 @@ input[type="file"]::file-selector-button {
+   text-align: center;
+ }
+ 
++/* The box of a drop-down that has no base appearance. Layout uses the gap as a part of the size of a
++   size-contained select. See ComputedValuesExt::contained_size. */
++select::-servo-select-box {
++  align-items: center;
++  display: none;
++  gap: 4px;
++}
++
++@-servo-not-appearance-base {
++  select::-servo-select-box {
++    display: flex;
++  }
++}
++
+ /* The arrow that shows that a select element opens a list. */
+ select::-servo-select-arrow {
+   display: none;
+@@ -186,7 +200,6 @@ input[type="reset"] {
+ }
+ 
+ button:hover,
+-select:hover,
+ input[type="button"]:hover,
+ input[type="submit"]:hover,
+ input[type="reset"]:hover,
+@@ -196,7 +209,6 @@ input[type="file"]:hover::file-selector-button {
+ }
+ 
+ button:active,
+-select:active,
+ input[type="button"]:active,
+ input[type="submit"]:active,
+ input[type="reset"]:active,
+@@ -218,54 +230,81 @@ input[type="radio"]:focus {
+   outline: none;
+ }
+ 
+-/* A list box shows its options and has no arrow. The number of rows that fit comes from layout. */
+-:is(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) {
+-  background: Field;
+-  border-color: ButtonBorder;
+-  color: FieldText;
+-  overflow: auto;
+-  padding: 0;
+-}
++@-servo-not-appearance-base {
++  select:hover {
++    background: lightgrey;
++  }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) :is(option, optgroup) {
+-  display: block;
+-  white-space: nowrap;
+-}
++  select:active {
++    border-color: grey;
++    background: gainsboro;
++  }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) option {
+-  min-block-size: 1lh;
+-  padding-inline: 2px;
++  select:disabled {
++    background: rgb(240, 240, 240);
++    border-color: lightgrey;
++    color: grey;
++  }
+ }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup::before,
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup > legend:first-child {
+-  content: ""; /* Layout uses the label. */
+-  display: block;
+-  font-weight: bolder;
+-  min-block-size: 1lh;
+-  padding-inline: 2px;
+-}
++/* A list box shows its options and has no arrow. The number of rows that fit comes from layout. */
++@-servo-not-appearance-base {
++  :is(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) {
++    background: Field;
++    border-color: ButtonBorder;
++    color: FieldText;
++    overflow-block: auto;
++    overflow-inline: hidden;
++    padding: 0;
++  }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup option {
+-  padding-inline-start: 1em;
+-}
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) :is(option, optgroup) {
++    display: block;
++    white-space: nowrap;
++  }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) :is(option, optgroup):disabled {
+-  color: GrayText;
+-}
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) option {
++    min-block-size: 1lh;
++    padding-inline: 2px;
++  }
+ 
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup > legend:not(:first-child) {
+-  display: none;
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup::before,
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup > legend:first-child {
++    content: ""; /* Layout uses the label. */
++    display: block;
++    font-weight: bolder;
++    min-block-size: 1lh;
++    padding-inline: 2px;
++  }
++
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup option {
++    padding-inline-start: 1em;
++  }
++
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) :is(option, optgroup):disabled {
++    color: GrayText;
++  }
++
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) optgroup > legend:not(:first-child) {
++    display: none;
++  }
++
++  /* Pages often color all options, and the user still has to see which ones are selected. */
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) option:checked {
++    background-color: Highlight !important;
++    color: HighlightText !important;
++  }
++
++  :where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) > button:first-child {
++    display: none;
++  }
+ }
+ 
+-/* Pages often color all options, and the user still has to see which ones are selected. */
+-:where(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) option:checked {
+-  background-color: Highlight !important;
+-  color: HighlightText !important;
++:is(select[multiple], select[size]:not([size=""], [size="0"], [size="1"]))::-servo-select-box {
++  display: none;
+ }
+ 
+ button:disabled,
+-select:disabled,
+ input[type="button"]:disabled,
+ input[type="submit"]:disabled,
+ input[type="reset"]:disabled,
+@@ -749,3 +788,181 @@ progress::-moz-progress-bar {
+ slot {
+   display: contents;
+ }
++
++/* https://html.spec.whatwg.org/multipage/#the-select-element-2 */
++option,
++optgroup {
++  display: block;
++}
++
++select selectedcontent > option:not(:checked) {
++  display: none;
++}
++
++::picker(select) {
++  -moz-default-appearance: menulist;
++}
++
++/* The picker of a select without the base appearance is a native menu. */
++@-servo-not-appearance-base {
++  ::picker(select) {
++    display: none !important;
++  }
++}
++
++select:not(:open)::picker(select) {
++  display: none;
++}
++
++/* The rules for `::backdrop` don't match pseudo-elements of pseudo-elements. */
++::picker(select)::backdrop {
++  -servo-top-layer: auto !important;
++  inset: 0;
++  pointer-events: none !important;
++  position: fixed;
++}
++
++/* The contents of a drop-down that has the base appearance. */
++select::-servo-select-button {
++  display: none;
++}
++
++@appearance-base {
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"]))::-servo-select-button {
++    display: contents;
++  }
++
++  select {
++    background-color: transparent;
++    border: 1px solid currentColor;
++    color: inherit;
++    font: inherit;
++    letter-spacing: inherit;
++    padding: 0;
++    text-shadow: inherit;
++    word-spacing: inherit;
++  }
++
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"])) {
++    border-radius: 0.5em;
++    display: inline-flex;
++    field-sizing: content !important;
++    gap: 0.5em;
++    /* calc-size() is not supported. Flex layout applies the automatic minimum size too. */
++    min-block-size: max(24px, 1lh);
++    min-inline-size: 24px;
++    padding-block: 0.25em;
++    padding-inline: 0.5em;
++  }
++
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"])) > button:first-child {
++    all: unset;
++    -moz-inert: inert;
++    display: contents;
++  }
++
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"])):enabled:hover {
++    background-color: color-mix(currentColor 10%, transparent);
++  }
++
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"])):enabled:active {
++    background-color: color-mix(currentColor 20%, transparent);
++  }
++
++  select:not([multiple], [size]:not([size=""], [size="0"], [size="1"])):disabled {
++    color: color-mix(currentColor 50%, transparent);
++    cursor: not-allowed;
++  }
++
++  ::picker(select) {
++    background-color: Canvas;
++    border: 1px solid;
++    box-sizing: border-box;
++    color: CanvasText;
++    height: fit-content;
++    inset: auto;
++    margin: 0;
++    max-block-size: stretch;
++    min-inline-size: anchor-size(self-inline);
++    overflow: auto;
++    padding: 0;
++    position: fixed;
++    position-area: self-block-end span-self-inline-end;
++    position-try-fallbacks:
++      self-block-start span-self-inline-end,
++      self-block-end span-self-inline-start,
++      self-block-start span-self-inline-start;
++    position-try-order: most-block-size;
++    width: fit-content;
++  }
++
++  select::picker-icon {
++    content: counter(fake-counter-name, disclosure-open);
++    display: block;
++    margin-inline-start: auto;
++  }
++
++  :is(select[multiple], select[size]:not([size=""], [size="0"], [size="1"])) {
++    block-size: calc(max(24px, 1lh) * attr(size type(<integer>), 4));
++    box-sizing: content-box;
++    display: inline-block;
++    overflow: auto;
++  }
++
++  select option:not(selectedcontent option) {
++    align-items: center;
++    display: flex;
++    gap: 0.5em;
++    min-block-size: max(24px, 1lh);
++    min-inline-size: 24px;
++    padding-block-end: 0;
++    padding-inline: 0.5em;
++    white-space: nowrap;
++  }
++
++  select option:not(selectedcontent option):enabled:hover {
++    background-color: color-mix(currentColor 10%, transparent);
++  }
++
++  select option:not(selectedcontent option):enabled:active {
++    background-color: color-mix(currentColor 20%, transparent);
++  }
++
++  select option:not(selectedcontent option):disabled {
++    color: color-mix(currentColor 50%, transparent);
++  }
++
++  select option::checkmark {
++    content: "\2713";
++  }
++
++  select option:not(:checked)::checkmark {
++    visibility: hidden;
++  }
++
++  select optgroup {
++    font-weight: bolder;
++  }
++
++  /* Layout uses the label. */
++  select optgroup::before {
++    content: "";
++    display: block;
++    min-block-size: 1lh;
++    padding-inline: 0.5em;
++  }
++
++  select optgroup option {
++    font-weight: normal;
++  }
++
++  select optgroup legend {
++    min-block-size: 1lh;
++    padding-inline: 0.5em;
++  }
++
++  select:enabled optgroup:disabled::before,
++  select:enabled optgroup:disabled legend {
++    color: color-mix(currentColor 50%, transparent);
++  }
++}
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index d5ffcf2ac0e5ed110371ade2ba5dbe2732b9c44a..58b58b4f1c0402177707b423cce9abca54d73ff7 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -191,15 +191,15 @@ impl KeyframeEffect {
+         let can_sample = match &*self.target_pseudo.borrow() {
+             None => true,
+             Some(AnimationPseudo::Style(pseudo)) => {
+-                pseudo.is_view_transition() ||
++                pseudo.is_generated_by_content() ||
++                    pseudo.is_view_transition() ||
+                     matches!(
+                         pseudo,
+-                        PseudoElement::Before |
+-                            PseudoElement::After |
+-                            PseudoElement::FirstLetter |
++                        PseudoElement::FirstLetter |
+                             PseudoElement::FirstLine |
+                             PseudoElement::Marker |
+-                            PseudoElement::Backdrop
++                            PseudoElement::Backdrop |
++                            PseudoElement::PickerSelect
+                     )
+             },
+             Some(AnimationPseudo::Named(_)) => false,
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index fe0b7af321e9e648b4457895d9ef61bba00973c0..9c8d1bfdc1009c9d6987a6c4ce52e80fb92583ad 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -39,6 +39,7 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::Element;
+ use crate::dom::htmloptgroupelement::HTMLOptGroupElement;
+ use crate::dom::htmloptionelement::HTMLOptionElement;
++use crate::dom::htmlselectelement::HTMLSelectElement;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::types::CSSFontFaceDescriptors;
+@@ -327,6 +328,16 @@ impl CSSStyleDeclaration {
+             CSSStyleOwner::Null => true,
+             CSSStyleOwner::Computed(style) => {
+                 let node = style.element.upcast::<Node>();
++                // Only drop-downs have a picker.
++                if node.is::<HTMLSelectElement>() &&
++                    self.pseudo == Some(PseudoElement::PickerSelect) &&
++                    style
++                        .element
++                        .resolve_animation_target(self.pseudo)
++                        .is_none()
++                {
++                    return true;
++                }
+                 if node.is_in_flat_tree(no_gc) {
+                     return false;
+                 }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index fcd7b12309f67d42afe0613640ee330a19f66060..fd255a931cc89577a44647f916c797490188d37c 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -540,6 +540,8 @@ impl AnimationManager {
+             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::FirstLine),
+             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Marker),
+             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Backdrop),
++            AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Checkmark),
++            AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::PickerIcon),
+         ];
+ 
+         let mut animations = self.sets.sets.write();
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index e5e4ad30d47e580b31f0742fb387f2d0ae3c070d..aeb257894070a73f0dccb3f27fdf583c68b57ed8 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -135,6 +135,7 @@ use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+ use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
+     SetHTMLOptions, SetHTMLUnsafeOptions,
+ };
++use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
+ use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
+ use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
+@@ -211,7 +212,7 @@ use crate::dom::html::htmlbodyelement::HTMLBodyElement;
+ use crate::dom::html::htmlcollection::{
+     AttributeVersions, CollectionFilter, CollectionInvalidation, HTMLCollection,
+ };
+-use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
+ use crate::dom::html::htmlembedelement::HTMLEmbedElement;
+ use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, HTMLFormElement};
+ use crate::dom::html::htmlheadelement::HTMLHeadElement;
+@@ -1963,6 +1964,21 @@ impl Document {
+             .push(Dom::from_ref(select));
+     }
+ 
++    pub(crate) fn hide_pickers_without_base_appearance(&self, cx: &mut JSContext) {
++        let selects: Vec<DomRoot<HTMLSelectElement>> = [PopoverState::Auto, PopoverState::Hint]
++            .into_iter()
++            .flat_map(|mode| {
++                self.overlay_handler()
++                    .showing_popover_list_unrooted(cx.no_gc(), mode)
++            })
++            .filter_map(|popover| popover.upcast::<Element>().containing_shadow_root())
++            .filter_map(|shadow_root| DomRoot::downcast(shadow_root.Host()))
++            .collect();
++        for select in selects {
++            select.hide_picker_without_base_appearance(cx);
++        }
++    }
++
+     /// Update the parts of the shadow trees of form controls that only matter for layout.
+     pub(crate) fn update_form_controls_for_layout(&self, cx: &mut JSContext) {
+         // This asks for the style of the options, which comes back here. The list is empty then, so
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 21f3560fd87fdf7b41ff19c5c7b037a82a89d500..39dbed40ebc0d1c75e0f1e808d62adb5d545b624 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -89,6 +89,8 @@ use crate::dom::html::form_controls::input_type::InputType;
+ use crate::dom::html::form_controls::input_type::radio_input_type::next_radio_in_group;
+ use crate::dom::html::htmldialogelement::HTMLDialogElement;
+ use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::html::htmloptionelement::HTMLOptionElement;
++use crate::dom::html::htmlselectelement::HTMLSelectElement;
+ use crate::dom::inputevent::HitTestResult;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::keyboardevent::KeyboardEvent;
+@@ -1856,11 +1858,18 @@ impl DocumentEventHandler {
+                     // for the first inclusive ancestor that is click focusable and then focus it.
+                     // See documentation for [`Node::find_click_focusable_area`].
+                     rooted!(&in(cx) let node_click_focusable_area = node.find_click_focusable_area(cx));
+-                    document.focus_handler().focus(
+-                        cx,
+-                        &node_click_focusable_area,
+-                        FocusTrigger::Click,
+-                    );
++                    // An open picker of a select element keeps the focus.
++                    let is_select_with_open_picker = node_click_focusable_area
++                        .element()
++                        .and_then(|element| element.downcast::<HTMLSelectElement>())
++                        .is_some_and(|select| select.is_picker_open());
++                    if !is_select_with_open_picker {
++                        document.focus_handler().focus(
++                            cx,
++                            &node_click_focusable_area,
++                            FocusTrigger::Click,
++                        );
++                    }
+                 }
+ 
+                 // Step 9. If mbutton is the secondary mouse button, then
+@@ -1930,9 +1939,23 @@ impl DocumentEventHandler {
+                 // touch continue to use the hit-tested target.
+                 if !prevent_mouseup {
+                     let mouseup_target = capture.as_deref().unwrap_or(&element);
+-                    mouse_event
+-                        .upcast::<Event>()
+-                        .dispatch(cx, mouseup_target.upcast(), false);
++                    let result =
++                        mouse_event
++                            .upcast::<Event>()
++                            .dispatch(cx, mouseup_target.upcast(), false);
++
++                    // <https://html.spec.whatwg.org/multipage/#the-option-element:pick-an-option>
++                    // The mouse button can be pressed on the select element, to open its picker.
++                    if result &&
++                        mouse_button_event.button == MouseButton::Primary &&
++                        let Some(option) = mouseup_target
++                            .upcast::<Node>()
++                            .inclusive_ancestors(ShadowIncluding::Yes)
++                            .find_map(DomRoot::downcast::<HTMLOptionElement>) &&
++                        let Some(select) = option.cached_nearest_ancestor_select()
++                    {
++                        select.pick_from_picker(cx, &option);
++                    }
+                 }
+ 
+                 if mouse_button_event.button == MouseButton::Primary &&
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index a3901d36c750a13a9df86f9d8d23f2ba6e882f48..109290a2aca86fac64ca97b06423d9b70802193e 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -1618,6 +1618,11 @@ impl Element {
+                 }
+                 Some((transition.pseudo_element(pseudo)?, None))
+             },
++            // The picker is an element in the shadow tree.
++            Some(PseudoElement::PickerSelect) => {
++                let picker = self.downcast::<HTMLSelectElement>()?.picker()?;
++                Some((DomRoot::upcast(picker), None))
++            },
+             _ => Some((DomRoot::from_ref(self), pseudo)),
+         }
+     }
+@@ -1628,7 +1633,7 @@ impl Element {
+         pseudo: Option<PseudoElement>,
+     ) -> (DomRoot<Element>, Option<PseudoElement>) {
+         if let Some(implemented) = self.upcast::<Node>().implemented_pseudo_element() &&
+-            implemented.is_view_transition() &&
++            (implemented.is_view_transition() || implemented == PseudoElement::PickerSelect) &&
+             let Some(root) = self.containing_shadow_root()
+         {
+             return (root.Host(), Some(implemented));
+diff --git a/components/script/dom/element/focus.rs b/components/script/dom/element/focus.rs
+index 670d8aa846d79cd99caf08162ed393b4908fec27..e79d83829bfa50f1ee6e9bede19a14289014e76e 100644
+--- a/components/script/dom/element/focus.rs
++++ b/components/script/dom/element/focus.rs
+@@ -20,7 +20,9 @@ use crate::dom::Node;
+ use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
+ use crate::dom::document::focus::FocusableAreaKind;
+ use crate::dom::node::focus::FocusTrigger;
+-use crate::dom::types::{Element, HTMLAreaElement, HTMLElement, SVGAElement, SVGElement};
++use crate::dom::types::{
++    Element, HTMLAreaElement, HTMLElement, HTMLOptionElement, SVGAElement, SVGElement,
++};
+ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
+ 
+ impl Element {
+@@ -119,6 +121,14 @@ impl Element {
+             None => {},
+         }
+ 
++        // The arrow keys move the focus between the options in the picker of a select element.
++        if self
++            .downcast::<HTMLOptionElement>()
++            .is_some_and(|option| option.is_in_open_picker())
++        {
++            return FocusableAreaKind::Click;
++        }
++
+         // From <https://html.spec.whatwg.org/multipage/#tabindex-value>
+         // > If the value is null
+         // > ...
+diff --git a/components/script/dom/event/event.rs b/components/script/dom/event/event.rs
+index 14c86ff607708753a2afb37f56f87a09c3c6896b..6a00d971fb7791e588128b28ed96713fd9a8e6c1 100644
+--- a/components/script/dom/event/event.rs
++++ b/components/script/dom/event/event.rs
+@@ -902,6 +902,14 @@ impl Event {
+         self.set_flags(EventFlags::Handled);
+     }
+ 
++    /// Whether this event is dispatched to `target`, possibly on its way to another one.
++    pub(crate) fn has_in_path(&self, target: &EventTarget) -> bool {
++        self.path
++            .borrow()
++            .iter()
++            .any(|segment| *segment.invocation_target == *target)
++    }
++
+     #[inline]
+     pub(crate) fn flags(&self) -> EventFlags {
+         self.flags.get()
+diff --git a/components/script/dom/html/form_controls/htmloptgroupelement.rs b/components/script/dom/html/form_controls/htmloptgroupelement.rs
+index a31ec1f823ba7e53188d03ad73b535af2b136173..31b9a6da81002a48f2f3a2a045423ccdbc5d058e 100644
+--- a/components/script/dom/html/form_controls/htmloptgroupelement.rs
++++ b/components/script/dom/html/form_controls/htmloptgroupelement.rs
+@@ -14,7 +14,6 @@ use stylo_dom::ElementState;
+ 
+ use crate::dom::MoveContext;
+ use crate::dom::bindings::codegen::Bindings::HTMLOptGroupElementBinding::HTMLOptGroupElementMethods;
+-use crate::dom::bindings::codegen::GenericBindings::NodeBinding::Node_Binding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, LayoutDom};
+ use crate::dom::document::Document;
+@@ -136,8 +135,8 @@ impl HTMLOptGroupElement {
+ 
+     fn owner_select_element(&self) -> Option<DomRoot<HTMLSelectElement>> {
+         self.upcast::<Node>()
+-            .GetParentNode()
+-            .and_then(DomRoot::downcast)
++            .ancestors()
++            .find_map(DomRoot::downcast)
+     }
+ }
+ 
+diff --git a/components/script/dom/html/form_controls/htmloptionelement.rs b/components/script/dom/html/form_controls/htmloptionelement.rs
+index e984bb1fc5aeb3aa79cc7721ef41bf6d60883274..25d459d808c19f0946538ccd351c16f46033492e 100644
+--- a/components/script/dom/html/form_controls/htmloptionelement.rs
++++ b/components/script/dom/html/form_controls/htmloptionelement.rs
+@@ -46,7 +46,7 @@ use crate::dom::node::{
+     UnbindContext,
+ };
+ use crate::dom::text::Text;
+-use crate::dom::types::{DocumentFragment, MouseEvent};
++use crate::dom::types::{DocumentFragment, KeyboardEvent, MouseEvent};
+ use crate::dom::validation::Validatable;
+ use crate::dom::validitystate::ValidationFlags;
+ use crate::dom::window::Window;
+@@ -453,6 +453,12 @@ impl HTMLOptionElement {
+         select.update_shadow_tree(cx);
+     }
+ 
++    /// Whether this is in the open picker of a select element.
++    pub(crate) fn is_in_open_picker(&self) -> bool {
++        self.cached_nearest_ancestor_select()
++            .is_some_and(|select| select.is_picker_open())
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#concept-option-disabled>
+     pub(crate) fn is_option_disabled(&self, no_gc: &NoGC) -> bool {
+         // Step 1. If option's disabled attribute is present, then return true.
+@@ -612,6 +618,19 @@ impl LayoutDom<'_, HTMLOptionElement> {
+     pub(crate) fn list_box_label(self) -> Option<String> {
+         self.unsafe_get().list_box_label.borrow().clone()
+     }
++
++    /// The value of the `label` attribute, unless that is empty.
++    pub(crate) fn label_attribute(self) -> Option<String> {
++        self.upcast::<Element>()
++            .get_attr_for_layout(&ns!(), &local_name!("label"))
++            .filter(|label| !label.is_empty())
++            .map(|label| label.to_string())
++    }
++
++    /// Whether this is in the list of options of a select element.
++    pub(crate) fn is_in_select(self) -> bool {
++        self.unsafe_get().cached_nearest_ancestor_select.is_some()
++    }
+ }
+ 
+ impl VirtualMethods for HTMLOptionElement {
+@@ -675,6 +694,9 @@ impl VirtualMethods for HTMLOptionElement {
+                 // when it changes
+                 if let Some(select_element) = self.cached_nearest_ancestor_select() {
+                     select_element.update_shadow_tree(cx);
++                    // The picker shows it too.
++                    self.upcast::<Node>()
++                        .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+                 }
+             },
+             _ => {},
+@@ -707,6 +729,12 @@ impl VirtualMethods for HTMLOptionElement {
+ 
+     fn handle_event(&self, cx: &mut JSContext, event: &Event) {
+         self.super_type().unwrap().handle_event(cx, event);
++        if event.IsTrusted() &&
++            let Some(keyboard_event) = event.downcast::<KeyboardEvent>() &&
++            let Some(select) = self.cached_nearest_ancestor_select()
++        {
++            select.handle_keyboard_event_in_picker(cx, keyboard_event, self);
++        }
+         if event.IsTrusted() &&
+             *event.type_() == *"mousedown" &&
+             let Some(mouse_event) = event.downcast::<MouseEvent>() &&
+diff --git a/components/script/dom/html/form_controls/htmlselectelement.rs b/components/script/dom/html/form_controls/htmlselectelement.rs
+index b867d668f7e0d61a925f26b4f0db877c932e5264..a91890b795f51a0dc0cb71081a42836d8846ff8c 100644
+--- a/components/script/dom/html/form_controls/htmlselectelement.rs
++++ b/components/script/dom/html/form_controls/htmlselectelement.rs
+@@ -9,6 +9,7 @@ use std::default::Default;
+ use std::iter;
+ use std::time::{Duration, Instant};
+ 
++use app_units::Au;
+ use dom_struct::dom_struct;
+ use embedder_traits::{EmbedderControlRequest, MouseButton, SelectElementRequest};
+ use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
+@@ -18,7 +19,9 @@ use js::rust::HandleObject;
+ use keyboard_types::{Key, NamedKey};
+ use script_bindings::cell::{DomRefCell, Ref};
+ use script_bindings::dom::UnrootedDom;
++use servo_config::pref;
+ use style::attr::AttrValue;
++use style::computed_value_flags::ComputedValueFlags;
+ use style::properties::{LonghandId, PropertyId};
+ use style::selector_parser::PseudoElement;
+ use stylo_dom::ElementState;
+@@ -68,6 +71,7 @@ use crate::dom::html::htmlhrelement::HTMLHRElement;
+ use crate::dom::html::htmlslotelement::HTMLSlotElement;
+ use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
+ use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeDamage, NodeTraits,  UnbindContext};
++use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::nodelist::NodeList;
+ use crate::dom::shadowroot::ShadowRoot;
+ use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowRoot};
+@@ -86,14 +90,6 @@ const TYPE_AHEAD_TIMEOUT: Duration = Duration::from_secs(1);
+ /// How many options the page keys move by.
+ const PAGE_KEY_OPTIONS: usize = 3;
+ 
+-// Layout uses the gap and the width of the chevron as the content size of a
+-// size-contained select. See ComputedValuesExt::contained_size.
+-const SELECT_BOX_STYLE: &str = "
+-    display: flex;
+-    align-items: center;
+-    gap: 4px;
+-";
+-
+ // A long option label must not add rows to the native button or push
+ // its indicator outside the control when the available width is small.
+ const TEXT_CONTAINER_STYLE: &str = "
+@@ -199,12 +195,30 @@ pub(crate) struct HTMLSelectElement {
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ struct ShadowTree {
+-    /// Everything that a drop-down shows. A list box hides it.
++    /// Everything that a drop-down without the base appearance shows. A list box hides it.
+     select_box: Dom<Element>,
+     selected_option: Dom<Text>,
+     /// The labels of all options, each on its own line. They are not visible, but make the control
+     /// as wide as its widest label.
+     option_labels: Dom<Text>,
++    /// What a drop-down with the base appearance shows. This is `None` if that appearance is
++    /// disabled.
++    base: Option<BaseShadowTree>,
++}
++
++/// The part of the shadow tree that is only for `appearance: base-select`.
++/// <https://html.spec.whatwg.org/multipage/#the-select-element-2>
++#[derive(Clone, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct BaseShadowTree {
++    /// > a select button slot
++    button_slot: Dom<HTMLSlotElement>,
++    /// The label of the selected option, which is the fallback content of that slot.
++    button_text: Dom<Text>,
++    /// > a select popover. It is only in the shadow tree of a drop-down.
++    picker: Dom<HTMLElement>,
++    /// The slot in the picker for all other contents of the select element.
++    picker_slot: Dom<HTMLSlotElement>,
+ }
+ 
+ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+@@ -212,7 +226,9 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+         let document = self.owner_document();
+ 
+         let select_box = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+-        select_box.set_string_attribute(cx, &local_name!("style"), SELECT_BOX_STYLE.into());
++        select_box
++            .upcast::<Node>()
++            .set_implemented_pseudo_element(PseudoElement::ServoSelectBox);
+         shadow_root
+             .upcast::<Node>()
+             .AppendChild(cx, select_box.upcast::<Node>())
+@@ -267,7 +283,12 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+                 select_box: select_box.as_traced(),
+                 selected_option: text.as_traced(),
+                 option_labels: option_labels.as_traced(),
++                base: None,
+             });
++
++        if pref!(dom_select_customizable_select_enabled) {
++            self.create_base_shadow_tree(cx, &shadow_root);
++        }
+     }
+ 
+     fn borrow_for_shadow_tree(&self) -> Ref<'_, Option<ShadowTree>> {
+@@ -276,6 +297,61 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
+ }
+ 
+ impl HTMLSelectElement {
++    /// Add the elements that `appearance: base-select` shows to the shadow tree.
++    fn create_base_shadow_tree(&self, cx: &mut JSContext, shadow_root: &ShadowRoot) {
++        let button = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
++        button
++            .upcast::<Node>()
++            .set_implemented_pseudo_element(PseudoElement::ServoSelectButton);
++        shadow_root
++            .upcast::<Node>()
++            .AppendChild(cx, button.upcast::<Node>())
++            .unwrap();
++
++        let button_slot = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
++        button
++            .upcast::<Node>()
++            .AppendChild(cx, button_slot.upcast::<Node>())
++            .unwrap();
++        let button_text = Text::new(cx, DOMString::new(), &self.owner_document());
++        button_slot
++            .upcast::<Node>()
++            .AppendChild(cx, button_text.upcast::<Node>())
++            .unwrap();
++
++        let picker = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
++        picker
++            .upcast::<Node>()
++            .set_implemented_pseudo_element(PseudoElement::PickerSelect);
++        if !self.is_list_box() {
++            shadow_root
++                .upcast::<Node>()
++                .AppendChild(cx, picker.upcast::<Node>())
++                .unwrap();
++        }
++
++        let picker_slot = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
++        picker
++            .upcast::<Node>()
++            .AppendChild(cx, picker_slot.upcast::<Node>())
++            .unwrap();
++
++        if let Some(shadow_tree) = &mut *self.shadow_tree.safe_borrow_mut(cx.no_gc()) {
++            shadow_tree.base = Some(BaseShadowTree {
++                button_slot: DomRoot::downcast::<HTMLSlotElement>(button_slot)
++                    .unwrap()
++                    .as_traced(),
++                button_text: button_text.as_traced(),
++                picker: DomRoot::downcast::<HTMLElement>(picker)
++                    .unwrap()
++                    .as_traced(),
++                picker_slot: DomRoot::downcast::<HTMLSlotElement>(picker_slot)
++                    .unwrap()
++                    .as_traced(),
++            });
++        }
++    }
++
+     fn new_inherited(
+         local_name: LocalName,
+         prefix: Option<Prefix>,
+@@ -612,22 +688,63 @@ impl HTMLSelectElement {
+ 
+     /// The number of rows changed, or whether this is a list box.
+     fn list_box_changed(&self, cx: &mut JSContext) {
++        if self.is_list_box() {
++            self.close(cx);
++        }
+         self.update_shadow_tree(cx);
+         self.upcast::<Node>()
+             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+     }
+ 
+-    /// Show either the drop-down or the options in the shadow tree.
+-    fn update_list_box(&self, cx: &mut JSContext) {
++    /// Whether this child is the button that a drop-down with the base appearance shows. List boxes
++    /// and drop-downs without that appearance hide it.
++    fn is_first_child_button(&self, no_gc: &NoGC, child: &Node) -> bool {
++        child.is::<HTMLButtonElement>() &&
++            self.upcast::<Node>()
++                .children_unrooted(no_gc)
++                .find(|other| other.is::<Element>())
++                .is_some_and(|first| first == *child)
++    }
++
++    /// Put the contents either into the drop-down or into the list box in the shadow tree.
++    fn update_slots(&self, cx: &mut JSContext) {
+         let is_list_box = self.is_list_box();
+-        let select_box = self.shadow_tree(cx).select_box.as_rooted();
+-        let select_box_style = if is_list_box {
+-            "display: none;"
++        let shadow_tree = self.shadow_tree(cx);
++        let shadow_root = shadow_tree
++            .select_box
++            .upcast::<Node>()
++            .GetParentNode()
++            .expect("The box is in the shadow tree");
++
++        let mut button = Vec::new();
++        let mut contents = Vec::new();
++        for child in self.upcast::<Node>().children() {
++            if self.is_first_child_button(cx.no_gc(), &child) {
++                button.push(child);
++            } else if child.is::<Element>() || (!is_list_box && child.is::<Text>()) {
++                contents.push(child);
++            }
++        }
++
++        let (list_box_contents, picker_contents) = if is_list_box {
++            button.clear();
++            (contents, Vec::new())
+         } else {
+-            SELECT_BOX_STYLE
++            (Vec::new(), contents)
+         };
+-        if *select_box.get_string_attribute(&local_name!("style")).str() != *select_box_style {
+-            select_box.set_string_attribute(cx, &local_name!("style"), select_box_style.into());
++
++        if let Some(base) = &shadow_tree.base {
++            let picker = base.picker.upcast::<Node>();
++            if picker.GetParentNode().is_some() == is_list_box {
++                if is_list_box {
++                    self.hide_picker(cx);
++                    let _ = shadow_root.RemoveChild(cx, picker);
++                } else {
++                    shadow_root.AppendChild(cx, picker).unwrap();
++                }
++            }
++            assign_if_changed(cx, &base.button_slot, button);
++            assign_if_changed(cx, &base.picker_slot, picker_contents);
+         }
+ 
+         let slot = match self.list_box_slot.get() {
+@@ -636,34 +753,12 @@ impl HTMLSelectElement {
+             None => {
+                 let slot = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
+                 let slot = DomRoot::downcast::<HTMLSlotElement>(slot).unwrap();
+-                select_box
+-                    .upcast::<Node>()
+-                    .GetParentNode()
+-                    .expect("The box is in the shadow tree")
+-                    .AppendChild(cx, slot.upcast::<Node>())
+-                    .unwrap();
++                shadow_root.AppendChild(cx, slot.upcast::<Node>()).unwrap();
+                 self.list_box_slot.set(Some(&slot));
+                 slot
+             },
+         };
+-        let children: Vec<DomRoot<Element>> = if is_list_box {
+-            self.upcast::<Node>()
+-                .children()
+-                .filter_map(DomRoot::downcast::<Element>)
+-                .enumerate()
+-                // This button is only for drop-downs.
+-                .filter(|(index, child)| *index != 0 || !child.is::<HTMLButtonElement>())
+-                .map(|(_, child)| child)
+-                .collect()
+-        } else {
+-            Vec::new()
+-        };
+-        if slot.AssignedElements(cx, &Default::default()) != children {
+-            slot.Assign(
+-                cx,
+-                children.into_iter().map(ElementOrText::Element).collect(),
+-            );
+-        }
++        assign_if_changed(cx, &slot, list_box_contents);
+     }
+ 
+     /// A list box shows the labels of its options and groups, and nothing else in them.
+@@ -671,6 +766,10 @@ impl HTMLSelectElement {
+         for option in self.list_of_options(no_gc) {
+             option.set_list_box_label(no_gc, option.displayed_label().into());
+         }
++        self.update_group_labels(no_gc);
++    }
++
++    fn update_group_labels(&self, no_gc: &NoGC) {
+         for group in self
+             .upcast::<Node>()
+             .traverse_preorder(ShadowIncluding::No)
+@@ -682,11 +781,14 @@ impl HTMLSelectElement {
+ 
+     pub(crate) fn update_option_labels(&self, cx: &mut JSContext) {
+         self.has_outdated_width.set(false);
+-        self.update_list_box(cx);
++        self.update_slots(cx);
+         if self.is_list_box() {
+             self.update_list_box_labels(cx.no_gc());
+             return;
+         }
++        if self.picker().is_some() {
++            self.update_group_labels(cx.no_gc());
++        }
+         let options: Vec<_> = self
+             .list_of_options(cx.no_gc())
+             .map(|option| option.as_rooted())
+@@ -716,12 +818,18 @@ impl HTMLSelectElement {
+             .filter(|option| option.Selected())
+             .map(|option| collapsed_label(&option))
+             .unwrap_or_default();
++        let shadow_tree = self.shadow_tree(cx);
++        if let Some(base) = &shadow_tree.base {
++            base.button_text
++                .upcast::<CharacterData>()
++                .SetData(cx, displayed_text.as_str().into());
++        }
+         // An empty label is still as tall as one line of text.
+         let displayed_text = match displayed_text.as_str() {
+             "" => "\u{200B}",
+             text => text,
+         };
+-        self.shadow_tree(cx)
++        shadow_tree
+             .selected_option
+             .upcast::<CharacterData>()
+             .SetData(cx, displayed_text.into());
+@@ -736,7 +844,20 @@ impl HTMLSelectElement {
+             .or_else(|| self.list_of_options(no_gc).next())
+     }
+ 
++    /// Open the picker, or the menu of the embedder if this doesn't have the base appearance.
+     pub(crate) fn show_menu(&self, cx: &mut JSContext) {
++        self.open(cx, FocusTrigger::Script);
++    }
++
++    fn open(&self, cx: &mut JSContext, trigger: FocusTrigger) {
++        if self.has_base_picker(cx) {
++            self.show_picker(cx, trigger);
++        } else {
++            self.show_embedder_menu(cx);
++        }
++    }
++
++    fn show_embedder_menu(&self, cx: &mut JSContext) {
+         // Collect list of optgroups and options
+         let mut index = 0;
+         let mut embedder_option_from_option = |no_gc: &NoGC, option: &HTMLOptionElement| {
+@@ -808,6 +929,13 @@ impl HTMLSelectElement {
+ 
+     /// Select only the options with these indices, because the user chose them.
+     fn select_options_for_user(&self, cx: &mut JSContext, selected_values: &[usize]) {
++        if self.change_selection(cx, selected_values) {
++            self.send_update_notifications();
++        }
++    }
++
++    /// Returns whether the selection was different before.
++    fn change_selection(&self, cx: &mut JSContext, selected_values: &[usize]) -> bool {
+         let mut selection_did_change = false;
+         for (index, option) in self.list_of_options(cx.no_gc()).enumerate() {
+             let should_be_selected = selected_values.contains(&index);
+@@ -828,8 +956,8 @@ impl HTMLSelectElement {
+             self.update_related_validity_states(cx);
+             self.update_shadow_tree(cx);
+             self.update_a_selects_descendant_selectedcontent_elements(cx);
+-            self.send_update_notifications();
+         }
++        selection_did_change
+     }
+ 
+     /// Whether the user can choose this option with the keyboard. That is not the case if it or
+@@ -882,9 +1010,9 @@ impl HTMLSelectElement {
+                 return;
+             }
+             match key {
+-                Key::Named(NamedKey::Enter) => self.show_menu(cx),
++                Key::Named(NamedKey::Enter) => self.open(cx, FocusTrigger::Keyboard),
+                 Key::Character(text) if text == " " && !self.is_typing_ahead() => {
+-                    self.show_menu(cx)
++                    self.open(cx, FocusTrigger::Keyboard)
+                 },
+                 Key::Character(text) => self.type_ahead(cx, &text),
+                 _ => return,
+@@ -898,13 +1026,18 @@ impl HTMLSelectElement {
+ 
+         let opens_menu = match key {
+             Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+-                event.AltKey() && !event.CtrlKey() && !event.MetaKey()
++                !event.CtrlKey() &&
++                    !event.MetaKey() &&
++                    (event.AltKey() || (!event.ShiftKey() && self.has_base_picker(cx)))
++            },
++            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
++                !event.has_shortcut_modifier() && !event.ShiftKey() && self.has_base_picker(cx)
+             },
+             Key::Named(NamedKey::F4) => !event.has_shortcut_modifier(),
+             _ => false,
+         };
+         if opens_menu {
+-            self.show_menu(cx);
++            self.open(cx, FocusTrigger::Keyboard);
+             dom_event.mark_as_handled();
+             return;
+         }
+@@ -1004,7 +1137,14 @@ impl HTMLSelectElement {
+             return;
+         };
+ 
+-        let toggles = event.CtrlKey() || event.MetaKey();
++        // With the base appearance, a press adds the option also without a key.
++        let has_base_appearance = pressed.upcast::<Element>().style(cx).is_some_and(|style| {
++            style
++                .flags
++                .contains(ComputedValueFlags::IS_IN_APPEARANCE_BASE_SUBTREE)
++        });
++        let toggles =
++            event.CtrlKey() || event.MetaKey() || (self.Multiple() && has_base_appearance);
+         let selected = if self.Multiple() && event.ShiftKey() {
+             self.choosable_options_from_anchor(cx, &options, index)
+         } else {
+@@ -1101,6 +1241,350 @@ impl HTMLSelectElement {
+         }
+     }
+ 
++    /// The popover that has the options, if this is a drop-down.
++    pub(crate) fn picker(&self) -> Option<DomRoot<HTMLElement>> {
++        if self.is_list_box() {
++            return None;
++        }
++        self.picker_element()
++    }
++
++    fn picker_element(&self) -> Option<DomRoot<HTMLElement>> {
++        self.shadow_tree
++            .borrow()
++            .as_ref()?
++            .base
++            .as_ref()
++            .map(|base| base.picker.as_rooted())
++    }
++
++    pub(crate) fn is_picker_open(&self) -> bool {
++        self.picker_element().is_some_and(|picker| {
++            picker
++                .upcast::<Element>()
++                .popover_visibility_state_showing()
++        })
++    }
++
++    /// Whether both this and its picker have the base appearance.
++    fn has_base_picker(&self, cx: &mut JSContext) -> bool {
++        self.picker().is_some_and(|picker| {
++            picker.upcast::<Element>().style(cx).is_some_and(|style| {
++                style
++                    .flags
++                    .contains(ComputedValueFlags::IS_IN_APPEARANCE_BASE_SUBTREE)
++            })
++        })
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#show-the-picker,-if-applicable>
++    fn show_picker(&self, cx: &mut JSContext, trigger: FocusTrigger) {
++        let Some(picker) = self.picker() else {
++            return;
++        };
++        let _ = picker.show_popover(cx, false, Some(self.upcast()));
++        if !self.is_picker_open() {
++            return;
++        }
++        // Closing the picker returns the focus also if another popover was open before.
++        picker.set_previously_focused_element(Some(self.upcast()), cx.no_gc());
++
++        // The style of an open select can be different.
++        if !self.has_base_picker(cx) {
++            self.hide_picker(cx);
++            return;
++        }
++
++        let options: Vec<DomRoot<HTMLOptionElement>> = self
++            .list_of_options(cx.no_gc())
++            .map(|option| option.as_rooted())
++            .collect();
++        let selected = options.iter().position(|option| option.Selected());
++        self.focus_first_focusable_option(
++            cx,
++            &options,
++            selected.into_iter().chain(0..options.len()),
++            trigger,
++        );
++    }
++
++    /// Close the picker or the menu of the embedder.
++    fn close(&self, cx: &mut JSContext) {
++        self.hide_picker(cx);
++        self.owner_document()
++            .embedder_controls()
++            .hide_embedder_control_for_element(self.upcast());
++        self.upcast::<Element>().set_open_state(cx.no_gc(), false);
++    }
++
++    pub(crate) fn hide_picker(&self, cx: &mut JSContext) {
++        if self.is_picker_open() &&
++            let Some(picker) = self.picker_element()
++        {
++            let _ = picker.hide_popover(cx, true, true, false, None);
++        }
++    }
++
++    /// The native menu replaces the picker if this loses the base appearance.
++    pub(crate) fn hide_picker_without_base_appearance(&self, cx: &mut JSContext) {
++        if self.is_picker_open() && !self.has_base_picker(cx) {
++            self.hide_picker(cx);
++        }
++    }
++
++    fn focus_first_focusable_option(
++        &self,
++        cx: &mut JSContext,
++        options: &[DomRoot<HTMLOptionElement>],
++        candidates: impl Iterator<Item = usize>,
++        trigger: FocusTrigger,
++    ) {
++        for index in candidates {
++            let option = options[index].upcast::<Element>();
++            if option.is_focusable_area(cx) {
++                option
++                    .upcast::<Node>()
++                    .run_the_focusing_steps(cx, None, trigger);
++                let nearest =
++                    || ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest);
++                option.scroll_into_view_with_options(
++                    cx,
++                    ScrollBehavior::Auto,
++                    nearest(),
++                    nearest(),
++                    None,
++                    None,
++                );
++                return;
++            }
++        }
++    }
++
++    /// Choose an option in the picker, and close it.
++    /// <https://html.spec.whatwg.org/multipage/#pick-an-option>
++    pub(crate) fn pick_from_picker(&self, cx: &mut JSContext, picked: &HTMLOptionElement) {
++        if !self.is_picker_open() || picked.is_option_disabled(cx.no_gc()) {
++            return;
++        }
++        let Some(index) = self
++            .list_of_options(cx.no_gc())
++            .position(|option| **option == *picked)
++        else {
++            return;
++        };
++        // The specification queues a task for the events, but all browsers fire them before the
++        // picker closes.
++        let is_different = self.change_selection(cx, &[index]);
++        picked.set_dirtiness(true);
++        if is_different {
++            self.fire_update_notifications(cx);
++        }
++        self.hide_picker(cx);
++    }
++
++    /// Let the user operate the picker while an option has the focus. The specification leaves the
++    /// keys to the browser, so these are the ones that other browsers have. The Escape key is a
++    /// close request for the popover.
++    pub(crate) fn handle_keyboard_event_in_picker(
++        &self,
++        cx: &mut JSContext,
++        event: &KeyboardEvent,
++        focused: &HTMLOptionElement,
++    ) {
++        let dom_event = event.upcast::<Event>();
++        if !self.is_picker_open() || event.has_shortcut_modifier() {
++            return;
++        }
++        let options: Vec<DomRoot<HTMLOptionElement>> = self
++            .list_of_options(cx.no_gc())
++            .map(|option| option.as_rooted())
++            .collect();
++        let Some(current) = options.iter().position(|option| **option == *focused) else {
++            return;
++        };
++
++        let key = event.key();
++        if *dom_event.type_() == *"keypress" {
++            if let Key::Character(text) = key &&
++                (text != " " || self.is_typing_ahead())
++            {
++                let matches = self.type_ahead_matches(cx.no_gc(), &text, &options, Some(current));
++                self.focus_first_focusable_option(
++                    cx,
++                    &options,
++                    matches.into_iter(),
++                    FocusTrigger::Keyboard,
++                );
++                dom_event.mark_as_handled();
++            }
++            return;
++        }
++        if *dom_event.type_() != *"keydown" {
++            return;
++        }
++
++        let candidates: Box<dyn Iterator<Item = usize>> = match key {
++            Key::Named(NamedKey::Enter) => {
++                dom_event.mark_as_handled();
++                self.pick_from_picker(cx, focused);
++                return;
++            },
++            Key::Character(text) if text == " " => {
++                if !self.is_typing_ahead() {
++                    dom_event.mark_as_handled();
++                    self.pick_from_picker(cx, focused);
++                }
++                return;
++            },
++            // The focus moves on from the select, unless the picker has more to focus.
++            Key::Named(NamedKey::Tab) => {
++                if !self.has_other_focusable_contents(cx) {
++                    self.hide_picker(cx);
++                }
++                return;
++            },
++            Key::Named(key) => {
++                let Some(key) = self.key_in_block_direction(cx, key) else {
++                    dom_event.mark_as_handled();
++                    return;
++                };
++                match key {
++                    NamedKey::ArrowDown => Box::new(current + 1..options.len()),
++                    NamedKey::ArrowUp => Box::new((0..current).rev()),
++                    NamedKey::Home => Box::new(0..options.len()),
++                    NamedKey::End => Box::new((0..options.len()).rev()),
++                    // Without an option that far away, use the furthest one.
++                    NamedKey::PageDown => {
++                        let page_down = self.option_on_next_page(cx, &options, current);
++                        Box::new(
++                            (page_down..options.len()).chain((current + 1..options.len()).rev()),
++                        )
++                    },
++                    NamedKey::PageUp => {
++                        let page_up = self.option_on_previous_page(cx, &options, current);
++                        Box::new((0..=page_up).rev().chain(0..current))
++                    },
++                    _ => return,
++                }
++            },
++            _ => return,
++        };
++        dom_event.mark_as_handled();
++        self.focus_first_focusable_option(cx, &options, candidates, FocusTrigger::Keyboard);
++    }
++
++    /// The up or down key for an arrow key that moves along the block axis, `None` for another arrow
++    /// key, and any other key as it is. The up and down keys work in all writing modes.
++    fn key_in_block_direction(&self, cx: &mut JSContext, key: NamedKey) -> Option<NamedKey> {
++        if !matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowRight) {
++            return Some(key);
++        }
++        let writing_mode = self
++            .picker()?
++            .upcast::<Element>()
++            .style(cx)
++            .map(|style| style.writing_mode)
++            .filter(|writing_mode| writing_mode.is_vertical())?;
++        Some(
++            if (key == NamedKey::ArrowRight) == writing_mode.is_vertical_lr() {
++                NamedKey::ArrowDown
++            } else {
++                NamedKey::ArrowUp
++            },
++        )
++    }
++
++    /// The block axis positions of an option in the picker, from the block start of the picker.
++    fn option_extent(
++        &self,
++        cx: &mut JSContext,
++        option: &HTMLOptionElement,
++    ) -> Option<(Au, Au, Au)> {
++        let picker = self.picker()?;
++        let writing_mode = picker.upcast::<Element>().style(cx)?.writing_mode;
++        let port = picker.upcast::<Node>().padding_box(cx)?;
++        let rect = option.upcast::<Node>().border_box(cx)?;
++        Some(if !writing_mode.is_vertical() {
++            (
++                rect.min_y() - port.min_y(),
++                rect.max_y() - port.min_y(),
++                port.height(),
++            )
++        } else if writing_mode.is_vertical_lr() {
++            (
++                rect.min_x() - port.min_x(),
++                rect.max_x() - port.min_x(),
++                port.width(),
++            )
++        } else {
++            (
++                port.max_x() - rect.max_x(),
++                port.max_x() - rect.min_x(),
++                port.width(),
++            )
++        })
++    }
++
++    /// The last option that is visible, or one page further if that has the focus already.
++    fn option_on_next_page(
++        &self,
++        cx: &mut JSContext,
++        options: &[DomRoot<HTMLOptionElement>],
++        current: usize,
++    ) -> usize {
++        let last_before = |cx: &mut JSContext, limit: Au| {
++            (current + 1..options.len())
++                .take_while(|index| {
++                    self.option_extent(cx, &options[*index])
++                        .is_none_or(|(_, end, _)| end <= limit)
++                })
++                .last()
++        };
++        let Some((start, _, page)) = self.option_extent(cx, &options[current]) else {
++            return current + 1;
++        };
++        last_before(cx, page)
++            .or_else(|| last_before(cx, start + page))
++            .unwrap_or(current + 1)
++    }
++
++    /// The first option that is visible, or one page back if that has the focus already.
++    fn option_on_previous_page(
++        &self,
++        cx: &mut JSContext,
++        options: &[DomRoot<HTMLOptionElement>],
++        current: usize,
++    ) -> usize {
++        let first_after = |cx: &mut JSContext, limit: Au| {
++            (0..current)
++                .rev()
++                .take_while(|index| {
++                    self.option_extent(cx, &options[*index])
++                        .is_none_or(|(start, ..)| start >= limit)
++                })
++                .last()
++        };
++        let Some((_, end, page)) = self.option_extent(cx, &options[current]) else {
++            return current.saturating_sub(1);
++        };
++        first_after(cx, Au(0))
++            .or_else(|| first_after(cx, end - page))
++            .unwrap_or(current.saturating_sub(1))
++    }
++
++    /// Whether the user can reach anything in the picker with the Tab key.
++    fn has_other_focusable_contents(&self, cx: &mut JSContext) -> bool {
++        let contents: Vec<DomRoot<Element>> = self
++            .upcast::<Node>()
++            .traverse_preorder(ShadowIncluding::No)
++            .skip(1)
++            .filter_map(DomRoot::downcast::<Element>)
++            .collect();
++        contents
++            .iter()
++            .any(|element| element.is_sequentially_focusable(cx))
++    }
++
+     fn is_typing_ahead(&self) -> bool {
+         self.last_typed
+             .get()
+@@ -1109,10 +1593,27 @@ impl HTMLSelectElement {
+ 
+     /// Select the option whose label starts with the text that the user is typing.
+     fn type_ahead(&self, cx: &mut JSContext, text: &str) {
++        let options: Vec<DomRoot<HTMLOptionElement>> = self
++            .list_of_options(cx.no_gc())
++            .map(|option| option.as_rooted())
++            .collect();
++        let current = options.iter().position(|option| option.Selected());
++        let matches = self.type_ahead_matches(cx.no_gc(), text, &options, current);
++        self.select_first_choosable_option(cx, &options, matches.into_iter());
++    }
++
++    /// The options whose labels start with the text that the user is typing, best match first.
++    fn type_ahead_matches(
++        &self,
++        no_gc: &NoGC,
++        text: &str,
++        options: &[DomRoot<HTMLOptionElement>],
++        current: Option<usize>,
++    ) -> Vec<usize> {
+         let continues = self.is_typing_ahead();
+         self.last_typed.set(Some(Instant::now()));
+         let typed_text = {
+-            let mut typed_text = self.typed_text.safe_borrow_mut(cx.no_gc());
++            let mut typed_text = self.typed_text.safe_borrow_mut(no_gc);
+             if !continues {
+                 typed_text.clear();
+             }
+@@ -1120,12 +1621,6 @@ impl HTMLSelectElement {
+             typed_text.clone()
+         };
+ 
+-        let options: Vec<DomRoot<HTMLOptionElement>> = self
+-            .list_of_options(cx.no_gc())
+-            .map(|option| option.as_rooted())
+-            .collect();
+-        let current = options.iter().position(|option| option.Selected());
+-
+         // The same character again goes to the next option that starts with it. More text can
+         // match the current option as well.
+         let first_character = typed_text.chars().next();
+@@ -1139,7 +1634,7 @@ impl HTMLSelectElement {
+             ),
+             _ => (typed_text, current.unwrap_or(0)),
+         };
+-        let matches: Vec<usize> = (start..options.len())
++        (start..options.len())
+             .chain(0..start)
+             .filter(|index| {
+                 options[*index]
+@@ -1149,8 +1644,7 @@ impl HTMLSelectElement {
+                     .to_lowercase()
+                     .starts_with(&prefix)
+             })
+-            .collect();
+-        self.select_first_choosable_option(cx, &options, matches.into_iter());
++            .collect()
+     }
+ 
+     fn multiple_attribute_mutated(&self, cx: &mut JSContext, mutation: AttributeMutation) {
+@@ -1187,29 +1681,30 @@ impl HTMLSelectElement {
+             .task_manager()
+             .user_interaction_task_source()
+             .queue(task!(send_select_update_notification: move |cx| {
+-                let this = this.root();
+-
+-                // Step 1. Set the select element's user validity to true.
+-                this.set_user_validity(cx.no_gc(), true);
+-
+-                // Step 2. Fire an event named input at the select element, with the bubbles and composed
+-                // attributes initialized to true.
+-                this.upcast::<EventTarget>()
+-                    .fire_event_with_params(
+-                        cx,
+-                        atom!("input"),
+-                        EventBubbles::Bubbles,
+-                        EventCancelable::NotCancelable,
+-                        EventComposed::Composed,
+-                    );
+-
+-                // Step 3. Fire an event named change at the select element, with the bubbles attribute initialized
+-                // to true.
+-                this.upcast::<EventTarget>()
+-                    .fire_bubbling_event(cx, atom!("change"));
++                this.root().fire_update_notifications(cx);
+             }));
+     }
+ 
++    fn fire_update_notifications(&self, cx: &mut JSContext) {
++        // Step 1. Set the select element's user validity to true.
++        self.set_user_validity(cx.no_gc(), true);
++
++        // Step 2. Fire an event named input at the select element, with the bubbles and composed
++        // attributes initialized to true.
++        self.upcast::<EventTarget>().fire_event_with_params(
++            cx,
++            atom!("input"),
++            EventBubbles::Bubbles,
++            EventCancelable::NotCancelable,
++            EventComposed::Composed,
++        );
++
++        // Step 3. Fire an event named change at the select element, with the bubbles attribute
++        // initialized to true.
++        self.upcast::<EventTarget>()
++            .fire_bubbling_event(cx, atom!("change"));
++    }
++
+     fn may_have_embedder_control(&self) -> bool {
+         !self.is_form_element_disabled()
+     }
+@@ -1603,6 +2098,7 @@ impl VirtualMethods for HTMLSelectElement {
+             self.owner_document()
+                 .embedder_controls()
+                 .hide_embedder_control_for_element(self.upcast());
++            self.hide_picker(cx);
+         }
+     }
+ 
+@@ -1674,7 +2170,22 @@ impl VirtualMethods for HTMLSelectElement {
+             mouse_event.button() == MouseButton::Primary &&
+             *event.type_() == *"mousedown"
+         {
+-            self.show_menu(cx);
++            let picker = self.picker();
++            if picker
++                .as_ref()
++                .is_some_and(|picker| event.has_in_path(picker.upcast()))
++            {
++                return;
++            }
++            if self
++                .upcast::<Element>()
++                .state()
++                .contains(ElementState::OPEN)
++            {
++                self.close(cx);
++            } else {
++                self.open(cx, FocusTrigger::Click);
++            }
+         }
+     }
+ }
+@@ -1737,6 +2248,23 @@ impl Validatable for HTMLSelectElement {
+     }
+ }
+ 
++fn assign_if_changed(cx: &mut JSContext, slot: &HTMLSlotElement, nodes: Vec<DomRoot<Node>>) {
++    if slot.AssignedNodes(cx, &Default::default()) == nodes {
++        return;
++    }
++    let nodes = nodes
++        .into_iter()
++        .filter_map(|node| {
++            if node.is::<Element>() {
++                DomRoot::downcast(node).map(ElementOrText::Element)
++            } else {
++                DomRoot::downcast(node).map(ElementOrText::Text)
++            }
++        })
++        .collect();
++    slot.Assign(cx, nodes);
++}
++
+ /// Implements Step 3.2 of <https://html.spec.whatwg.org/multipage/#concept-select-option-list>.
+ fn skip_descendants_for_list_of_options(no_gc: &NoGC, node: &Node) -> bool {
+     // Step 3.2. If any of the following conditions are true:
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index 6fb8b4cde0690ff4439bf7d7b1354da7f53923f9..e86d3295f96159703e6cc1ba9491dc554c84133d 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -14,6 +14,7 @@ use script_bindings::callback::RootedCallback;
+ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+ use script_bindings::dom::UnrootedDom;
+ use style::attr::AttrValue;
++use style::selector_parser::PseudoElement;
+ use stylo_dom::ElementState;
+ 
+ use crate::dom::NodeFlags;
+@@ -415,12 +416,30 @@ impl HTMLElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#attr-popover>
+     pub(crate) fn popover_state(&self) -> PopoverState {
++        // The picker of a select element is always a popover.
++        if self.is_picker() {
++            return PopoverState::Auto;
++        }
+         let attribute_value = self
+             .upcast::<Element>()
+             .get_attribute_string_value(&local_name!("popover"));
+         PopoverState::from_attribute_value(attribute_value)
+     }
+ 
++    /// Whether this is the picker in the shadow tree of a select element.
++    fn is_picker(&self) -> bool {
++        self.upcast::<Node>().implemented_pseudo_element() == Some(PseudoElement::PickerSelect)
++    }
++
++    /// A select element is open while its picker is.
++    fn update_open_state_of_select(&self, no_gc: &NoGC, is_open: bool) {
++        if self.is_picker() &&
++            let Some(shadow_root) = self.upcast::<Element>().containing_shadow_root()
++        {
++            shadow_root.Host().set_open_state(no_gc, is_open);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#show-popover>
+     pub(crate) fn show_popover(
+         &self,
+@@ -685,6 +704,7 @@ impl HTMLElement {
+ 
+         // Step 20. Set element's popover visibility state to showing.
+         element.set_popover_visibility_state_showing(cx.no_gc(), true);
++        self.update_open_state_of_select(cx.no_gc(), true);
+ 
+         // Step 21. Set element's popover trigger to source.
+         self.set_popover_trigger(cx.no_gc(), source);
+@@ -978,6 +998,7 @@ impl HTMLElement {
+ 
+         // Step 16. Set element's popover visibility state to hidden.
+         element.set_popover_visibility_state_showing(cx.no_gc(), false);
++        self.update_open_state_of_select(cx.no_gc(), false);
+ 
+         // Step 17. If element is document's hint stack parent, or document's showing hint popover
+         // list is empty, then set document's hint stack parent to null.
+@@ -1005,13 +1026,21 @@ impl HTMLElement {
+             // document's DOM anchor is a shadow-including inclusive descendant of element, then
+             // run the focusing steps for previouslyFocusedElement; the viewport should not be
+             // scrolled by doing this step.
++            //
++            // The options are not descendants of the picker of their select element, except in the
++            // flat tree.
++            let focused_node = document
++                .focus_handler()
++                .focused_area()
++                .dom_anchor(&document);
+             if focus_previous_element &&
+-                document
+-                    .focus_handler()
+-                    .focused_area()
+-                    .dom_anchor(&document)
++                (focused_node
+                     .inclusive_ancestors(ShadowIncluding::Yes)
+-                    .any(|node| &*node == self.upcast::<Node>())
++                    .any(|node| &*node == self.upcast::<Node>()) ||
++                    (self.is_picker() &&
++                        focused_node
++                            .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
++                            .any(|node| **node == *self.upcast::<Node>())))
+             {
+                 previously_focused_element
+                     .upcast::<Node>()
+diff --git a/components/script/dom/html/htmlslotelement.rs b/components/script/dom/html/htmlslotelement.rs
+index 9db9c029761521a31df007f923237523877c7e32..3375597208247f4b6d7747b04a3c68eb06017f74 100644
+--- a/components/script/dom/html/htmlslotelement.rs
++++ b/components/script/dom/html/htmlslotelement.rs
+@@ -10,6 +10,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use js::gc::RootedVec;
+ use js::rust::HandleObject;
++use rustc_hash::FxHashSet;
+ use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId};
+ use script_bindings::dom::UnrootedDom;
+ 
+@@ -105,6 +106,7 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
+ 
+         // Step 2. Let nodesSet be a new ordered set.
+         rooted_vec!(let mut nodes_set);
++        let mut known_nodes = FxHashSet::default();
+ 
+         // Step 3. For each node of nodes:
+         for element_or_text in nodes.into_iter() {
+@@ -129,7 +131,7 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
+             node.set_manual_slot_assignment(Some(self));
+ 
+             // Step 3.3 Append node to nodesSet.
+-            if !nodes_set.contains(&*node) {
++            if known_nodes.insert(node.node().to_opaque()) {
+                 nodes_set.push(node.clone());
+             }
+         }
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 528e08010d7a4e1f0fded38c990b5d629651908b..37aff705233459c3af0653b6bfc231cc2b7de5cd 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -116,6 +116,7 @@ use crate::dom::html::htmlformelement::FormControl;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmllinkelement::HTMLLinkElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
++use crate::dom::html::htmlselectelement::HTMLSelectElement;
+ use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
+ use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+ use crate::dom::htmlelement::PopoverState;
+@@ -2930,6 +2931,11 @@ impl Node {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#target-popover>
+     fn target_popover(&self, cx: &mut JSContext) -> Option<DomRoot<HTMLElement>> {
++        // A click on a select element closes its picker, instead of dismissing it.
++        if let Some(select) = self.downcast::<HTMLSelectElement>() {
++            return select.picker();
++        }
++
+         // Step 1. If node is not a button element, then return node's popover target element.
+         let Some(button) = self.downcast::<HTMLButtonElement>() else {
+             return self
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index ea45dd8d7877c68c162b1ee5cd80fec92ce8c612..2d5317eb010e3c958ed83d7ef20fb765863a2927 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1452,6 +1452,8 @@ impl ScriptThread {
+                     .update_stale_scroll_timelines(cx, &document);
+             }
+ 
++            document.hide_pickers_without_base_appearance(cx);
++
+             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
+             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
+             // > focusing steps for doc's viewport, and set doc's relevant global object's navigation API's
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 2aa67ab1d502cd01adf2458a86cd51f3624beba8..cdbc865c939bacee3a6ae3f220404a0d62943dca 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -2005,7 +2005,11 @@ fn get_option_parent(node: &Node) -> Option<DomRoot<Element>> {
+ 
+ /// <https://w3c.github.io/webdriver/#dfn-container>
+ fn get_container(element: &Element) -> Option<DomRoot<Element>> {
+-    if element.is::<HTMLOptionElement>() {
++    if let Some(option) = element.downcast::<HTMLOptionElement>() {
++        // The options in the picker of a select element have boxes of their own.
++        if option.is_in_open_picker() {
++            return Some(DomRoot::from_ref(element));
++        }
+         return get_option_parent(element.upcast::<Node>());
+     }
+     if element.is::<HTMLOptGroupElement>() {
+@@ -2064,7 +2068,10 @@ pub(crate) fn handle_element_click(
+                 }
+ 
+                 // Step 8 for <option> element.
+-                match element.downcast::<HTMLOptionElement>() {
++                match element
++                    .downcast::<HTMLOptionElement>()
++                    .filter(|option| !option.is_in_open_picker())
++                {
+                     Some(option_element) => {
+                         // Steps 8.2 - 8.4
+                         let event_target = container.upcast::<EventTarget>();
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index 9a5aa548190b2eaf43d2fff6e121c1cae317caba..2c754a542bf277a6df20876d2a9668eeb67c689c 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -674,10 +674,9 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+ 
+             // Only consider changes to the `quotes` attribute if they actually apply to this
+             // style (if it is a pseudo-element that supports it).
+-            if matches!(
+-                new.pseudo(),
+-                Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker),
+-            ) && old.get_list().quotes != new.get_list().quotes
++            if new.pseudo().is_some_and(|pseudo| {
++                pseudo.is_generated_by_content() || pseudo == PseudoElement::Marker
++            }) && old.get_list().quotes != new.get_list().quotes
+             {
+                 return true;
+             }
+diff --git a/components/script/layout_dom/servo_layout_element.rs b/components/script/layout_dom/servo_layout_element.rs
+index 928c93bbbb7d1cf9c901247d2180626ad09cdd31..90a5e51c2678b71e3b09851491f0020f3ac12c8b 100644
+--- a/components/script/layout_dom/servo_layout_element.rs
++++ b/components/script/layout_dom/servo_layout_element.rs
+@@ -29,6 +29,8 @@ use style::values::specified::position::PositionTryFallbacksItem;
+ 
+ use crate::dom::bindings::root::LayoutDom;
+ use crate::dom::element::Element;
++use crate::dom::html::htmloptionelement::HTMLOptionElement;
++use crate::dom::html::htmlselectelement::HTMLSelectElement;
+ use crate::dom::node::{Node, NodeFlags};
+ use crate::layout_dom::{
+     ServoDangerousStyleElement, ServoDangerousStyleShadowRoot, ServoLayoutDomTypeBundle,
+@@ -223,6 +225,26 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
+             return None;
+         }
+ 
++        let has_base_appearance = || self.as_node().is_in_appearance_base_subtree();
++        if pseudo_element == PseudoElement::Checkmark &&
++            !(self
++                .element
++                .downcast::<HTMLOptionElement>()
++                .is_some_and(|option| option.is_in_select()) &&
++                has_base_appearance())
++        {
++            return None;
++        }
++        if pseudo_element == PseudoElement::PickerIcon &&
++            !(self
++                .element
++                .downcast::<HTMLSelectElement>()
++                .is_some_and(|select| select.list_box_rows().is_none()) &&
++                has_base_appearance())
++        {
++            return None;
++        }
++
+         // These pseudo-element type cannot be nested.
+         if !self.pseudo_element_chain.is_empty() {
+             assert!(!pseudo_element.is_eager());
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+index efadf338ebd237fb9e3f3276b7f3f0d2ff6abb8d..c1c468f04a1fd7ec29ba918fc194b8b6fe6c6499 100644
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -24,6 +24,7 @@ use servo_base::id::{BrowsingContextId, PipelineId};
+ use servo_base::text::{RangeAny, Utf32CodeUnits};
+ use servo_url::ServoUrl;
+ use style;
++use style::computed_value_flags::ComputedValueFlags;
+ use style::context::SharedStyleContext;
+ use style::dom::{LayoutIterator, NodeInfo};
+ use style::properties::ComputedValues;
+@@ -388,14 +389,37 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
+     }
+ 
+     fn select_list_box_rows(&self) -> Option<u32> {
+-        if self.pseudo_element_chain().is_empty() {
++        if self.pseudo_element_chain().is_empty() && !self.is_in_appearance_base_subtree() {
+             self.node.downcast::<HTMLSelectElement>()?.list_box_rows()
+         } else {
+             None
+         }
+     }
+ 
++    fn is_in_appearance_base_subtree(&self) -> bool {
++        self.as_element().is_some_and(|element| {
++            element
++                .element_data()
++                .styles
++                .get_primary()
++                .is_some_and(|style| {
++                    style
++                        .flags
++                        .contains(ComputedValueFlags::IS_IN_APPEARANCE_BASE_SUBTREE)
++                })
++        })
++    }
++
++    fn base_option_label(&self) -> Option<String> {
++        let option = self.node.downcast::<HTMLOptionElement>()?;
++        let label = option.label_attribute()?;
++        self.is_in_appearance_base_subtree().then_some(label)
++    }
++
+     fn list_box_option_label(&self) -> Option<String> {
++        if self.is_in_appearance_base_subtree() {
++            return None;
++        }
+         self.node.downcast::<HTMLOptionElement>()?.list_box_label()
+     }
+ 
+diff --git a/components/shared/layout/layout_node.rs b/components/shared/layout/layout_node.rs
+index 9d138908599f4912ab9d7c737dcba92d60f0d21d..6735ccddbd1d009c9a5c93b308a6d0a2cb1b720d 100644
+--- a/components/shared/layout/layout_node.rs
++++ b/components/shared/layout/layout_node.rs
+@@ -289,6 +289,13 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
+     /// drop-down and any other element.
+     fn select_list_box_rows(&self) -> Option<u32>;
+ 
++    /// Whether this element has the base appearance, or is in a control that has it.
++    /// <https://drafts.csswg.org/css-forms-1/#base-appearance>
++    fn is_in_appearance_base_subtree(&self) -> bool;
++
++    /// The label that an `<option>` with the base appearance shows instead of its contents.
++    fn base_option_label(&self) -> Option<String>;
++
+     /// The text that an `<option>` element in a list box shows instead of its contents.
+     fn list_box_option_label(&self) -> Option<String>;
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 796af7c3430ab8095d2e7ce187bc9dad309ae36a..45f90e4e4f6966ed4099280dfc168599c0441ab0 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -1249,6 +1249,9 @@ pub enum FragmentType {
+     BeforePseudoContent,
+     /// A StackingContext created to contain ::after pseudo-element content.
+     AfterPseudoContent,
++    /// A StackingContext created to contain the content of `::checkmark` or `::picker-icon`. No
++    /// element has both of them.
++    ControlPseudoContent,
+ }
+ 
+ impl From<Option<PseudoElement>> for FragmentType {
+@@ -1256,6 +1259,9 @@ impl From<Option<PseudoElement>> for FragmentType {
+         match value {
+             Some(PseudoElement::After) => FragmentType::AfterPseudoContent,
+             Some(PseudoElement::Before) => FragmentType::BeforePseudoContent,
++            Some(PseudoElement::Checkmark | PseudoElement::PickerIcon) => {
++                FragmentType::ControlPseudoContent
++            },
+             _ => FragmentType::FragmentBody,
+         }
+     }
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index dd74a234632a885e273e55565649f021d26c86fd..15ba4e2d7035d54ffe8e8934d311e11197b4e0dc 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -54,6 +54,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_request_idle_callback_enabled",
+     "dom_sanitizer_enabled",
+     "dom_scheduler_enabled",
++    "dom_select_customizable_select_enabled",
+     "dom_serviceworker_enabled",
+     "dom_storage_manager_api_enabled",
+     "dom_view_transitions_enabled",

@@ -1,1 +1,0 @@
-**React to the viewport for images outside the document.** `new Image()` with `srcset` and `sizes` kept its first source when the viewport changed. The document holds weak references to these images. Drop when upstream tracks them.

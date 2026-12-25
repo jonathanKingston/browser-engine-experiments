@@ -1,1 +1,0 @@
-**Do not wait for a navigation that replaces a frame's first one.** A parent waited for the new document before its `load` event. Other browsers do not. `compat_replaced_frame_navigation_load_enabled` turns this off.

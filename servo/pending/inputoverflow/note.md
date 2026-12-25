@@ -1,1 +1,0 @@
-**Add the padding of a text input to its scrollable overflow.** `scrollWidth` left it out when the text overflows. Drop when upstream Servo scrolls text inputs in the inline direction like other boxes.

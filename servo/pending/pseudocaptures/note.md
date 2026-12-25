@@ -1,1 +1,0 @@
-**Capture pseudo-elements in view transitions.** `view-transition-name` had no effect on `::before`, `::after`, `::marker` and `::backdrop`. Captures are now identified by the element and its pseudo-element. The name on a pseudo-element does not fall back to its element. Drop when upstream captures pseudo-elements.

@@ -1,0 +1,659 @@
+Subject: [PATCH] servo: Add navigator.mediaCapabilities
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 746a1cc63a1c2e848cefacc5670f2520597145bf..f87a089507a4edbea1325f03bdb53e465f6cc9e0 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -470,6 +470,9 @@ pub struct Preferences {
+     /// Enable `MediaDevices.getDisplayMedia()`.
+     /// <https://w3c.github.io/mediacapture-screen-share/>
+     pub dom_screen_capture_enabled: bool,
++    /// Enable `navigator.mediaCapabilities`.
++    /// <https://w3c.github.io/media-capabilities/>
++    pub dom_media_capabilities_enabled: bool,
+     /// Enable the streams of video frames to and from a `MediaStreamTrack`.
+     /// <https://w3c.github.io/mediacapture-transform/>
+     pub dom_mediacapture_transform_enabled: bool,
+@@ -892,6 +895,7 @@ impl Preferences {
+             dom_encrypted_media_enabled: false,
+             dom_media_source_enabled: false,
+             dom_screen_capture_enabled: false,
++            dom_media_capabilities_enabled: false,
+             dom_mediacapture_transform_enabled: false,
+             dom_microdata_testing_enabled: false,
+             dom_navigation_api_enabled: false,
+diff --git a/components/script/dom/media/mediacapabilities.rs b/components/script/dom/media/mediacapabilities.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58c30391d0a65402b2630c72bdbfa693bf58d0d5
+--- /dev/null
++++ b/components/script/dom/media/mediacapabilities.rs
+@@ -0,0 +1,331 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use data_url::mime::Mime;
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::str::DOMString;
++use servo_media::streams::MediaStreamType;
++use servo_media::{ServoMedia, SupportsMediaType};
++
++use crate::dom::bindings::codegen::Bindings::MediaCapabilitiesBinding::{
++    AudioConfiguration, KeySystemTrackConfiguration, MediaCapabilitiesDecodingInfo,
++    MediaCapabilitiesEncodingInfo, MediaCapabilitiesInfo, MediaCapabilitiesKeySystemConfiguration,
++    MediaCapabilitiesMethods, MediaConfiguration, MediaDecodingConfiguration, MediaDecodingType,
++    MediaEncodingConfiguration, MediaEncodingType, VideoConfiguration,
++};
++use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::{
++    MediaKeySystemConfiguration, MediaKeySystemMediaCapability,
++};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediakeysystemaccess::MediaKeySystemAccess;
++use crate::dom::mediasource::MediaSource;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::window::Window;
++
++#[derive(Clone, Copy, PartialEq)]
++enum Purpose {
++    File,
++    MediaSource,
++    Record,
++    WebRtc { is_sending: bool },
++}
++
++/// <https://w3c.github.io/media-capabilities/#mediacapabilities>
++#[dom_struct]
++pub(crate) struct MediaCapabilities {
++    reflector_: Reflector,
++}
++
++impl MediaCapabilities {
++    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++            }),
++            global,
++        )
++    }
++
++    /// <https://w3c.github.io/media-capabilities/#create-a-mediacapabilitiesdecodinginfo>
++    fn decoding_info(
++        &self,
++        cx: &mut JSContext,
++        configuration: &MediaDecodingConfiguration,
++    ) -> Fallible<(bool, Option<DomRoot<MediaKeySystemAccess>>)> {
++        let purpose = match configuration.type_ {
++            MediaDecodingType::File => Purpose::File,
++            MediaDecodingType::Media_source => Purpose::MediaSource,
++            MediaDecodingType::Webrtc => Purpose::WebRtc { is_sending: false },
++        };
++        validate(&configuration.parent, purpose)?;
++
++        let mut is_supported = is_supported(&configuration.parent, purpose);
++        let mut key_system_access = None;
++        if let Some(key_system) = &configuration.keySystemConfiguration {
++            // > If configuration.keySystemConfiguration exists, run the following substeps
++            validate_key_system(key_system, configuration)?;
++            let global = self.global();
++            if !global.is::<Window>() {
++                return Err(Error::InvalidState(Some(
++                    "Workers can't use encrypted media".to_owned(),
++                )));
++            }
++            if !global.is_secure_context() {
++                return Err(Error::Security(Some(
++                    "Encrypted media needs a secure context".to_owned(),
++                )));
++            }
++            if is_supported {
++                key_system_access = MediaKeySystemAccess::for_configuration(
++                    cx,
++                    &global,
++                    key_system.keySystem.clone(),
++                    &to_key_system_configuration(key_system, &configuration.parent),
++                );
++                is_supported = key_system_access.is_some();
++            }
++        }
++        Ok((is_supported, key_system_access))
++    }
++}
++
++/// The decoders and encoders are software, so this expects them to be fast enough but never says
++/// that they are power efficient.
++fn info(supported: bool) -> MediaCapabilitiesInfo {
++    MediaCapabilitiesInfo {
++        supported,
++        smooth: supported,
++        powerEfficient: false,
++    }
++}
++
++fn type_error(message: &std::ffi::CStr) -> Error {
++    Error::Type(message.to_owned())
++}
++
++/// <https://w3c.github.io/media-capabilities/#valid-mediaconfiguration>
++fn validate(configuration: &MediaConfiguration, purpose: Purpose) -> Fallible<()> {
++    if configuration.audio.is_none() && configuration.video.is_none() {
++        return Err(type_error(c"There is neither audio nor video"));
++    }
++    if let Some(video) = &configuration.video {
++        validate_video(video, purpose)?;
++    }
++    if let Some(audio) = &configuration.audio &&
++        !is_valid_content_type(&audio.contentType, "audio", purpose)
++    {
++        return Err(type_error(c"The content type of the audio is invalid"));
++    }
++    Ok(())
++}
++
++/// <https://w3c.github.io/media-capabilities/#valid-video-configuration>
++fn validate_video(video: &VideoConfiguration, purpose: Purpose) -> Fallible<()> {
++    if !is_valid_content_type(&video.contentType, "video", purpose) {
++        return Err(type_error(c"The content type of the video is invalid"));
++    }
++    if *video.framerate <= 0. {
++        return Err(type_error(c"The frame rate is not positive"));
++    }
++    let is_file = matches!(purpose, Purpose::File | Purpose::MediaSource);
++    if !is_file &&
++        (video.hasAlphaChannel.is_some() ||
++            video.hdrMetadataType.is_some() ||
++            video.colorGamut.is_some() ||
++            video.transferFunction.is_some())
++    {
++        return Err(type_error(c"There is a member that is only for files"));
++    }
++    if video.scalabilityMode.is_some() && purpose != (Purpose::WebRtc { is_sending: true }) {
++        return Err(type_error(
++            c"scalabilityMode is only for sending with WebRTC",
++        ));
++    }
++    if video.spatialScalability.is_some() && matches!(purpose, Purpose::WebRtc { is_sending: true })
++    {
++        return Err(type_error(c"spatialScalability is only for decoding"));
++    }
++    Ok(())
++}
++
++/// <https://w3c.github.io/media-capabilities/#check-mime-type-support>
++fn is_valid_content_type(content_type: &DOMString, kind: &str, purpose: Purpose) -> bool {
++    let Ok(mime) = content_type.str().parse::<Mime>() else {
++        return false;
++    };
++    if matches!(purpose, Purpose::WebRtc { .. }) {
++        return mime.type_ == kind;
++    }
++    if mime.type_ != kind && mime.type_ != "application" {
++        return false;
++    }
++    // > If the type is one that allows for multiple codecs, it must have a codecs parameter with a
++    // > single one. If it only allows for one, it can't have other parameters.
++    match mime.parameters.as_slice() {
++        [] => !matches!(&*mime.subtype, "webm" | "mp4" | "ogg"),
++        [(name, value)] => {
++            name == "codecs" &&
++                !value.trim().is_empty() &&
++                !value.contains(',') &&
++                matches!(
++                    &*mime.subtype,
++                    "webm" | "mp4" | "ogg" | "quicktime" | "x-matroska"
++                )
++        },
++        _ => false,
++    }
++}
++
++/// <https://w3c.github.io/media-capabilities/#valid-mediadecodingconfiguration>
++fn validate_key_system(
++    key_system: &MediaCapabilitiesKeySystemConfiguration,
++    configuration: &MediaDecodingConfiguration,
++) -> Fallible<()> {
++    if configuration.type_ == MediaDecodingType::Webrtc {
++        return Err(type_error(c"WebRTC has no key systems"));
++    }
++    if key_system.audio.is_some() && configuration.parent.audio.is_none() {
++        return Err(type_error(c"There is a key system for audio but no audio"));
++    }
++    if key_system.video.is_some() && configuration.parent.video.is_none() {
++        return Err(type_error(c"There is a key system for video but no video"));
++    }
++    Ok(())
++}
++
++fn is_supported(configuration: &MediaConfiguration, purpose: Purpose) -> bool {
++    let video = configuration.video.as_ref().is_none_or(|video| {
++        video.width > 0 &&
++            video.height > 0 &&
++            // The compositor has no more than the sRGB color space.
++            video.hdrMetadataType.is_none() &&
++            video.scalabilityMode.is_none() &&
++            is_type_supported(&video.contentType, MediaStreamType::Video, purpose)
++    });
++    video &&
++        configuration.audio.as_ref().is_none_or(|audio| {
++            audio.spatialRendering != Some(true) &&
++                is_type_supported(&audio.contentType, MediaStreamType::Audio, purpose)
++        })
++}
++
++fn is_type_supported(content_type: &DOMString, kind: MediaStreamType, purpose: Purpose) -> bool {
++    match purpose {
++        Purpose::File => {
++            ServoMedia::get().can_play_type(&content_type.str()) != SupportsMediaType::No
++        },
++        Purpose::MediaSource => MediaSource::parse_type(&content_type.str())
++            .is_ok_and(|media_type| media_type.has_known_codecs()),
++        Purpose::Record => false,
++        Purpose::WebRtc { is_sending } => {
++            let capabilities = ServoMedia::get().webrtc_capabilities(kind);
++            let capabilities = if is_sending {
++                capabilities.sender
++            } else {
++                capabilities.receiver
++            };
++            let content_type = content_type.str();
++            let essence = content_type.split(';').next().unwrap_or_default().trim();
++            capabilities
++                .codecs
++                .iter()
++                .any(|codec| codec.mime_type.eq_ignore_ascii_case(essence))
++        },
++    }
++}
++
++/// <https://w3c.github.io/media-capabilities/#check-encrypted-decoding-support>
++fn to_key_system_configuration(
++    key_system: &MediaCapabilitiesKeySystemConfiguration,
++    configuration: &MediaConfiguration,
++) -> MediaKeySystemConfiguration {
++    let capabilities = |content_type: Option<&DOMString>,
++                        track: Option<&KeySystemTrackConfiguration>| {
++        content_type
++            .map(|content_type| MediaKeySystemMediaCapability {
++                contentType: content_type.clone(),
++                encryptionScheme: track.and_then(|track| track.encryptionScheme.clone()),
++                robustness: track
++                    .map(|track| track.robustness.clone())
++                    .unwrap_or_default(),
++            })
++            .into_iter()
++            .collect()
++    };
++    let content_type = |audio: &AudioConfiguration| audio.contentType.clone();
++    let audio = configuration.audio.as_ref().map(content_type);
++    let video = configuration
++        .video
++        .as_ref()
++        .map(|video| video.contentType.clone());
++    MediaKeySystemConfiguration {
++        audioCapabilities: capabilities(audio.as_ref(), key_system.audio.as_ref()),
++        videoCapabilities: capabilities(video.as_ref(), key_system.video.as_ref()),
++        initDataTypes: if key_system.initDataType.is_empty() {
++            vec![]
++        } else {
++            vec![key_system.initDataType.clone()]
++        },
++        distinctiveIdentifier: key_system.distinctiveIdentifier,
++        persistentState: key_system.persistentState,
++        sessionTypes: key_system.sessionTypes.clone(),
++        label: DOMString::new(),
++    }
++}
++
++impl MediaCapabilitiesMethods<crate::DomTypeHolder> for MediaCapabilities {
++    /// <https://w3c.github.io/media-capabilities/#dom-mediacapabilities-decodinginfo>
++    fn DecodingInfo(
++        &self,
++        cx: &mut CurrentRealm,
++        configuration: &MediaDecodingConfiguration,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        match self.decoding_info(cx, configuration) {
++            Ok((is_supported, key_system_access)) => {
++                let info = RootedTraceableBox::new(MediaCapabilitiesDecodingInfo {
++                    parent: info(is_supported),
++                    configuration: configuration.clone(),
++                    keySystemAccess: key_system_access.map(|access| Dom::from_ref(&*access)),
++                });
++                promise.resolve_native(cx, &info);
++            },
++            Err(error) => promise.reject_error(cx, error),
++        }
++        promise
++    }
++
++    /// <https://w3c.github.io/media-capabilities/#dom-mediacapabilities-encodinginfo>
++    fn EncodingInfo(
++        &self,
++        cx: &mut CurrentRealm,
++        configuration: &MediaEncodingConfiguration,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        let purpose = match configuration.type_ {
++            MediaEncodingType::Record => Purpose::Record,
++            MediaEncodingType::Webrtc => Purpose::WebRtc { is_sending: true },
++        };
++        match validate(&configuration.parent, purpose) {
++            Ok(()) => {
++                let info = MediaCapabilitiesEncodingInfo {
++                    parent: info(is_supported(&configuration.parent, purpose)),
++                    configuration: configuration.clone(),
++                };
++                promise.resolve_native(cx, &info);
++            },
++            Err(error) => promise.reject_error(cx, error),
++        }
++        promise
++    }
++}
+diff --git a/components/script/dom/media/mod.rs b/components/script/dom/media/mod.rs
+index 4e75ab472e9e70f43808091e14ca80b830ef1adc..fb9f1c93011d83b46f6a1e63be7cc13c81db1210 100644
+--- a/components/script/dom/media/mod.rs
++++ b/components/script/dom/media/mod.rs
+@@ -6,6 +6,7 @@ pub(crate) mod blobevent;
+ pub(crate) mod constraints;
+ pub(crate) mod devicechangeevent;
+ pub(crate) mod inputdeviceinfo;
++pub(crate) mod mediacapabilities;
+ pub(crate) mod mediadeviceinfo;
+ pub(crate) mod mediadevices;
+ pub(crate) mod mediaerror;
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index 9f769f517d3f059d91f4cf21ffe158de3aa4e065..2005e80b1437c1fc9c0d3051ed9d6bc7de4b1b3b 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -59,6 +59,7 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
+ use crate::dom::gamepad::Gamepad;
+ use crate::dom::geolocation::Geolocation;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::mediacapabilities::MediaCapabilities;
+ use crate::dom::mediadevices::MediaDevices;
+ use crate::dom::mediakeysystemaccess::MediaKeySystemAccess;
+ use crate::dom::mediasession::MediaSession;
+@@ -183,6 +184,7 @@ pub(crate) struct Navigator {
+     /// Whether [[sharePromise]] is not null.
+     /// <https://w3c.github.io/web-share/#dfn-sharepromise>
+     has_share_promise: Cell<bool>,
++    media_capabilities: MutNullableDom<MediaCapabilities>,
+ }
+ 
+ impl Navigator {
+@@ -214,6 +216,7 @@ impl Navigator {
+             wake_lock: Default::default(),
+             locks: Default::default(),
+             has_share_promise: Default::default(),
++            media_capabilities: Default::default(),
+         }
+     }
+ 
+@@ -905,6 +908,13 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+     ) -> RootedPromise {
+         MediaKeySystemAccess::request(cx, &self.global(), key_system, configurations)
+     }
++
++    /// <https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities>
++    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
++        self.media_capabilities
++            .or_init(|| MediaCapabilities::new(cx, &self.global()))
++    }
++
+     /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+     fn Locks(&self, cx: &mut js::context::JSContext) -> DomRoot<LockManager> {
+         self.locks.or_init(|| LockManager::new(cx, &self.global()))
+diff --git a/components/script/dom/workers/workernavigator.rs b/components/script/dom/workers/workernavigator.rs
+index 6c942ecd4799f68125a8da2f26fdaca0d272c40b..5c6b7beadf89e74ab79868436e482f171c0c3582 100644
+--- a/components/script/dom/workers/workernavigator.rs
++++ b/components/script/dom/workers/workernavigator.rs
+@@ -13,6 +13,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::utils::to_frozen_array;
++use crate::dom::mediacapabilities::MediaCapabilities;
+ use crate::dom::navigator::hardware_concurrency;
+ use crate::dom::navigatorinfo;
+ use crate::dom::permissions::Permissions;
+@@ -31,6 +32,7 @@ pub(crate) struct WorkerNavigator {
+     service_worker: MutNullableDom<ServiceWorkerContainer>,
+     storage: MutNullableDom<StorageManager>,
+     locks: MutNullableDom<LockManager>,
++    media_capabilities: MutNullableDom<MediaCapabilities>,
+     #[cfg(feature = "webgpu")]
+     gpu: MutNullableDom<GPU>,
+ }
+@@ -43,6 +45,7 @@ impl WorkerNavigator {
+             service_worker: Default::default(),
+             storage: Default::default(),
+             locks: Default::default(),
++            media_capabilities: Default::default(),
+             #[cfg(feature = "webgpu")]
+             gpu: Default::default(),
+         }
+@@ -161,6 +164,12 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+         hardware_concurrency()
+     }
+ 
++    /// <https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities>
++    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
++        self.media_capabilities
++            .or_init(|| MediaCapabilities::new(cx, &self.global()))
++    }
++
+     /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+     fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+         self.locks.or_init(|| LockManager::new(cx, &self.global()))
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 4d4f1be009b50ef67ed2d4cd6308ae95588bd9d5..ba615ac84996fe6ef359ae0fb091367e769abb67 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1455,6 +1455,11 @@ DOMInterfaces = {
+     'cx': ['Request', 'Request_', 'Query'],
+ },
+ 
++
++'MediaCapabilities': {
++    'realm': ['DecodingInfo', 'EncodingInfo'],
++},
++
+ 'MediaDevices': {
+     'realm': ['GetDisplayMedia', 'GetUserMedia'],
+     'cx': ['EnumerateDevices'],
+@@ -1573,7 +1578,7 @@ DOMInterfaces = {
+ 'Navigator': {
+     'realm': ['RequestMediaKeySystemAccess', 'Share'],
+     'cx': ['Bluetooth', 'Credentials', 'Clipboard', 'Geolocation', 'Gpu', 'MimeTypes', 'Languages', 'SendBeacon', 'GetServiceWorker', 'Servo',
+-        'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads', 'Locks'],
++        'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads', 'Locks', 'MediaCapabilities'],
+ },
+ 
+ 'Scheduler': {
+@@ -2728,7 +2733,7 @@ DOMInterfaces = {
+ },
+ 
+ 'WorkerNavigator': {
+-    'cx': ['Gpu', 'Languages', 'ServiceWorker', 'Storage', 'Permissions', 'Locks'],
++    'cx': ['Gpu', 'Languages', 'ServiceWorker', 'Storage', 'Permissions', 'Locks', 'MediaCapabilities'],
+ },
+ 
+ 'Worklet': {
+@@ -2924,6 +2929,34 @@ DOMInterfaces = {
+ }
+ 
+ Dictionaries = {
++'VideoConfiguration': {
++    'derives': ['Clone'],
++},
++
++'MediaEncodingConfiguration': {
++    'derives': ['Clone'],
++},
++
++'MediaDecodingConfiguration': {
++    'derives': ['Clone'],
++},
++
++'MediaConfiguration': {
++    'derives': ['Clone'],
++},
++
++'MediaCapabilitiesKeySystemConfiguration': {
++    'derives': ['Clone'],
++},
++
++'KeySystemTrackConfiguration': {
++    'derives': ['Clone'],
++},
++
++'AudioConfiguration': {
++    'derives': ['Clone'],
++},
++
+ 'AudioNodeOptions': {
+     'derives': ['Clone', 'Copy'],
+ },
+diff --git a/components/script_bindings/webidls/MediaCapabilities.webidl b/components/script_bindings/webidls/MediaCapabilities.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..21d0c07e336681f8e1b2e61dd1508bd31324a82e
+--- /dev/null
++++ b/components/script_bindings/webidls/MediaCapabilities.webidl
+@@ -0,0 +1,116 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/media-capabilities/
++
++dictionary MediaConfiguration {
++  VideoConfiguration video;
++  AudioConfiguration audio;
++};
++
++dictionary MediaDecodingConfiguration : MediaConfiguration {
++  required MediaDecodingType type;
++  MediaCapabilitiesKeySystemConfiguration keySystemConfiguration;
++};
++
++dictionary MediaEncodingConfiguration : MediaConfiguration {
++  required MediaEncodingType type;
++};
++
++enum MediaDecodingType {
++  "file",
++  "media-source",
++  "webrtc"
++};
++
++enum MediaEncodingType {
++  "record",
++  "webrtc"
++};
++
++dictionary VideoConfiguration {
++  required DOMString contentType;
++  required unsigned long width;
++  required unsigned long height;
++  required unsigned long long bitrate;
++  required double framerate;
++  boolean hasAlphaChannel;
++  HdrMetadataType hdrMetadataType;
++  ColorGamut colorGamut;
++  TransferFunction transferFunction;
++  DOMString scalabilityMode;
++  boolean spatialScalability;
++};
++
++enum HdrMetadataType {
++  "smpteSt2086",
++  "smpteSt2094-10",
++  "smpteSt2094-40"
++};
++
++enum ColorGamut {
++  "srgb",
++  "p3",
++  "rec2020"
++};
++
++enum TransferFunction {
++  "srgb",
++  "pq",
++  "hlg"
++};
++
++dictionary AudioConfiguration {
++  required DOMString contentType;
++  DOMString channels;
++  unsigned long long bitrate;
++  unsigned long samplerate;
++  boolean spatialRendering;
++};
++
++dictionary MediaCapabilitiesKeySystemConfiguration {
++  required DOMString keySystem;
++  DOMString initDataType = "";
++  MediaKeysRequirement distinctiveIdentifier = "optional";
++  MediaKeysRequirement persistentState = "optional";
++  sequence<DOMString> sessionTypes;
++  KeySystemTrackConfiguration audio;
++  KeySystemTrackConfiguration video;
++};
++
++dictionary KeySystemTrackConfiguration {
++  DOMString robustness = "";
++  DOMString? encryptionScheme = null;
++};
++
++dictionary MediaCapabilitiesInfo {
++  required boolean supported;
++  required boolean smooth;
++  required boolean powerEfficient;
++};
++
++dictionary MediaCapabilitiesDecodingInfo : MediaCapabilitiesInfo {
++  required MediaKeySystemAccess? keySystemAccess;
++  required MediaDecodingConfiguration configuration;
++};
++
++dictionary MediaCapabilitiesEncodingInfo : MediaCapabilitiesInfo {
++  required MediaEncodingConfiguration configuration;
++};
++
++partial interface Navigator {
++  [SameObject, Pref="dom_media_capabilities_enabled"] readonly attribute MediaCapabilities mediaCapabilities;
++};
++
++partial interface WorkerNavigator {
++  [SameObject, Pref="dom_media_capabilities_enabled"] readonly attribute MediaCapabilities mediaCapabilities;
++};
++
++[Exposed=(Window, Worker), Pref="dom_media_capabilities_enabled"]
++interface MediaCapabilities {
++  [NewObject] Promise<MediaCapabilitiesDecodingInfo> decodingInfo(
++      MediaDecodingConfiguration configuration);
++  [NewObject] Promise<MediaCapabilitiesEncodingInfo> encodingInfo(
++      MediaEncodingConfiguration configuration);
++};
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 3c76cff0e933d791278d31e30452afa4da12a0f1..8b5d3d18a6f3c85bd79d6a045480ea66f9db8289 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -52,6 +52,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_encrypted_media_enabled",
+     "dom_media_source_enabled",
+     "dom_screen_capture_enabled",
++    "dom_media_capabilities_enabled",
+     "dom_mediacapture_transform_enabled",
+     "dom_navigation_api_enabled",
+     "dom_navigator_protocol_handlers_enabled",

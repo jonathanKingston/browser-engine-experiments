@@ -1,0 +1,845 @@
+Subject: [PATCH] servo: Support hanging-punctuation
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 87ea20f538cb7a0629a4aa2841a16101b52362e8..e37c9640a94281b9ea91d375b167e2285608ae82 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -137,6 +137,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.grid-template-subgrid-value.enabled",
+         preferences.layout_css_grid_template_subgrid_value_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.hanging-punctuation.enabled",
++        preferences.layout_css_hanging_punctuation_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.has-selector.enabled",
+         preferences.layout_css_has_selector_enabled
+@@ -590,6 +594,8 @@ pub struct Preferences {
+     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
+     pub layout_css_font_variations_enabled: bool,
+     pub layout_css_grid_template_subgrid_value_enabled: bool,
++    /// Enable the `hanging-punctuation` property.
++    pub layout_css_hanging_punctuation_enabled: bool,
+     pub layout_css_has_selector_enabled: bool,
+     /// Enable the `hyphens`, `hyphenate-character` and `hyphenate-limit-chars` properties. There are
+     /// no dictionaries for automatic hyphenation.
+@@ -924,6 +930,7 @@ impl Preferences {
+             layout_css_font_variant_caps_all_values_enabled: false,
+             layout_css_font_variations_enabled: false,
+             layout_css_grid_template_subgrid_value_enabled: false,
++            layout_css_hanging_punctuation_enabled: false,
+             layout_css_has_selector_enabled: false,
+             layout_css_hyphens_enabled: false,
+             layout_css_line_clamp_enabled: false,
+diff --git a/components/layout/flow/inline/hanging_punctuation.rs b/components/layout/flow/inline/hanging_punctuation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ecd9f9fd861996430a73291dd6474b15e9bddfa
+--- /dev/null
++++ b/components/layout/flow/inline/hanging_punctuation.rs
+@@ -0,0 +1,319 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Let punctuation hang outside of the line.
++//! <https://drafts.csswg.org/css-text-3/#hanging-punctuation-property>
++
++use app_units::Au;
++use fonts::ShapedTextSlice;
++use icu_properties::CodePointMapData;
++use icu_properties::props::GeneralCategory;
++use servo_base::text::Utf32CodeUnits;
++use style::Zero;
++use style::properties::ComputedValues;
++use style::values::computed::HangingPunctuation;
++
++use super::inline_box::InlineBoxContainerState;
++use super::line::LineItem;
++use super::overflow_wrap::clusters;
++use super::shaping_queue::trailing_white_space_of;
++use super::text_run::TextRunItem;
++use super::{
++    InlineFormattingContext, InlineFormattingContextLayout, InlineItem,
++    UnbreakableSegmentUnderConstruction,
++};
++use crate::style_ext::{ComputedValuesExt, LayoutStyle};
++
++/// The punctuation at the edges of an [`InlineFormattingContext`] that hangs because it comes
++/// first or last.
++#[derive(Default)]
++pub(super) struct EdgePunctuation {
++    /// The advance of the punctuation that hangs at the start of the first line.
++    pub first: Au,
++    /// The offset in the text of the [`InlineFormattingContext`] after the punctuation that hangs
++    /// at the end of the last line.
++    pub last_end: Option<Utf32CodeUnits>,
++}
++
++/// Punctuation at the end of the content of a line or an unbreakable segment.
++#[derive(Clone, Copy)]
++pub(super) struct TrailingPunctuation {
++    pub advance: Au,
++    /// Whether this only hangs if the line does not have enough space for it.
++    pub is_conditional: bool,
++    /// Whether nothing precedes this in its run.
++    pub is_alone: bool,
++}
++
++fn general_category(character: char) -> GeneralCategory {
++    CodePointMapData::<GeneralCategory>::new().get(character)
++}
++
++fn is_quotation_mark(character: char) -> bool {
++    matches!(character, '"' | '\'')
++}
++
++/// > `first`: An opening bracket or quote at the start of the first formatted line of an element
++/// > hangs. This applies to all characters in the Unicode categories Ps, Pf, Pi, plus the ASCII
++/// > quote marks U+0027 ' APOSTROPHE and U+0022 " QUOTATION MARK.
++///
++/// U+3000 IDEOGRAPHIC SPACE hangs as well.
++fn can_hang_first(character: char) -> bool {
++    character == '\u{3000}' ||
++        is_quotation_mark(character) ||
++        matches!(
++            general_category(character),
++            GeneralCategory::OpenPunctuation |
++                GeneralCategory::InitialPunctuation |
++                GeneralCategory::FinalPunctuation
++        )
++}
++
++/// > `last`: A closing bracket or quote at the end of the last formatted line of an element hangs.
++/// > This applies to all characters in the Unicode categories Pe, Pf, Pi, plus the ASCII quote
++/// > marks.
++fn can_hang_last(character: char) -> bool {
++    is_quotation_mark(character) ||
++        matches!(
++            general_category(character),
++            GeneralCategory::ClosePunctuation |
++                GeneralCategory::InitialPunctuation |
++                GeneralCategory::FinalPunctuation
++        )
++}
++
++/// The stops and commas that hang with `force-end` and `allow-end`.
++fn is_stop_or_comma(character: char) -> bool {
++    matches!(
++        character,
++        ',' | '.' |
++            '\u{060C}' |
++            '\u{06D4}' |
++            '\u{3001}' |
++            '\u{3002}' |
++            '\u{FF0C}' |
++            '\u{FF0E}' |
++            '\u{FE50}' |
++            '\u{FE51}' |
++            '\u{FE52}' |
++            '\u{FF61}' |
++            '\u{FF64}'
++    )
++}
++
++/// The last character of a run and its advance, without the white space after it. There is none if
++/// the character is a part of something larger, such as a ligature.
++fn last_character(
++    run: &ShapedTextSlice,
++    text: &str,
++    style: &ComputedValues,
++) -> Option<(char, Au, Utf32CodeUnits)> {
++    let (white_space, _) = trailing_white_space_of(text, style);
++    let end = run.character_count() - white_space.hangable - white_space.removable;
++    let (_, _, advance) = clusters(run, text).find(|(_, offset, _)| *offset == end)?;
++    let last = usize::from(end).checked_sub(1)?;
++    Some((text.chars().nth(last)?, advance, end))
++}
++
++fn has_edge(style: &LayoutStyle, ifc_style: &ComputedValues, is_start: bool) -> bool {
++    let writing_mode = ifc_style.writing_mode;
++    let zero = Au::zero();
++    let edges = style.padding(writing_mode).percentages_relative_to(zero) +
++        style.border_width(writing_mode) +
++        style
++            .style()
++            .margin(writing_mode)
++            .percentages_relative_to(zero)
++            .auto_is(Au::zero);
++    !if is_start {
++        edges.inline_start
++    } else {
++        edges.inline_end
++    }
++    .is_zero()
++}
++
++impl InlineFormattingContext {
++    /// Find the punctuation that hangs due to `hanging-punctuation: first` and `last`. An edge of
++    /// an inline box that takes up space keeps it from hanging.
++    pub(super) fn edge_punctuation(&self, style: &ComputedValues) -> EdgePunctuation {
++        let mut result = EdgePunctuation::default();
++        if self.is_ruby_annotation || self.is_single_line_text_input {
++            return result;
++        }
++        if self.has_first_formatted_line {
++            result.first = self.first_punctuation(style).unwrap_or_default();
++        }
++        result.last_end = self.last_punctuation(style);
++        result
++    }
++
++    fn first_punctuation(&self, style: &ComputedValues) -> Option<Au> {
++        for item in &self.inline_items {
++            match item {
++                InlineItem::StartInlineBox(inline_box) => {
++                    if has_edge(&inline_box.borrow().layout_style(), style, true) {
++                        return None;
++                    }
++                },
++                InlineItem::EndInlineBox(..) |
++                InlineItem::OutOfFlowFloatBox(..) |
++                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) => {},
++                InlineItem::TextRun(text_run) => {
++                    let text_run = text_run.borrow();
++                    let style = text_run.inline_styles().style.borrow();
++                    if text_run.items.is_empty() {
++                        continue;
++                    }
++                    if !hanging_punctuation(&style).contains(HangingPunctuation::FIRST) {
++                        return None;
++                    }
++                    for item in &text_run.items {
++                        let TextRunItem::TextSegment(segment) = item else {
++                            return None;
++                        };
++                        if segment.combination.is_some() {
++                            return None;
++                        }
++                        let mut run_text = segment.run_text(self);
++                        let mut start = segment.character_range.start;
++                        for run in &segment.runs {
++                            let text = run_text(start, run.character_count());
++                            start += run.character_count();
++                            if run.all_removable() {
++                                continue;
++                            }
++                            if !text.starts_with(can_hang_first) {
++                                return None;
++                            }
++                            let (_, characters, advance) = clusters(run, text).next()?;
++                            return (characters == Utf32CodeUnits(1)).then_some(advance);
++                        }
++                    }
++                },
++                _ => return None,
++            }
++        }
++        None
++    }
++
++    fn last_punctuation(&self, style: &ComputedValues) -> Option<Utf32CodeUnits> {
++        for item in self.inline_items.iter().rev() {
++            match item {
++                InlineItem::EndInlineBox(inline_box) => {
++                    if has_edge(&inline_box.borrow().layout_style(), style, false) {
++                        return None;
++                    }
++                },
++                InlineItem::StartInlineBox(..) |
++                InlineItem::OutOfFlowFloatBox(..) |
++                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) => {},
++                InlineItem::TextRun(text_run) => {
++                    let text_run = text_run.borrow();
++                    let style = text_run.inline_styles().style.borrow();
++                    if text_run.items.is_empty() {
++                        continue;
++                    }
++                    if !hanging_punctuation(&style).contains(HangingPunctuation::LAST) {
++                        return None;
++                    }
++                    for item in text_run.items.iter().rev() {
++                        let TextRunItem::TextSegment(segment) = item else {
++                            return None;
++                        };
++                        if segment.combination.is_some() {
++                            return None;
++                        }
++                        let mut end = segment.character_range.end;
++                        for run in segment.runs.iter().rev() {
++                            let start = end - run.character_count();
++                            if !run.has_non_hangable_non_removable_content() {
++                                end = start;
++                                continue;
++                            }
++                            let text = segment.run_text(self)(start, run.character_count());
++                            let (character, _, offset) = last_character(run, text, &style)?;
++                            return can_hang_last(character).then_some(start + offset);
++                        }
++                    }
++                },
++                _ => return None,
++            }
++        }
++        None
++    }
++}
++
++pub(super) fn hanging_punctuation(style: &ComputedValues) -> HangingPunctuation {
++    style.get_inherited_text().hanging_punctuation
++}
++
++impl EdgePunctuation {
++    /// The punctuation that can hang if a line ends after this run, which starts at the given
++    /// offset in the text of the [`InlineFormattingContext`].
++    pub(super) fn after_run(
++        &self,
++        run: &ShapedTextSlice,
++        text: &str,
++        start: Utf32CodeUnits,
++        style: &ComputedValues,
++    ) -> Option<TrailingPunctuation> {
++        if !run.has_non_hangable_non_removable_content() {
++            return None;
++        }
++        let (character, advance, offset) = last_character(run, text, style)?;
++        let property = hanging_punctuation(style);
++        let hangs_last = self.last_end == Some(start + offset);
++        let hangs_at_end = is_stop_or_comma(character) &&
++            property.intersects(HangingPunctuation::FORCE_END | HangingPunctuation::ALLOW_END);
++        (hangs_last || hangs_at_end).then(|| TrailingPunctuation {
++            advance,
++            is_conditional: !hangs_last && property.contains(HangingPunctuation::ALLOW_END),
++            is_alone: offset == Utf32CodeUnits(1),
++        })
++    }
++}
++
++impl InlineFormattingContextLayout<'_> {
++    /// If the current segment ends with the run that was just laid out, note the punctuation in it
++    /// that can hang.
++    pub(super) fn set_trailing_punctuation(&mut self, punctuation: Option<TrailingPunctuation>) {
++        let Some(punctuation) = punctuation else {
++            return;
++        };
++        // An edge directly before the punctuation keeps it from hanging, too.
++        if punctuation.is_alone &&
++            matches!(
++                self.current_line_segment.line_items.iter().nth_back(1),
++                Some(LineItem::InlineStartBoxPaddingBorderMargin(state))
++                    if state.has_pbm_inline_start()
++            )
++        {
++            return;
++        }
++        self.current_line_segment.trailing_punctuation = Some(punctuation);
++        self.current_line_segment.follows_trailing_punctuation = true;
++    }
++
++    /// An edge of an inline box that takes up space keeps the punctuation before it from hanging.
++    /// The start of a box only matters if the box is empty. If not, its contents follow.
++    pub(super) fn note_edges_after_punctuation(&mut self, finished_box: &InlineBoxContainerState) {
++        let is_empty = matches!(
++            self.current_line_segment.line_items.last(),
++            Some(LineItem::InlineStartBoxPaddingBorderMargin(state))
++                if state.identifier == finished_box.identifier
++        );
++        if finished_box.has_pbm_inline_end() || is_empty && finished_box.has_pbm_inline_start() {
++            self.current_line_segment.discard_trailing_punctuation();
++        }
++    }
++}
++
++impl UnbreakableSegmentUnderConstruction {
++    /// The punctuation before something that has just been added is not at the end any more.
++    pub(super) fn discard_trailing_punctuation(&mut self) {
++        self.trailing_punctuation = None;
++        self.follows_trailing_punctuation = true;
++    }
++}
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 85458b825b25bb950758dfec07ac4c74d38c7e9b..24022fd18c7434fbf1174fdb36db9d3c7de41fa9 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -72,6 +72,7 @@ mod autospace;
+ pub mod construct;
+ pub(super) mod first_line;
+ mod full_width;
++mod hanging_punctuation;
+ mod hyphens;
+ pub mod inline_box;
+ pub mod line;
+@@ -103,6 +104,7 @@ use bitflags::bitflags;
+ use construct::InlineFormattingContextBuilder;
+ use first_line::{FirstLineContents, FirstLineLayout, FirstLineStyles};
+ use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, TypographicMode};
++use hanging_punctuation::{EdgePunctuation, TrailingPunctuation, hanging_punctuation};
+ use hyphens::Hyphen;
+ use icu_locale_core::LanguageIdentifier;
+ use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
+@@ -585,6 +587,9 @@ struct LineUnderConstruction {
+ 
+     /// The hyphen to show if there is a soft wrap at the end of this line.
+     hyphen: Option<Hyphen>,
++
++    /// The punctuation at the end of the content of this line, if it can hang.
++    trailing_punctuation: Option<TrailingPunctuation>,
+ }
+ 
+ impl LineUnderConstruction {
+@@ -603,6 +608,7 @@ impl LineUnderConstruction {
+             trailing_hangable_white_space: Au::zero(),
+             trailing_removable_white_space: Au::zero(),
+             hyphen: None,
++            trailing_punctuation: None,
+         }
+     }
+ 
+@@ -712,6 +718,24 @@ impl LineUnderConstruction {
+         }
+     }
+ 
++    /// The advance of the punctuation that hangs at the end of this line, before the given amount
++    /// of white space that hangs, too.
++    fn hanging_punctuation_advance(
++        &self,
++        available_inline_size: Au,
++        hanging_white_space: Au,
++    ) -> Au {
++        match self.trailing_punctuation {
++            Some(punctuation)
++                if !punctuation.is_conditional ||
++                    self.inline_position - hanging_white_space > available_inline_size =>
++            {
++                punctuation.advance
++            },
++            _ => Au::zero(),
++        }
++    }
++
+     /// Count the number of justification opportunities in this line.
+     fn count_justification_opportunities(&self) -> usize {
+         let mut saw_content = false;
+@@ -991,6 +1015,12 @@ struct UnbreakableSegmentUnderConstruction {
+ 
+     /// The hyphen to show if there is a soft wrap after this segment.
+     hyphen: Option<Hyphen>,
++
++    /// The punctuation at the end of the content of this segment, if it can hang.
++    trailing_punctuation: Option<TrailingPunctuation>,
++
++    /// Whether this segment has something that keeps punctuation before it from hanging.
++    follows_trailing_punctuation: bool,
+ }
+ 
+ impl UnbreakableSegmentUnderConstruction {
+@@ -1009,6 +1039,8 @@ impl UnbreakableSegmentUnderConstruction {
+             trailing_removable_white_space: Au::zero(),
+             incorporates_trailing_white_space: false,
+             hyphen: None,
++            trailing_punctuation: None,
++            follows_trailing_punctuation: false,
+         }
+     }
+ 
+@@ -1022,6 +1054,8 @@ impl UnbreakableSegmentUnderConstruction {
+         self.trailing_removable_white_space = Au::zero();
+         self.incorporates_trailing_white_space = false;
+         self.hyphen = None;
++        self.trailing_punctuation = None;
++        self.follows_trailing_punctuation = false;
+     }
+ 
+     /// Push a single line item to this segment.
+@@ -1168,6 +1202,9 @@ struct InlineFormattingContextLayout<'layout_data> {
+     ifc: &'layout_data InlineFormattingContext,
+     indents: LineIndents,
+ 
++    /// The punctuation that hangs because it comes first or last.
++    edge_punctuation: EdgePunctuation,
++
+     /// How many paragraphs ended before the current line.
+     paragraph_index: usize,
+ 
+@@ -1444,6 +1481,7 @@ impl InlineFormattingContextLayout<'_> {
+             .max_assign(&inline_box_state.base.nested_strut_block_sizes);
+ 
+         self.leave_wrap_box(&inline_box_state.base.style);
++        self.note_edges_after_punctuation(&inline_box_state);
+ 
+         // If the inline box that we just finished had any content at all, we want to propagate
+         // the `white-space` property of its parent to future inline children. This is because
+@@ -1515,6 +1553,10 @@ impl InlineFormattingContextLayout<'_> {
+                 self.available_line_space(),
+                 last_line_or_forced_line_break,
+             );
++        // This hangs before the white space does.
++        hanging_white_space += self
++            .current_line
++            .hanging_punctuation_advance(self.available_line_space(), hanging_white_space);
+ 
+         if self.remaining_lines == Some(0) && self.place_block_ellipsis() {
+             hanging_white_space = Au::zero();
+@@ -2365,6 +2407,7 @@ impl InlineFormattingContextLayout<'_> {
+             self.current_line_segment.trailing_hangable_white_space = Au::zero();
+             self.current_line_segment.trailing_removable_white_space = Au::zero();
+             self.current_line_segment.incorporates_trailing_white_space = true;
++            self.current_line_segment.discard_trailing_punctuation();
+         }
+ 
+         if segment_flags.contains(SegmentContentFlags::Contentful) {
+@@ -2441,10 +2484,18 @@ impl InlineFormattingContextLayout<'_> {
+                 .current_line
+                 .tentative_hanging_and_removable_white_space_advance();
+         }
++        let trailing_punctuation = if self.current_line_segment.follows_trailing_punctuation {
++            self.current_line_segment.trailing_punctuation
++        } else {
++            self.current_line.trailing_punctuation
++        };
++        let hanging_punctuation =
++            trailing_punctuation.map_or_else(Au::zero, |punctuation| punctuation.advance);
+         let inline = self.current_line.inline_position +
+             self.current_line_segment.inline_size +
+             self.cloneable_inline_box_pbm_size.end -
+             hanging_and_removable_whitespace -
++            hanging_punctuation -
+             self.current_line_segment.trailing_inline_box_start_size();
+ 
+         LogicalVec2 {
+@@ -2626,6 +2677,9 @@ impl InlineFormattingContextLayout<'_> {
+             new_hangable_space += old_hangable_space;
+         }
+ 
++        if self.current_line_segment.follows_trailing_punctuation {
++            self.current_line.trailing_punctuation = self.current_line_segment.trailing_punctuation;
++        }
+         self.current_line.trailing_hangable_white_space = new_hangable_space;
+         self.current_line.trailing_removable_white_space = new_removable_space;
+ 
+@@ -2905,7 +2959,11 @@ impl InlineFormattingContext {
+         *self.shared_inline_styles.selected.borrow_mut() = node.selected_style(context);
+     }
+ 
+-    fn line_indents(&self, containing_block: IndefiniteContainingBlock) -> LineIndents {
++    fn line_indents(
++        &self,
++        containing_block: IndefiniteContainingBlock,
++        edge_punctuation: &EdgePunctuation,
++    ) -> LineIndents {
+         if self.is_ruby_annotation {
+             return LineIndents::new(Au::zero(), false, false, false);
+         }
+@@ -2913,12 +2971,14 @@ impl InlineFormattingContext {
+         let length = indent
+             .length
+             .to_used_value(containing_block.inline_size().unwrap_or_default());
+-        LineIndents::new(
++        let mut indents = LineIndents::new(
+             length,
+             self.has_first_formatted_line,
+             indent.each_line,
+             indent.hanging,
+-        )
++        );
++        indents.first -= edge_punctuation.first;
++        indents
+     }
+ 
+     #[expect(clippy::too_many_arguments)]
+@@ -2981,7 +3041,12 @@ impl InlineFormattingContext {
+             Some(line_clamp) => line_clamp.remaining_lines(),
+             None => self.line_limit(style, container_flags),
+         };
+-        let indents = self.line_indents(containing_block.into());
++        let edge_punctuation = self
++            .first_line
++            .as_deref()
++            .unwrap_or(self)
++            .edge_punctuation(style);
++        let indents = self.line_indents(containing_block.into(), &edge_punctuation);
+         let mut layout = InlineFormattingContextLayout {
+             positioning_context,
+             placement_state,
+@@ -2995,6 +3060,7 @@ impl InlineFormattingContext {
+                 block: Au::zero(),
+             }),
+             indents,
++            edge_punctuation,
+             root_nesting_level: match (&self.first_line, &first_line_style) {
+                 (Some(first_line), Some(first_line_style)) => {
+                     let mut state = root_nesting_level(first_line_style, &first_line.default_font);
+@@ -4103,6 +4169,10 @@ struct ContentSizesComputation<'layout_data> {
+     paragraph: ContentSizes,
+     current_line: ContentSizes,
+     indents: LineIndents,
++    /// The punctuation that hangs because it comes first or last.
++    edge_punctuation: EdgePunctuation,
++    /// Punctuation counted only if other content or an edge of an inline box follows.
++    pending_punctuation: ContentSizes,
+     /// Indent and whitespace counted only if another inline follows.
+     pending_whitespace: ContentSizes,
+     /// The size of the hyphen to show if the line breaks here.
+@@ -4226,6 +4296,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+             InlineItem::EndInlineBox(..) => {
+                 let length = self.ending_inline_pbm_stack.pop().unwrap_or_else(Au::zero);
+                 self.commit_pending_opening_pbm_for_inline_boxes();
++                if !length.is_zero() {
++                    self.current_line += mem::take(&mut self.pending_punctuation);
++                }
+                 self.add_inline_size(length);
+                 self.add_ruby_advance(length);
+                 self.text_wrap_mode_stack.pop();
+@@ -4326,9 +4399,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+ 
+         // Only anywhere affects min-content. Keep break-word identical
+         // to normal for intrinsic sizing.
+-        let mut run_text = (overflow_wrap::effective_overflow_wrap(parent_style) ==
+-            style::values::computed::OverflowWrap::Anywhere)
+-            .then(|| segment.run_text(ifc));
++        let break_anywhere = overflow_wrap::effective_overflow_wrap(parent_style) ==
++            style::values::computed::OverflowWrap::Anywhere;
++        let hangs_punctuation = !hanging_punctuation(parent_style).is_empty();
++        let mut run_text = (break_anywhere || hangs_punctuation).then(|| segment.run_text(ifc));
+         let mut character_start = segment.character_range.start;
+         let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap;
+ 
+@@ -4376,11 +4450,25 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+             let hangable_advance = run.hangable_advance();
+             if run.has_non_hangable_non_removable_content() {
+                 let mut content_advance = advance - removable_advance - hangable_advance;
+-                if let Some(run_text) = &mut run_text {
++                let text = run_text.as_mut().map_or("", |run_text| {
++                    run_text(character_start, run.character_count())
++                });
++                let punctuation = hangs_punctuation
++                    .then(|| {
++                        self.edge_punctuation
++                            .after_run(run, text, character_start, parent_style)
++                    })
++                    .flatten()
++                    .filter(|punctuation| {
++                        !punctuation.is_alone || self.pending_opening_pbm_for_inline_boxes.is_zero()
++                    });
++                if let Some(punctuation) = punctuation {
++                    content_advance -= punctuation.advance;
++                }
++                if break_anywhere {
+                     if self.had_content_yet_for_min_content {
+                         self.line_break_opportunity();
+                     }
+-                    let text = run_text(character_start, run.character_count());
+                     let (trailing, _) = shaping_queue::trailing_white_space_of(text, parent_style);
+                     let content_end =
+                         run.character_count() - trailing.hangable - trailing.removable;
+@@ -4398,6 +4486,16 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+                 self.commit_pending_opening_pbm_for_inline_boxes();
+                 self.commit_pending_whitespace();
+                 self.add_inline_size(content_advance);
++                if let Some(punctuation) = punctuation {
++                    // Like white space, this counts for the max-content size if it hangs
++                    // conditionally.
++                    self.pending_punctuation.min_content = punctuation.advance;
++                    if punctuation.is_conditional {
++                        self.current_line.max_content += punctuation.advance;
++                    } else {
++                        self.pending_punctuation.max_content = punctuation.advance;
++                    }
++                }
+             }
+             character_start += run.character_count();
+ 
+@@ -4496,6 +4594,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+         // it needs to either hang or be removed. If that isn't the case,
+         // `commit_pending_whitespace()` should be called first.
+         self.pending_whitespace.min_content = self.indents.after_soft_wrap;
++        self.pending_punctuation.min_content = Au::zero();
+         let current_min_content =
+             mem::take(&mut self.current_line.min_content) + mem::take(&mut self.pending_hyphen);
+         if !self.had_content_yet_for_min_content ||
+@@ -4517,6 +4616,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+ 
+         // Repeat the same logic as `line_break_opportunity()`, but now for max-content sizes.
+         self.pending_whitespace = self.indents.after_forced_break.into();
++        self.pending_punctuation = ContentSizes::zero();
+         let current_max_content = mem::take(&mut self.current_line.max_content);
+         if !self.had_content_yet_for_max_content ||
+             self.contributing_lines.finish_max_content_line()
+@@ -4527,6 +4627,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+     }
+ 
+     fn commit_pending_whitespace(&mut self) {
++        self.current_line += mem::take(&mut self.pending_punctuation);
+         self.current_line += mem::take(&mut self.pending_whitespace);
+         self.pending_hyphen = Au::zero();
+         self.had_content_yet_for_min_content = true;
+@@ -4631,13 +4732,17 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
+         constraint_space: &'layout_data ConstraintSpace,
+         contributing_lines: ContributingLines,
+     ) -> InlineContentSizesResult {
+-        let indents = inline_formatting_context.line_indents(constraint_space.into());
++        let edge_punctuation = inline_formatting_context.edge_punctuation(constraint_space.style);
++        let indents =
++            inline_formatting_context.line_indents(constraint_space.into(), &edge_punctuation);
+         Self {
+             layout_context,
+             constraint_space,
+             paragraph: ContentSizes::zero(),
+             current_line: indents.first.into(),
+             indents,
++            edge_punctuation,
++            pending_punctuation: ContentSizes::zero(),
+             pending_whitespace: ContentSizes::zero(),
+             pending_hyphen: Au::zero(),
+             pending_opening_pbm_for_inline_boxes: Au::zero(),
+diff --git a/components/layout/flow/inline/overflow_wrap.rs b/components/layout/flow/inline/overflow_wrap.rs
+index e2b4df20ae806b28ca6b779bba93c85b01a2baa4..60918589a7b8bcd1af9094bbde23fbe7b8978238 100644
+--- a/components/layout/flow/inline/overflow_wrap.rs
++++ b/components/layout/flow/inline/overflow_wrap.rs
+@@ -15,6 +15,7 @@ use style::computed_values::word_break::T as WordBreak;
+ use style::properties::ComputedValues;
+ use style::values::computed::OverflowWrap;
+ 
++use super::hanging_punctuation::TrailingPunctuation;
+ use super::line::LineItem;
+ use super::shaping_queue::trailing_white_space_of;
+ use super::{
+@@ -122,8 +123,15 @@ impl InlineFormattingContextLayout<'_> {
+         self.current_line.replace_placement_among_floats(placement);
+     }
+ 
+-    pub(super) fn needs_emergency_break(&mut self, run: &ShapedTextSlice) -> bool {
+-        let advance = run.total_advance() - run.removable_advance() - run.hangable_advance();
++    pub(super) fn needs_emergency_break(
++        &mut self,
++        run: &ShapedTextSlice,
++        punctuation: Option<TrailingPunctuation>,
++    ) -> bool {
++        let advance = run.total_advance() -
++            run.removable_advance() -
++            run.hangable_advance() -
++            punctuation.map_or_else(Au::zero, |punctuation| punctuation.advance);
+         run.has_non_hangable_non_removable_content() && self.advance_needs_emergency_break(advance)
+     }
+ 
+@@ -167,6 +175,7 @@ impl InlineFormattingContextLayout<'_> {
+         text_run: &TextRun,
+         info: &FontAndScriptInfo,
+         start: Utf32CodeUnits,
++        punctuation: Option<TrailingPunctuation>,
+     ) {
+         let style = text_run.inline_styles().style.borrow();
+         let (trailing, _) = trailing_white_space_of(text, &style);
+@@ -198,7 +207,9 @@ impl InlineFormattingContextLayout<'_> {
+             if offset > content_end {
+                 break;
+             }
+-            if width + advance > self.space_for_text() &&
++            let hangs = offset == content_end && punctuation.is_some();
++            if !hangs &&
++                width + advance > self.space_for_text() &&
+                 (last_break.is_some() || self.current_line_segment.has_content)
+             {
+                 if let Some((byte, character)) = last_break {
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index d946a4123eda423210d46f7e0d8d8e18505d452e..0c1812e9f585d7082d8878893f3e7a2e0152dcfd 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -38,6 +38,7 @@ use unicode_bidi::Level;
+ use unicode_script::Script;
+ 
+ use super::autospace::{AutoSpace, AutoSpaceState};
++use super::hanging_punctuation::hanging_punctuation;
+ use super::text_combine::TextCombination;
+ use super::{InlineFormattingContextLayout, SharedInlineStyles};
+ use crate::ArcRefCell;
+@@ -332,10 +333,11 @@ impl TextRunSegment {
+             return;
+         }
+ 
+-        let mut run_text = (super::overflow_wrap::effective_overflow_wrap(
+-            &text_run.inline_styles().style.borrow(),
+-        ) != style::values::computed::OverflowWrap::Normal)
+-            .then(|| self.run_text(ifc.ifc));
++        let style = text_run.inline_styles().style.borrow();
++        let wraps_anywhere = super::overflow_wrap::effective_overflow_wrap(&style) !=
++            style::values::computed::OverflowWrap::Normal;
++        let hangs_punctuation = !hanging_punctuation(&style).is_empty();
++        let mut run_text = (wraps_anywhere || hangs_punctuation).then(|| self.run_text(ifc.ifc));
+         let mut character_range_start = self.character_range.start;
+         for (run_index, run) in self.runs.iter().enumerate() {
+             let new_character_range_end = character_range_start + run.character_count();
+@@ -379,11 +381,24 @@ impl TextRunSegment {
+ 
+             let run_start = text_run.run_data.character_range_in_ifc_text.start;
+             let range = character_range_start - run_start..new_character_range_end - run_start;
+-            if let Some(run_text) = &mut run_text &&
+-                ifc.needs_emergency_break(run)
+-            {
+-                let slice_text = run_text(character_range_start, run.character_count());
+-                ifc.wrap_overflowing_slice(run, slice_text, text_run, &self.info, range.start);
++            let slice_text = run_text.as_mut().map_or("", |run_text| {
++                run_text(character_range_start, run.character_count())
++            });
++            let punctuation = hangs_punctuation
++                .then(|| {
++                    ifc.edge_punctuation
++                        .after_run(run, slice_text, character_range_start, &style)
++                })
++                .flatten();
++            if wraps_anywhere && ifc.needs_emergency_break(run, punctuation) {
++                ifc.wrap_overflowing_slice(
++                    run,
++                    slice_text,
++                    text_run,
++                    &self.info,
++                    range.start,
++                    punctuation,
++                );
+             } else {
+                 ifc.push_shaped_text_slice_to_unbreakable_segment(
+                     run.clone(),
+@@ -392,6 +407,7 @@ impl TextRunSegment {
+                     range,
+                 );
+             }
++            ifc.set_trailing_punctuation(punctuation);
+             self.add_hyphen_after_run(run_index, text_run, ifc);
+ 
+             character_range_start = new_character_range_end;
+@@ -472,11 +488,21 @@ impl TextRunSegment {
+ 
+         let run_start = text_run.run_data.character_range_in_ifc_text.start;
+         let range = resume_at_character - run_start..character_range.end - run_start;
+-        if ifc.needs_emergency_break(&rest) {
+-            ifc.wrap_overflowing_slice(&rest, text, text_run, &self.info, range.start);
++        let punctuation = {
++            let style = text_run.inline_styles().style.borrow();
++            (!hanging_punctuation(&style).is_empty())
++                .then(|| {
++                    ifc.edge_punctuation
++                        .after_run(&rest, text, resume_at_character, &style)
++                })
++                .flatten()
++        };
++        if ifc.needs_emergency_break(&rest, punctuation) {
++            ifc.wrap_overflowing_slice(&rest, text, text_run, &self.info, range.start, punctuation);
+         } else {
+             ifc.push_shaped_text_slice_to_unbreakable_segment(rest, text_run, &self.info, range);
+         }
++        ifc.set_trailing_punctuation(punctuation);
+     }
+ 
+     pub(super) fn run_ends_with_soft_hyphen(&self, run_index: usize) -> bool {
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 6d1564cff1b92e9640b624193546fa167ca361d2..6f6eab8d181ec0302e154b32e999cdeba36bb3a4 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -89,6 +89,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_font_variant_caps_all_values_enabled",
+     "layout_css_font_variations_enabled",
+     "layout_css_grid_template_subgrid_value_enabled",
++    "layout_css_hanging_punctuation_enabled",
+     "layout_css_has_selector_enabled",
+     "layout_css_hyphens_enabled",
+     "layout_css_line_clamp_enabled",

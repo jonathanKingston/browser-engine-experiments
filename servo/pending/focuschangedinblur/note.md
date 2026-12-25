@@ -1,1 +1,0 @@
-**Keep the focus that a `blur` listener sets.** When a listener focuses an element while another one gets the focus, the last request wins, as in other browsers. The first one no longer took the focus back without events. Send upstream.

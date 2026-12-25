@@ -1,1 +1,0 @@
-**Match `:user-valid` in the whole radio group.** A click on one radio button only marked that button as changed by the user. The others in the group change as well, so `:user-valid` and `:user-invalid` now apply to all of them. Drop when upstream marks the whole group.

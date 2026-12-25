@@ -1,1 +1,0 @@
-**Take an `Origin` from a message event.** `Origin.from()` now accepts a `MessageEvent` and an `ExtendableMessageEvent` that a script did not create, and gives the origin of the sender, also when it is opaque.

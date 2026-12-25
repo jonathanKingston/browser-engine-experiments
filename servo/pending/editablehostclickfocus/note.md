@@ -1,1 +1,0 @@
-**Focus the editing host when its slotted contents are clicked.** With a shadow tree on an editing host, a click on its contents could focus an element in that tree, and then nothing could be typed. Fixes `click-focus-slot-ancestor.html`. Send upstream.

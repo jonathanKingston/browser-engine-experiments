@@ -1,1 +1,0 @@
-**Wrap the last word before a forced break.** A word that didn’t fit stayed on the line if a `<br>` or the end came next in a container that doesn’t wrap, although an element inside it does. Drop when upstream does this.

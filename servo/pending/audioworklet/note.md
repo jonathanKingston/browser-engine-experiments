@@ -1,1 +1,0 @@
-**Add `AudioWorklet`,** behind `dom_audioworklet_enabled`. The processors run on one thread for each context. The rendering thread waits for them, and microtasks run once at the end of each render quantum. A processor that throws makes its node silent and fires `processorerror`. See [the results](../../notes/safari-gap-media.md#web-audio).

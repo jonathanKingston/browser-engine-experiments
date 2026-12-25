@@ -1,0 +1,183 @@
+Subject: [PATCH] servo: Hide what a style sheet of another origin loads
+
+diff --git a/components/script/css/stylesheet_loader.rs b/components/script/css/stylesheet_loader.rs
+index 4654ce901419640bdb51b44eeb8d4f2dea637644..055a8f9e1db1f2f5b3e03a52d53a3be6f6324547 100644
+--- a/components/script/css/stylesheet_loader.rs
++++ b/components/script/css/stylesheet_loader.rs
+@@ -8,7 +8,7 @@ use std::io::{Read, Seek, Write};
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use bytes::{Bytes, BytesMut};
+-use cssparser::SourceLocation;
++use cssparser::{ParseError, Parser, SourceLocation, Token};
+ use encoding_rs::Encoding;
+ use js::context::JSContext;
+ use net_traits::mime_classifier::MimeClassifier;
+@@ -107,6 +107,36 @@ pub(crate) enum StylesheetContextSource {
+     Import(Arc<Locked<ImportRule>>),
+ }
+ 
++/// Collect the URLs in the source of a style sheet that script can't read. An invalid URL and one
++/// in a rule that does not apply do no harm, because nothing requests them.
++fn collect_urls(input: &mut Parser<'_>, urls: &mut Vec<String>) {
++    let mut in_import_rule = false;
++    while let Ok(token) = input.next().cloned() {
++        match &token {
++            Token::UnquotedUrl(url) => urls.push(url.to_string()),
++            Token::QuotedString(url) if in_import_rule => urls.push(url.to_string()),
++            Token::Function(name) if name.eq_ignore_ascii_case("url") => {
++                let _ = input.parse_nested_block(|input| -> Result<(), ParseError<()>> {
++                    urls.push(input.expect_string()?.to_string());
++                    Ok(())
++                });
++            },
++            Token::Function(_) |
++            Token::ParenthesisBlock |
++            Token::SquareBracketBlock |
++            Token::CurlyBracketBlock => {
++                let _ = input.parse_nested_block(|input| -> Result<(), ParseError<()>> {
++                    collect_urls(input, urls);
++                    Ok(())
++                });
++            },
++            _ => {},
++        }
++        in_import_rule =
++            matches!(&token, Token::AtKeyword(name) if name.eq_ignore_ascii_case("import"));
++    }
++}
++
+ /// The context required for asynchronously loading an external stylesheet.
+ struct StylesheetContext {
+     /// The id associated with this [`StylesheetContext`]. This is used to uniquely identify
+@@ -413,9 +443,13 @@ impl FetchResponseListener for StylesheetContext {
+         status: Result<(), NetworkError>,
+         timing: ResourceFetchTiming,
+     ) {
+-        network_listener::submit_timing(cx, global, &self, &status, &timing);
+-
+         let document = self.document.root();
++        if !matches!(self.source, StylesheetContextSource::Import(_)) ||
++            !document.is_url_of_opaque_stylesheet(&self.url)
++        {
++            network_listener::submit_timing(cx, global, &self, &status, &timing);
++        }
++
+         let Some(metadata) = self.metadata.as_ref() else {
+             // Like in other browsers, script can't read the empty style sheet after a network error.
+             self.origin_clean = false;
+@@ -465,6 +499,17 @@ impl FetchResponseListener for StylesheetContext {
+             return;
+         }
+ 
++        // The timing of what the style sheet requests would tell script what is in it.
++        if !self.origin_clean {
++            let source = String::from_utf8_lossy(&self.data);
++            let mut urls = Vec::new();
++            collect_urls(&mut Parser::new(&source), &mut urls);
++            document.add_urls_of_opaque_stylesheet(
++                urls.iter()
++                    .filter_map(|url| metadata.final_url.join(url).ok()),
++            );
++        }
++
+         if document.window().unminify_css() {
+             self.unminify_css(metadata.final_url.clone());
+         }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 09a4f5061e0fa5a6e652cfa598ac3c43c4f9ca6a..b0ba142c4562e6b68e9a675a7a5822de75573714 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -680,6 +680,10 @@ pub(crate) struct Document {
+     /// <https://html.spec.whatwg.org/multipage/#script-blocking-style-sheet-set>
+     /// > A Document has a script-blocking style sheet set, which is an ordered set, initially empty.
+     script_blocking_stylesheet_set: DomRefCell<IndexSet<StylesheetContextId>>,
++    /// The URLs in style sheets of other origins that script can't read. A request for one of
++    /// them is not reported to script.
++    #[no_trace]
++    opaque_stylesheet_urls: DomRefCell<FxHashSet<ServoUrl>>,
+     /// Number of elements that block the rendering of the page.
+     /// <https://html.spec.whatwg.org/multipage/#implicitly-potentially-render-blocking>
+     render_blocking_element_count: Cell<u32>,
+@@ -3252,6 +3256,21 @@ impl Document {
+             .shift_remove(&id);
+     }
+ 
++    pub(crate) fn add_urls_of_opaque_stylesheet(&self, urls: impl Iterator<Item = ServoUrl>) {
++        self.opaque_stylesheet_urls
++            .borrow_mut()
++            .extend(urls.map(|mut url| {
++                url.set_fragment(None);
++                url
++            }));
++    }
++
++    pub(crate) fn is_url_of_opaque_stylesheet(&self, url: &ServoUrl) -> bool {
++        let mut url = url.clone();
++        url.set_fragment(None);
++        self.opaque_stylesheet_urls.borrow().contains(&url)
++    }
++
+     pub(crate) fn render_blocking_element_count(&self) -> u32 {
+         self.render_blocking_element_count.get()
+     }
+@@ -7199,6 +7218,7 @@ impl Document {
+             current_the_end_loading_phase: Default::default(),
+             pending_parsing_blocking_script: Default::default(),
+             script_blocking_stylesheet_set: Default::default(),
++            opaque_stylesheet_urls: Default::default(),
+             render_blocking_element_count: Default::default(),
+             render_blocking_expect_links: Default::default(),
+             deferred_scripts: Default::default(),
+diff --git a/components/script/dom/svg/resourcedocument.rs b/components/script/dom/svg/resourcedocument.rs
+index f10125997e66ffe529c57ae3a580f853b63dc92b..427f97882eacc5073ed5d3de45529de8597651d8 100644
+--- a/components/script/dom/svg/resourcedocument.rs
++++ b/components/script/dom/svg/resourcedocument.rs
+@@ -124,8 +124,10 @@ impl FetchResponseListener for ResourceDocumentContext {
+         response: Result<(), NetworkError>,
+         timing: ResourceFetchTiming,
+     ) {
+-        network_listener::submit_timing(cx, global, &self, &response, &timing);
+         let document = self.document.root();
++        if !document.is_url_of_opaque_stylesheet(&self.url) {
++            network_listener::submit_timing(cx, global, &self, &response, &timing);
++        }
+         if response.is_ok() &&
+             let Some(metadata) = self.metadata.take() &&
+             let Some(resource) = parse_resource_document(cx, &document, metadata, &self.data)
+diff --git a/components/script/dom/window/layout_image.rs b/components/script/dom/window/layout_image.rs
+index fdbc3af4596533f0350b8cb35f62b2599dddbcf8..97b39d38027a93e0c0c56d0e36d41523c2f96502 100644
+--- a/components/script/dom/window/layout_image.rs
++++ b/components/script/dom/window/layout_image.rs
+@@ -76,9 +76,12 @@ impl FetchResponseListener for LayoutImageContext {
+             self.id,
+             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
+         );
+-        network_listener::submit_timing(cx, global, &self, &response, &timing);
++        let document = self.doc.root();
++        if !document.is_url_of_opaque_stylesheet(&self.url) {
++            network_listener::submit_timing(cx, global, &self, &response, &timing);
++        }
+         if self.delays_load_event {
+-            self.doc.root().finish_load(LoadType::Image(self.url), cx);
++            document.finish_load(LoadType::Image(self.url), cx);
+         }
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index e3b6bdab9c39e3409b81e72a945e0b5af7645d34..8321a64e97bfdeba0c414ecfb8bca27772fbac3d 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1483,6 +1483,12 @@ impl NetworkTimingHandler for FontNetworkTimingHandler {
+             let Some(global) = GlobalScope::current() else {
+                 return
+             };
++            if global
++                .downcast::<Window>()
++                .is_some_and(|window| window.Document().is_url_of_opaque_stylesheet(&url))
++            {
++                return;
++            }
+ 
+             submit_timing(
+                 cx,

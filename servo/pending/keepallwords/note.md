@@ -1,1 +1,0 @@
-**Keep words whole next to parentheses with `word-break: keep-all`.** Lines could break between a word and a parenthesis, and between Thai words. WebKit and the web platform tests keep them together, but the specification only names letters. `compat_keep_all_parentheses_and_thai_enabled` turns this off. Drop when upstream does this.

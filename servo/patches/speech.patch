@@ -1,0 +1,1303 @@
+Subject: [PATCH] servo: Speak with speechSynthesis
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 32b31ae3a574d34dc6480b86ba5b76a37dfccb10..164796cf35be29162f6c45f3a3b7e56d678099b4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10458,6 +10458,7 @@ version = "0.9.0"
+ dependencies = [
+  "malloc_size_of_derive",
+  "servo-malloc-size-of",
++ "tempfile",
+ ]
+ 
+ [[package]]
+diff --git a/components/script/dom/speech/mod.rs b/components/script/dom/speech/mod.rs
+index 1391461095d566d0f5f3913992da5a9c2350a174..e585b8b3193cb5987980e5fd58d9e7545b1aad2f 100644
+--- a/components/script/dom/speech/mod.rs
++++ b/components/script/dom/speech/mod.rs
+@@ -3,5 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ pub(crate) mod speechsynthesis;
++pub(crate) mod speechsynthesiserrorevent;
++pub(crate) mod speechsynthesisevent;
+ pub(crate) mod speechsynthesisutterance;
+ pub(crate) mod speechsynthesisvoice;
+diff --git a/components/script/dom/speech/speechsynthesis.rs b/components/script/dom/speech/speechsynthesis.rs
+index f2b8fe49ad49d5f3df63768880c8864ff658f116..237da12b00c911561c0d39f691115074a9528851 100644
+--- a/components/script/dom/speech/speechsynthesis.rs
++++ b/components/script/dom/speech/speechsynthesis.rs
+@@ -2,50 +2,490 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++use std::collections::VecDeque;
++use std::sync::{Arc, Mutex};
++use std::thread;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+-use script_bindings::root::DomRoot;
++use script_bindings::root::{Dom, DomRoot};
++use servo_media::audio::audio_node::{
++    AudioNodeInit, AudioNodeMessage, AudioScheduledSourceNodeMessage, OnEndedCallback,
++};
++use servo_media::audio::buffer_source_node::{AudioBuffer, AudioBufferSourceNodeOptions};
++use servo_media::audio::context::{AudioContext, AudioContextOptions, RealTimeAudioContextOptions};
++use servo_media::audio::gain_node::GainNodeOptions;
++use servo_media::{ClientContextId, ServoMedia};
++use speech_traits::system::{
++    self, MAX_TEXT_LENGTH, SpeechAudio, SynthesisError, voice_for_language,
++};
++use stylo_atoms::Atom;
+ 
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::SpeechSynthesisBinding::SpeechSynthesisMethods;
++use crate::dom::bindings::codegen::Bindings::SpeechSynthesisErrorEventBinding::SpeechSynthesisErrorCode;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
++use crate::dom::node::Node;
++use crate::dom::speech::speechsynthesiserrorevent::SpeechSynthesisErrorEvent;
++use crate::dom::speech::speechsynthesisevent::SpeechSynthesisEvent;
+ use crate::dom::speech::speechsynthesisutterance::SpeechSynthesisUtterance;
+ use crate::dom::speech::speechsynthesisvoice::SpeechSynthesisVoice;
+ use crate::dom::types::Window;
+ 
++/// How much silence follows the speech, in seconds. The audio device still has the end of the
++/// speech to play when the last samples have been handed to it.
++const SILENCE_AFTER_SPEECH: f32 = 0.1;
++
+ /// <https://webaudio.github.io/web-speech-api/#speechsynthesis>
+ #[dom_struct]
+ pub(crate) struct SpeechSynthesis {
+     eventtarget: EventTarget,
++    /// The utterances that have not been spoken, with the one that is being spoken first.
++    ///
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-speak>
++    queue: DomRefCell<VecDeque<Dom<SpeechSynthesisUtterance>>>,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-paused>
++    paused: Cell<bool>,
++    /// Whether the first utterance of the queue is being spoken.
++    speaking: Cell<bool>,
++    /// Whether the `start` event was fired for the first utterance.
++    started: Cell<bool>,
++    /// Changes when another utterance is spoken, so that what a thread reports about an earlier
++    /// one is ignored.
++    generation: Cell<u64>,
++    /// What plays the current speech.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    player: DomRefCell<Option<Arc<Mutex<AudioContext>>>>,
++    voices: DomRefCell<Option<Vec<Dom<SpeechSynthesisVoice>>>>,
+ }
+ 
+ impl SpeechSynthesis {
+     fn new_inherited() -> SpeechSynthesis {
+         SpeechSynthesis {
+             eventtarget: EventTarget::new_inherited(),
++            queue: Default::default(),
++            paused: Default::default(),
++            speaking: Default::default(),
++            started: Default::default(),
++            generation: Default::default(),
++            player: Default::default(),
++            voices: Default::default(),
+         }
+     }
+ 
+     pub(crate) fn new(cx: &mut JSContext, global: &Window) -> DomRoot<SpeechSynthesis> {
+         reflect_dom_object(cx, Box::new(SpeechSynthesis::new_inherited()), global)
+     }
++
++    /// Stop speaking without telling the page, because its document goes away.
++    pub(crate) fn stop(&self) {
++        self.queue.borrow_mut().clear();
++        self.stop_current();
++    }
++
++    fn stop_current(&self) {
++        self.generation.set(self.generation.get() + 1);
++        self.speaking.set(false);
++        self.started.set(false);
++        self.player.borrow_mut().take();
++    }
++
++    /// Start with the first utterance of the queue unless there is something in the way.
++    fn speak_next(&self) {
++        if self.speaking.get() || self.paused.get() {
++            return;
++        }
++        let Some(utterance) = self.queue.borrow().front().map(|first| first.as_rooted()) else {
++            return;
++        };
++        self.speaking.set(true);
++        self.generation.set(self.generation.get() + 1);
++        let generation = self.generation.get();
++
++        let mut text = utterance.utterance();
++        let voice = utterance.voice_uri();
++        if text.lang.is_empty() {
++            // > If this attribute is unset it defaults to the language of the document root
++            // > element and associated hierarchy.
++            // A page did not ask for that language to be spoken, so without a voice for it the
++            // default voice is used.
++            let language = self
++                .global()
++                .as_window()
++                .Document()
++                .GetDocumentElement()
++                .and_then(|element| element.upcast::<Node>().get_lang())
++                .unwrap_or_default();
++            if voice_for_language(system::voices(), &language).is_some() {
++                text.lang = language;
++            }
++        }
++
++        let this = Trusted::new(self);
++        let task_source = self
++            .global()
++            .task_manager()
++            .user_interaction_task_source()
++            .to_sendable();
++        let synthesize = move || {
++            let speech = if text.text.trim().is_empty() {
++                Ok(SpeechAudio {
++                    samples: Vec::new(),
++                    sample_rate: 22050.,
++                })
++            } else {
++                system::synthesize(&text, voice.as_deref())
++            };
++            task_source.queue(task!(speech_is_ready: move |cx| {
++                this.root().handle_speech(cx, generation, speech, text.volume);
++            }));
++        };
++        if thread::Builder::new()
++            .name("SpeechSynthesis".to_owned())
++            .spawn(synthesize)
++            .is_err()
++        {
++            self.queue_failure(generation, SpeechSynthesisErrorCode::Synthesis_failed);
++        }
++    }
++
++    fn queue_failure(&self, generation: u64, error: SpeechSynthesisErrorCode) {
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .user_interaction_task_source()
++            .queue(task!(speech_failed: move |cx| {
++                this.root().finish(cx, generation, Some(error));
++            }));
++    }
++
++    /// Play the speech that was made for the first utterance.
++    fn handle_speech(
++        &self,
++        cx: &mut JSContext,
++        generation: u64,
++        speech: Result<SpeechAudio, SynthesisError>,
++        volume: f32,
++    ) {
++        if generation != self.generation.get() {
++            return;
++        }
++        let speech = match speech {
++            Ok(speech) => speech,
++            Err(error) => {
++                let error = match error {
++                    SynthesisError::Unavailable => SpeechSynthesisErrorCode::Synthesis_unavailable,
++                    SynthesisError::LanguageUnavailable => {
++                        SpeechSynthesisErrorCode::Language_unavailable
++                    },
++                    SynthesisError::Failed => SpeechSynthesisErrorCode::Synthesis_failed,
++                };
++                self.finish(cx, generation, Some(error));
++                return;
++            },
++        };
++        let Some(player) = self.create_player(generation, speech, volume) else {
++            self.finish(
++                cx,
++                generation,
++                Some(SpeechSynthesisErrorCode::Audio_hardware),
++            );
++            return;
++        };
++        *self.player.borrow_mut() = Some(player);
++        if !self.paused.get() {
++            self.start_player(cx);
++        }
++    }
++
++    fn start_player(&self, cx: &mut JSContext) {
++        self.started.set(true);
++        if let Some(player) = &*self.player.borrow() {
++            let _ = player.lock().unwrap().resume();
++        }
++        self.fire_at_current(cx, Atom::from("start"));
++    }
++
++    fn create_player(
++        &self,
++        generation: u64,
++        speech: SpeechAudio,
++        volume: f32,
++    ) -> Option<Arc<Mutex<AudioContext>>> {
++        let pipeline_id = self.global().pipeline_id();
++        let client_context_id =
++            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
++        let options = RealTimeAudioContextOptions {
++            sample_rate: speech.sample_rate,
++            ..Default::default()
++        };
++        let player = ServoMedia::get()
++            .create_audio_context(
++                &client_context_id,
++                AudioContextOptions::RealTimeAudioContext(options),
++            )
++            .ok()?;
++
++        let mut samples = speech.samples;
++        let silence = (speech.sample_rate * SILENCE_AFTER_SPEECH) as usize;
++        samples.resize(samples.len() + silence, 0.);
++        let buffer = AudioBuffer::from_buffer(samples, speech.sample_rate);
++
++        let this = Trusted::new(self);
++        let task_source = self
++            .global()
++            .task_manager()
++            .user_interaction_task_source()
++            .to_sendable();
++        let ended = OnEndedCallback::new(move || {
++            task_source.queue(task!(speech_ended: move |cx| {
++                this.root().finish(cx, generation, None);
++            }));
++        });
++
++        {
++            let context = player.lock().unwrap();
++            let source = context.create_node(
++                AudioNodeInit::AudioBufferSourceNode(AudioBufferSourceNodeOptions {
++                    buffer: Some(Arc::new(buffer)),
++                    ..Default::default()
++                }),
++                Default::default(),
++            )?;
++            let gain = context.create_node(
++                AudioNodeInit::GainNode(GainNodeOptions {
++                    gain: volume.clamp(0., 1.),
++                }),
++                Default::default(),
++            )?;
++            context.connect_ports(source.output(0), gain.input(0));
++            context.connect_ports(gain.output(0), context.dest_node().input(0));
++            for message in [
++                AudioScheduledSourceNodeMessage::RegisterOnEndedCallback(ended),
++                AudioScheduledSourceNodeMessage::Start(0.),
++            ] {
++                context.message_node(source, AudioNodeMessage::AudioScheduledSourceNode(message));
++            }
++        }
++        Some(player)
++    }
++
++    /// The first utterance is done, so go on with the next one.
++    fn finish(&self, cx: &mut JSContext, generation: u64, error: Option<SpeechSynthesisErrorCode>) {
++        if generation != self.generation.get() {
++            return;
++        }
++        self.stop_current();
++        let Some(utterance) = self
++            .queue
++            .borrow_mut()
++            .pop_front()
++            .map(|first| first.as_rooted())
++        else {
++            return;
++        };
++        match error {
++            Some(error) => self.fire_error(cx, &utterance, error),
++            None => self.fire(cx, &utterance, atom!("end")),
++        }
++        self.speak_next();
++    }
++
++    fn fire_at_current(&self, cx: &mut JSContext, name: Atom) {
++        let Some(utterance) = self.queue.borrow().front().map(|first| first.as_rooted()) else {
++            return;
++        };
++        self.fire(cx, &utterance, name);
++    }
++
++    /// How long the current utterance has been spoken, in seconds.
++    fn elapsed_time(&self) -> f32 {
++        self.player
++            .borrow()
++            .as_ref()
++            .map_or(0., |player| player.lock().unwrap().current_time()) as f32
++    }
++
++    fn fire(&self, cx: &mut JSContext, utterance: &SpeechSynthesisUtterance, name: Atom) {
++        let global = self.global();
++        let event =
++            SpeechSynthesisEvent::new(cx, global.as_window(), name, utterance, self.elapsed_time());
++        event.upcast::<Event>().fire(cx, utterance.upcast());
++    }
++
++    fn fire_error(
++        &self,
++        cx: &mut JSContext,
++        utterance: &SpeechSynthesisUtterance,
++        error: SpeechSynthesisErrorCode,
++    ) {
++        let global = self.global();
++        let event = SpeechSynthesisErrorEvent::new(
++            cx,
++            global.as_window(),
++            utterance,
++            self.elapsed_time(),
++            error,
++        );
++        event.upcast::<Event>().fire(cx, utterance.upcast());
++    }
++
++    fn queue_event_at_current(&self, name: Atom) {
++        let this = Trusted::new(self);
++        let generation = self.generation.get();
++        self.global()
++            .task_manager()
++            .user_interaction_task_source()
++            .queue(task!(speech_event: move |cx| {
++                let this = this.root();
++                if generation == this.generation.get() {
++                    this.fire_at_current(cx, name);
++                }
++            }));
++    }
++
++    fn queue_error(&self, utterance: &SpeechSynthesisUtterance, error: SpeechSynthesisErrorCode) {
++        let this = Trusted::new(self);
++        let utterance = Trusted::new(utterance);
++        self.global()
++            .task_manager()
++            .user_interaction_task_source()
++            .queue(task!(speech_error: move |cx| {
++                this.root().fire_error(cx, &utterance.root(), error);
++            }));
++    }
+ }
+ 
+ impl SpeechSynthesisMethods<crate::DomTypeHolder> for SpeechSynthesis {
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-pending>
++    fn Pending(&self) -> bool {
++        // > This attribute is true if the queue for the global SpeechSynthesis instance contains
++        // > any utterances which have not started speaking.
++        self.queue.borrow().len() > usize::from(self.started.get())
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-speaking>
++    fn Speaking(&self) -> bool {
++        // > This attribute is true if an utterance is being spoken. Specifically if an utterance
++        // > has begun being spoken and has not completed being spoken. This is independent of
++        // > whether the global SpeechSynthesis instance is in the paused state.
++        self.speaking.get()
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-paused>
++    fn Paused(&self) -> bool {
++        self.paused.get()
++    }
++
+     /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-cancel>
+-    fn Cancel(&self) {}
++    fn Cancel(&self) {
++        // > This method removes all utterances from the queue. If an utterance is being spoken,
++        // > speaking ceases immediately. This method does not change the paused state of the
++        // > global SpeechSynthesis instance.
++        let started = self.started.get();
++        self.stop_current();
++        let utterances: Vec<_> = self
++            .queue
++            .borrow_mut()
++            .drain(..)
++            .map(|utterance| utterance.as_rooted())
++            .collect();
++        for (index, utterance) in utterances.iter().enumerate() {
++            let error = if index == 0 && started {
++                SpeechSynthesisErrorCode::Interrupted
++            } else {
++                SpeechSynthesisErrorCode::Canceled
++            };
++            self.queue_error(utterance, error);
++        }
++    }
+ 
+     /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-pause>
+-    fn Pause(&self) {}
++    fn Pause(&self) {
++        if self.paused.replace(true) || !self.started.get() {
++            return;
++        }
++        if let Some(player) = &*self.player.borrow() {
++            let _ = player.lock().unwrap().suspend();
++        }
++        self.queue_event_at_current(atom!("pause"));
++    }
+ 
+     /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-resume>
+-    fn Resume(&self) {}
++    fn Resume(&self) {
++        if !self.paused.replace(false) {
++            return;
++        }
++        if !self.speaking.get() {
++            self.speak_next();
++        } else if self.started.get() {
++            if let Some(player) = &*self.player.borrow() {
++                let _ = player.lock().unwrap().resume();
++            }
++            self.queue_event_at_current(Atom::from("resume"));
++        } else if self.player.borrow().is_some() {
++            // The speech became ready while this was paused.
++            let this = Trusted::new(self);
++            let generation = self.generation.get();
++            self.global()
++                .task_manager()
++                .user_interaction_task_source()
++                .queue(task!(speech_starts: move |cx| {
++                    let this = this.root();
++                    if generation == this.generation.get() &&
++                        !this.paused.get() &&
++                        !this.started.get()
++                    {
++                        this.start_player(cx);
++                    }
++                }));
++        }
++    }
+ 
+     /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-getvoices>
+-    fn GetVoices(&self) -> Vec<DomRoot<SpeechSynthesisVoice>> {
+-        vec![]
++    fn GetVoices(&self, cx: &mut JSContext) -> Vec<DomRoot<SpeechSynthesisVoice>> {
++        if let Some(voices) = &*self.voices.borrow() {
++            return voices.iter().map(|voice| voice.as_rooted()).collect();
++        }
++        let global = self.global();
++        let voices: Vec<_> = system::voices()
++            .iter()
++            .map(|voice| SpeechSynthesisVoice::new(cx, &global, voice.clone()))
++            .collect();
++        *self.voices.borrow_mut() =
++            Some(voices.iter().map(|voice| Dom::from_ref(&**voice)).collect());
++        voices
+     }
+ 
+     /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-speak>
+-    fn Speak(&self, _utterance: &SpeechSynthesisUtterance) {}
++    fn Speak(&self, utterance: &SpeechSynthesisUtterance) {
++        let global = self.global();
++        let window = global.as_window();
++        // > If the user agent does not allow speech without a user gesture, the error is
++        // > "not-allowed".
++        if !window.has_sticky_activation() {
++            self.queue_error(utterance, SpeechSynthesisErrorCode::Not_allowed);
++            return;
++        }
++        if utterance.utterance().text.encode_utf16().count() > MAX_TEXT_LENGTH {
++            self.queue_error(utterance, SpeechSynthesisErrorCode::Text_too_long);
++            return;
++        }
++        // > This method appends the SpeechSynthesisUtterance object utterance to the end of the
++        // > queue for the global SpeechSynthesis instance. It does not change the paused state of
++        // > the SpeechSynthesis instance. If the SpeechSynthesis instance is paused, it remains
++        // > paused. If it is not paused and no other utterances are in the queue, then this
++        // > utterance is spoken immediately.
++        self.queue.borrow_mut().push_back(Dom::from_ref(utterance));
++        self.speak_next();
++    }
+ }
+diff --git a/components/script/dom/speech/speechsynthesiserrorevent.rs b/components/script/dom/speech/speechsynthesiserrorevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dd482c4266970e7981b1e808af5e2f948008fdd
+--- /dev/null
++++ b/components/script/dom/speech/speechsynthesiserrorevent.rs
+@@ -0,0 +1,91 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::SpeechSynthesisErrorEventBinding::{
++    SpeechSynthesisErrorCode, SpeechSynthesisErrorEventInit, SpeechSynthesisErrorEventMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::speech::speechsynthesisevent::SpeechSynthesisEvent;
++use crate::dom::speech::speechsynthesisutterance::SpeechSynthesisUtterance;
++use crate::dom::window::Window;
++
++/// <https://webaudio.github.io/web-speech-api/#speechsynthesiserrorevent>
++#[dom_struct]
++pub(crate) struct SpeechSynthesisErrorEvent {
++    event: SpeechSynthesisEvent,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesiserrorevent-error>
++    error: SpeechSynthesisErrorCode,
++}
++
++impl SpeechSynthesisErrorEvent {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        utterance: &SpeechSynthesisUtterance,
++        elapsed_time: f32,
++        error: SpeechSynthesisErrorCode,
++    ) -> DomRoot<SpeechSynthesisErrorEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(SpeechSynthesisErrorEvent {
++                event: SpeechSynthesisEvent::new_inherited(utterance, elapsed_time),
++                error,
++            }),
++            window,
++            None,
++        );
++        event
++            .upcast::<Event>()
++            .init_event(atom!("error"), false, false);
++        event
++    }
++}
++
++impl SpeechSynthesisErrorEventMethods<crate::DomTypeHolder> for SpeechSynthesisErrorEvent {
++    /// <https://webaudio.github.io/web-speech-api/#speechsynthesiserrorevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &SpeechSynthesisErrorEventInit,
++    ) -> DomRoot<SpeechSynthesisErrorEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(SpeechSynthesisErrorEvent {
++                event: SpeechSynthesisEvent::new_inherited_with_init(&init.parent),
++                error: init.error,
++            }),
++            window,
++            proto,
++        );
++        let event_init = &init.parent.parent;
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            event_init.bubbles,
++            event_init.cancelable,
++        );
++        event
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesiserrorevent-error>
++    fn Error(&self) -> SpeechSynthesisErrorCode {
++        self.error
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.upcast::<Event>().IsTrusted()
++    }
++}
+diff --git a/components/script/dom/speech/speechsynthesisevent.rs b/components/script/dom/speech/speechsynthesisevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64583a743362b73cdd3ca013306212ae108b73a6
+--- /dev/null
++++ b/components/script/dom/speech/speechsynthesisevent.rs
+@@ -0,0 +1,136 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::domstring::TracedDOMString;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::SpeechSynthesisEventBinding::{
++    SpeechSynthesisEventInit, SpeechSynthesisEventMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::speech::speechsynthesisutterance::SpeechSynthesisUtterance;
++use crate::dom::window::Window;
++
++/// <https://webaudio.github.io/web-speech-api/#speechsynthesisevent>
++#[dom_struct]
++pub(crate) struct SpeechSynthesisEvent {
++    event: Event,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-utterance>
++    utterance: Dom<SpeechSynthesisUtterance>,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-charindex>
++    char_index: u32,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-charlength>
++    char_length: u32,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-elapsedtime>
++    elapsed_time: f32,
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-name>
++    name: TracedDOMString,
++}
++
++impl SpeechSynthesisEvent {
++    pub(crate) fn new_inherited(
++        utterance: &SpeechSynthesisUtterance,
++        elapsed_time: f32,
++    ) -> SpeechSynthesisEvent {
++        SpeechSynthesisEvent {
++            event: Event::new_inherited(),
++            utterance: Dom::from_ref(utterance),
++            char_index: 0,
++            char_length: 0,
++            elapsed_time,
++            name: DOMString::new().traced(),
++        }
++    }
++
++    pub(crate) fn new_inherited_with_init(init: &SpeechSynthesisEventInit) -> SpeechSynthesisEvent {
++        SpeechSynthesisEvent {
++            event: Event::new_inherited(),
++            utterance: Dom::from_ref(&*init.utterance),
++            char_index: init.charIndex,
++            char_length: init.charLength,
++            elapsed_time: *init.elapsedTime,
++            name: init.name.clone().traced(),
++        }
++    }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        type_: Atom,
++        utterance: &SpeechSynthesisUtterance,
++        elapsed_time: f32,
++    ) -> DomRoot<SpeechSynthesisEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self::new_inherited(utterance, elapsed_time)),
++            window,
++            None,
++        );
++        event.upcast::<Event>().init_event(type_, false, false);
++        event
++    }
++}
++
++impl SpeechSynthesisEventMethods<crate::DomTypeHolder> for SpeechSynthesisEvent {
++    /// <https://webaudio.github.io/web-speech-api/#speechsynthesisevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &SpeechSynthesisEventInit,
++    ) -> DomRoot<SpeechSynthesisEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self::new_inherited_with_init(init)),
++            window,
++            proto,
++        );
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-utterance>
++    fn Utterance(&self) -> DomRoot<SpeechSynthesisUtterance> {
++        DomRoot::from_ref(&*self.utterance)
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-charindex>
++    fn CharIndex(&self) -> u32 {
++        self.char_index
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-charlength>
++    fn CharLength(&self) -> u32 {
++        self.char_length
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-elapsedtime>
++    fn ElapsedTime(&self) -> Finite<f32> {
++        Finite::wrap(self.elapsed_time)
++    }
++
++    /// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisevent-name>
++    fn Name(&self) -> DOMString {
++        self.name.clone().root()
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/speech/speechsynthesisutterance.rs b/components/script/dom/speech/speechsynthesisutterance.rs
+index c8742d781ef4812ef439cfdbd6e13a6e470e8f24..b8f0aa7292abf2ee35489f819c231b40112ea093 100644
+--- a/components/script/dom/speech/speechsynthesisutterance.rs
++++ b/components/script/dom/speech/speechsynthesisutterance.rs
+@@ -12,6 +12,7 @@ use script_bindings::str::DOMString;
+ use speech_traits::synthesis::Utterance;
+ 
+ use crate::dom::bindings::codegen::Bindings::SpeechSynthesisUtteranceBinding::SpeechSynthesisUtteranceMethods;
++use crate::dom::bindings::codegen::Bindings::SpeechSynthesisVoiceBinding::SpeechSynthesisVoiceMethods;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::speech::speechsynthesisvoice::SpeechSynthesisVoice;
+@@ -36,6 +37,16 @@ impl SpeechSynthesisUtterance {
+         }
+     }
+ 
++    /// What has to be said and how, as it is now.
++    pub(crate) fn utterance(&self) -> Utterance {
++        self.inner.borrow().clone()
++    }
++
++    /// The URI of the voice that the page chose.
++    pub(crate) fn voice_uri(&self) -> Option<String> {
++        self.voice.get().map(|voice| voice.VoiceURI().into())
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         window: &Window,
+diff --git a/components/script/dom/speech/speechsynthesisvoice.rs b/components/script/dom/speech/speechsynthesisvoice.rs
+index c90f20903e883311b4bd92351a96b4f232663664..24580e9cb78d41e681175c8314a843d08b23f874 100644
+--- a/components/script/dom/speech/speechsynthesisvoice.rs
++++ b/components/script/dom/speech/speechsynthesisvoice.rs
+@@ -36,7 +36,6 @@ impl SpeechSynthesisVoice {
+         }
+     }
+ 
+-    #[expect(dead_code, reason = "No speech synthesis backend provides voices yet")]
+     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope, voice: Voice) -> DomRoot<Self> {
+         reflect_dom_object(cx, Box::new(Self::new_inherited(voice)), global)
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index f3a001f96ec45d1bef29fec8ac0a92de15c21d4e..1f3d4235274ea10ee5a46ea92490c32340998db4 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -778,6 +778,9 @@ impl Window {
+         if let Some(media_devices) = self.maybe_media_devices() {
+             media_devices.stop_all_capture();
+         }
++        if let Some(speech_synthesis) = self.speech_synthesis.get() {
++            speech_synthesis.stop();
++        }
+     }
+ 
+     /// Turn on the devices of tracks that were enabled while the document was not in view.
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 177b78824b6fe77d8cd63bb9dd50fb431aaf8205..8bf14930edb5da138d4371cf6bfd489935772963 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2312,6 +2312,10 @@ DOMInterfaces = {
+     'weakReferenceable': True,
+ },
+ 
++'SpeechSynthesis': {
++    'cx': ['GetVoices'],
++},
++
+ 'StorageManager': {
+     'cx': ['GetDirectory'],
+     'realm': ['Persisted', 'Persist', 'Estimate'],
+diff --git a/components/script_bindings/webidls/SpeechSynthesis.webidl b/components/script_bindings/webidls/SpeechSynthesis.webidl
+index da749aa0a8e1b68f5669ca0c46862f708b95230e..3837d834bcfab1e81f449377a71ba0849343ee91 100644
+--- a/components/script_bindings/webidls/SpeechSynthesis.webidl
++++ b/components/script_bindings/webidls/SpeechSynthesis.webidl
+@@ -8,9 +8,9 @@
+ 
+ [Exposed=Window, Pref="dom_speech_synthesis_enabled"]
+ interface SpeechSynthesis : EventTarget {
+-    // readonly attribute boolean pending;
+-    // readonly attribute boolean speaking;
+-    // readonly attribute boolean paused;
++    readonly attribute boolean pending;
++    readonly attribute boolean speaking;
++    readonly attribute boolean paused;
+ 
+     // attribute EventHandler onvoiceschanged;
+ 
+diff --git a/components/script_bindings/webidls/SpeechSynthesisErrorEvent.webidl b/components/script_bindings/webidls/SpeechSynthesisErrorEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..70cfed9a54d4a14f00f74f9d590439b124d2ae6f
+--- /dev/null
++++ b/components/script_bindings/webidls/SpeechSynthesisErrorEvent.webidl
+@@ -0,0 +1,30 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://webaudio.github.io/web-speech-api/#speechsynthesiserrorevent
++
++enum SpeechSynthesisErrorCode {
++    "canceled",
++    "interrupted",
++    "audio-busy",
++    "audio-hardware",
++    "network",
++    "synthesis-unavailable",
++    "synthesis-failed",
++    "language-unavailable",
++    "voice-unavailable",
++    "text-too-long",
++    "invalid-argument",
++    "not-allowed",
++};
++
++[Exposed=Window, Pref="dom_speech_synthesis_enabled"]
++interface SpeechSynthesisErrorEvent : SpeechSynthesisEvent {
++    constructor(DOMString type, SpeechSynthesisErrorEventInit eventInitDict);
++    readonly attribute SpeechSynthesisErrorCode error;
++};
++
++dictionary SpeechSynthesisErrorEventInit : SpeechSynthesisEventInit {
++    required SpeechSynthesisErrorCode error;
++};
+diff --git a/components/script_bindings/webidls/SpeechSynthesisEvent.webidl b/components/script_bindings/webidls/SpeechSynthesisEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..928c41cb10692b42af1154fcacdffa7af2dbea05
+--- /dev/null
++++ b/components/script_bindings/webidls/SpeechSynthesisEvent.webidl
+@@ -0,0 +1,23 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://webaudio.github.io/web-speech-api/#speechsynthesisevent
++
++[Exposed=Window, Pref="dom_speech_synthesis_enabled"]
++interface SpeechSynthesisEvent : Event {
++    constructor(DOMString type, SpeechSynthesisEventInit eventInitDict);
++    readonly attribute SpeechSynthesisUtterance utterance;
++    readonly attribute unsigned long charIndex;
++    readonly attribute unsigned long charLength;
++    readonly attribute float elapsedTime;
++    readonly attribute DOMString name;
++};
++
++dictionary SpeechSynthesisEventInit : EventInit {
++    required SpeechSynthesisUtterance utterance;
++    unsigned long charIndex = 0;
++    unsigned long charLength = 0;
++    float elapsedTime = 0;
++    DOMString name = "";
++};
+diff --git a/components/shared/speech/Cargo.toml b/components/shared/speech/Cargo.toml
+index 042c50972479bdd02e4ab79fd8e30690226db87c..ea59aa51bfef04bf223d5155580d4d15f89b16a6 100644
+--- a/components/shared/speech/Cargo.toml
++++ b/components/shared/speech/Cargo.toml
+@@ -17,5 +17,8 @@ path = "lib.rs"
+ malloc_size_of = { workspace = true }
+ malloc_size_of_derive = { workspace = true }
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++tempfile = { workspace = true }
++
+ [lints]
+ workspace = true
+diff --git a/components/shared/speech/lib.rs b/components/shared/speech/lib.rs
+index d473c639a8abe22cf111e301d9177701e1c9b198..2fbcd2c78f5e42eee951d4a7346b3a9012884230 100644
+--- a/components/shared/speech/lib.rs
++++ b/components/shared/speech/lib.rs
+@@ -3,3 +3,4 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ pub mod synthesis;
++pub mod system;
+diff --git a/components/shared/speech/system.rs b/components/shared/speech/system.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8d1393db0c224de771653b410b5ac6484919f53
+--- /dev/null
++++ b/components/shared/speech/system.rs
+@@ -0,0 +1,344 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Speech synthesis with the synthesizer that comes with the operating system.
++
++use std::io::{self, Write};
++use std::process::{Command, Stdio};
++use std::sync::LazyLock;
++
++use crate::synthesis::{Utterance, Voice};
++
++/// How fast a synthesizer speaks when the rate is 1, in words per minute.
++const WORDS_PER_MINUTE: f32 = 175.;
++
++/// The longest text that can be spoken at once, in UTF-16 code units.
++///
++/// <https://webaudio.github.io/web-speech-api/#dom-speechsynthesisutterance-text>
++pub const MAX_TEXT_LENGTH: usize = 32767;
++
++/// Synthesized speech with one channel.
++pub struct SpeechAudio {
++    pub samples: Vec<f32>,
++    pub sample_rate: f32,
++}
++
++/// Why there is no speech.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum SynthesisError {
++    /// The system has no synthesizer that can be used.
++    Unavailable,
++    /// The synthesizer has no voice for the language.
++    LanguageUnavailable,
++    /// The synthesizer did not give any speech.
++    Failed,
++}
++
++/// The voices of the system's synthesizer. This is empty when there is no synthesizer.
++pub fn voices() -> &'static [Voice] {
++    static VOICES: LazyLock<Vec<Voice>> = LazyLock::new(platform::voices);
++    &VOICES
++}
++
++/// Get the voice for a BCP 47 language: one for the same region if there is one.
++pub fn voice_for_language<'a>(voices: &'a [Voice], language: &str) -> Option<&'a Voice> {
++    let primary = |language: &str| {
++        language
++            .split(['-', '_'])
++            .next()
++            .unwrap_or_default()
++            .to_ascii_lowercase()
++    };
++    let wanted = primary(language);
++    let mut candidates = voices.iter().filter(|voice| primary(&voice.lang) == wanted);
++    candidates
++        .clone()
++        .find(|voice| voice.lang.eq_ignore_ascii_case(language))
++        .or_else(|| candidates.clone().find(|voice| voice.default))
++        .or_else(|| candidates.next())
++}
++
++/// Turn text into speech. This blocks until the synthesizer is done.
++pub fn synthesize(
++    utterance: &Utterance,
++    voice_uri: Option<&str>,
++) -> Result<SpeechAudio, SynthesisError> {
++    let voices = voices();
++    if voices.is_empty() {
++        return Err(SynthesisError::Unavailable);
++    }
++    // Only names that the synthesizer gave us are passed to it.
++    let voice = voice_uri
++        .and_then(|uri| voices.iter().find(|voice| voice.uri == uri))
++        .or_else(|| voice_for_language(voices, &utterance.lang))
++        .or_else(|| {
++            utterance
++                .lang
++                .is_empty()
++                .then(|| voices.iter().find(|voice| voice.default))
++                .flatten()
++        })
++        .ok_or(SynthesisError::LanguageUnavailable)?;
++    platform::synthesize(utterance, voice)
++}
++
++/// Run a program with text as its input and return its output.
++fn run(command: &mut Command, input: &str) -> io::Result<Vec<u8>> {
++    let mut child = command
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()?;
++    let stdin = child.stdin.take();
++    let output = std::thread::scope(|scope| {
++        // The program may write output before it has read all of its input.
++        scope.spawn(move || {
++            if let Some(mut stdin) = stdin {
++                let _ = stdin.write_all(input.as_bytes());
++            }
++        });
++        child.wait_with_output()
++    })?;
++    if !output.status.success() {
++        return Err(io::Error::other("The synthesizer failed"));
++    }
++    Ok(output.stdout)
++}
++
++/// Read a WAVE file with 16-bit samples. The lengths in it are not relied on, because a
++/// synthesizer that writes to a pipe can't go back to fill them in.
++fn read_wave(data: &[u8]) -> Option<SpeechAudio> {
++    if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WAVE" {
++        return None;
++    }
++    let mut rest = data.get(12..)?;
++    let mut format = None;
++    loop {
++        let (name, length) = (rest.get(..4)?, rest.get(4..8)?);
++        let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
++        rest = &rest[8..];
++        match name {
++            b"fmt " => {
++                let format_field =
++                    |at: usize| Some(u16::from_le_bytes([*rest.get(at)?, *rest.get(at + 1)?]));
++                let channels = format_field(2)?;
++                let sample_rate = u32::from_le_bytes(rest.get(4..8)?.try_into().ok()?);
++                if channels != 1 || format_field(14)? != 16 || sample_rate == 0 {
++                    return None;
++                }
++                format = Some(sample_rate as f32);
++            },
++            b"data" => {
++                let samples = rest[..length.min(rest.len())]
++                    .as_chunks()
++                    .0
++                    .iter()
++                    .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.)
++                    .collect();
++                return Some(SpeechAudio {
++                    samples,
++                    sample_rate: format?,
++                });
++            },
++            _ => {},
++        }
++        // Chunks start at an even offset.
++        rest = rest.get(length.checked_next_multiple_of(2)?..)?;
++    }
++}
++
++#[cfg(target_os = "macos")]
++mod platform {
++    use super::*;
++
++    /// This is not looked up in `PATH`, because it always has the same place.
++    const SAY: &str = "/usr/bin/say";
++
++    pub(super) fn voices() -> Vec<Voice> {
++        let Ok(output) = run(Command::new(SAY).args(["-v", "?"]), "") else {
++            return Vec::new();
++        };
++        parse_say_voices(&String::from_utf8_lossy(&output))
++    }
++
++    pub(super) fn synthesize(
++        utterance: &Utterance,
++        voice: &Voice,
++    ) -> Result<SpeechAudio, SynthesisError> {
++        // `say` has to go back to the start of its output, so it can't write to a pipe.
++        let output = tempfile::Builder::new()
++            .suffix(".wav")
++            .tempfile()
++            .map_err(|_| SynthesisError::Failed)?;
++        // TODO: Use the pitch.
++        run(
++            Command::new(SAY)
++                .args([
++                    "-v",
++                    &voice.name,
++                    "--data-format=LEI16@22050",
++                    "-f",
++                    "-",
++                    "-r",
++                ])
++                .arg(
++                    (utterance.rate.clamp(0.1, 10.) * WORDS_PER_MINUTE)
++                        .round()
++                        .to_string(),
++                )
++                .arg("-o")
++                .arg(output.path()),
++            // Pages can't give commands to the synthesizer.
++            &utterance.text.replace("[[", " "),
++        )
++        .map_err(|_| SynthesisError::Failed)?;
++        std::fs::read(output.path())
++            .ok()
++            .and_then(|data| read_wave(&data))
++            .ok_or(SynthesisError::Failed)
++    }
++}
++
++#[cfg(not(target_os = "macos"))]
++mod platform {
++    use super::*;
++
++    const ESPEAK: &str = "espeak-ng";
++
++    pub(super) fn voices() -> Vec<Voice> {
++        // TODO: Use the synthesizers of Windows, Android and OpenHarmony.
++        if !cfg!(all(
++            unix,
++            not(target_os = "android"),
++            not(target_env = "ohos")
++        )) {
++            return Vec::new();
++        }
++        let Ok(output) = run(Command::new(ESPEAK).arg("--voices"), "") else {
++            return Vec::new();
++        };
++        parse_espeak_voices(&String::from_utf8_lossy(&output))
++    }
++
++    pub(super) fn synthesize(
++        utterance: &Utterance,
++        voice: &Voice,
++    ) -> Result<SpeechAudio, SynthesisError> {
++        let output = run(
++            Command::new(ESPEAK)
++                .args(["--stdin", "--stdout", "-v", &voice.uri, "-s"])
++                .arg(
++                    (utterance.rate.clamp(0.1, 10.) * WORDS_PER_MINUTE)
++                        .round()
++                        .to_string(),
++                )
++                .arg("-p")
++                .arg((utterance.pitch * 50.).clamp(0., 99.).round().to_string()),
++            &utterance.text,
++        )
++        .map_err(|_| SynthesisError::Failed)?;
++        read_wave(&output).ok_or(SynthesisError::Failed)
++    }
++}
++
++/// Read what `say -v ?` prints, with lines such as `Name    en_US    # Text`.
++#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++fn parse_say_voices(list: &str) -> Vec<Voice> {
++    let voices = list.lines().filter_map(|line| {
++        let (name, lang) = line.split('#').next()?.trim_end().rsplit_once(' ')?;
++        let name = name.trim_end().to_owned();
++        Some((name.clone(), name, lang.replace('_', "-")))
++    });
++    with_default(voices)
++}
++
++/// Read what `espeak-ng --voices` prints, which is a table with a heading:
++/// `Pty Language Age/Gender VoiceName File Other Languages`.
++#[cfg_attr(target_os = "macos", allow(dead_code))]
++fn parse_espeak_voices(list: &str) -> Vec<Voice> {
++    let voices = list.lines().skip(1).filter_map(|line| {
++        let mut fields = line.split_whitespace().skip(1);
++        let lang = fields.next()?.to_owned();
++        let name = fields.nth(1)?.replace('_', " ");
++        Some((fields.next()?.to_owned(), name, lang))
++    });
++    with_default(voices)
++}
++
++/// Make voices from their URI, name and language. The voice for the user's language is the default.
++fn with_default(voices: impl Iterator<Item = (String, String, String)>) -> Vec<Voice> {
++    let mut voices: Vec<Voice> = voices
++        .map(|(uri, name, lang)| Voice {
++            uri,
++            name,
++            lang,
++            local_service: true,
++            default: false,
++        })
++        .collect();
++    let locale = std::env::var("LANG").unwrap_or_default();
++    let locale = locale
++        .split('.')
++        .next()
++        .unwrap_or_default()
++        .replace('_', "-");
++    let default = [locale.as_str(), "en-US"]
++        .into_iter()
++        .find_map(|language| voice_for_language(&voices, language))
++        .or(voices.first())
++        .map(|voice| voice.uri.clone());
++    if let Some(voice) = voices
++        .iter_mut()
++        .find(|voice| Some(&voice.uri) == default.as_ref())
++    {
++        voice.default = true;
++    }
++    voices
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn voices_of_say() {
++        let voices = parse_say_voices(
++            "Alex                en_US    # Most people recognize me by my voice.\n\
++             Bad News            en_US    # The light you see\n\
++             Amélie              fr_CA    # Bonjour\n",
++        );
++        assert_eq!(voices.len(), 3);
++        assert_eq!(voices[1].name, "Bad News");
++        assert_eq!(voices[2].lang, "fr-CA");
++        assert_eq!(voice_for_language(&voices, "fr").unwrap().name, "Amélie");
++        assert!(voice_for_language(&voices, "de").is_none());
++    }
++
++    #[test]
++    fn voices_of_espeak() {
++        let voices = parse_espeak_voices(
++            "Pty Language       Age/Gender VoiceName          File                 Other Languages\n \
++             5  af              --/M      Afrikaans          gmw/af               \n \
++             2  en-us           --/M      English_(America)  gmw/en-US            (en 3)\n",
++        );
++        assert_eq!(voices.len(), 2);
++        assert_eq!(voices[1].uri, "gmw/en-US");
++        assert_eq!(voices[1].name, "English (America)");
++        assert_eq!(voices.iter().filter(|voice| voice.default).count(), 1);
++    }
++
++    #[test]
++    fn wave_files() {
++        let mut data = b"RIFF\xff\xff\xff\xffWAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
++        data.extend_from_slice(&22050_u32.to_le_bytes());
++        data.extend_from_slice(&44100_u32.to_le_bytes());
++        data.extend_from_slice(b"\x02\0\x10\0data\xff\xff\xff\xff\0\x40\0\xc0\0");
++        let audio = read_wave(&data).unwrap();
++        assert_eq!(audio.sample_rate, 22050.);
++        assert_eq!(audio.samples, [0.5, -0.5]);
++        for length in 0..44 {
++            assert!(read_wave(&data[..length]).is_none());
++        }
++    }
++}
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index b8e7ec6580712edc7864bfdd6c5cebb34fbf2dd6..b24aa613c0dded62675f8c824f4ec7eca7bd4453 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -52,6 +52,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_encrypted_media_enabled",
+     "dom_media_source_enabled",
+     "dom_screen_capture_enabled",
++    "dom_speech_synthesis_enabled",
+     "dom_media_capabilities_enabled",
+     "dom_audio_session_enabled",
+     "dom_mediacapture_transform_enabled",

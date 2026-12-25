@@ -1,1 +1,0 @@
-**Keep the wrapping style of text in `display: contents` after its first word.** Adding a word brought back the `white-space` of the parent for the rest. This completes `contentswhitespace`. Drop with it.

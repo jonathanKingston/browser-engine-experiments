@@ -1,1 +1,0 @@
-**Accept `calc()` with angles and percentages in conic gradients.** A color stop such as `calc(90deg + 10%)` was invalid. It is now an angle, where 100% is a full turn. Drop when upstream parses mixed math functions in conic gradients.

@@ -1,1 +1,0 @@
-**Send the audio and video of WebRTC tracks, on libwebrtc.** It encodes what the track of a sender captures, instead of silence and no pictures. Each stream of a simulcast gets an encoder. It needs `dom_webrtc_transceiver_enabled` and the `libwebrtc` feature. See [the results](../../notes/webrtc-gap-tracks.md#step-5-audio-and-video).

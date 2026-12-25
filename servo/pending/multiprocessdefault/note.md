@@ -1,1 +1,0 @@
-**Run each site in its own process by default.** `servoshell` did this only with `--multiprocess`. `--single-process` turns it off, and `--force-ipc` implies one process. Android, iOS and OpenHarmony keep one process. Embedders of the library choose for themselves as before. WPT runs still use one process unless they ask for more. [Comparison](notes/multiprocess.md).

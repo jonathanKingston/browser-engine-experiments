@@ -1,1 +1,0 @@
-**Measure the contents of a nested grid without its `height`.** An intrinsic `min-height` or `max-height` of a grid with a definite `height` was the same as that height. Drop when upstream Servo does this.

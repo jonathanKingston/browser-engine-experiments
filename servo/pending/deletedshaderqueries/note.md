@@ -1,1 +1,0 @@
-**Report an error when a deleted program or shader is queried.** `getProgramParameter()`, `getShaderInfoLog()` and `getShaderSource()` now give `INVALID_VALUE`, as the WebGL specification says. Send upstream.

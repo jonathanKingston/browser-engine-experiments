@@ -1,1 +1,0 @@
-**Hyphenate words with `hyphens: auto`.** Nothing broke inside a word before. The new `hypher` dependency brings TeX patterns for 48 languages, and the `lang` attribute chooses one. `hyphenate-limit-chars` and `hyphenate-character` apply, and text with `word-break: break-all` or its own soft hyphens is left alone. Drop when upstream does this.

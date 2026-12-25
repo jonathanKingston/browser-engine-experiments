@@ -1,1 +1,0 @@
-**Add Web Authentication with virtual authenticators.** `navigator.credentials.create()` and `get()` work with the authenticators that a WebDriver client adds. There is no support for real security keys, so this stays behind `dom_credential_management_enabled`, which experimental features turn on. [Limits](notes/network-security.md#web-authentication).

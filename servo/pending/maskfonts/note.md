@@ -1,1 +1,0 @@
-**Redraw masks and clip paths with text when a web font loads.** The SVG image for a mask or clip path is cached by its source, so text kept its fallback font. The source now carries the font generation. Drop when upstream invalidates these images.

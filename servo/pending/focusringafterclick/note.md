@@ -1,1 +1,0 @@
-**Keep the focus indicator when a script moves focus after a click elsewhere.** If the last focused element matched `:focus-visible`, and a click then removed focus, the element that a script focuses next matches too. Drop when upstream remembers this.

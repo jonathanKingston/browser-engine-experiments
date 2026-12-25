@@ -1,0 +1,1652 @@
+diff --git a/components/media/backends/gstreamer/webrtc.rs b/components/media/backends/gstreamer/webrtc.rs
+index c8ca3d1c5c85c7882895d7a02318b99cc3349d10..082912f0029f4431b0868359ab75dc2915ccce3a 100644
+--- a/components/media/backends/gstreamer/webrtc.rs
++++ b/components/media/backends/gstreamer/webrtc.rs
+@@ -15,6 +15,7 @@ use gstreamer_sdp;
+ use gstreamer_webrtc;
+ use log::warn;
+ use servo_media_streams::MediaStreamType;
++use servo_media_streams::frames::FrameSource;
+ use servo_media_streams::registry::{MediaStreamId, get_stream};
+ use servo_media_webrtc::datachannel::DataChannelId;
+ use servo_media_webrtc::thread::InternalEvent;
+@@ -205,7 +206,7 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
+         Err("Transceivers are not supported".into())
+     }
+ 
+-    fn set_sender_track(&mut self, _: TransceiverId, _: bool) -> WebRtcResult {
++    fn set_sender_track(&mut self, _: TransceiverId, _: Option<SentTrack>) -> WebRtcResult {
+         Err("Transceivers are not supported".into())
+     }
+ 
+@@ -213,6 +214,10 @@ impl WebRtcControllerBackend for GStreamerWebRtcController {
+         Err("Transceivers are not supported".into())
+     }
+ 
++    fn set_receiver_source(&mut self, _: TransceiverId, _: Arc<FrameSource>) -> WebRtcResult {
++        Err("Transceivers are not supported".into())
++    }
++
+     fn send_dtmf_tone(&mut self, _: TransceiverId, _: char, _: u32) -> WebRtcResult {
+         Err("Transceivers are not supported".into())
+     }
+diff --git a/components/media/streams/frames.rs b/components/media/streams/frames.rs
+index 41da098109d89fe5dd2555f2fff6d9da60a48d90..da6d31d5037c3d51929d4d1005c33db47c626cef 100644
+--- a/components/media/streams/frames.rs
++++ b/components/media/streams/frames.rs
+@@ -100,6 +100,15 @@ impl FrameSource {
+         !self.state.lock().unwrap().subscribers.is_empty()
+     }
+ 
++    /// Whether to push the next picture. If not, the last one is out of date.
++    pub fn wants_picture(&self) -> bool {
++        let mut state = self.state.lock().unwrap();
++        if state.subscribers.is_empty() {
++            state.last_picture = None;
++        }
++        !state.subscribers.is_empty()
++    }
++
+     fn subscribe(
+         self: &Arc<Self>,
+         enabled: &Arc<AtomicBool>,
+diff --git a/components/media/webrtc/lib.rs b/components/media/webrtc/lib.rs
+index ef0a22794896203d6e4eb3f965edf81135f91c57..91b8af834fed62f1ad55c0de48a8615102901c24 100644
+--- a/components/media/webrtc/lib.rs
++++ b/components/media/webrtc/lib.rs
+@@ -8,8 +8,10 @@ extern crate uuid;
+ 
+ use std::fmt::Display;
+ use std::str::FromStr;
++use std::sync::Arc;
+ 
+ use servo_media_streams::MediaStreamType;
++use servo_media_streams::frames::FrameSource;
+ use servo_media_streams::registry::MediaStreamId;
+ 
+ pub mod certificate;
+@@ -28,7 +30,8 @@ pub use parameters::*;
+ pub use statistics::*;
+ pub use thread::WebRtcController;
+ pub use transceiver::{
+-    SentTrack, TransceiverDirection, TransceiverId, TransceiverInit, TransceiverState,
++    ReceiverEvent, SentTrack, TransceiverDirection, TransceiverId, TransceiverInit,
++    TransceiverState,
+ };
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -102,6 +105,9 @@ pub trait WebRtcControllerBackend: Send {
+     fn add_track(&mut self, id: TransceiverId, init: TransceiverInit) -> WebRtcResult;
+     fn set_sender_track(&mut self, id: TransceiverId, track: Option<SentTrack>) -> WebRtcResult;
+     fn set_sender_streams(&mut self, id: TransceiverId, stream_ids: Vec<String>) -> WebRtcResult;
++    /// Gives what the transceiver receives to `source`. The backend may not know the transceiver
++    /// yet.
++    fn set_receiver_source(&mut self, id: TransceiverId, source: Arc<FrameSource>) -> WebRtcResult;
+     /// Sends one of the tones "0" to "9", "A" to "D", "#" and "*" with an audio track, for
+     /// `duration` milliseconds. Another one ends it.
+     fn send_dtmf_tone(&mut self, id: TransceiverId, tone: char, duration: u32) -> WebRtcResult;
+@@ -150,6 +156,8 @@ pub trait WebRtcSignaller: Send {
+     fn update_sctp_state(&self, _: SctpState) {}
+     fn update_selected_candidate_pair(&self, _: TransportId, _: Option<SelectedCandidatePair>) {}
+ 
++    fn on_receiver_event(&self, _: TransceiverId, _: ReceiverEvent) {}
++
+     fn on_data_channel_event(&self, _: DataChannelId, _: DataChannelEvent, _: &WebRtcController) {}
+ }
+ 
+diff --git a/components/media/webrtc/thread.rs b/components/media/webrtc/thread.rs
+index 79872a59ca000770eebc22f0acf6cadad4b96313..1525bcb86ecf5fe21c3b515d119d5f88dc601ce7 100644
+--- a/components/media/webrtc/thread.rs
++++ b/components/media/webrtc/thread.rs
+@@ -2,12 +2,14 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
+ use std::sync::mpsc::{Sender, channel};
+ use std::thread;
+ 
+ use log::error;
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_media_streams::MediaStreamType;
++use servo_media_streams::frames::FrameSource;
+ 
+ use crate::datachannel::{DataChannelEvent, DataChannelId, DataChannelInit, DataChannelMessage};
+ use crate::{
+@@ -139,6 +141,12 @@ impl WebRtcController {
+             .sender
+             .send(RtcThreadEvent::SetSenderStreams(id, stream_ids));
+     }
++    /// Gives what the transceiver receives to `source`. The transceiver may only be added later.
++    pub fn set_receiver_source(&self, id: TransceiverId, source: Arc<FrameSource>) {
++        let _ = self
++            .sender
++            .send(RtcThreadEvent::SetReceiverSource(id, source));
++    }
+     /// Sends one of the tones "0" to "9", "A" to "D", "#" and "*" with an audio track, for
+     /// `duration` milliseconds. Another one ends it.
+     pub fn send_dtmf_tone(&self, id: TransceiverId, tone: char, duration: u32) {
+@@ -222,6 +230,7 @@ pub enum RtcThreadEvent {
+     AddTrack(TransceiverId, TransceiverInit),
+     SetSenderTrack(TransceiverId, Option<SentTrack>),
+     SetSenderStreams(TransceiverId, Vec<String>),
++    SetReceiverSource(TransceiverId, Arc<FrameSource>),
+     SendDtmfTone(TransceiverId, char, u32),
+     SetJitterBufferTarget(TransceiverId, Option<f64>),
+     SetSendEncodings(TransceiverId, Vec<SendEncoding>, WebRtcCallback<()>),
+@@ -288,6 +297,7 @@ pub fn handle_rtc_event(
+         RtcThreadEvent::SetSenderStreams(id, stream_ids) => {
+             controller.set_sender_streams(id, stream_ids)
+         },
++        RtcThreadEvent::SetReceiverSource(id, source) => controller.set_receiver_source(id, source),
+         RtcThreadEvent::SendDtmfTone(id, tone, duration) => {
+             controller.send_dtmf_tone(id, tone, duration)
+         },
+diff --git a/components/media/webrtc/transceiver.rs b/components/media/webrtc/transceiver.rs
+index e355b7cbd36d0bb84298eae5c11919207ef5e7b3..46f7e0630d0890ce104ab46a22bc57d802656d44 100644
+--- a/components/media/webrtc/transceiver.rs
++++ b/components/media/webrtc/transceiver.rs
+@@ -53,6 +53,17 @@ impl TransceiverDirection {
+     }
+ }
+ 
++/// What a receiver reports about its media.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ReceiverEvent {
++    /// Packets arrive again, or for the first time.
++    Started,
++    /// The width and height of the pictures from now on.
++    PictureSize(u32, u32),
++    /// The number of channels that the sound has from now on.
++    Channels(u8),
++}
++
+ /// A track that is sent.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct SentTrack {
+diff --git a/components/script/dom/media/mediastreamtrack.rs b/components/script/dom/media/mediastreamtrack.rs
+index 4059e6ca3a297bc21d2f6f4d628ab6c8b4e3109b..e9413d01f97e0caafcb6a15d9d122beb8e256551 100644
+--- a/components/script/dom/media/mediastreamtrack.rs
++++ b/components/script/dom/media/mediastreamtrack.rs
+@@ -3,13 +3,15 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::iter;
++use std::rc::Rc;
+ use std::sync::{Arc, Mutex};
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::realm::CurrentRealm;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::reflector::reflect_dom_object;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+ use servo_media::streams::frames::{FrameSource, FrameStream};
+ use servo_media::streams::registry::{MediaStreamId, get_stream, unregister_stream};
+ use servo_media::streams::settings::{
+@@ -93,12 +95,16 @@ pub(crate) struct MediaStreamTrack {
+     constraints: DomRefCell<Constraints>,
+     /// The canvas that the track captures, if there is one.
+     canvas: MutNullableDom<HTMLCanvasElement>,
+-    enabled: Cell<bool>,
+-    ended: Cell<bool>,
+     /// <https://w3c.github.io/mst-content-hint/#dom-mediastreamtrack-contenthint>
+     content_hint: Cell<&'static str>,
+     /// <https://w3c.github.io/mediacapture-main/#track-muted>
+     muted: Cell<bool>,
++    /// The other tracks with the same remote source, if this is the one of the receiver.
++    remote_clones: DomRefCell<Vec<WeakRef<MediaStreamTrack>>>,
++    /// The track of the receiver, if this is a clone of it.
++    remote_original: MutNullableDom<MediaStreamTrack>,
++    enabled: Cell<bool>,
++    ended: Cell<bool>,
+     /// Whether the track does not need its capture device, because it has been disabled for a while
+     /// or was enabled while the document was not in view.
+     device_off: Cell<bool>,
+@@ -130,10 +136,12 @@ impl MediaStreamTrack {
+             settings: Default::default(),
+             constraints: Default::default(),
+             canvas: Default::default(),
++            muted: Cell::new(false),
++            remote_clones: Default::default(),
++            remote_original: Default::default(),
+             enabled: Cell::new(true),
+             ended: Cell::new(false),
+             content_hint: Cell::new(""),
+-            muted: Cell::new(false),
+             device_off: Cell::new(false),
+             device_off_timer: Default::default(),
+             playing_streams: Default::default(),
+@@ -146,9 +154,9 @@ impl MediaStreamTrack {
+         source: Option<MediaStreamId>,
+         ty: MediaStreamType,
+     ) -> DomRoot<MediaStreamTrack> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(MediaStreamTrack::new_inherited(
++            Rc::new(MediaStreamTrack::new_inherited(
+                 source,
+                 ty,
+                 String::new(),
+@@ -183,9 +191,9 @@ impl MediaStreamTrack {
+             MediaStreamType::Video => MediaDeviceKind::Videoinput,
+         };
+         let device_id = device_id_for_origin(global, kind, &backend_id);
+-        let track = reflect_dom_object(
++        let track = reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(MediaStreamTrack::new_inherited(
++            Rc::new(MediaStreamTrack::new_inherited(
+                 Some(source),
+                 ty,
+                 label,
+@@ -207,15 +215,16 @@ impl MediaStreamTrack {
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         source: Option<MediaStreamId>,
++        is_muted: bool,
+         ty: MediaStreamType,
+     ) -> DomRoot<MediaStreamTrack> {
+         let label = match ty {
+             MediaStreamType::Audio => "remote audio",
+             MediaStreamType::Video => "remote video",
+         };
+-        let track = reflect_dom_object(
++        let track = reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(MediaStreamTrack::new_inherited(
++            Rc::new(MediaStreamTrack::new_inherited(
+                 source,
+                 ty,
+                 label.to_owned(),
+@@ -225,6 +234,13 @@ impl MediaStreamTrack {
+             global,
+         );
+         track.remote.set(true);
++        track.muted.set(is_muted);
++        if ty == MediaStreamType::Video {
++            track.set_remote_settings(Settings::from([
++                (Property::Width, Value::Number(0.)),
++                (Property::Height, Value::Number(0.)),
++            ]));
++        }
+         track
+     }
+ 
+@@ -235,9 +251,9 @@ impl MediaStreamTrack {
+         source: Arc<FrameSource>,
+     ) -> DomRoot<MediaStreamTrack> {
+         let stream = FrameStream::new(MediaStreamType::Video, source).register();
+-        let track = reflect_dom_object(
++        let track = reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(MediaStreamTrack::new_inherited(
++            Rc::new(MediaStreamTrack::new_inherited(
+                 Some(stream),
+                 MediaStreamType::Video,
+                 String::new(),
+@@ -299,6 +315,16 @@ impl MediaStreamTrack {
+         }
+     }
+ 
++    fn own_stream(&self) -> Option<Arc<Mutex<dyn BackendStream>>> {
++        get_stream(&self.own_stream.as_ref()?.0)
++    }
++
++    fn stop_own_stream(&self) {
++        if let Some(stream) = self.own_stream() {
++            stream.lock().unwrap().stop();
++        }
++    }
++
+     pub(crate) fn device_off(&self) -> bool {
+         self.device_off.get()
+     }
+@@ -340,16 +366,6 @@ impl MediaStreamTrack {
+             .fire_event(cx, Atom::from(name));
+     }
+ 
+-    fn own_stream(&self) -> Option<Arc<Mutex<dyn BackendStream>>> {
+-        get_stream(&self.own_stream.as_ref()?.0)
+-    }
+-
+-    fn stop_own_stream(&self) {
+-        if let Some(stream) = self.own_stream() {
+-            stream.lock().unwrap().stop();
+-        }
+-    }
+-
+     fn set_settings(&self, settings: Settings) {
+         if let Some(stream) = self.source.as_ref().and_then(get_stream) {
+             stream.lock().unwrap().set_settings(&settings);
+@@ -386,6 +402,36 @@ impl MediaStreamTrack {
+             .retain(|other| other.root().is_some_and(|other| &*other != stream));
+     }
+ 
++    /// This track and its clones, if it is the track of a receiver.
++    fn remote_tracks(&self) -> Vec<DomRoot<MediaStreamTrack>> {
++        let clones = self.remote_clones.borrow();
++        iter::once(DomRoot::from_ref(self))
++            .chain(clones.iter().filter_map(|clone| clone.root()))
++            .collect()
++    }
++
++    /// Set the muted state of the track of a receiver, and of its clones.
++    ///
++    /// <https://w3c.github.io/mediacapture-main/#set-track-muted>
++    pub(crate) fn set_remote_muted(&self, cx: &mut JSContext, muted: bool) {
++        for track in self.remote_tracks() {
++            if track.ended.get() || track.muted.replace(muted) == muted {
++                continue;
++            }
++            let name = if muted { "mute" } else { "unmute" };
++            track
++                .upcast::<EventTarget>()
++                .fire_event(cx, Atom::from(name));
++        }
++    }
++
++    /// Change settings of the track of a receiver, and of its clones.
++    pub(crate) fn set_remote_settings(&self, settings: Settings) {
++        for track in self.remote_tracks() {
++            track.settings.borrow_mut().extend(settings.clone());
++        }
++    }
++
+     /// End the track because its source has ended.
+     ///
+     /// <https://w3c.github.io/mediacapture-main/#track-ended>
+@@ -430,8 +476,8 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+ 
+     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-enabled>
+     fn SetEnabled(&self, enabled: bool) {
+-        // TODO: Replace the media of a disabled track with silence or black frames if an enabled
+-        // clone shares the source.
++        // TODO: Replace the media of a disabled track with silence or black frames if its source is
++        // not a capture device.
+         if self.enabled.replace(enabled) != enabled {
+             self.update_source_enabled();
+             if self.capture &&
+@@ -444,9 +490,9 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+ 
+     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-muted>
+     fn Muted(&self) -> bool {
+-        // TODO: No media backend reports that a source is temporarily unable to provide media. No
+-        // media comes from other peers yet.
+-        self.muted.get() || (self.remote.get() && self.source.is_none())
++        // TODO: No media backend reports that a capture device is temporarily unable to provide
++        // media.
++        self.muted.get()
+     }
+ 
+     /// <https://w3c.github.io/mst-content-hint/#dom-mediastreamtrack-contenthint>
+@@ -492,9 +538,9 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+             .as_ref()
+             .and_then(get_stream)
+             .and_then(|stream| stream.lock().unwrap().try_clone());
+-        let clone = reflect_dom_object(
++        let clone = reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(MediaStreamTrack::new_inherited(
++            Rc::new(MediaStreamTrack::new_inherited(
+                 new_source.or(self.source),
+                 self.ty,
+                 self.label.clone(),
+@@ -504,6 +550,15 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+             &*global,
+         );
+         clone.remote.set(self.remote.get());
++        clone.muted.set(self.muted.get());
++        if self.remote.get() {
++            let original = self.remote_original.get();
++            let original = original.as_deref().unwrap_or(self);
++            clone.remote_original.set(Some(original));
++            let mut clones = original.remote_clones.borrow_mut();
++            clones.retain(|clone| clone.root().is_some());
++            clones.push(WeakRef::new(&clone));
++        }
+         *clone.configurations.borrow_mut() = self.configurations.borrow().clone();
+         *clone.settings.borrow_mut() = self.settings.borrow().clone();
+         *clone.constraints.borrow_mut() = self.constraints.borrow().clone();
+diff --git a/components/script/dom/webrtc/rtcpeerconnection.rs b/components/script/dom/webrtc/rtcpeerconnection.rs
+index 08df3ddab9550f9a2184bc2d9f096307020a8207..20c16121e0eb30205bf7c3ea2c28243d8a68d881 100644
+--- a/components/script/dom/webrtc/rtcpeerconnection.rs
++++ b/components/script/dom/webrtc/rtcpeerconnection.rs
+@@ -6,6 +6,7 @@ use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::mem;
+ use std::rc::Rc;
++use std::sync::Arc;
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use dom_struct::dom_struct;
+@@ -31,16 +32,19 @@ use servo_constellation_traits::{
+ };
+ use servo_media::ServoMedia;
+ use servo_media::streams::MediaStreamType;
++use servo_media::streams::frames::{FrameSource, FrameStream};
+ use servo_media::streams::registry::MediaStreamId;
++use servo_media::streams::settings::{Property, Settings, Value};
+ #[cfg(feature = "subtlecrypto")]
+ use servo_media::webrtc::CertificateAlgorithm;
+ use servo_media::webrtc::{
+     BundlePolicy, Certificate, DataChannelEvent, DataChannelId, DataChannelInit,
+     DataChannelMessage, DataChannelState, DescriptionState, DescriptionType, GatheringState,
+-    IceCandidate, IceCandidateError, IceConnectionState, IceServer, PeerConnectionState, RtpCodec,
+-    SctpState, SdpType, SelectedCandidatePair, SendEncoding, SentTrack, SessionDescription,
+-    SignalingState, TransceiverDirection, TransceiverId, TransceiverInit, TransceiverState,
+-    TransportId, TransportState, WebRtcCallback, WebRtcController, WebRtcError, WebRtcSignaller,
++    IceCandidate, IceCandidateError, IceConnectionState, IceServer, PeerConnectionState,
++    ReceiverEvent, RtpCodec, SctpState, SdpType, SelectedCandidatePair, SendEncoding, SentTrack,
++    SessionDescription, SignalingState, TransceiverDirection, TransceiverId, TransceiverInit,
++    TransceiverState, TransportId, TransportState, WebRtcCallback, WebRtcController, WebRtcError,
++    WebRtcSignaller,
+ };
+ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+@@ -288,6 +292,14 @@ impl WebRtcSignaller for RTCSignaller {
+             }));
+     }
+ 
++    fn on_receiver_event(&self, id: TransceiverId, event: ReceiverEvent) {
++        let this = self.trusted.clone();
++        self.task_source.queue(task!(on_receiver_event: move |cx| {
++            let this = this.root();
++            this.on_receiver_event(cx, id, event);
++        }));
++    }
++
+     fn on_add_stream(&self, id: &MediaStreamId, ty: MediaStreamType) {
+         let this = self.trusted.clone();
+         let id = *id;
+@@ -926,7 +938,17 @@ impl RTCPeerConnection {
+             init.stream_ids,
+             init.send_encodings,
+         );
+-        let receiver = RTCRtpReceiver::new(cx, &global, init.kind, source);
++        let is_muted = source.is_none();
++        let source = source.unwrap_or_else(|| {
++            let source = Arc::new(FrameSource::default());
++            self.controller
++                .borrow()
++                .as_ref()
++                .expect("RTCPeerConnection should have a WebRtcController")
++                .set_receiver_source(id, source.clone());
++            FrameStream::new(init.kind, source).register()
++        });
++        let receiver = RTCRtpReceiver::new(cx, &global, init.kind, Some(source), is_muted);
+         let transceiver =
+             RTCRtpTransceiver::new(cx, &global, self, id, &sender, &receiver, init.direction);
+         self.transceivers
+@@ -1223,9 +1245,12 @@ impl RTCPeerConnection {
+             let transport = state.transport.and_then(|id| self.find_transport(id));
+             transceiver.sender().set_transport(transport.as_deref());
+             transceiver.receiver().set_transport(transport.as_deref());
+-            let (removed, added, has_track_event) =
++            let (removed, added, has_track_event, is_removed) =
+                 transceiver.process_remote_tracks(cx.no_gc(), direction, streams);
+             let receiver = transceiver.receiver();
++            if is_removed {
++                changes.muted.push(DomRoot::from_ref(receiver.track()));
++            }
+             let with_track = |stream| (stream, DomRoot::from_ref(receiver.track()));
+             changes.removed.extend(removed.into_iter().map(with_track));
+             changes.added.extend(added.into_iter().map(with_track));
+@@ -1263,6 +1288,40 @@ impl RTCPeerConnection {
+         })
+     }
+ 
++    fn on_receiver_event(&self, cx: &mut JSContext, id: TransceiverId, event: ReceiverEvent) {
++        if self.is_closed.get() {
++            return;
++        }
++        let transceiver = self
++            .transceivers
++            .borrow()
++            .iter()
++            .find(|transceiver| transceiver.id() == id)
++            .map(|transceiver| transceiver.as_rooted());
++        let Some(transceiver) = transceiver else {
++            return;
++        };
++        let receiver = transceiver.receiver();
++        let track = receiver.track();
++        match event {
++            ReceiverEvent::Started => {
++                if transceiver.is_receptive() {
++                    track.set_remote_muted(cx, false);
++                }
++            },
++            ReceiverEvent::PictureSize(width, height) => {
++                track.set_remote_settings(Settings::from([
++                    (Property::Width, Value::Number(width.into())),
++                    (Property::Height, Value::Number(height.into())),
++                ]))
++            },
++            ReceiverEvent::Channels(channels) => track.set_remote_settings(Settings::from([(
++                Property::ChannelCount,
++                Value::Number(channels.into()),
++            )])),
++        }
++    }
++
+     fn on_add_stream(&self, cx: &mut JSContext, id: MediaStreamId, ty: MediaStreamType) {
+         if self.is_closed.get() {
+             return;
+@@ -2334,6 +2393,11 @@ impl RTCPeerConnection {
+                 .fire_event(cx, atom!("signalingstatechange"));
+         }
+ 
++        // For each track in muteTracks, set the muted state of track to the value true.
++        for track in &track_changes.muted {
++            track.set_remote_muted(cx, true);
++        }
++
+         // For each stream and track pair in removeList, remove the track track from stream.
+         for (stream, track) in &track_changes.removed {
+             stream.remove_remote_track(cx, track);
+@@ -2451,6 +2515,7 @@ impl RTCPeerConnection {
+ /// What a description did to remote tracks.
+ #[derive(Default)]
+ struct TrackChanges {
++    muted: Vec<DomRoot<MediaStreamTrack>>,
+     removed: Vec<(DomRoot<MediaStream>, DomRoot<MediaStreamTrack>)>,
+     added: Vec<(DomRoot<MediaStream>, DomRoot<MediaStreamTrack>)>,
+     events: Vec<DomRoot<RTCTrackEvent>>,
+diff --git a/components/script/dom/webrtc/rtcrtpreceiver.rs b/components/script/dom/webrtc/rtcrtpreceiver.rs
+index bdcf6de6aed9024769412406f982393e7597c1c2..65f0b8d9640f4247e337b6249e6b95f3acdeb10f 100644
+--- a/components/script/dom/webrtc/rtcrtpreceiver.rs
++++ b/components/script/dom/webrtc/rtcrtpreceiver.rs
+@@ -58,14 +58,15 @@ pub(crate) struct RTCRtpReceiver {
+ impl RTCRtpReceiver {
+     /// <https://w3c.github.io/webrtc-pc/#dfn-create-an-rtcrtpreceiver>
+     ///
+-    /// `source` is the backend's stream, if there is media already.
++    /// `source` is the backend's stream, and `is_muted` says whether it has no media yet.
+     pub(crate) fn new(
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         kind: MediaStreamType,
+         source: Option<MediaStreamId>,
++        is_muted: bool,
+     ) -> DomRoot<Self> {
+-        let track = MediaStreamTrack::new_remote(cx, global, source, kind);
++        let track = MediaStreamTrack::new_remote(cx, global, source, is_muted, kind);
+         reflect_dom_object(
+             cx,
+             Box::new(Self {
+diff --git a/components/script/dom/webrtc/rtcrtptransceiver.rs b/components/script/dom/webrtc/rtcrtptransceiver.rs
+index 995e38b4a5e08de476464acd6431011da2f922f2..079074e44e187c8606a18cd3dddfb3fb37d0440c 100644
+--- a/components/script/dom/webrtc/rtcrtptransceiver.rs
++++ b/components/script/dom/webrtc/rtcrtptransceiver.rs
+@@ -162,16 +162,29 @@ impl RTCRtpTransceiver {
+         }
+     }
+ 
++    /// Whether media can arrive. The remote description says so before the first packet.
++    pub(crate) fn is_receptive(&self) -> bool {
++        !self.stopping.get() &&
++            self.fired_direction
++                .get()
++                .is_some_and(|direction| direction.receives())
++    }
++
+     /// <https://w3c.github.io/webrtc-pc/#process-remote-tracks>
+     ///
+-    /// Returns the streams that the track is no longer in, the streams that it is new in, and
+-    /// whether there is a track event to fire.
++    /// Returns the streams that the track is no longer in, the streams that it is new in, whether
++    /// there is a track event to fire, and whether to mute the track.
+     pub(crate) fn process_remote_tracks(
+         &self,
+         no_gc: &NoGC,
+         direction: Option<TransceiverDirection>,
+         streams: Vec<DomRoot<MediaStream>>,
+-    ) -> (Vec<DomRoot<MediaStream>>, Vec<DomRoot<MediaStream>>, bool) {
++    ) -> (
++        Vec<DomRoot<MediaStream>>,
++        Vec<DomRoot<MediaStream>>,
++        bool,
++        bool,
++    ) {
+         // Step 1. Set the associated remote streams with transceiver.[[Receiver]], msids, addList,
+         // and removeList.
+         let mut removed = self.receiver.streams();
+@@ -192,11 +205,13 @@ impl RTCRtpTransceiver {
+         let received = receives(self.fired_direction.replace(direction));
+         let has_track_event = (receives(direction) && !received) || !added.is_empty();
+ 
+-        // TODO: Step 3. Set transceiver.[[Receptive]] to false.
+-        // Step 4. If the direction no longer receives, process the removal of a remote track.
++        // Step 3. If direction is "sendonly" or "inactive", set transceiver.[[Receptive]] to false.
+         //
+-        // NOTE: That mutes the track, but it is always muted.
+-        (removed, added, has_track_event)
++        // NOTE: [[FiredDirection]] says that already.
++
++        // Step 4. If the direction no longer receives, process the removal of a remote track.
++        let is_removed = !receives(direction) && received;
++        (removed, added, has_track_event, is_removed)
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#stop-the-rtcrtptransceiver>
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index ae2e1dd8fd5b84013d342dc08c9e134a1420da11..b9a86b9d0f53320935dbb31b01bd71e27c04d321 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1467,6 +1467,7 @@ DOMInterfaces = {
+ },
+ 
+ 'MediaStreamTrack': {
++    'weakReferenceable': True,
+     'realm': ['ApplyConstraints'],
+     'cx': ['Clone'],
+ },
+diff --git a/components/webrtc/build.rs b/components/webrtc/build.rs
+index dd9abb7816a1e628c4e8ca783bcd22e9217a2c13..6e98d82e2fe3bbbb3f929de0a3e5b85200ce0465 100644
+--- a/components/webrtc/build.rs
++++ b/components/webrtc/build.rs
+@@ -56,7 +56,7 @@ mod libwebrtc {
+     pub(super) fn build() {
+         println!("cargo:rerun-if-env-changed=LIBWEBRTC_DIR");
+         println!("cargo:rerun-if-env-changed=LIBWEBRTC_CXX");
+-        for file in ["sent_media.h", "shim.cc", "shim.h"] {
++        for file in ["received_media.h", "sent_media.h", "shim.cc", "shim.h"] {
+             println!("cargo:rerun-if-changed=libwebrtc/{file}");
+         }
+ 
+diff --git a/components/webrtc/driver.rs b/components/webrtc/driver.rs
+index 9247a4c472f980ae118b1f720d0289966a4a1982..54b2c35614014689e5367c7e53071574dca4eb9f 100644
+--- a/components/webrtc/driver.rs
++++ b/components/webrtc/driver.rs
+@@ -291,6 +291,9 @@ impl Driver {
+                 warn!("Transceiver {id} cannot become {direction:?}")
+             },
+             Command::StopTransceiver(id) => warn!("Transceiver {id} cannot stop"),
++            Command::SetReceiverSource(id, _) => {
++                warn!("Transceiver {id} cannot receive")
++            },
+             Command::SetSenderTrack(id, track) => {
+                 warn!("Transceiver {id} cannot change its track: {track:?}")
+             },
+diff --git a/components/webrtc/lib.rs b/components/webrtc/lib.rs
+index 2a89de8abc3f1a77114bcaa465c2fe33a8af9735..155d9b64c67103b9203ebacf6f632921726c7206 100644
+--- a/components/webrtc/lib.rs
++++ b/components/webrtc/lib.rs
+@@ -23,6 +23,7 @@ use std::sync::mpsc::{Sender, channel};
+ use std::thread::{self, JoinHandle};
+ 
+ use log::error;
++use servo_media_streams::frames::FrameSource;
+ use servo_media_streams::registry::MediaStreamId;
+ use servo_media_webrtc::datachannel::{DataChannelId, DataChannelInit, DataChannelMessage};
+ use servo_media_webrtc::thread::InternalEvent;
+@@ -55,6 +56,7 @@ pub(crate) enum Command {
+     AddTrack(TransceiverId, TransceiverInit),
+     SetSenderTrack(TransceiverId, Option<SentTrack>),
+     SetSenderStreams(TransceiverId, Vec<String>),
++    SetReceiverSource(TransceiverId, Arc<FrameSource>),
+     SendDtmfTone(TransceiverId, char, u32),
+     SetJitterBufferTarget(TransceiverId, Option<f64>),
+     SetSendEncodings(TransceiverId, Vec<SendEncoding>, WebRtcCallback<()>),
+@@ -177,6 +179,10 @@ impl WebRtcControllerBackend for GenericWebRtcController {
+         self.send(Command::SetSenderStreams(id, stream_ids))
+     }
+ 
++    fn set_receiver_source(&mut self, id: TransceiverId, source: Arc<FrameSource>) -> WebRtcResult {
++        self.send(Command::SetReceiverSource(id, source))
++    }
++
+     fn send_dtmf_tone(&mut self, id: TransceiverId, tone: char, duration: u32) -> WebRtcResult {
+         self.send(Command::SendDtmfTone(id, tone, duration))
+     }
+diff --git a/components/webrtc/libwebrtc/driver.rs b/components/webrtc/libwebrtc/driver.rs
+index bd32aa60d73980441e3cea21855b90b631649960..842ab856a59c16a1865213728af8503c07ff9fac 100644
+--- a/components/webrtc/libwebrtc/driver.rs
++++ b/components/webrtc/libwebrtc/driver.rs
+@@ -11,6 +11,8 @@
+ mod ffi;
+ #[path = "local_candidates.rs"]
+ mod local_candidates;
++#[path = "received_media.rs"]
++mod received_media;
+ #[path = "sent_media.rs"]
+ mod sent_media;
+ 
+@@ -32,11 +34,11 @@ use servo_media_webrtc::{
+     DataChannelMessage, DataChannelPriority, DataChannelState, DataChannelStatistics,
+     DescriptionState, DescriptionType, DtlsTransportState, GatheringState, IceCandidate,
+     IceCandidateError, IceConnectionState, IceRole, IceServer, MessageCount, NegotiatedParameters,
+-    PeerConnectionState, RtpCapabilities, RtpCodec, RtpCodecParameters, RtpHeaderExtension,
+-    SctpState, SctpTransportState, SdpType, SelectedCandidatePair, SendEncoding,
+-    SessionDescription, SignalingState, Statistics, TransceiverCapabilities, TransceiverDirection,
+-    TransceiverId, TransceiverInit, TransceiverState, TransportId, TransportState, WebRtcCallback,
+-    WebRtcController, WebRtcError, WebRtcResult, WebRtcSignaller,
++    PeerConnectionState, ReceiverEvent, RtpCapabilities, RtpCodec, RtpCodecParameters,
++    RtpHeaderExtension, SctpState, SctpTransportState, SdpType, SelectedCandidatePair,
++    SendEncoding, SessionDescription, SignalingState, Statistics, TransceiverCapabilities,
++    TransceiverDirection, TransceiverId, TransceiverInit, TransceiverState, TransportId,
++    TransportState, WebRtcCallback, WebRtcController, WebRtcError, WebRtcResult, WebRtcSignaller,
+ };
+ use uuid::Uuid;
+ 
+@@ -88,6 +90,7 @@ pub(crate) enum Event {
+     DescriptionSet(u64, WebRtcResult, DescriptionState),
+     CandidateAdded(u64, WebRtcResult),
+     EncodingsSet(u64, WebRtcResult),
++    Receiver(TransceiverId, ReceiverEvent),
+     ChannelAdded(DataChannelId, DataChannelInit),
+     ChannelIdAssigned(DataChannelId, u16),
+     ChannelState(DataChannelId, DataChannelState, WebRtcResult),
+@@ -404,6 +407,11 @@ impl Driver {
+                 unsafe { ffi::servo_sender_set_track(self.peer.handle, id, source) }
+                 self.set_sent_media(id, media);
+             },
++            Command::SetReceiverSource(id, source) => {
++                let sink = received_media::sink(id, source, self.sender.clone());
++                // SAFETY: The peer exists.
++                unsafe { ffi::servo_receiver_set_sink(self.peer.handle, id, sink) }
++            },
+             Command::SetSenderStreams(id, stream_ids) => {
+                 let stream_ids = to_bytes(&stream_ids);
+                 // SAFETY: The peer exists, and the strings are copied.
+@@ -597,6 +605,7 @@ impl Driver {
+                     callback(result);
+                 }
+             },
++            Event::Receiver(id, event) => self.signaller().on_receiver_event(id, event),
+             Event::ChannelAdded(id, init) => {
+                 self.insert_channel(id, init.id, init.clone());
+                 self.send_data_channel_event(id, DataChannelEvent::NewChannel(init));
+diff --git a/components/webrtc/libwebrtc/ffi.rs b/components/webrtc/libwebrtc/ffi.rs
+index 317f644e303c8f0a940368870186c56f48506b90..9017fa034615e84d424b406fd4aafabf09763fd6 100644
+--- a/components/webrtc/libwebrtc/ffi.rs
++++ b/components/webrtc/libwebrtc/ffi.rs
+@@ -211,6 +211,16 @@ pub(super) struct Callbacks {
+     pub(super) statistics: extern "C" fn(*mut c_void, u64, Bytes),
+ }
+ 
++#[repr(C)]
++pub(super) struct Sink {
++    pub(super) context: *mut c_void,
++    pub(super) started: extern "C" fn(*mut c_void),
++    pub(super) audio: extern "C" fn(*mut c_void, *const i16, c_int, usize, usize),
++    pub(super) start_picture: extern "C" fn(*mut c_void, c_int, c_int) -> *mut u8,
++    pub(super) finish_picture: extern "C" fn(*mut c_void),
++    pub(super) free: extern "C" fn(*mut c_void),
++}
++
+ #[repr(C)]
+ pub(super) struct Peer {
+     _opaque: [u8; 0],
+@@ -306,6 +316,7 @@ unsafe extern "C" {
+         stream_ids: *const Bytes,
+         stream_id_count: usize,
+     );
++    pub(super) fn servo_receiver_set_sink(peer: *mut Peer, id: c_int, sink: Sink);
+     pub(super) fn servo_sender_set_track(peer: *mut Peer, id: c_int, source: *mut Source);
+     pub(super) fn servo_sender_set_streams(
+         peer: *mut Peer,
+diff --git a/components/webrtc/libwebrtc/received_media.h b/components/webrtc/libwebrtc/received_media.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bb630c881cfa7294f358428d18a7aea2845f4a9
+--- /dev/null
++++ b/components/webrtc/libwebrtc/received_media.h
+@@ -0,0 +1,192 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// Takes what a peer connection receives from libwebrtc.
++
++#ifndef SERVO_WEBRTC_RECEIVED_MEDIA_H_
++#define SERVO_WEBRTC_RECEIVED_MEDIA_H_
++
++#include <atomic>
++#include <chrono>
++#include <optional>
++#include <thread>
++#include <utility>
++
++#include "api/audio/audio_device.h"
++#include "api/media_stream_interface.h"
++#include "api/rtp_receiver_interface.h"
++#include "api/video/i420_buffer.h"
++#include "api/video/video_frame.h"
++#include "api/video/video_sink_interface.h"
++#include "modules/audio_device/include/audio_device_default.h"
++#include "shim.h"
++#include "libyuv/convert_argb.h"
++
++/// Plays into nothing, at the pace of a real device. libwebrtc only decodes sound when a device
++/// asks for it, and then gives that of each track to its sinks.
++class AudioClock : public webrtc::webrtc_impl::AudioDeviceModuleDefault<
++                       webrtc::AudioDeviceModule> {
++ public:
++  ~AudioClock() override { StopPlayout(); }
++
++  int32_t RegisterAudioCallback(webrtc::AudioTransport* transport) override {
++    transport_ = transport;
++    return 0;
++  }
++  int32_t StartPlayout() override {
++    if (!is_playing_.exchange(true)) {
++      thread_ = std::thread([this] { Run(); });
++    }
++    return 0;
++  }
++  int32_t StopPlayout() override {
++    if (is_playing_.exchange(false)) {
++      thread_.join();
++    }
++    return 0;
++  }
++  bool Playing() const override { return is_playing_; }
++
++ private:
++  void Run() {
++    constexpr int kRate = 48000;
++    constexpr size_t kChannels = 2;
++    constexpr size_t kLength = kRate / 100;
++    constexpr auto kInterval = std::chrono::milliseconds(10);
++    int16_t samples[kLength * kChannels];
++    auto next = std::chrono::steady_clock::now();
++    while (is_playing_) {
++      if (auto* transport = transport_.load()) {
++        size_t length;
++        int64_t elapsed_time, ntp_time;
++        transport->NeedMorePlayData(kLength, sizeof(int16_t) * kChannels,
++                                    kChannels, kRate, samples, length,
++                                    &elapsed_time, &ntp_time);
++      }
++      next += kInterval;
++      const auto now = std::chrono::steady_clock::now();
++      if (now - next > 10 * kInterval) {
++        // The machine slept, or is too slow to ever catch up.
++        next = now;
++      }
++      std::this_thread::sleep_until(next);
++    }
++  }
++
++  std::atomic<webrtc::AudioTransport*> transport_ = nullptr;
++  std::atomic<bool> is_playing_ = false;
++  std::thread thread_;
++};
++
++/// Gives the media of one receiver to a `ServoSink`. All of it is on the signaling thread, except
++/// that media comes on other ones.
++class ReceivedMedia : public webrtc::AudioTrackSinkInterface,
++                      public webrtc::VideoSinkInterface<webrtc::VideoFrame>,
++                      public webrtc::RtpReceiverObserverInterface {
++ public:
++  explicit ReceivedMedia(const ServoSink& sink) : sink_(sink) {}
++  ~ReceivedMedia() override {
++    // Media can arrive until this is done.
++    if (receiver_) {
++      Detach();
++      receiver_->SetObserver(nullptr);
++    }
++    sink_.free(sink_.context);
++  }
++
++  /// An audio track forgets its sinks, or does not take them, without a negotiated receiver. So
++  /// this can be called again.
++  void Attach(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver) {
++    if (receiver_) {
++      Detach();
++    } else {
++      receiver_ = std::move(receiver);
++      receiver_->SetObserver(this);
++    }
++    const auto track = receiver_->track();
++    if (receiver_->media_type() == webrtc::MediaType::AUDIO) {
++      static_cast<webrtc::AudioTrackInterface*>(track.get())->AddSink(this);
++    } else {
++      static_cast<webrtc::VideoTrackInterface*>(track.get())
++          ->AddOrUpdateSink(this, webrtc::VideoSinkWants());
++    }
++  }
++
++ private:
++  void Detach() {
++    const auto track = receiver_->track();
++    if (receiver_->media_type() == webrtc::MediaType::AUDIO) {
++      static_cast<webrtc::AudioTrackInterface*>(track.get())->RemoveSink(this);
++    } else {
++      static_cast<webrtc::VideoTrackInterface*>(track.get())->RemoveSink(this);
++    }
++  }
++
++  // webrtc::RtpReceiverObserverInterface
++  void OnFirstPacketReceived(webrtc::MediaType) override {
++    sink_.started(sink_.context);
++  }
++  void OnFirstPacketReceivedAfterReceptiveChange(webrtc::MediaType) override {
++    sink_.started(sink_.context);
++  }
++
++  // webrtc::AudioTrackSinkInterface
++  void OnData(const void* samples,
++              int bits_per_sample,
++              int sample_rate,
++              size_t channel_count,
++              size_t frame_count) override {
++    if (bits_per_sample == 16) {
++      sink_.audio(sink_.context, static_cast<const int16_t*>(samples),
++                  sample_rate, channel_count, frame_count);
++    }
++  }
++
++  // webrtc::VideoSinkInterface
++  void OnFrame(const webrtc::VideoFrame& frame) override {
++    const bool is_turned = frame.rotation() == webrtc::kVideoRotation_90 ||
++                           frame.rotation() == webrtc::kVideoRotation_270;
++    const int width = is_turned ? frame.height() : frame.width();
++    const int height = is_turned ? frame.width() : frame.height();
++    uint8_t* const pixels = sink_.start_picture(sink_.context, width, height);
++    if (!pixels) {
++      return;
++    }
++    auto buffer = frame.video_frame_buffer()->ToI420();
++    if (buffer && frame.rotation() != webrtc::kVideoRotation_0) {
++      buffer = webrtc::I420Buffer::Rotate(*buffer, frame.rotation());
++    }
++    if (buffer) {
++      libyuv::I420ToARGBMatrix(
++          buffer->DataY(), buffer->StrideY(), buffer->DataU(),
++          buffer->StrideU(), buffer->DataV(), buffer->StrideV(), pixels,
++          width * 4, Matrix(frame.color_space()), width, height);
++      sink_.finish_picture(sink_.context);
++    }
++  }
++
++  static const libyuv::YuvConstants* Matrix(
++      const std::optional<webrtc::ColorSpace>& color_space) {
++    using webrtc::ColorSpace;
++    const bool is_full_range =
++        color_space && color_space->range() == ColorSpace::RangeID::kFull;
++    switch (color_space ? color_space->matrix()
++                        : ColorSpace::MatrixID::kUnspecified) {
++      case ColorSpace::MatrixID::kBT709:
++        return is_full_range ? &libyuv::kYuvF709Constants
++                             : &libyuv::kYuvH709Constants;
++      case ColorSpace::MatrixID::kBT2020_NCL:
++        return is_full_range ? &libyuv::kYuvV2020Constants
++                             : &libyuv::kYuv2020Constants;
++      default:
++        return is_full_range ? &libyuv::kYuvJPEGConstants
++                             : &libyuv::kYuvI601Constants;
++    }
++  }
++
++  const ServoSink sink_;
++  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver_;
++};
++
++#endif  // SERVO_WEBRTC_RECEIVED_MEDIA_H_
+diff --git a/components/webrtc/libwebrtc/received_media.rs b/components/webrtc/libwebrtc/received_media.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8f37efa7b293a4df1195087a395242f62085bce
+--- /dev/null
++++ b/components/webrtc/libwebrtc/received_media.rs
+@@ -0,0 +1,147 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Passes what libwebrtc receives on to the page's tracks.
++
++use std::ffi::{c_int, c_void};
++use std::sync::Arc;
++use std::{ptr, slice};
++
++use servo_media_streams::frames::{AudioFrame, Frame, FrameSource, VideoFrame};
++use servo_media_webrtc::{ReceiverEvent, TransceiverId};
++
++use super::{Event, EventSender, ffi};
++
++/// What libwebrtc calls back with. Its calls for media don't overlap, but `started` can come at the
++/// same time.
++struct Context {
++    id: TransceiverId,
++    source: Arc<FrameSource>,
++    sender: EventSender,
++}
++
++/// The part that only the calls for media use.
++struct Media {
++    context: Arc<Context>,
++    channels: u8,
++    size: (u32, u32),
++    /// The picture that is being written.
++    picture: Vec<u8>,
++}
++
++struct Sink {
++    context: Arc<Context>,
++    media: Media,
++}
++
++impl Context {
++    fn send(&self, event: ReceiverEvent) {
++        // This fails when the driver ends, and then nobody is interested.
++        let _ = self.sender.send(Event::Receiver(self.id, event));
++    }
++}
++
++/// The result must be passed to `servo_receiver_set_sink`, which frees it at some point.
++pub(super) fn sink(id: TransceiverId, source: Arc<FrameSource>, sender: EventSender) -> ffi::Sink {
++    let context = Arc::new(Context { id, source, sender });
++    let sink = Box::new(Sink {
++        context: context.clone(),
++        media: Media {
++            context,
++            channels: 0,
++            size: (0, 0),
++            picture: vec![],
++        },
++    });
++    ffi::Sink {
++        context: Box::into_raw(sink).cast(),
++        started,
++        audio,
++        start_picture,
++        finish_picture,
++        free,
++    }
++}
++
++/// # Safety
++///
++/// `sink` must come from [`sink`], and no other call for media may run.
++unsafe fn media<'a>(sink: *mut c_void) -> &'a mut Media {
++    unsafe { &mut *ptr::addr_of_mut!((*sink.cast::<Sink>()).media) }
++}
++
++extern "C" fn started(sink: *mut c_void) {
++    // SAFETY: It exists until `free`, and nothing changes the field.
++    let context = unsafe { &*ptr::addr_of!((*sink.cast::<Sink>()).context) };
++    context.send(ReceiverEvent::Started);
++}
++
++extern "C" fn audio(
++    sink: *mut c_void,
++    samples: *const i16,
++    sample_rate: c_int,
++    channel_count: usize,
++    frame_count: usize,
++) {
++    // SAFETY: It exists until `free`, and libwebrtc makes one of these calls at a time.
++    let media = unsafe { media(sink) };
++    let Ok(channels) = u8::try_from(channel_count) else {
++        return;
++    };
++    let length = channel_count * frame_count;
++    if length == 0 {
++        return;
++    }
++    // SAFETY: libwebrtc has this many samples there.
++    let samples = unsafe { slice::from_raw_parts(samples, length) };
++    // Before there is anything to decode, libwebrtc plays silence with one channel.
++    let is_decoded =
++        media.channels != 0 || channels > 1 || samples.iter().any(|sample| *sample != 0);
++    if is_decoded && channels != media.channels {
++        media.channels = channels;
++        media.context.send(ReceiverEvent::Channels(channels));
++    }
++    if media.context.source.has_subscribers() {
++        media.context.source.push(Frame::Audio(AudioFrame {
++            sample_rate: sample_rate as u32,
++            channels,
++            samples: Arc::new(samples.to_vec()),
++        }));
++    }
++}
++
++/// Returns where the pixels go, or null if nobody needs them.
++extern "C" fn start_picture(sink: *mut c_void, width: c_int, height: c_int) -> *mut u8 {
++    // SAFETY: It exists until `free`, and libwebrtc makes one of these calls at a time.
++    let media = unsafe { media(sink) };
++    let size = (width.max(0) as u32, height.max(0) as u32);
++    if size != media.size {
++        media.size = size;
++        media
++            .context
++            .send(ReceiverEvent::PictureSize(size.0, size.1));
++    }
++    let length = size.0 as usize * size.1 as usize * 4;
++    if length == 0 || !media.context.source.wants_picture() {
++        return ptr::null_mut();
++    }
++    media.picture = vec![0; length];
++    media.picture.as_mut_ptr()
++}
++
++extern "C" fn finish_picture(sink: *mut c_void) {
++    // SAFETY: It exists until `free`, and libwebrtc makes one of these calls at a time.
++    let media = unsafe { media(sink) };
++    let (width, height) = media.size;
++    media.context.source.push(Frame::Video(VideoFrame {
++        width,
++        height,
++        data: Arc::new(std::mem::take(&mut media.picture)),
++    }));
++}
++
++extern "C" fn free(sink: *mut c_void) {
++    // SAFETY: It comes from `Box::into_raw`, and libwebrtc does not use it after this.
++    drop(unsafe { Box::from_raw(sink.cast::<Sink>()) });
++}
+diff --git a/components/webrtc/libwebrtc/shim.cc b/components/webrtc/libwebrtc/shim.cc
+index 55687016b74062529033726a2cf4add315b4bb8c..6c9a039e0092e7fb2fb43e7111a999fd1cf4e464 100644
+--- a/components/webrtc/libwebrtc/shim.cc
++++ b/components/webrtc/libwebrtc/shim.cc
+@@ -27,6 +27,7 @@
+ #include "api/dtls_transport_interface.h"
+ #include "api/enable_media.h"
+ #include "api/environment/environment_factory.h"
++#include "api/field_trials_view.h"
+ #include "api/ice_transport_interface.h"
+ #include "api/jsep.h"
+ #include "api/make_ref_counted.h"
+@@ -48,7 +49,6 @@
+ #include "api/video_codecs/video_encoder_factory_template_libvpx_vp9_adapter.h"
+ #include "media/base/codec.h"
+ #include "media/base/codec_comparators.h"
+-#include "modules/audio_device/include/audio_device_default.h"
+ #include "p2p/base/basic_packet_socket_factory.h"
+ #include "p2p/base/ice_transport_internal.h"
+ #include "p2p/client/basic_port_allocator.h"
+@@ -63,6 +63,7 @@
+ #include "rtc_base/ssl_certificate.h"
+ #include "rtc_base/ssl_identity.h"
+ #include "rtc_base/thread.h"
++#include "received_media.h"
+ #include "sent_media.h"
+ 
+ #if defined(WEBRTC_LINUX)
+@@ -261,13 +262,25 @@ class NoDecoders : public webrtc::AudioDecoderFactory {
+   }
+ };
+ 
++class Options : public webrtc::FieldTrialsView {
++ public:
++  std::string Lookup(absl::string_view key) const override {
++    // Opus streams can change to stereo at any time, and descriptions need not say so.
++    return key == "WebRTC-Audio-OpusDecodeStereoByDefault" ? "Enabled" : "";
++  }
++  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
++    return std::make_unique<Options>();
++  }
++};
++
+ /// The threads and the factories that all peer connections of this process share.
+ struct Shared {
+   std::unique_ptr<webrtc::Thread> network_thread =
+       webrtc::Thread::CreateWithSocketServer();
+   std::unique_ptr<webrtc::Thread> worker_thread = webrtc::Thread::Create();
+   std::unique_ptr<webrtc::Thread> signaling_thread = webrtc::Thread::Create();
+-  webrtc::Environment environment = webrtc::CreateEnvironment();
++  webrtc::Environment environment =
++      webrtc::CreateEnvironment(std::make_unique<Options>());
+   webrtc::BasicPacketSocketFactory socket_factory{
+       network_thread->socketserver()};
+ 
+@@ -291,9 +304,7 @@ struct Shared {
+     dependencies.signaling_thread = signaling_thread.get();
+     dependencies.env = environment;
+     // Without a media engine, libwebrtc crashes on an offer that has media.
+-    dependencies.adm = webrtc::make_ref_counted<
+-        webrtc::webrtc_impl::AudioDeviceModuleDefault<
+-            webrtc::AudioDeviceModule>>();
++    dependencies.adm = webrtc::make_ref_counted<AudioClock>();
+     return dependencies;
+   }
+ 
+@@ -797,6 +808,8 @@ struct ServoPeer : webrtc::PeerConnectionObserver {
+   std::map<size_t, std::unique_ptr<Channel>> channels;
+   std::map<int, webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+       transceivers;
++  /// Can have one before the transceiver exists.
++  std::map<int, std::unique_ptr<ReceivedMedia>> received_media;
+   int last_remote_transceiver = 0;
+   /// This and `sctp_observer` only change on the network thread, while the signaling thread waits.
+   std::vector<std::unique_ptr<TransportObserver>> transport_observers;
+@@ -1009,6 +1022,14 @@ struct ServoPeer : webrtc::PeerConnectionObserver {
+                            : std::pair(nullptr, nullptr);
+   }
+ 
++  void AttachReceivedMedia(int id) {
++    const auto media = received_media.find(id);
++    const auto transceiver = transceivers.find(id);
++    if (media != received_media.end() && transceiver != transceivers.end()) {
++      media->second->Attach(transceiver->second->receiver());
++    }
++  }
++
+   /// Names the new transceivers, and forgets those that are gone.
+   TransceiverReport ReportTransceivers() {
+     TransceiverReport report;
+@@ -1061,9 +1082,11 @@ struct ServoPeer : webrtc::PeerConnectionObserver {
+       }
+       add(id, *transceiver, false);
+       transceivers[id] = std::move(transceiver);
++      AttachReceivedMedia(id);
+     }
+     for (const auto& [id, transceiver] : old) {
+       add(id, *transceiver, true);
++      received_media.erase(id);
+     }
+     return report;
+   }
+@@ -1261,6 +1284,7 @@ void servo_peer_free(ServoPeer* peer) {
+     peer->safety.flag()->SetNotAlive();
+     peer->sctp_safety->SetNotAlive();
+     peer->channels.clear();
++    peer->received_media.clear();
+     peer->transceivers.clear();
+     shared.network_thread->BlockingCall([peer] {
+       peer->sctp_observer = nullptr;
+@@ -1618,6 +1642,14 @@ void servo_peer_add_track(ServoPeer* peer,
+   });
+ }
+ 
++void servo_receiver_set_sink(ServoPeer* peer, int id, ServoSink sink) {
++  // This frees the sink even if the task never runs.
++  peer->Post([peer, id, media = std::make_unique<ReceivedMedia>(sink)]() mutable {
++    peer->received_media[id] = std::move(media);
++    peer->AttachReceivedMedia(id);
++  });
++}
++
+ void servo_sender_set_track(ServoPeer* peer, int id, ServoSource* source) {
+   peer->Post([peer, id, track = GetTrack(source)] {
+     const auto found = peer->transceivers.find(id);
+diff --git a/components/webrtc/libwebrtc/shim.h b/components/webrtc/libwebrtc/shim.h
+index 0fe4b3504c8787c0acfd74cbbf1bd881e5da1cfd..c7ebd1c716f13ab57f191d09925008b2914f4fd7 100644
+--- a/components/webrtc/libwebrtc/shim.h
++++ b/components/webrtc/libwebrtc/shim.h
+@@ -248,6 +248,25 @@ void servo_get_capabilities(int kind,
+                             void (*report)(void* context,
+                                            ServoRtpParameters capabilities));
+ 
++/// Takes the media of a receiver. Only `started` can be called at the same time as the others.
++struct ServoSink {
++  void* context;
++
++  /// Packets arrive for the first time, or since the direction allows it again.
++  void (*started)(void* context);
++  /// Interleaved samples. These also come while nothing arrives.
++  void (*audio)(void* context,
++                const int16_t* samples,
++                int sample_rate,
++                size_t channel_count,
++                size_t frame_count);
++  /// Returns where to write rows of BGRA without padding, or null to skip the picture.
++  uint8_t* (*start_picture)(void* context, int width, int height);
++  void (*finish_picture)(void* context);
++  /// Nothing is called after this.
++  void (*free)(void* context);
++};
++
+ /// A track that the page sends.
+ struct ServoSource;
+ struct ServoPeer;
+@@ -336,6 +355,8 @@ void servo_peer_add_track(ServoPeer* peer,
+                           ServoSource* source,
+                           const ServoBytes* stream_ids,
+                           size_t stream_id_count);
++/// The transceiver may only be added later. Calls end before `servo_peer_free` returns.
++void servo_receiver_set_sink(ServoPeer* peer, int id, ServoSink sink);
+ void servo_sender_set_track(ServoPeer* peer, int id, ServoSource* source);
+ void servo_sender_set_streams(ServoPeer* peer,
+                               int id,
+diff --git a/components/webrtc/tests/peer_connection.rs b/components/webrtc/tests/peer_connection.rs
+index 208585e0fdd6afac7758531661e24f55f545bea9..dfdbe167caa4131c8c2e854d8294ae7d697f14f0 100644
+--- a/components/webrtc/tests/peer_connection.rs
++++ b/components/webrtc/tests/peer_connection.rs
+@@ -22,9 +22,10 @@ use servo_media_webrtc::{
+     DataChannelId, DataChannelInit, DataChannelMessage, DataChannelPriority, DataChannelState,
+     DescriptionState, DtlsRole, DtlsTransportState, GatheringState, IceCandidate,
+     IceCandidateError, IceConnectionState, IceRole, MAX_MESSAGE_SIZE, MessageCount,
+-    PeerConnectionState, RtpCodec, SctpState, SdpType, SelectedCandidate, SelectedCandidatePair,
+-    SessionDescription, SignalingState, Statistics, TransportId, TransportState,
+-    TransportStatistics, WebRtcBackend, WebRtcController, WebRtcError, WebRtcSignaller,
++    PeerConnectionState, ReceiverEvent, RtpCodec, SctpState, SdpType, SelectedCandidate,
++    SelectedCandidatePair, SessionDescription, SignalingState, Statistics, StatisticsSelector,
++    TransceiverId, TransportId, TransportState, TransportStatistics, WebRtcBackend,
++    WebRtcController, WebRtcError, WebRtcSignaller,
+ };
+ use webrtc::{GenericWebRtcController, generate_certificate};
+ 
+@@ -45,6 +46,7 @@ enum Signal {
+     TransportStates(TransportState, SctpState),
+     SelectedCandidatePair(Option<SelectedCandidatePair>),
+     DataChannel(DataChannelId, DataChannelEvent),
++    Receiver(TransceiverId, ReceiverEvent),
+ }
+ 
+ struct RecordingSignaller {
+@@ -65,6 +67,7 @@ impl RecordingSignaller {
+             },
+             Signal::DataChannel(id, event) => format!("{id}: {}", name(event)),
+             Signal::IceCandidateError(error) => format!("{} from {}", error.code, error.url),
++            Signal::Receiver(id, event) => format!("receiver {id}: {event:?}"),
+             Signal::SelectedCandidatePair(Some(pair)) => match pair.remote {
+                 SelectedCandidate::Known(_) => "selected known".to_owned(),
+                 SelectedCandidate::PeerReflexive { .. } => "selected unknown".to_owned(),
+@@ -142,6 +145,10 @@ impl WebRtcSignaller for RecordingSignaller {
+         }
+         self.record(Signal::DataChannel(id, event));
+     }
++
++    fn on_receiver_event(&self, id: TransceiverId, event: ReceiverEvent) {
++        self.record(Signal::Receiver(id, event));
++    }
+ }
+ 
+ struct Backend;
+@@ -2924,6 +2931,300 @@ fn codecs_match_by_their_parameters() {
+ }
+ 
+ /// The address that [`local_addresses_are_hidden`] looks for.
++#[cfg(feature = "libwebrtc")]
++mod media {
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    use servo_media_streams::MediaStream;
++    use servo_media_streams::frames::{
++        AudioFrame, Frame, FrameSource, FrameStream, Subscription, VideoFrame,
++    };
++    use servo_media_streams::registry::unregister_stream;
++    use servo_media_webrtc::{SendEncoding, SentTrack, TransceiverDirection, TransceiverInit};
++
++    use super::*;
++
++    /// A stream that repeats one frame until this is dropped.
++    struct Sender {
++        stream: MediaStreamId,
++        kind: MediaStreamType,
++        is_done: Arc<AtomicBool>,
++    }
++
++    impl Sender {
++        fn new(kind: MediaStreamType, frame: Frame) -> Self {
++            let source = Arc::new(FrameSource::default());
++            let stream = FrameStream::new(kind, source.clone()).register();
++            let is_done = Arc::new(AtomicBool::new(false));
++            let interval = Duration::from_millis(match kind {
++                MediaStreamType::Audio => 10,
++                MediaStreamType::Video => 50,
++            });
++            thread::spawn({
++                let is_done = is_done.clone();
++                move || {
++                    while !is_done.load(Ordering::Acquire) {
++                        source.push(frame.clone());
++                        thread::sleep(interval);
++                    }
++                }
++            });
++            Self {
++                stream,
++                kind,
++                is_done,
++            }
++        }
++
++        fn tone(channels: u8) -> Self {
++            let samples = (0..480)
++                .flat_map(|index| {
++                    let sample = if index % 48 < 24 { 8000 } else { -8000 };
++                    std::iter::repeat_n(sample, channels.into())
++                })
++                .collect();
++            let frame = AudioFrame {
++                sample_rate: 48000,
++                channels,
++                samples: Arc::new(samples),
++            };
++            Self::new(MediaStreamType::Audio, Frame::Audio(frame))
++        }
++
++        fn color(width: u32, height: u32, color: [u8; 3]) -> Self {
++            let [red, green, blue] = color;
++            let frame = VideoFrame {
++                width,
++                height,
++                data: Arc::new([blue, green, red, 255].repeat((width * height) as usize)),
++            };
++            Self::new(MediaStreamType::Video, Frame::Video(frame))
++        }
++
++        fn track(&self) -> SentTrack {
++            SentTrack {
++                kind: self.kind,
++                id: "sent".into(),
++                stream: Some(self.stream),
++            }
++        }
++    }
++
++    impl Drop for Sender {
++        fn drop(&mut self) {
++            self.is_done.store(true, Ordering::Release);
++            unregister_stream(&self.stream);
++        }
++    }
++
++    /// The frames that one receiver gets.
++    struct Received {
++        frames: Receiver<Frame>,
++        _subscription: Subscription,
++    }
++
++    impl Received {
++        fn new(peer: &Peer, id: TransceiverId, kind: MediaStreamType) -> Self {
++            let source = Arc::new(FrameSource::default());
++            let (sender, frames) = channel();
++            let subscription = FrameStream::new(kind, source.clone())
++                .subscribe(Box::new(move |frame| drop(sender.send(frame))))
++                .unwrap();
++            peer.controller.set_receiver_source(id, source);
++            Self {
++                frames,
++                _subscription: subscription,
++            }
++        }
++
++        fn wait_for(&self, what: &str, accept: impl Fn(&Frame) -> bool) {
++            let deadline = Instant::now() + TIMEOUT;
++            loop {
++                let wait = deadline.saturating_duration_since(Instant::now());
++                match self.frames.recv_timeout(wait) {
++                    Ok(frame) if accept(&frame) => return,
++                    Ok(_) => {},
++                    Err(_) => panic!("Timed out waiting for {what}"),
++                }
++            }
++        }
++
++        fn wait_for_color(&self, width: u32, height: u32, color: [u8; 3]) {
++            let [red, green, blue] = color;
++            self.wait_for(&format!("{color:?}"), |frame| match frame {
++                Frame::Video(frame) if (frame.width, frame.height) == (width, height) => {
++                    let middle = (height / 2 * width + width / 2) as usize * 4;
++                    frame.data[middle..middle + 4]
++                        .iter()
++                        .zip([blue, green, red, 255])
++                        .all(|(value, expected)| value.abs_diff(expected) <= 12)
++                },
++                _ => false,
++            });
++        }
++
++        fn wait_for_sound(&self, channels: u8) {
++            self.wait_for("sound", |frame| match frame {
++                Frame::Audio(frame) => {
++                    frame.channels == channels &&
++                        frame
++                            .samples
++                            .iter()
++                            .any(|sample| (4000..=16000).contains(sample))
++                },
++                Frame::Video(_) => false,
++            });
++        }
++    }
++
++    fn add(peer: &Peer, id: TransceiverId, track: SentTrack) {
++        let init = TransceiverInit {
++            kind: track.kind,
++            direction: TransceiverDirection::SendOnly,
++            stream_ids: vec![],
++            track: Some(track),
++            send_encodings: vec![SendEncoding::default()],
++        };
++        peer.controller.add_transceiver(id, init);
++    }
++
++    #[test]
++    fn sound_arrives() {
++        let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++        let tone = Sender::tone(1);
++        add(&local, 0, tone.track());
++        let received = Received::new(&remote, -1, MediaStreamType::Audio);
++        negotiate(&local, &remote);
++        // Opus is decoded as stereo.
++        received.wait_for_sound(2);
++        remote.wait_for_history("receiver -1: Started");
++        remote.wait_for_history("receiver -1: Channels(2)");
++        assert_eq!(remote.history("receiver -1: Channels").len(), 1);
++    }
++
++    #[test]
++    fn pictures_arrive() {
++        let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++        let picture = Sender::color(320, 180, [200, 30, 60]);
++        add(&local, 0, picture.track());
++        let received = Received::new(&remote, -1, MediaStreamType::Video);
++        negotiate(&local, &remote);
++        received.wait_for_color(320, 180, [200, 30, 60]);
++        remote.wait_for_history("receiver -1: Started");
++        remote.wait_for_history("receiver -1: PictureSize(320, 180)");
++
++        // Another track can replace this one at once.
++        let other = Sender::color(160, 90, [20, 90, 200]);
++        local.controller.set_sender_track(0, Some(other.track()));
++        received.wait_for_color(160, 90, [20, 90, 200]);
++        remote.wait_for_history("receiver -1: PictureSize(160, 90)");
++    }
++
++    #[test]
++    fn a_stopped_picture_becomes_black() {
++        let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++        let picture = Sender::color(320, 180, [200, 30, 60]);
++        add(&local, 0, picture.track());
++        let received = Received::new(&remote, -1, MediaStreamType::Video);
++        negotiate(&local, &remote);
++        received.wait_for_color(320, 180, [200, 30, 60]);
++        let stream = servo_media_streams::registry::get_stream(&picture.stream).unwrap();
++        stream.lock().unwrap().stop();
++        received.wait_for_color(320, 180, [0, 0, 0]);
++    }
++
++    #[test]
++    fn one_picture_is_enough() {
++        let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++        let source = Arc::new(FrameSource::default());
++        let stream = FrameStream::new(MediaStreamType::Video, source.clone()).register();
++        source.push(Frame::Video(VideoFrame {
++            width: 64,
++            height: 64,
++            data: Arc::new([60, 30, 200, 255].repeat(64 * 64)),
++        }));
++        let track = SentTrack {
++            kind: MediaStreamType::Video,
++            id: "sent".into(),
++            stream: Some(stream),
++        };
++        add(&local, 0, track);
++        let received = Received::new(&remote, -1, MediaStreamType::Video);
++        negotiate(&local, &remote);
++        received.wait_for_color(64, 64, [200, 30, 60]);
++        unregister_stream(&stream);
++    }
++
++    #[test]
++    fn every_video_codec_works() {
++        let capabilities = webrtc::capabilities(MediaStreamType::Video);
++        for name in ["video/VP8", "video/VP9", "video/AV1"] {
++            let codec = capabilities
++                .sender
++                .codecs
++                .iter()
++                .find(|codec| codec.mime_type.eq_ignore_ascii_case(name))
++                .unwrap_or_else(|| panic!("{name} is missing"));
++            let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++            let picture = Sender::color(320, 180, [200, 30, 60]);
++            add(&local, 0, picture.track());
++            local
++                .controller
++                .set_codec_preferences(0, vec![codec.clone()]);
++            let received = Received::new(&remote, -1, MediaStreamType::Video);
++            negotiate(&local, &remote);
++            received.wait_for_color(320, 180, [200, 30, 60]);
++        }
++    }
++
++    #[test]
++    fn strange_frames_are_harmless() {
++        let (local, remote) = (Peer::with_transceivers(), Peer::with_transceivers());
++        let source = Arc::new(FrameSource::default());
++        let stream = FrameStream::new(MediaStreamType::Video, source.clone()).register();
++        let track = SentTrack {
++            kind: MediaStreamType::Video,
++            id: "sent".into(),
++            stream: Some(stream),
++        };
++        add(&local, 0, track);
++        let received = Received::new(&remote, -1, MediaStreamType::Video);
++        negotiate(&local, &remote);
++        for (width, height, length) in [
++            (0, 0, 0),
++            (0, 5, 0),
++            (1, 1, 4),
++            (3, 1, 12),
++            (2, 2, 3),
++            (u32::MAX, u32::MAX, 4),
++            (16384, 1, 65536),
++        ] {
++            source.push(Frame::Video(VideoFrame {
++                width,
++                height,
++                data: Arc::new(vec![0; length]),
++            }));
++            // Of the wrong kind.
++            source.push(Frame::Audio(AudioFrame {
++                sample_rate: 48000,
++                channels: 1,
++                samples: Arc::new(vec![0; 480]),
++            }));
++        }
++        source.push(Frame::Video(VideoFrame {
++            width: 64,
++            height: 64,
++            data: Arc::new([60, 30, 200, 255].repeat(64 * 64)),
++        }));
++        received.wait_for_color(64, 64, [200, 30, 60]);
++        // Receivers that do not exist, or not yet, have no media.
++        let _other = Received::new(&remote, 5, MediaStreamType::Audio);
++        remote.controller.set_sender_track(9, None);
++        assert!(remote.statistics().data_channels.is_empty());
++        unregister_stream(&stream);
++    }
++}
++
+ #[cfg(feature = "libwebrtc")]
+ fn local_ipv4() -> Ipv4Addr {
+     let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();

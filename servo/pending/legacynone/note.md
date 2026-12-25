@@ -1,1 +1,0 @@
-**Keep `none` in `rgb()`, `hsl()` and `hwb()`.** Legacy colors dropped a `none` component as soon as they were computed, so an interpolation could not take that component from the other color. A color with `none` is now treated as modern syntax, which can hold it. Drop when upstream keeps missing components in these functions.

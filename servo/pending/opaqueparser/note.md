@@ -1,1 +1,0 @@
-**Block responses from other sites that don’t parse as JavaScript.** This completes the last step of `opaqueblocking`. `opaquescripts` only looked at the start. See [the notes](notes/opaque-response-blocking.md).

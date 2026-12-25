@@ -1,1 +1,0 @@
-**Set the referrer of local documents.** `document.referrer` was wrong for documents at `about:blank`. The result of a `javascript:` URL keeps the referrer and the origin of the document that it replaces.

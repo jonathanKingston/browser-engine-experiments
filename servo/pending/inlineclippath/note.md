@@ -1,1 +1,0 @@
-**Clip all lines of an inline box with one `clip-path`.** Each piece of a box that is split over lines had a clip of its own. The spec doesn't say which box the clip refers to. Chrome and Firefox use the first piece for the whole box, and so does this. Drop when upstream does the same.

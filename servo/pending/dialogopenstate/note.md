@@ -1,1 +1,0 @@
-**Match `:open` on a dialog by its `open` attribute.** The state only changed with `show()`, `showModal()` and `close()`, so adding or removing the attribute left `:open` as it was. Drop when upstream Servo does this.

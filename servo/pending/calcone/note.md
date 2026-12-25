@@ -1,1 +1,0 @@
-**Keep a factor of one like any other number.** `calc(1 * …)` dropped the number even when the product can't be simplified yet, so it serialized differently from other factors. Drop when upstream Stylo removes the shortcut.

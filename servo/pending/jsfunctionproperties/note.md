@@ -1,1 +1,0 @@
-**Order the own properties of functions.** `length`, `name` and `prototype` come first and in this order, whichever of them is used first. SpiderMonkey creates them when they are needed, and listed them in the order of use.

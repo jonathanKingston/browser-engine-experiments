@@ -1,1 +1,0 @@
-**Accept `light-dark()` images in more properties.** The function only worked where any image is allowed. It now also parses in `cursor` and other properties with fewer image types, and only the images inside of it have to be allowed. This uses the existing preference for `light-dark()` images. Drop when upstream parses the function everywhere.

@@ -1,1 +1,0 @@
-**Draw `text-shadow` in SVG text.** The SVG renderer has no text shadows, so each `<text>` gets an equivalent `drop-shadow()` filter. Shadows on a `<tspan>`, or together with a `filter`, are still missing. Drop when upstream does this.

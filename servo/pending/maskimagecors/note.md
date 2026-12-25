@@ -1,1 +1,0 @@
-**Load mask and shape images with CORS.** Images for `mask-image` and `mask-border-source` need an anonymous CORS request, because the page can observe their pixels. Without it, an image from another origin still masked the box. It now counts as an image that failed to load. Drop when upstream requests mask images with CORS.

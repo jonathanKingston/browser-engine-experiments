@@ -1,1 +1,0 @@
-**Give a document from a blob URL the policies of the URL's creator.** It had the policies of the document that navigated to it. Now it keeps the ones that applied where `URL.createObjectURL()` was called.

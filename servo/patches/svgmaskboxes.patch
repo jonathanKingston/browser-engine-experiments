@@ -1,0 +1,481 @@
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+index 05e1101bcb4319e503b2fed73fe3d08f3483d35c..b4e4743af3a16a38538620d290377e305ebcd836 100644
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -19,6 +19,7 @@ use style::computed_values::position::T as ComputedPosition;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+ use style::values::computed::image::{Gradient, Image};
++use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{Color, Filter};
+ use style::values::specified::svg::{MaskComposite, MaskMode};
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+@@ -296,6 +297,8 @@ enum MaskLayer {
+     /// A color or gradient that is opaque all over the mask.
+     Opaque,
+     Svg(String),
++    /// A `<mask>` element, which applies its own mode.
++    Element(String),
+ }
+ 
+ impl DisplayListBuilder<'_> {
+@@ -356,9 +359,10 @@ impl DisplayListBuilder<'_> {
+             // content.
+             let layer = self.mask_layer(mask, index, image, bounds, offset, &mut defs)?;
+             painted |= !matches!(image, Image::None) && !matches!(layer, MaskLayer::Unpaintable);
+-            let layer_opaque = !matches!(layer, MaskLayer::Svg(_));
++            let layer_opaque = matches!(layer, MaskLayer::Unpaintable | MaskLayer::Opaque);
++            let is_element = matches!(layer, MaskLayer::Element(_));
+             let content = match layer {
+-                MaskLayer::Svg(content) => content,
++                MaskLayer::Svg(content) | MaskLayer::Element(content) => content,
+                 MaskLayer::Opaque | MaskLayer::Unpaintable => {
+                     format!("<rect {full} fill='white'/>")
+                 },
+@@ -372,14 +376,14 @@ impl DisplayListBuilder<'_> {
+             // Luminance masks multiply luminance by alpha. Filter to alpha so
+             // that only the final mask quantizes the result.
+             let content = match mode {
+-                MaskMode::Luminance => format!(
++                MaskMode::Luminance if !is_element => format!(
+                     "<filter id='f{index}' color-interpolation-filters='sRGB'>\
+                      <feColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 \
+                      0.2125 0.7154 0.0721 0 0'/>\
+                      <feComposite in2='SourceAlpha' operator='arithmetic' k1='1'/>\
+                      </filter><g filter='url(#f{index})'>{content}</g>"
+                 ),
+-                MaskMode::Alpha | MaskMode::MatchSource => content,
++                _ => content,
+             };
+             let _ = write!(
+                 defs,
+@@ -434,9 +438,47 @@ impl DisplayListBuilder<'_> {
+         ))
+     }
+ 
++    /// The border box, masked by a `<mask>` element.
++    /// <https://drafts.csswg.org/css-masking-1/#MaskElement>
++    fn mask_element(
++        &self,
++        mask: &MaskImage,
++        index: usize,
++        url: &ComputedUrl,
++        offset: LayoutVector2D,
++    ) -> Option<String> {
++        let element = self
++            .svg_masks
++            .get(&format!("#{}", url.url()?.fragment()?))?;
++        let alpha = match get_cyclic(&mask.style.get_svg().mask_mode.0, index) {
++            MaskMode::Alpha => true,
++            MaskMode::Luminance => false,
++            MaskMode::MatchSource => element.alpha,
++        };
++        // Two layers can use the same element with other modes.
++        let id = format!("{}-{index}", layout_api::SVG_MASK_ID);
++        let markup = element
++            .markup
++            .replacen(
++                layout_api::SVG_MASK_TYPE,
++                if alpha { "alpha" } else { "luminance" },
++                1,
++            )
++            .replacen(layout_api::SVG_MASK_ID, &id, 1);
++        // The lengths in the element do not have the zoom.
++        let zoom = mask.style.effective_zoom.value();
++        let origin = mask.border_rect.min + offset;
++        let size = mask.border_rect.size() / zoom;
++        Some(format!(
++            "<defs>{markup}</defs><g transform='translate({} {}) scale({zoom})'>\
++             <rect width='{}' height='{}' fill='white' mask='url(#{id})'/></g>",
++            origin.x, origin.y, size.width, size.height,
++        ))
++    }
++
+     /// The content of one mask layer, tiled over its painting area. A layer
+-    /// whose image fails to load is transparent black. References to elements,
+-    /// such as SVG `<mask>` elements, and conic gradients can't be painted.
++    /// whose image fails to load is transparent black. References to
++    /// elements in other documents and conic gradients can't be painted.
+     fn mask_layer(
+         &self,
+         mask: &MaskImage,
+@@ -447,6 +489,16 @@ impl DisplayListBuilder<'_> {
+         defs: &mut String,
+     ) -> Result<MaskLayer, bool> {
+         let style = &*mask.style;
++        // <https://drafts.csswg.org/css-values-4/#local-urls>
++        if let Image::Url(url) = image &&
++            url.is_fragment()
++        {
++            // > A reference to an empty image or an object that is not a mask element
++            // > must be treated as an image layer of transparent black.
++            return Ok(self
++                .mask_element(mask, index, url, offset)
++                .map_or(MaskLayer::Svg(String::new()), MaskLayer::Element));
++        }
+         let resolved = match self.image_resolver.resolve_image(
+             Some(mask.node),
+             image,
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 4979a8e50008c62bd01833031661abb9ffdc109e..a9a69de1839317b134a72fe5ba91bc6d3d6d6a30 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -21,7 +21,7 @@ use fonts::{
+ use gradient::WebRenderGradient;
+ use kurbo::{Affine, BezPath, Shape};
+ use layout_api::{
+-    LayoutImageDestination, ReflowStatistics, SVGFilters, SnapshotAreas, WritingModeExt,
++    LayoutImageDestination, ReflowStatistics, SVGFilters, SVGMasks, SnapshotAreas, WritingModeExt,
+ };
+ use net_traits::image_cache::{
+     Image as CachedImage, ImageCacheRequest, RasterizationSize, VectorImageMetadata,
+@@ -308,6 +308,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// The frames that `svg_filters` must not apply to.
+     cross_origin_frames: &'a FxHashSet<PipelineId>,
+ 
++    /// The SVG masks that the `mask-image` properties can refer to.
++    svg_masks: &'a SVGMasks,
++
+     /// The areas of all the images of a view transition.
+     snapshot_areas: &'a SnapshotAreas,
+ }
+@@ -370,6 +373,7 @@ impl DisplayListBuilder<'_> {
+         skip_ink_cache: &mut SkipInkCache,
+         svg_filters: &SVGFilters,
+         cross_origin_frames: &FxHashSet<PipelineId>,
++        svg_masks: &SVGMasks,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -432,6 +436,7 @@ impl DisplayListBuilder<'_> {
+             captured_nodes: &stacking_context_tree.captured_nodes,
+             svg_filters,
+             cross_origin_frames,
++            svg_masks,
+             snapshot_areas,
+         };
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 019b950bef106c5a540b5ffb7617994a46cec267..58280f2840e7a5f573d013a03751a92695a55ebc 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -469,6 +469,8 @@ pub struct LayoutThread {
+     svg_filters: layout_api::SVGFilters,
+     /// The frames that `svg_filters` must not apply to.
+     cross_origin_frames: FxHashSet<PipelineId>,
++    /// The `<mask>` elements in the document.
++    svg_masks: layout_api::SVGMasks,
+ 
+     /// The custom highlights to paint. These are kept out of the box tree, so that they can change
+     /// without layout.
+@@ -1743,6 +1745,7 @@ impl LayoutThread {
+             svg_path_clips: Default::default(),
+             svg_filters: Default::default(),
+             cross_origin_frames: Default::default(),
++            svg_masks: Default::default(),
+             highlighted_text: Default::default(),
+             font_palette_values: Default::default(),
+             color_glyph_images: Default::default(),
+@@ -1977,6 +1980,11 @@ impl LayoutThread {
+             self.need_new_display_list.set(true);
+         }
+ 
++        if self.svg_masks != reflow_request.svg_masks {
++            self.svg_masks = std::mem::take(&mut reflow_request.svg_masks);
++            self.need_new_display_list.set(true);
++        }
++
+         // If there is a restyle, wait for the new styles.
+         if reflow_request.restyle.is_none() {
+             self.update_highlighted_text(&reflow_request);
+@@ -2972,6 +2980,7 @@ impl LayoutThread {
+                 &mut self.skip_ink_cache.borrow_mut(),
+                 &self.svg_filters,
+                 &self.cross_origin_frames,
++                &self.svg_masks,
+             );
+             self.paint_color_glyph_images(&mut color_glyph_images);
+             self.paint_api.send_display_list(
+@@ -3000,6 +3009,7 @@ impl LayoutThread {
+             &mut self.skip_ink_cache.borrow_mut(),
+             &self.svg_filters,
+             &self.cross_origin_frames,
++            &self.svg_masks,
+         );
+         self.paint_color_glyph_images(&mut color_glyph_images);
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index ad96e342e83061ce13652c49f399e0032690c7aa..2bd2c08f3630e89f5109b577d66fb10ec77b6d72 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -276,6 +276,7 @@ use crate::dom::storageevent::StorageEvent;
+ use crate::dom::svg::resourcedocument::SVGResourceDocument;
+ use crate::dom::svg::svgfilterelement::SVGFilterElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgmaskelement::SVGMaskElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::text::Text;
+ use crate::dom::textevent::TextEvent;
+@@ -797,6 +798,8 @@ pub(crate) struct Document {
+     connected_clip_paths: DomRefCell<FxHashSet<Dom<Element>>>,
+     /// The connected SVG `<filter>` elements.
+     connected_filters: DomRefCell<FxHashSet<Dom<SVGFilterElement>>>,
++    /// The connected SVG `<mask>` elements.
++    connected_masks: DomRefCell<FxHashSet<Dom<SVGMaskElement>>>,
+ 
+     /// [`NavigationTiming`] information for this [`Document`].
+     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
+@@ -5469,6 +5472,47 @@ impl Document {
+         found
+     }
+ 
++    pub(crate) fn register_mask(&self, mask: &SVGMaskElement) {
++        self.connected_masks
++            .borrow_mut()
++            .insert(Dom::from_ref(mask));
++    }
++
++    pub(crate) fn unregister_mask(&self, mask: &SVGMaskElement) {
++        self.connected_masks
++            .borrow_mut()
++            .remove(&Dom::from_ref(mask));
++    }
++
++    /// <https://drafts.csswg.org/css-masking-1/#MaskElement>
++    pub(crate) fn svg_masks(&self, cx: &mut JSContext) -> layout_api::SVGMasks {
++        let mut result = layout_api::SVGMasks::default();
++        let masks: Vec<_> = self
++            .connected_masks
++            .borrow()
++            .iter()
++            .map(|mask| DomRoot::from_ref(&**mask))
++            .collect();
++        for mask in masks {
++            let element = mask.upcast::<Element>();
++            let Some(id) = element.get_id() else { continue };
++            // Only the first element with this id in the document tree is a target.
++            if id.is_empty() || self.get_element_by_id(cx.no_gc(), &id).as_deref() != Some(element)
++            {
++                continue;
++            }
++            let Some(mask) = mask.for_layout(cx) else {
++                continue;
++            };
++            let mut url = self.url();
++            url.set_fragment(Some(&id));
++            if let Some(fragment) = url.fragment() {
++                result.insert(format!("#{fragment}"), mask);
++            }
++        }
++        result
++    }
++
+     pub(crate) fn register_embed(&self, embed: &Element) {
+         self.connected_embeds
+             .borrow_mut()
+@@ -6983,6 +7027,7 @@ impl Document {
+             connected_embeds: Default::default(),
+             connected_clip_paths: Default::default(),
+             connected_filters: Default::default(),
++            connected_masks: Default::default(),
+             navigation_timing: Default::default(),
+             resource_fetch_timing: RefCell::new(None),
+             was_created_via_cross_origin_redirects: Cell::new(false),
+diff --git a/components/script/dom/svg/svgmaskelement.rs b/components/script/dom/svg/svgmaskelement.rs
+index ccf47b0a7124b7fc29039f6fb35fb8e44999c32d..38bedea142898330f0ea59101d5fcdc0a93f9da5 100644
+--- a/components/script/dom/svg/svgmaskelement.rs
++++ b/components/script/dom/svg/svgmaskelement.rs
+@@ -3,28 +3,39 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+-use html5ever::{LocalName, Prefix};
++use html5ever::{LocalName, Prefix, local_name};
++use js::context::JSContext;
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
++use style::attr::AttrValue;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGMaskElementBinding::SVGMaskElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+-use crate::dom::node::Node;
++use crate::dom::element::Element;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
++use crate::dom::svg::animation::override_image_style;
+ use crate::dom::svg::svganimatedenumeration::{
+     SVGAnimatedEnumeration, animated_enumeration_getter,
+ };
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::xmlserialization::serialize_node;
+ 
+ #[dom_struct]
+ pub(crate) struct SVGMaskElement {
+     svgelement: SVGElement,
+     animated_enumerations: MutNullableDom<SVGAnimatedEnumeration>,
+     animated_lengths: MutNullableDom<SVGAnimatedLength>,
++    /// The element for layout, and the version of the subtree that it came from.
++    #[ignore_malloc_size_of = "Shared with layout"]
++    #[no_trace]
++    for_layout: DomRefCell<Option<(u64, layout_api::SVGMask)>>,
+ }
+ 
+ impl SVGMaskElement {
+@@ -37,6 +48,7 @@ impl SVGMaskElement {
+             svgelement: SVGElement::new_inherited(local_name, prefix, document),
+             animated_enumerations: Default::default(),
+             animated_lengths: Default::default(),
++            for_layout: Default::default(),
+         }
+     }
+ 
+@@ -54,6 +66,70 @@ impl SVGMaskElement {
+             proto,
+         )
+     }
++
++    /// Whether this is an alpha mask, not a luminance mask.
++    /// <https://drafts.csswg.org/css-masking-1/#the-mask-type>
++    fn is_alpha(&self) -> bool {
++        // TODO: Use the computed value. The style of the element can be older than the document.
++        let element = self.upcast::<Element>();
++        let style = element.get_string_attribute(&local_name!("style"));
++        let declared = style.str().split(';').rev().find_map(|declaration| {
++            let (name, value) = declaration.split_once(':')?;
++            name.trim()
++                .eq_ignore_ascii_case("mask-type")
++                .then(|| value.trim().to_ascii_lowercase())
++        });
++        match declared.as_deref() {
++            Some("alpha") => true,
++            Some("luminance") => false,
++            _ => element
++                .get_string_attribute(&LocalName::from("mask-type"))
++                .str()
++                .trim()
++                .eq_ignore_ascii_case("alpha"),
++        }
++    }
++
++    /// This element as XML, with the ID and the type that layout expects.
++    pub(crate) fn for_layout(&self, cx: &mut JSContext) -> Option<layout_api::SVGMask> {
++        let node = self.upcast::<Node>();
++        let version = node.inclusive_descendants_version();
++        if let Some((mask_version, mask)) = &*self.for_layout.borrow() &&
++            *mask_version == version
++        {
++            return Some(mask.clone());
++        }
++        // An inert document keeps the copy from loading resources.
++        let inert_document = self
++            .owner_document()
++            .appropriate_template_contents_owner_document(cx);
++        let copy = Node::clone(
++            cx,
++            node,
++            Some(&inert_document),
++            CloneChildrenFlag::CloneChildren,
++            None,
++        );
++        let element = copy.downcast::<Element>()?;
++        element.set_attribute(
++            cx,
++            &local_name!("id"),
++            AttrValue::from_atomic(layout_api::SVG_MASK_ID.to_owned()),
++        );
++        override_image_style(
++            cx,
++            element,
++            &format!("mask-type: {} !important;", layout_api::SVG_MASK_TYPE),
++        );
++        // TODO: Resolve the styles and references that come from outside of the element.
++        let markup: Arc<str> = String::from(serialize_node(cx, &copy, false).ok()?).into();
++        let mask = layout_api::SVGMask {
++            markup,
++            alpha: self.is_alpha(),
++        };
++        *self.for_layout.borrow_mut() = Some((version, mask.clone()));
++        Some(mask)
++    }
+ }
+ 
+ impl SVGMaskElementMethods<crate::DomTypeHolder> for SVGMaskElement {
+@@ -69,4 +145,15 @@ impl VirtualMethods for SVGMaskElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
+     }
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.owner_document().register_mask(self);
++        }
++    }
++
++    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
++        self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.owner_document().unregister_mask(self);
++    }
+ }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index b4b50a22fc4a73c912fbc154915a046562c844f8..3915fbea944f1bc4f0b4590d74a40decdfe27307 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3446,6 +3446,7 @@ impl Window {
+         if !svg_filters.is_empty() {
+             document.collect_cross_origin_frames(&mut cross_origin_frames);
+         }
++        let svg_masks = document.svg_masks(cx);
+ 
+         // Send new document and relevant styles to layout.
+         let reflow = ReflowRequest {
+@@ -3472,6 +3473,7 @@ impl Window {
+             svg_path_clips: document.svg_path_clips(cx.no_gc()),
+             svg_filters,
+             cross_origin_frames,
++            svg_masks,
+             highlighted_text,
+             view_transition_captures: document.view_transition_captures(),
+         };
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 917fe2a9d6368e6854cc502b52fc5792eaf77276..a97dbed3f607827aa627cfde051b87f71712f9a9 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -271,6 +271,23 @@ pub const SVG_FILTER_ID: &str = "servo-svg-filter";
+ /// The markup of the SVG `<filter>` elements, by the same keys as [`SVGPathClips`].
+ pub type SVGFilters = FxHashMap<String, Arc<str>>;
+ 
++/// The ID of the mask in the markup of an [`SVGMask`].
++pub const SVG_MASK_ID: &str = "servo-svg-mask";
++
++/// The type of the mask in the markup of an [`SVGMask`].
++pub const SVG_MASK_TYPE: &str = "servo-svg-mask-type";
++
++/// An SVG `<mask>` element that CSS boxes can refer to.
++#[derive(Clone, Debug, PartialEq)]
++pub struct SVGMask {
++    pub markup: Arc<str>,
++    /// Whether `mask-type` is `alpha`.
++    pub alpha: bool,
++}
++
++/// The `<mask>` elements, by the same keys as [`SVGPathClips`].
++pub type SVGMasks = FxHashMap<String, SVGMask>;
++
+ pub struct SVGElementData<'dom> {
+     /// The SVG's XML source represented as a base64 encoded `data:` url.
+     pub source: Option<Result<ServoUrl, ()>>,
+@@ -1241,6 +1258,8 @@ pub struct ReflowRequest {
+     /// The frames that show, at any depth, a document of another origin. Those cannot be the
+     /// input of the filters above. This is empty if there are no filters.
+     pub cross_origin_frames: FxHashSet<PipelineId>,
++    /// The `<mask>` elements that CSS boxes can refer to.
++    pub svg_masks: SVGMasks,
+     /// The text with custom highlights, or `None` if neither that nor its style changed.
+     pub highlighted_text: Option<Vec<HighlightedText>>,
+     /// The elements that a view transition paints into images instead of into the page.

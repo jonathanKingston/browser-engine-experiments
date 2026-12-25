@@ -1,1 +1,0 @@
-**Size a replaced element with a cyclic percentage width from its default size.** Without a natural size, a stretched height was transferred to its intrinsic contribution. Drop when upstream Servo does this.

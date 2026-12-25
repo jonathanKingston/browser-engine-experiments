@@ -1,1 +1,0 @@
-**Add `loop` to `HTMLMarqueeElement`.** It [reflects](https://html.spec.whatwg.org/multipage/#dom-marquee-loop) the attribute, and ignores values that are not allowed. The marquee still never stops. Drop when upstream has the property.

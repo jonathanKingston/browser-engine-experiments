@@ -1,1 +1,0 @@
-**Parse `dynamic-range-limit`.** The property from CSS Color HDR was unknown. It now has its keywords, `dynamic-range-limit-mix()`, inheritance and interpolation. Servo only paints the standard range, so it changes nothing on the screen. Drop when upstream supports `dynamic-range-limit`.

@@ -1,0 +1,337 @@
+Subject: [PATCH] stylo: Force a stacking context for effects that are only current
+
+diff --git a/style/properties/cascade.rs b/style/properties/cascade.rs
+index e91c9e13b47c3f910d4304672fb3d1054ebc2671..e0d9311c98d1acb2e3a03b96559e8036b99fb54c 100644
+--- a/style/properties/cascade.rs
++++ b/style/properties/cascade.rs
+@@ -431,12 +431,21 @@ where
+     cascade.finished_applying_properties(&mut context.builder);
+ 
+     // An animated property acts as if will-change included it, for as long as the effect
+-    // applies. Only the bits change, so script still sees the specified will-change value.
+-    // Matching adds the CSS animations that are not in effect, such as during a delay.
++    // applies or is current. Only the bits change, so script still sees the specified
++    // will-change value.
+     // <https://drafts.csswg.org/web-animations-1/#side-effects-section>
+     #[cfg(feature = "servo")]
+     {
+-        let bits = declarations.animated_change_bits;
++        let bits = rules
++            .self_and_ancestors()
++            .take_while(|node| {
++                node.cascade_level().is_important() || node.cascade_level().is_animation()
++            })
++            .filter(|node| node.cascade_level().origin() == CascadeOrigin::Animations)
++            .filter_map(|node| node.style_source())
++            .fold(declarations.animated_change_bits, |bits, source| {
++                bits | source.read(guards.author).current_change_bits
++            });
+         if !context.builder.get_box().will_change.bits.contains(bits) {
+             context.builder.mutate_box().will_change.bits |= bits;
+         }
+diff --git a/style/properties/declaration_block.rs b/style/properties/declaration_block.rs
+index ac75300afe171e7088590dd636c164d17cbdc5f8..a4104073222446429a2aadbde2469cfb8647c37a 100644
+--- a/style/properties/declaration_block.rs
++++ b/style/properties/declaration_block.rs
+@@ -33,6 +33,8 @@ use crate::stylesheets::{CssRuleType, Origin, UrlExtraData};
+ use crate::stylist::Stylist;
+ use crate::typed_om::TypedValueList;
+ use crate::values::computed::Context;
++#[cfg(feature = "servo")]
++use crate::values::specified::WillChangeBits;
+ use cssparser::{
+     AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseErrorKind, Parser, ParserState,
+     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, SourceLocation, Token,
+@@ -241,6 +243,11 @@ pub struct PropertyDeclarationBlock {
+     /// Set when a declaration is shared across elements and needs to be copied, even when not in
+     /// the rule tree, e.g. via the style attribute or the XUL prototype caches.
+     pub immutable: AtomicBool,
++
++    /// The change bits of the properties with an animation effect that is current, but not in
++    /// effect. The block has no declaration for these.
++    #[cfg(feature = "servo")]
++    pub current_change_bits: WillChangeBits,
+ }
+ 
+ impl to_shmem::ToShmem for PropertyDeclarationBlock {
+@@ -256,6 +263,8 @@ impl to_shmem::ToShmem for PropertyDeclarationBlock {
+             declarations_importance: ManuallyDrop::into_inner(declarations_importance),
+             property_ids: ManuallyDrop::into_inner(property_ids),
+             immutable,
++            #[cfg(feature = "servo")]
++            current_change_bits: self.current_change_bits,
+         }))
+     }
+ }
+@@ -267,6 +276,8 @@ impl Clone for PropertyDeclarationBlock {
+             declarations_importance: self.declarations_importance.clone(),
+             property_ids: self.property_ids.clone(),
+             immutable: AtomicBool::new(false),
++            #[cfg(feature = "servo")]
++            current_change_bits: self.current_change_bits,
+         }
+     }
+ }
+@@ -420,6 +431,8 @@ impl PropertyDeclarationBlock {
+             declarations_importance: SmallBitVec::new(),
+             property_ids: PropertyDeclarationIdSet::default(),
+             immutable: AtomicBool::new(false),
++            #[cfg(feature = "servo")]
++            current_change_bits: WillChangeBits::empty(),
+         }
+     }
+ 
+@@ -434,6 +447,8 @@ impl PropertyDeclarationBlock {
+             declarations_importance: SmallBitVec::from_elem(1, importance.important()),
+             property_ids,
+             immutable: AtomicBool::new(false),
++            #[cfg(feature = "servo")]
++            current_change_bits: WillChangeBits::empty(),
+         }
+     }
+ 
+@@ -1081,6 +1096,8 @@ impl PropertyDeclarationBlock {
+             property_ids,
+             declarations_importance: SmallBitVec::from_elem(len, false),
+             immutable: AtomicBool::new(false),
++            #[cfg(feature = "servo")]
++            current_change_bits: WillChangeBits::empty(),
+         }
+     }
+ 
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index 2ea08ef7b971219f27e5b0463266d81a3ae9048b..19536f0a90a62ccb683ce57b9a3ce26f60edfc12 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -2487,6 +2487,38 @@ impl ElementAnimationSet {
+         map
+     }
+ 
++    fn get_declarations_for_active_animations(&self, now: f64) -> Option<PropertyDeclarationBlock> {
++        let map = self.get_value_map_for_active_animations(now)?;
++        let mut block = PropertyDeclarationBlock::from_animation_value_map(&map);
++        block.current_change_bits = self.current_change_bits();
++        Some(block)
++    }
++
++    /// The change bits of the properties with an effect that is current, even if it is not in
++    /// effect. A transition is in effect during its delay, so it always has a declaration.
++    ///
++    /// <https://drafts.csswg.org/web-animations-1/#side-effects-section>
++    fn current_change_bits(&self) -> WillChangeBits {
++        let mut bits = self
++            .script_animations
++            .as_ref()
++            .map_or(WillChangeBits::empty(), |script| script.change_bits());
++        for animation in &self.animations {
++            let is_current = matches!(
++                animation.state,
++                AnimationState::Pending | AnimationState::Running | AnimationState::Paused(_)
++            );
++            if is_current && !animation.script_effect {
++                for property in animation.properties_changed.iter() {
++                    if let PropertyDeclarationId::Longhand(id) = property {
++                        bits |= change_bits_for_longhand(id);
++                    }
++                }
++            }
++        }
++        bits
++    }
++
+     /// <https://drafts.csswg.org/css-display-4/#display-animation>
+     /// A normally undisplayed target that an effect makes visible stays
+     /// inert, including its descendants. Use the same inherited property
+@@ -2595,11 +2627,8 @@ impl DocumentAnimationSet {
+         self.sets
+             .read()
+             .get(key)
+-            .and_then(|set| set.get_value_map_for_active_animations(time))
+-            .map(|map| {
+-                let block = PropertyDeclarationBlock::from_animation_value_map(&map);
+-                Arc::new(shared_lock.wrap(block))
+-            })
++            .and_then(|set| set.get_declarations_for_active_animations(time))
++            .map(|block| Arc::new(shared_lock.wrap(block)))
+     }
+ 
+     /// Like [`Self::get_animation_declarations`], for a copy of the element that has the style
+@@ -2655,10 +2684,9 @@ impl DocumentAnimationSet {
+             None => return Default::default(),
+         };
+ 
+-        let animations = set.get_value_map_for_active_animations(time).map(|map| {
+-            let block = PropertyDeclarationBlock::from_animation_value_map(&map);
+-            Arc::new(shared_lock.wrap(block))
+-        });
++        let animations = set
++            .get_declarations_for_active_animations(time)
++            .map(|block| Arc::new(shared_lock.wrap(block)));
+         let transitions = set
+             .get_value_map_for_transitions(time, IgnoreTransitions::CanceledAndFinished)
+             .map(|map| {
+diff --git a/style/servo/animation/script.rs b/style/servo/animation/script.rs
+index 53c8adf685671ea7c0563cf5ddabdb61cf7f4d58..b630f3fe63d46956f15e9b88fa6fb2aa597d0cae 100644
+--- a/style/servo/animation/script.rs
++++ b/style/servo/animation/script.rs
+@@ -29,6 +29,8 @@ use crate::stylist::RuleInclusion;
+ use crate::values::animated::{Animate, Procedure};
+ use crate::values::computed::TimingFunction;
+ use crate::values::generics::easing::BeforeFlag;
++use crate::values::specified::WillChangeBits;
++use crate::values::specified::box_::change_bits_for_longhand;
+ use hashbrown::hash_map::Entry;
+ use servo_arc::Arc;
+ use smallvec::SmallVec;
+@@ -97,7 +99,8 @@ pub(super) struct ScriptAnimationSet {
+ struct ScriptAnimation {
+     order: ScriptOrder,
+     keyframes: Vec<ScriptKeyframe>,
+-    sample: ScriptSample,
++    /// `None` if the effect is current but not in effect, during a delay for example.
++    sample: Option<ScriptSample>,
+     tracks: Vec<PropertyTrack>,
+     /// See [`super::Animation::dependency_flags`].
+     #[ignore_malloc_size_of = "Contains no pointers"]
+@@ -122,7 +125,7 @@ impl ElementAnimationSet {
+     pub fn update_script_animation(
+         &mut self,
+         order: ScriptOrder,
+-        sample: ScriptSample,
++        sample: Option<ScriptSample>,
+         keyframes: impl FnOnce() -> Vec<ScriptKeyframe>,
+     ) -> ScriptUpdate {
+         let effects = &mut self
+@@ -191,7 +194,8 @@ impl ElementAnimationSet {
+ 
+         let mut replaced = LonghandIdSet::new();
+         for effect in &script.effects {
+-            if !matches!(effect.order, ScriptOrder::Script(_))
++            if effect.sample.is_none()
++                || !matches!(effect.order, ScriptOrder::Script(_))
+                 || !effect
+                     .keyframes
+                     .iter()
+@@ -369,7 +373,7 @@ impl AnimationCommit {
+         keyframes: Vec<ScriptKeyframe>,
+     ) {
+         self.effects
+-            .push(ScriptAnimation::new(order, sample, keyframes));
++            .push(ScriptAnimation::new(order, Some(sample), keyframes));
+     }
+ 
+     /// Resolve the snapshot with the same cascade and interpolation as live
+@@ -413,7 +417,11 @@ impl AnimationCommit {
+ }
+ 
+ impl ScriptAnimation {
+-    fn new(order: ScriptOrder, sample: ScriptSample, keyframes: Vec<ScriptKeyframe>) -> Self {
++    fn new(
++        order: ScriptOrder,
++        sample: Option<ScriptSample>,
++        keyframes: Vec<ScriptKeyframe>,
++    ) -> Self {
+         Self {
+             order,
+             keyframes,
+@@ -483,6 +491,17 @@ impl ScriptAnimationSet {
+             })
+     }
+ 
++    /// The change bits of the animated properties, whether or not the effects apply now.
++    pub(super) fn change_bits(&self) -> WillChangeBits {
++        self.effects.iter().flat_map(|effect| &effect.tracks).fold(
++            WillChangeBits::empty(),
++            |bits, track| match track.base.id() {
++                PropertyDeclarationId::Longhand(id) => bits | change_bits_for_longhand(id),
++                PropertyDeclarationId::Custom(_) => bits,
++            },
++        )
++    }
++
+     pub(super) fn has_transitions(&self) -> bool {
+         self.effects
+             .first()
+@@ -528,13 +547,16 @@ impl ScriptAnimationSet {
+ 
+ impl ScriptAnimation {
+     fn sample(&self, map: &mut AnimationValueMap, base: Option<&ComputedValues>) {
++        let Some(sample) = self.sample else {
++            return;
++        };
+         for track in &self.tracks {
+             let id = track.base.id().to_owned();
+             let base =
+                 base.and_then(|base| AnimationValue::from_computed_values(track.base.id(), base));
+             let base = base.as_ref().unwrap_or(&track.base);
+             let underlying = map.get(&id).unwrap_or(base);
+-            let value = track.sample(self, underlying);
++            let value = track.sample(self, sample, underlying);
+             map.insert(id, value);
+         }
+     }
+@@ -544,6 +566,7 @@ impl PropertyTrack {
+     fn endpoint<'a>(
+         &'a self,
+         effect: &ScriptAnimation,
++        sample: ScriptSample,
+         underlying: &'a AnimationValue,
+         point: Option<&'a KeyframeValue>,
+     ) -> Cow<'a, AnimationValue> {
+@@ -557,7 +580,7 @@ impl PropertyTrack {
+             )
+             .map_or(Cow::Borrowed(&point.value), Cow::Owned),
+         };
+-        let count = effect.sample.accumulations;
++        let count = sample.accumulations;
+         if count != 0 {
+             let end = self
+                 .values
+@@ -572,8 +595,13 @@ impl PropertyTrack {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#the-effect-value-of-a-keyframe-animation-effect>
+-    fn sample(&self, effect: &ScriptAnimation, underlying: &AnimationValue) -> AnimationValue {
+-        let progress = effect.sample.progress;
++    fn sample(
++        &self,
++        effect: &ScriptAnimation,
++        sample: ScriptSample,
++        underlying: &AnimationValue,
++    ) -> AnimationValue {
++        let progress = sample.progress;
+         let values = &self.values;
+         let offset = |point: &KeyframeValue| effect.keyframes[point.frame].offset;
+         // Only keyframes of named timeline ranges can be positioned outside of [0, 1].
+@@ -589,14 +617,14 @@ impl PropertyTrack {
+                 .is_some_and(|point| offset(point) == first_offset)
+             {
+                 return self
+-                    .endpoint(effect, underlying, values.first())
++                    .endpoint(effect, sample, underlying, values.first())
+                     .into_owned();
+             }
+             right = 1;
+         }
+         if progress >= last_offset && right + 1 < values.len() {
+             return self
+-                .endpoint(effect, underlying, values.last())
++                .endpoint(effect, sample, underlying, values.last())
+                 .into_owned();
+         }
+ 
+@@ -604,11 +632,11 @@ impl PropertyTrack {
+         let end = values.get(right);
+         let start_offset = start.map_or(0., offset);
+         let end_offset = end.map_or(1., offset);
+-        let from = self.endpoint(effect, underlying, start);
+-        let to = self.endpoint(effect, underlying, end);
++        let from = self.endpoint(effect, sample, underlying, start);
++        let to = self.endpoint(effect, sample, underlying, end);
+         let distance = (progress - start_offset) / (end_offset - start_offset);
+         let eased = if let Some(point) = start {
+-            let before = if effect.sample.before {
++            let before = if sample.before {
+                 BeforeFlag::Set
+             } else {
+                 BeforeFlag::Unset

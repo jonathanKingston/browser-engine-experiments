@@ -1,1 +1,0 @@
-**Clip descendants inside of a filter.** The clip around a filtered element applied to the output of the filter. A positioned descendant with a containing block outside of that clip was cut off as well. The group now has the innermost clip that applies to all of its contents. Drop when upstream keeps the clips of positioned descendants inside a filter.

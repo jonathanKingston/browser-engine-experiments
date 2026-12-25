@@ -1,1 +1,0 @@
-**Report frames in Resource Timing.** Entries for `iframe`, `object` and `embed` missed redirects, failed loads and cached documents. A timing allow check that fails for a redirect hides its details. Downloads give no entry, as in other browsers.

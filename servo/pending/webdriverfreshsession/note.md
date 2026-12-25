@@ -1,1 +1,0 @@
-**Start a later WebDriver session with a new window and no cookies.** The windows and cookies of an earlier session in the same process are discarded, like the temporary profile of other browsers. The first session keeps the profile that the browser was started with. Send upstream.

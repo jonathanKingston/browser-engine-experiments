@@ -1,1 +1,0 @@
-**Check `form-action` for every form submission.** Submissions were checked as ordinary navigations, so the directive did nothing, and one that goes to a window of another event loop was not checked at all.

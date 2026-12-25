@@ -1,1 +1,0 @@
-**Refuse resizable buffers where Web IDL does.** Passing a view on a resizable `ArrayBuffer`, or on a growable `SharedArrayBuffer`, throws a `TypeError` unless the interface has `[AllowResizable]`, and only WebAssembly has it. Send upstream.

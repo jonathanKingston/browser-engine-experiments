@@ -1,1 +1,0 @@
-**Keep the case of parameters in the type of a body's blob.** `Response.blob()` made the whole type lower case. It is now the serialized MIME type, as [Fetch](https://fetch.spec.whatwg.org/#dom-body-blob) and a newer WPT test ask. Send upstream.

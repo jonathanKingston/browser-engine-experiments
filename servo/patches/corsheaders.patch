@@ -1,0 +1,183 @@
+Subject: [PATCH] servo: Parse CORS headers and safelisted values as Fetch says
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 624ea9ddca870dff0730a041d9f16864d7039215..038533fbc961108aa23207efa01ad86a6d8881b9 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -11,8 +11,8 @@ use base64::engine::general_purpose;
+ use bytes::Bytes;
+ use content_security_policy as csp;
+ use embedder_traits::resources::{self, Resource};
+-use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
+-use http::header::{self, HeaderMap, HeaderName, RANGE};
++use headers::{ContentType, HeaderMapExt};
++use http::header::{self, ACCESS_CONTROL_EXPOSE_HEADERS, HeaderMap, HeaderName, RANGE};
+ use http::{HeaderValue, Method, StatusCode};
+ use ipc_channel::ipc;
+ use log::{debug, trace, warn};
+@@ -22,7 +22,9 @@ use net_traits::connection_allowlist::should_request_be_blocked_by_connection_al
+ use net_traits::cross_origin_resource_policy::{
+     CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
+ };
+-use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
++use net_traits::fetch::headers::{
++    determine_nosniff, extract_mime_type_as_mime, get_value_from_header_list,
++};
+ use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
+ use net_traits::http_status::HttpStatus;
+ use net_traits::mime_classifier::MimeClassifier;
+@@ -42,7 +44,7 @@ use net_traits::webtransport::{
+ use net_traits::{
+     FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, WebSocketDomAction,
+-    WebSocketNetworkEvent, set_default_accept_language,
++    WebSocketNetworkEvent, set_default_accept_language, trim_http_whitespace,
+ };
+ use parking_lot::Mutex;
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+@@ -780,10 +782,8 @@ pub async fn main_fetch(
+         if request.response_tainting == ResponseTainting::CorsTainting {
+             // Step 14.1.1 Let headerNames be the result of extracting header list values given
+             // `Access-Control-Expose-Headers` and response’s header list.
+-            let header_names: Option<Vec<HeaderName>> = response
+-                .headers
+-                .typed_get::<AccessControlExposeHeaders>()
+-                .map(|v| v.iter().collect());
++            let header_names =
++                extract_header_names(&response.headers, &ACCESS_CONTROL_EXPOSE_HEADERS);
+ 
+             if let Some(ref list) = header_names {
+                 // Step 14.1.2. If request’s credentials mode is not "include" and headerNames
+@@ -1688,3 +1688,15 @@ fn should_upgrade_mixed_content_request(
+ 
+     true
+ }
++
++/// <https://fetch.spec.whatwg.org/#extract-header-list-values>
++///
++/// Returns `None` both for no header and for a value that does not parse.
++fn extract_header_names(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<HeaderName>> {
++    get_value_from_header_list(name.as_str(), headers)?
++        .split(|byte| *byte == b',')
++        .map(|value| trim_http_whitespace(value))
++        .filter(|value| !value.is_empty())
++        .map(|value| HeaderName::from_bytes(value).ok())
++        .collect()
++}
+diff --git a/components/script/dom/fetch/headers.rs b/components/script/dom/fetch/headers.rs
+index 63372168cbb9a422ce4c574de2dc1122628d19db..f73cfb50067dc3bb93e0bbda2021ed87cf25257f 100644
+--- a/components/script/dom/fetch/headers.rs
++++ b/components/script/dom/fetch/headers.rs
+@@ -101,7 +101,8 @@ impl HeadersMethods<crate::DomTypeHolder> for Headers {
+         // Step 2 If this’s guard is "request-no-cors", name is not a no-CORS-safelisted request-header name,
+         // and name is not a privileged no-CORS request-header name, then return.
+         if self.guard.get() == Guard::RequestNoCors &&
+-            !is_cors_safelisted_request_header(&valid_name, &b"invalid".to_vec())
++            !is_no_cors_safelisted_request_header_name(&valid_name) &&
++            valid_name != "range"
+         {
+             return Ok(());
+         }
+@@ -401,6 +402,14 @@ impl Headers {
+     }
+ }
+ 
++/// <https://fetch.spec.whatwg.org/#no-cors-safelisted-request-header-name>
++fn is_no_cors_safelisted_request_header_name(name: &str) -> bool {
++    matches!(
++        name,
++        "accept" | "accept-language" | "content-language" | "content-type"
++    )
++}
++
+ impl Iterable for Headers {
+     type Key = ByteString;
+     type Value = ByteString;
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 48fee65014a9a211e4c36eec81be041fe054a0c0..9ccfd500599062d1355b580859dc8dfac8c95424 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -5,6 +5,7 @@ use std::collections::HashSet;
+ use std::sync::Arc;
+ 
+ use content_security_policy::{self as csp};
++use data_url::mime::Mime as DataUrlMime;
+ use encoding_rs::{Encoding, UTF_8};
+ use http::header::{AUTHORIZATION, HeaderName};
+ use http::{HeaderMap, Method};
+@@ -12,7 +13,6 @@ use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
+ use ipc_channel::router::ROUTER;
+ use log::error;
+ use malloc_size_of_derive::MallocSizeOf;
+-use mime::Mime;
+ use parking_lot::Mutex;
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+@@ -1597,16 +1597,15 @@ pub fn is_cors_safelisted_request_content_type(value: &[u8]) -> bool {
+     } else {
+         return false;
+     };
+-    let value_mime_result: Result<Mime, _> = value_string.parse();
+-    match value_mime_result {
+-        Err(_) => false, // step 3
+-        Ok(value_mime) => match (value_mime.type_(), value_mime.subtype()) {
+-            (mime::APPLICATION, mime::WWW_FORM_URLENCODED) |
+-            (mime::MULTIPART, mime::FORM_DATA) |
+-            (mime::TEXT, mime::PLAIN) => true,
+-            _ => false, // step 4
+-        },
+-    }
++    // step 3
++    let Ok(value_mime) = value_string.parse::<DataUrlMime>() else {
++        return false;
++    };
++    // step 4
++    matches!(
++        (value_mime.type_.as_str(), value_mime.subtype.as_str()),
++        ("application", "x-www-form-urlencoded") | ("multipart", "form-data") | ("text", "plain")
++    )
+ }
+ 
+ // TODO: "DPR", "Downlink", "Save-Data", "Viewport-Width", "Width":
+@@ -1638,28 +1637,21 @@ pub fn is_cors_safelisted_request_range(value: &[u8]) -> bool {
+ }
+ 
+ fn validate_range_header(value: &str) -> bool {
+-    let trimmed = value.trim();
+-    if !trimmed.starts_with("bytes=") {
++    let Some((start, end)) = value
++        .strip_prefix("bytes=")
++        .and_then(|range| range.split_once('-'))
++    else {
++        return false;
++    };
++    // `parse` also accepts a sign.
++    let is_number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
++    if !is_number(start) || !is_number(end) {
+         return false;
+     }
+-
+-    if let Some(range) = trimmed.strip_prefix("bytes=") {
+-        let mut parts = range.split('-');
+-        let start = parts.next();
+-        let end = parts.next();
+-
+-        if let Some(start) = start &&
+-            let Ok(start_num) = start.parse::<u64>()
+-        {
+-            return match end {
+-                Some(e) if !e.is_empty() => {
+-                    e.parse::<u64>().is_ok_and(|end_num| start_num <= end_num)
+-                },
+-                _ => true,
+-            };
+-        }
+-    }
+-    false
++    let Ok(start) = start.parse::<u64>() else {
++        return false;
++    };
++    end.is_empty() || end.parse::<u64>().is_ok_and(|end| start <= end)
+ }
+ 
+ /// <https://fetch.spec.whatwg.org/#cors-safelisted-method>

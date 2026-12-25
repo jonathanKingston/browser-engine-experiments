@@ -1,0 +1,763 @@
+Subject: [PATCH] servo: Support text-wrap-style: balance
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index e37c9640a94281b9ea91d375b167e2285608ae82..513e51e301192dca31b2d07b8c033ac9f8659d4a 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -141,6 +141,14 @@ pub fn set(preferences: Preferences) {
+         "layout.css.hanging-punctuation.enabled",
+         preferences.layout_css_hanging_punctuation_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.text-wrap-style.balance.enabled",
++        preferences.layout_css_text_wrap_style_enabled
++    );
++    stylo_static_prefs::set_pref!(
++        "layout.css.text-wrap-style.pretty.enabled",
++        preferences.layout_css_text_wrap_style_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.has-selector.enabled",
+         preferences.layout_css_has_selector_enabled
+@@ -619,6 +627,8 @@ pub struct Preferences {
+     pub layout_css_text_emphasis_enabled: bool,
+     pub layout_css_text_indent_keywords_enabled: bool,
+     pub layout_css_text_overflow_enabled: bool,
++    /// Enable the balance and pretty values of the `text-wrap-style` CSS property.
++    pub layout_css_text_wrap_style_enabled: bool,
+     pub layout_css_transform_box_enabled: bool,
+     pub layout_css_tree_counting_functions_enabled: bool,
+     /// Enable the `view-transition-class` property independently of `view-transition-name`.
+@@ -948,6 +958,7 @@ impl Preferences {
+             layout_css_text_emphasis_enabled: false,
+             layout_css_text_indent_keywords_enabled: false,
+             layout_css_text_overflow_enabled: false,
++            layout_css_text_wrap_style_enabled: false,
+             layout_css_transform_box_enabled: false,
+             layout_css_tree_counting_functions_enabled: false,
+             layout_css_view_transition_class_enabled: false,
+diff --git a/components/layout/flow/float.rs b/components/layout/flow/float.rs
+index add20198bccf4c30ad3c37b02de4f2b91a371e92..8a6ccec3b0df473f850c7a9dc997583e0064cf72 100644
+--- a/components/layout/flow/float.rs
++++ b/components/layout/flow/float.rs
+@@ -1297,6 +1297,14 @@ impl SequentialLayoutState {
+         self.bfc_relative_block_position + self.current_margin.solve()
+     }
+ 
++    /// Whether a float might be next to the contents that follow.
++    pub(crate) fn has_floats_after_current_position(&self) -> bool {
++        self.floats
++            .clear_inline_start_position
++            .max(self.floats.clear_inline_end_position) >
++            self.current_block_position_including_margins()
++    }
++
+     /// Commits margins, moving the block position down by the collapsed value of `current_margin`
+     /// and resetting `current_margin` to zero.
+     ///
+diff --git a/components/layout/flow/inline/balance.rs b/components/layout/flow/inline/balance.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecf44f765ac30559bec8b1f1a36b89d44720f2b0
+--- /dev/null
++++ b/components/layout/flow/inline/balance.rs
+@@ -0,0 +1,394 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Even out the lines of a paragraph without adding any.
++//! <https://drafts.csswg.org/css-text-4/#valdef-text-wrap-style-balance>
++//!
++//! The contents are laid out once to measure the segments between wrap opportunities. The breaks
++//! that keep the widths of the lines closest to their average are then used for the final layout.
++
++use std::ops::Range;
++
++use app_units::Au;
++use style::Zero;
++use style::properties::ComputedValues;
++use style::values::computed::TextWrapStyle;
++
++use super::hanging_punctuation::TrailingPunctuation;
++use super::{
++    InlineFormattingContext, InlineFormattingContextLayout, InlineItem, LineIndents,
++    UnbreakableSegmentUnderConstruction,
++};
++use crate::containing_block::ContainingBlock;
++use crate::flow::float::SequentialLayoutState;
++use crate::geom::LogicalSides1D;
++
++/// Longer paragraphs are not balanced, which the specification allows for any number of lines
++/// above five. Other browsers have limits between 5 and 12 lines.
++const MAX_LINES: usize = 12;
++
++/// What a line needs to know about a segment that has been committed to it.
++struct MeasuredSegment {
++    inline_size: Au,
++    trailing_white_space: Au,
++    incorporates_trailing_white_space: bool,
++    trailing_punctuation: Option<TrailingPunctuation>,
++    follows_trailing_punctuation: bool,
++    /// The start edges of inline boxes that go to the next line if this one ends here.
++    trailing_inline_box_starts: Au,
++    hyphen: Au,
++    /// The edges that every line repeats for the inline boxes that are open after this segment.
++    cloned_edges: LogicalSides1D<Au>,
++}
++
++/// The segments of the contents, measured during a layout that isn't kept.
++#[derive(Default)]
++pub(super) struct LineMeasurement {
++    segments: Vec<MeasuredSegment>,
++    /// The number of segments before each forced break.
++    paragraph_ends: Vec<usize>,
++    /// Whether a line limit left some of the contents out.
++    is_clamped: bool,
++    /// The size of the block ellipsis at the end of the last line.
++    ellipsis: Au,
++    /// Whether the segments depend on the position of the line breaks.
++    is_unstable: bool,
++}
++
++/// The breaks to use in place of those that fill each line.
++#[derive(Default)]
++pub(super) struct BalancedBreaks {
++    /// The indices of the segments that start a line because of a soft wrap.
++    breaks: Vec<usize>,
++    committed_segments: usize,
++}
++
++/// How the layout of an [`InlineFormattingContext`] chooses its line breaks.
++#[derive(Default)]
++pub(super) enum LineBreaks {
++    #[default]
++    Greedy,
++    Measure(LineMeasurement),
++    Balanced(BalancedBreaks),
++}
++
++impl LineBreaks {
++    pub(super) fn is_measuring(&self) -> bool {
++        matches!(self, Self::Measure(..))
++    }
++
++    /// The position of a wrap opportunity depends on the line breaks before it.
++    pub(super) fn note_unstable_segments(&mut self) {
++        if let Self::Measure(measurement) = self {
++            measurement.is_unstable = true;
++        }
++    }
++
++    pub(super) fn note_forced_break(&mut self) {
++        if let Self::Measure(measurement) = self {
++            measurement.paragraph_ends.push(measurement.segments.len());
++        }
++    }
++
++    pub(super) fn note_line_limit(&mut self) {
++        if let Self::Measure(measurement) = self {
++            measurement.is_clamped = true;
++        }
++    }
++
++    pub(super) fn note_ellipsis(&mut self, advance: Au) {
++        if let Self::Measure(measurement) = self {
++            measurement.ellipsis = advance;
++        }
++    }
++
++    pub(super) fn note_committed_segment(
++        &mut self,
++        segment: &UnbreakableSegmentUnderConstruction,
++        cloned_edges: LogicalSides1D<Au>,
++    ) {
++        match self {
++            Self::Greedy => {},
++            Self::Measure(measurement) => measurement.segments.push(MeasuredSegment {
++                inline_size: segment.inline_size,
++                trailing_white_space: segment.hanging_and_removable_white_space_advance(),
++                incorporates_trailing_white_space: segment.incorporates_trailing_white_space,
++                trailing_punctuation: segment.trailing_punctuation,
++                follows_trailing_punctuation: segment.follows_trailing_punctuation,
++                trailing_inline_box_starts: segment.trailing_inline_box_start_size(),
++                hyphen: segment
++                    .hyphen
++                    .as_ref()
++                    .map_or_else(Au::zero, |hyphen| hyphen.advance()),
++                cloned_edges,
++            }),
++            Self::Balanced(balanced) => balanced.committed_segments += 1,
++        }
++    }
++}
++
++impl InlineFormattingContextLayout<'_> {
++    /// Whether the lines are even if the current segment starts a new one.
++    pub(super) fn should_break_to_balance(&self) -> bool {
++        let LineBreaks::Balanced(balanced) = &self.line_breaks else {
++            return false;
++        };
++        let deferred = self.deferred_segment_count();
++        (self.current_line.has_content || deferred > 0) &&
++            balanced
++                .breaks
++                .binary_search(&(balanced.committed_segments + deferred))
++                .is_ok()
++    }
++}
++
++impl InlineFormattingContext {
++    pub(super) fn can_balance_lines(
++        &self,
++        style: &ComputedValues,
++        sequential_layout_state: Option<&SequentialLayoutState>,
++    ) -> bool {
++        // TODO: Support the contents that are excluded here. Floats give the lines different
++        // widths, and some of the ruby contents have their own line breaks.
++        style.get_inherited_text().text_wrap_style == TextWrapStyle::Balance &&
++            !self.is_ruby_annotation &&
++            !self.is_single_line_text_input &&
++            self.ruby_containers.is_empty() &&
++            !self.inline_items.iter().any(|item| {
++                matches!(
++                    item,
++                    InlineItem::OutOfFlowFloatBox(..) | InlineItem::BlockLevel(..)
++                )
++            }) &&
++            sequential_layout_state
++                .is_none_or(|state| !state.has_floats_after_current_position())
++    }
++
++    /// Choose the line breaks, where `measure` lays out the contents of a formatting context
++    /// without its first line style.
++    pub(super) fn balance_lines(
++        &self,
++        containing_block: &ContainingBlock,
++        measure: impl Fn(&Self) -> LineBreaks,
++    ) -> LineBreaks {
++        let LineBreaks::Measure(measurement) = measure(self) else {
++            return LineBreaks::Greedy;
++        };
++        let first_line = match self.first_line.as_deref().map(measure) {
++            Some(LineBreaks::Measure(first_line)) => Some(first_line),
++            _ => None,
++        };
++        let edge_punctuation = self
++            .first_line
++            .as_deref()
++            .unwrap_or(self)
++            .edge_punctuation(containing_block.style);
++        BalancedBreaks::new(
++            first_line.as_ref().unwrap_or(&measurement),
++            &measurement,
++            &self.line_indents(containing_block.into(), &edge_punctuation),
++            containing_block.inline_size(),
++        )
++        .map_or(LineBreaks::Greedy, LineBreaks::Balanced)
++    }
++}
++
++/// The segments of a paragraph and the space for its lines.
++struct Paragraph<'a> {
++    /// The segments with the styles of the first line, and with those of the other lines.
++    first_line_segments: &'a [MeasuredSegment],
++    segments: &'a [MeasuredSegment],
++    range: Range<usize>,
++    /// The indentation of the first line and of the others.
++    indents: [Au; 2],
++    available_size: Au,
++    /// The size of the ellipsis at the end of the last line, which replaces the segments that
++    /// don't fit beside it.
++    ellipsis: Au,
++}
++
++impl BalancedBreaks {
++    fn new(
++        first_line: &LineMeasurement,
++        measurement: &LineMeasurement,
++        indents: &LineIndents,
++        available_size: Au,
++    ) -> Option<Self> {
++        let segments = &measurement.segments;
++        // With a line limit, the first line can have a style that changes what is left out.
++        if first_line.is_unstable ||
++            measurement.is_unstable ||
++            first_line.segments.len() != segments.len() ||
++            first_line.paragraph_ends != measurement.paragraph_ends
++        {
++            return None;
++        }
++
++        let mut breaks = Vec::new();
++        let mut start = 0;
++        let mut end_of_contents = segments.len();
++        let ends = measurement.paragraph_ends.iter().copied();
++        for (index, end) in ends.chain([segments.len()]).enumerate() {
++            let is_first = index == 0;
++            let is_last = index == measurement.paragraph_ends.len();
++            let mut paragraph = Paragraph {
++                first_line_segments: if is_first {
++                    &first_line.segments
++                } else {
++                    segments
++                },
++                segments,
++                range: start..end,
++                indents: [
++                    if is_first {
++                        indents.first
++                    } else {
++                        indents.after_forced_break
++                    },
++                    indents.after_soft_wrap,
++                ],
++                available_size,
++                ellipsis: if is_last {
++                    measurement.ellipsis
++                } else {
++                    Au::zero()
++                },
++            };
++            if paragraph.balance(&mut breaks) && is_last {
++                end_of_contents = paragraph.range.end;
++            }
++            start = end;
++        }
++        if breaks.is_empty() {
++            return None;
++        }
++        // Shorter lines must not make room for the contents that the limit left out.
++        if measurement.is_clamped || end_of_contents < segments.len() {
++            breaks.push(end_of_contents);
++        }
++        Some(Self {
++            breaks,
++            committed_segments: 0,
++        })
++    }
++}
++
++impl Paragraph<'_> {
++    /// Call `callback` with the end and the size of each line that can start at this segment.
++    fn for_each_line_from(&self, start: usize, mut callback: impl FnMut(usize, Au)) {
++        let is_first_line = start == self.range.start;
++        let segments = if is_first_line {
++            self.first_line_segments
++        } else {
++            self.segments
++        };
++        let mut position = self.indents[usize::from(!is_first_line)];
++        if !is_first_line {
++            let previous = &segments[start - 1];
++            position += previous.cloned_edges.start + previous.trailing_inline_box_starts;
++        }
++        let mut white_space = Au::zero();
++        let mut punctuation = None;
++        for index in start..self.range.end {
++            let segment = &segments[index];
++            position += segment.inline_size;
++            if segment.incorporates_trailing_white_space {
++                white_space = Au::zero();
++            }
++            white_space += segment.trailing_white_space;
++            if segment.follows_trailing_punctuation {
++                punctuation = segment.trailing_punctuation;
++            }
++            let mut size = position - white_space + segment.cloned_edges.end -
++                segment.trailing_inline_box_starts -
++                punctuation.map_or_else(Au::zero, |punctuation| punctuation.advance);
++            // Later segments can only be longer, except for a hyphen that wouldn't be shown.
++            if index > start && size > self.available_size {
++                break;
++            }
++            size += if index + 1 < self.range.end {
++                segment.hyphen
++            } else {
++                self.ellipsis
++            };
++            if index > start && size > self.available_size {
++                continue;
++            }
++            callback(index + 1, size);
++        }
++    }
++
++    /// Add the breaks of this paragraph if there is a better choice than to fill each line. Returns
++    /// whether there is one.
++    fn balance(&mut self, breaks: &mut Vec<usize>) -> bool {
++        // The number of lines and the sum of their sizes if each line is as long as possible.
++        let mut start = self.range.start;
++        let mut line_count = 0;
++        let mut total_size = Au::zero();
++        let ellipsis = std::mem::take(&mut self.ellipsis);
++        while start < self.range.end {
++            let mut line = (start + 1, Au::zero());
++            self.for_each_line_from(start, |end, size| line = (end, size));
++            if line.0 == self.range.end && !ellipsis.is_zero() {
++                // Only the ellipsis is certain to be on this line.
++                line = (start, ellipsis);
++                self.for_each_line_from(start, |end, size| {
++                    if size + ellipsis <= self.available_size {
++                        line = (end, size + ellipsis);
++                    }
++                });
++                self.range.end = line.0;
++            }
++            line_count += 1;
++            if line_count > MAX_LINES {
++                return false;
++            }
++            total_size += line.1;
++            start = line.0;
++        }
++        self.ellipsis = ellipsis;
++        let count = self.range.len();
++        if line_count < 2 || count < line_count {
++            return false;
++        }
++        let ideal_size = total_size.0 as f64 / line_count as f64;
++
++        // For each number of lines, the lowest cost of the contents before each segment, and where
++        // the last of these lines starts.
++        let mut costs = vec![f64::INFINITY; count + 1];
++        costs[0] = 0.;
++        let mut line_starts = Vec::with_capacity(line_count);
++        for _ in 0..line_count {
++            let mut next_costs = vec![f64::INFINITY; count + 1];
++            let mut starts = vec![0; count + 1];
++            for (offset, cost) in costs.iter().enumerate().take(count) {
++                if cost.is_infinite() {
++                    continue;
++                }
++                self.for_each_line_from(self.range.start + offset, |end, size| {
++                    let end = end - self.range.start;
++                    let cost = cost + (size.0 as f64 - ideal_size).powi(2);
++                    if cost < next_costs[end] {
++                        next_costs[end] = cost;
++                        starts[end] = offset;
++                    }
++                });
++            }
++            costs = next_costs;
++            line_starts.push(starts);
++        }
++        if costs[count].is_infinite() {
++            return false;
++        }
++
++        let first_break = breaks.len();
++        let mut end = count;
++        for starts in line_starts[1..].iter().rev() {
++            end = starts[end];
++            breaks.push(self.range.start + end);
++        }
++        breaks[first_break..].reverse();
++        true
++    }
++}
+diff --git a/components/layout/flow/inline/line_clamp.rs b/components/layout/flow/inline/line_clamp.rs
+index 1aa4702129f6f16d41224c82d4246cdd05795389..0ecfd458d0f0b5e68fdb443c49e5f8f007732254 100644
+--- a/components/layout/flow/inline/line_clamp.rs
++++ b/components/layout/flow/inline/line_clamp.rs
+@@ -66,6 +66,7 @@ impl InlineFormattingContextLayout<'_> {
+             return false;
+         }
+         let advance = runs.iter().map(TextRunLineItem::advance).sum();
++        self.line_breaks.note_ellipsis(advance);
+         let available =
+             self.available_line_space() - self.current_line.cloneable_inline_box_pbm_size.end;
+         self.current_line
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 24022fd18c7434fbf1174fdb36db9d3c7de41fa9..4c56b41b39c43cc3a7745196acab285fde22de4f 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -69,6 +69,7 @@
+ //!
+ 
+ mod autospace;
++mod balance;
+ pub mod construct;
+ pub(super) mod first_line;
+ mod full_width;
+@@ -100,6 +101,7 @@ use std::sync::{Arc, OnceLock};
+ 
+ use app_units::{Au, MAX_AU};
+ use atomic_refcell::AtomicRef;
++use balance::LineBreaks;
+ use bitflags::bitflags;
+ use construct::InlineFormattingContextBuilder;
+ use first_line::{FirstLineContents, FirstLineLayout, FirstLineStyles};
+@@ -1246,6 +1248,7 @@ struct InlineFormattingContextLayout<'layout_data> {
+     /// Information about the unbreakable line segment currently being laid out into [`LineItem`]s.
+     current_line_segment: UnbreakableSegmentUnderConstruction,
+     wrap_opportunities: Option<Box<wrap_inside::WrapOpportunities>>,
++    line_breaks: LineBreaks,
+ 
+     /// After a forced line break (for instance from a `<br>` element) we wait to actually
+     /// break the line until seeing more content. This allows ongoing inline boxes to finish,
+@@ -2170,9 +2173,7 @@ impl InlineFormattingContextLayout<'_> {
+     ) {
+         // If the current portion of the unbreakable segment does not fit on the current line
+         // we need to put it on a new line *before* actually triggering the hard line break.
+-        if !self.unbreakable_segment_fits_on_line() {
+-            self.break_at_preferred_opportunity();
+-        }
++        self.break_line_if_needed();
+ 
+         // Defer the actual line break until we've cleared all ending inline boxes.
+         self.force_line_break_before_new_content = true;
+@@ -2214,6 +2215,7 @@ impl InlineFormattingContextLayout<'_> {
+             false, /* for_block_level */
+         );
+         self.paragraph_index += 1;
++        self.line_breaks.note_forced_break();
+ 
+         self.current_line.caret_placeholder = self.caret_placeholder.take();
+     }
+@@ -2463,6 +2465,7 @@ impl InlineFormattingContextLayout<'_> {
+             self.current_line.push_hyphen();
+         }
+         let line_end = if self.remaining_lines == Some(0) {
++            self.line_breaks.note_line_limit();
+             LineEnd::Last
+         } else if forced_line_break {
+             LineEnd::ForcedBreak
+@@ -2560,10 +2563,17 @@ impl InlineFormattingContextLayout<'_> {
+         if self.text_wrap_mode == TextWrapMode::Nowrap || self.is_inside_unbreakable_ruby() {
+             return;
+         }
+-        if !self.unbreakable_segment_fits_on_line() {
++        self.break_line_if_needed();
++        self.accept_soft_wrap();
++    }
++
++    fn break_line_if_needed(&mut self) {
++        if self.should_break_to_balance() {
++            self.commit_deferred_segments();
++            self.break_before_segment();
++        } else if !self.unbreakable_segment_fits_on_line() {
+             self.break_at_preferred_opportunity();
+         }
+-        self.accept_soft_wrap();
+     }
+ 
+     /// Commit the current unbreakable segment to the current line. In addition, this will
+@@ -2594,6 +2604,13 @@ impl InlineFormattingContextLayout<'_> {
+             self.current_line_segment.trim_leading_whitespace();
+         }
+ 
++        if self.remaining_lines != Some(0) {
++            self.line_breaks.note_committed_segment(
++                &self.current_line_segment,
++                self.cloneable_inline_box_pbm_size,
++            );
++        }
++
+         let potential_line_length = self.hypothetical_line_size().inline;
+ 
+         self.extend_line_measurements();
+@@ -2993,13 +3010,70 @@ impl InlineFormattingContext {
+         trimmed_edges: LogicalSides1D<bool>,
+         container_flags: FragmentFlags,
+     ) -> IndependentFormattingContextLayoutResult {
++        let remaining_lines = match sequential_layout_state
++            .as_ref()
++            .and_then(|state| state.line_clamp.as_ref())
++        {
++            Some(line_clamp) => line_clamp.remaining_lines(),
++            None => self.line_limit(containing_block.style, container_flags),
++        };
++        let line_breaks =
++            if self.can_balance_lines(containing_block.style, sequential_layout_state.as_deref()) {
++                let measure = |ifc: &Self| {
++                    ifc.layout_lines(
++                        layout_context,
++                        &mut PositioningContext::default(),
++                        containing_block,
++                        None, /* sequential_layout_state */
++                        collapsible_with_parent_start_margin,
++                        ignore_block_margins_for_stretch,
++                        trimmed_edges,
++                        remaining_lines,
++                        LineBreaks::Measure(Default::default()),
++                    )
++                    .1
++                };
++                self.balance_lines(containing_block, measure)
++            } else {
++                LineBreaks::Greedy
++            };
++        self.layout_lines(
++            layout_context,
++            positioning_context,
++            containing_block,
++            sequential_layout_state,
++            collapsible_with_parent_start_margin,
++            ignore_block_margins_for_stretch,
++            trimmed_edges,
++            remaining_lines,
++            line_breaks,
++        )
++        .0
++    }
++
++    #[expect(clippy::too_many_arguments)]
++    fn layout_lines(
++        &self,
++        layout_context: &LayoutContext,
++        positioning_context: &mut PositioningContext,
++        containing_block: &ContainingBlock,
++        sequential_layout_state: Option<&mut SequentialLayoutState>,
++        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
++        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++        trimmed_edges: LogicalSides1D<bool>,
++        remaining_lines: Option<i32>,
++        line_breaks: LineBreaks,
++    ) -> (IndependentFormattingContextLayoutResult, LineBreaks) {
+         // Clear any cached inline fragments from previous layouts.
+         for inline_box in self.inline_boxes.iter().chain(&self.ruby_containers) {
+             inline_box.borrow().base.clear_fragments();
+         }
+-        let first_line_style = self
++        // The styles of the first line are measured on their own.
++        let first_line_contents = self
+             .first_line
+             .as_ref()
++            .filter(|_| !line_breaks.is_measuring());
++        let first_line_style = first_line_contents
+             .map(|first_line| first_line.shared_inline_styles.style.borrow().clone());
+ 
+         let style = containing_block.style;
+@@ -3034,13 +3108,6 @@ impl InlineFormattingContext {
+         let placement_state =
+             PlacementState::new(collapsible_with_parent_start_margin, containing_block);
+ 
+-        let remaining_lines = match sequential_layout_state
+-            .as_ref()
+-            .and_then(|state| state.line_clamp.as_ref())
+-        {
+-            Some(line_clamp) => line_clamp.remaining_lines(),
+-            None => self.line_limit(style, container_flags),
+-        };
+         let edge_punctuation = self
+             .first_line
+             .as_deref()
+@@ -3052,7 +3119,7 @@ impl InlineFormattingContext {
+             placement_state,
+             sequential_layout_state,
+             layout_context,
+-            ifc: self.first_line.as_deref().unwrap_or(self),
++            ifc: first_line_contents.map_or(self, |first_line| first_line),
+             paragraph_index: 0,
+             fragments: Vec::new(),
+             current_line: LineUnderConstruction::new(LogicalVec2 {
+@@ -3061,7 +3128,7 @@ impl InlineFormattingContext {
+             }),
+             indents,
+             edge_punctuation,
+-            root_nesting_level: match (&self.first_line, &first_line_style) {
++            root_nesting_level: match (first_line_contents, &first_line_style) {
+                 (Some(first_line), Some(first_line_style)) => {
+                     let mut state = root_nesting_level(first_line_style, &first_line.default_font);
+                     // Only the properties that affect the strut come from the first line.
+@@ -3075,9 +3142,10 @@ impl InlineFormattingContext {
+             inline_box_states: Vec::with_capacity(self.inline_boxes.len()),
+             current_line_segment: UnbreakableSegmentUnderConstruction::new(),
+             wrap_opportunities: None,
++            line_breaks,
+             force_line_break_before_new_content: false,
+             remaining_lines,
+-            first_line: self.first_line.is_some().then(Default::default),
++            first_line: first_line_contents.is_some().then(Default::default),
+             resume_at_character: None,
+             caret_placeholder: None,
+             deferred_br_clear: Clear::None,
+@@ -3210,7 +3278,7 @@ impl InlineFormattingContext {
+                 trimmed_children.trims_after(self.inline_items.len()),
+             );
+ 
+-        IndependentFormattingContextLayoutResult {
++        let result = IndependentFormattingContextLayoutResult {
+             fragments: FragmentChildren(layout.fragments),
+             content_block_size,
+             collapsible_margins_in_children,
+@@ -3218,7 +3286,8 @@ impl InlineFormattingContext {
+             depends_on_block_constraints: layout.depends_on_block_constraints,
+             content_inline_size_for_table: None,
+             specific_layout_info: None,
+-        }
++        };
++        (result, layout.line_breaks)
+     }
+ 
+     pub(crate) fn subtree_size(&self) -> usize {
+diff --git a/components/layout/flow/inline/overflow_wrap.rs b/components/layout/flow/inline/overflow_wrap.rs
+index 60918589a7b8bcd1af9094bbde23fbe7b8978238..e1a70e2aedae9c9a00efe5fab2d815e7d8a5b02a 100644
+--- a/components/layout/flow/inline/overflow_wrap.rs
++++ b/components/layout/flow/inline/overflow_wrap.rs
+@@ -159,6 +159,7 @@ impl InlineFormattingContextLayout<'_> {
+     /// Break before unbreakable content with the given advance if it doesn't fit on the line.
+     pub(super) fn wrap_before_overflowing_advance(&mut self, advance: Au) {
+         if self.advance_needs_emergency_break(advance) && self.current_line_segment.has_content {
++            self.line_breaks.note_unstable_segments();
+             self.commit_current_segment_to_line();
+             self.rewind_trailing_inline_box_starts();
+             self.process_line_break(
+@@ -224,6 +225,7 @@ impl InlineFormattingContextLayout<'_> {
+                     self.current_line_segment.inline_size -= space.advance;
+                     self.current_line_segment.line_items.pop();
+                 }
++                self.line_breaks.note_unstable_segments();
+                 self.commit_current_segment_to_line();
+                 self.rewind_trailing_inline_box_starts();
+                 self.process_line_break(
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index 0c1812e9f585d7082d8878893f3e7a2e0152dcfd..b0903180627f848b3e539635e15d36bda93cdebe 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -1060,6 +1060,7 @@ impl TextRun {
+         if advance.is_zero() {
+             return;
+         }
++        ifc_layout.line_breaks.note_unstable_segments();
+ 
+         let conditionally_hangs = style.white_space_may_hang_conditionally();
+         let (flags, hanging_advance) = if conditionally_hangs {
+diff --git a/components/layout/flow/inline/wrap_inside.rs b/components/layout/flow/inline/wrap_inside.rs
+index e01ebeab03338dc68d9dff1802ed705f8378825a..a64fc7a929d4ffaa95c82d57c4293ba159e22003 100644
+--- a/components/layout/flow/inline/wrap_inside.rs
++++ b/components/layout/flow/inline/wrap_inside.rs
+@@ -104,6 +104,12 @@ impl InlineFormattingContextLayout<'_> {
+             .is_some_and(|wrap| wrap.pending > 0)
+     }
+ 
++    pub(super) fn deferred_segment_count(&self) -> usize {
++        self.wrap_opportunities
++            .as_ref()
++            .map_or(0, |wrap| wrap.pending)
++    }
++
+     #[inline]
+     pub(super) fn accept_soft_wrap(&mut self) {
+         // TODO: Support this preference for a first line that has its own style. For that,
+@@ -190,7 +196,7 @@ impl InlineFormattingContextLayout<'_> {
+         }
+     }
+ 
+-    fn break_before_segment(&mut self) {
++    pub(super) fn break_before_segment(&mut self) {
+         self.rewind_trailing_inline_box_starts();
+         self.process_line_break(
+             false, /* forced_line_break */
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 6f6eab8d181ec0302e154b32e999cdeba36bb3a4..6519fa5fda45720f2246064e96939a5a5f9b953c 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -107,6 +107,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_text_emphasis_enabled",
+     "layout_css_text_indent_keywords_enabled",
+     "layout_css_text_overflow_enabled",
++    "layout_css_text_wrap_style_enabled",
+     "layout_css_transform_box_enabled",
+     "layout_css_tree_counting_functions_enabled",
+     "layout_css_view_transition_class_enabled",

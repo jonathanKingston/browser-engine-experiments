@@ -1,0 +1,137 @@
+Subject: [PATCH] servo: Take responseStart from the first byte
+
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index f0769a96cbcd78c1e25307b9e1c47b57b7b7a859..4ebf5902679698ad69ebcf71cab6424a57c30230 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -260,12 +260,35 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
+     }
+ }
+ 
++/// When the first byte of the latest response arrived on an HTTP/1 connection.
++///
++/// `hyper` only tells about a response once it has all of the headers. A server can write these in
++/// parts, with a delay in between.
++#[derive(Clone, Debug, Default)]
++pub struct ResponseStartTime(Arc<Mutex<Option<CrossProcessInstant>>>);
++
++impl ResponseStartTime {
++    pub fn get(&self) -> Option<CrossProcessInstant> {
++        *self.0.lock()
++    }
++
++    fn request_written(&self) {
++        *self.0.lock() = None;
++    }
++
++    fn response_read(&self) {
++        self.0.lock().get_or_insert_with(CrossProcessInstant::now);
++    }
++}
++
+ pub struct InstrumentedStream<T> {
+     inner: MaybeHttpsStream<T>,
+     tls_info: RefCell<Option<TlsHandshakeInfo>>,
+     connection_timing_info: ConnectionTimingInfo,
+     /// Set if the connection uses HTTP/2.
+     http2_settings: Option<Http2Settings>,
++    /// Set unless the connection uses HTTP/2, which can mix the bytes of several responses.
++    response_start_time: Option<ResponseStartTime>,
+     /// Counts this connection towards the [`ConnectionLimit`] until it closes.
+     _permit: OwnedSemaphorePermit,
+ }
+@@ -335,6 +358,7 @@ where
+                 tls_info: RefCell::new(None),
+                 connection_timing_info,
+                 http2_settings: None,
++                response_start_time: Some(Default::default()),
+                 _permit: permit,
+             },
+             MaybeHttpsStream::Https(tls_stream) => {
+@@ -347,6 +371,7 @@ where
+                     tls_info: RefCell::new(Some(tls_info)),
+                     connection_timing_info,
+                     http2_settings: is_http2.then_some(http2_settings),
++                    response_start_time: (!is_http2).then(Default::default),
+                     _permit: permit,
+                 }
+             },
+@@ -370,7 +395,10 @@ where
+                 }
+             },
+         };
+-        let connected = connected.extra(self.connection_timing_info.clone());
++        let mut connected = connected.extra(self.connection_timing_info.clone());
++        if let Some(response_start_time) = &self.response_start_time {
++            connected = connected.extra(response_start_time.clone());
++        }
+         if let Some(info) = self.tls_info.borrow_mut().take() {
+             connected.extra(info)
+         } else {
+@@ -395,7 +423,11 @@ where
+             .as_mut()
+             .filter(|settings| settings.start.is_some())
+         else {
+-            return inner.poll_read(cx, buf);
++            ready!(inner.poll_read(cx, buf))?;
++            if let Some(response_start_time) = &this.response_start_time {
++                response_start_time.response_read();
++            }
++            return Poll::Ready(Ok(()));
+         };
+ 
+         let mut bytes = [0; 1024];
+@@ -417,7 +449,11 @@ where
+         cx: &mut Context<'_>,
+         buf: &[u8],
+     ) -> Poll<Result<usize, io::Error>> {
+-        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
++        let this = self.get_mut();
++        if let Some(response_start_time) = &this.response_start_time {
++            response_start_time.request_written();
++        }
++        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+     }
+ 
+     fn poll_flush(
+@@ -443,7 +479,11 @@ where
+         cx: &mut Context<'_>,
+         bufs: &[io::IoSlice<'_>],
+     ) -> Poll<Result<usize, io::Error>> {
+-        std::pin::Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
++        let this = self.get_mut();
++        if let Some(response_start_time) = &this.response_start_time {
++            response_start_time.request_written();
++        }
++        std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+     }
+ }
+ 
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index dce57ee9b0d9e1e05e7248b8fd3d3f585bab3e07..c4b85c9db049f2c90fdf4a0cc29c28cb498b4a3d 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -90,7 +90,8 @@ use uuid::Uuid;
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::connector::{
+-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
++    CertificateErrorOverrideManager, ResponseStartTime, ServoClient, TlsHandshakeInfo,
++    create_tls_config,
+ };
+ use crate::cookie::ServoCookie;
+ use crate::cookie_storage::CookieStorage;
+@@ -2548,6 +2549,13 @@ async fn http_network_fetch(
+                     timing.request_start = timing.request_start.max(end);
+                 }
+             }
++            if let Some(response_start) = response_stream
++                .extensions()
++                .get::<ResponseStartTime>()
++                .and_then(ResponseStartTime::get)
++            {
++                timing.response_start = Some(response_start).max(timing.request_start);
++            }
+             timing.final_connection_timing_info = Some(clamp_and_coarsen_connection_timing_info(
+                 &timing_info,
+                 fetch_start,

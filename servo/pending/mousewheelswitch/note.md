@@ -1,1 +1,0 @@
-**Add a switch for the `mousewheel` event.** Stage 786 gave `wheel` the legacy name `mousewheel`, which is not in the table of legacy event types in DOM. Turn off `compat_mousewheel_event_enabled` to follow the table.

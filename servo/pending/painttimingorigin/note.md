@@ -1,1 +1,0 @@
-**Start from the reference frame to decide what has painted.** `painttimingtransforms` mapped a rectangle inside a transform without the origin of its reference frame, so an image outside of the viewport counted as the first paint. `painttimingframes` corrects the same for the largest paint. No WPT page covers this. Drop with `painttimingtransforms`.

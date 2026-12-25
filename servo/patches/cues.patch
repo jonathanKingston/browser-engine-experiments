@@ -1,0 +1,1669 @@
+Subject: [PATCH] servo: Render WebVTT cues as the specification does
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index db8e5e7781d380510ed22ad0321f8a50dd1b7577..1abc14043704c380f03746f38c794d51562c4ede 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -537,6 +537,8 @@ bitflags! {
+         /// A frame in another `ScriptThread` has a new document that needs to know which part of it
+         /// is visible, or this is such a document and the visible part changed.
+         const RemoteFrameChanged = 1 << 5;
++        /// A text track cue on screen changed, so it needs new boxes or another place.
++        const CueChanged = 1 << 5;
+     }
+ }
+ 
+@@ -1005,6 +1007,8 @@ pub(crate) struct Document {
+     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource>
+     /// Active media elements that are kept alive while playing or eligible for autoplay.
+     active_media_elements: DomRefCell<FxHashSet<Dom<HTMLMediaElement>>>,
++    /// The media elements in the tree that show text track cues.
++    media_elements_with_cues: DomRefCell<FxHashSet<Dom<HTMLMediaElement>>>,
+ 
+     /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
+     /// Audio contexts that need to be closed when the document unloads.
+@@ -1275,6 +1279,33 @@ impl Document {
+             .remove(&Dom::from_ref(element));
+     }
+ 
++    /// Place the text track cues that videos show. This needs the layout of the page.
++    pub(crate) fn place_text_track_cues(&self, cx: &mut JSContext) {
++        let media_elements: Vec<DomRoot<HTMLMediaElement>> = self
++            .media_elements_with_cues
++            .borrow()
++            .iter()
++            .map(|element| element.as_rooted())
++            .collect();
++        for element in media_elements {
++            if !element.place_cues(cx) {
++                self.unregister_media_element_with_cues(&element);
++            }
++        }
++    }
++
++    pub(crate) fn register_media_element_with_cues(&self, element: &HTMLMediaElement) {
++        self.media_elements_with_cues
++            .borrow_mut()
++            .insert(Dom::from_ref(element));
++    }
++
++    pub(crate) fn unregister_media_element_with_cues(&self, element: &HTMLMediaElement) {
++        self.media_elements_with_cues
++            .borrow_mut()
++            .remove(&Dom::from_ref(element));
++    }
++
+     fn clean_up_media_elements(&self, no_gc: &NoGC) {
+         let media_elements: Vec<DomRoot<HTMLMediaElement>> = self
+             .active_media_elements
+@@ -6807,6 +6838,7 @@ impl Document {
+             websockets: DOMTracker::new(),
+             peer_connections: DOMTracker::new(),
+             active_media_elements: Default::default(),
++            media_elements_with_cues: Default::default(),
+             audio_contexts: Default::default(),
+             details_name_groups: Default::default(),
+             selects_with_outdated_width: Default::default(),
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 301f6164e0120567dbbaaf595ede3bab80578cff..7252fdea0435885b944f8d1726e2e4d8e2fe945b 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -8,11 +8,13 @@ use std::ops::Deref;
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
++use app_units::Au;
+ use atomic_refcell::AtomicRefCell;
+ use bytes::Bytes;
+ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use dom_struct::dom_struct;
+ use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
++use euclid::Size2D;
+ use headers::{ContentLength, ContentRange, HeaderMapExt, Range as RangeHeader};
+ use html5ever::{LocalName, Prefix, local_name};
+ use http::StatusCode;
+@@ -38,6 +40,7 @@ use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
+ use servo_media::player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, StreamType};
+ use servo_media::{ClientContextId, ServoMedia, SupportsMediaType};
+ use servo_url::ServoUrl;
++use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+ use uuid::Uuid;
+ 
+@@ -72,7 +75,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::blob::Blob;
+ use crate::dom::csp::{GlobalCspReporting, Violation};
+-use crate::dom::document::Document;
++use crate::dom::document::{Document, RenderingUpdateReason};
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{
+     AttributeMutation, Element, cors_setting_for_element, reflect_cross_origin_attribute,
+@@ -92,7 +95,9 @@ use crate::dom::medialist::MediaList;
+ use crate::dom::mediastream::MediaStream;
+ use crate::dom::mediastreamtrack::MediaStreamTrack;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+-use crate::dom::node::{ChildrenMutation, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext};
++use crate::dom::node::{
++    BindContext, ChildrenMutation, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext,
++};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::Promise;
+ use crate::dom::remoteplayback::RemotePlayback;
+@@ -109,6 +114,8 @@ use crate::dom::trackevent::TrackEvent;
+ use crate::dom::url::URL;
+ use crate::dom::videotrack::VideoTrack;
+ use crate::dom::videotracklist::VideoTrackList;
++use crate::dom::vttcue::VTTCue;
++use crate::dom::webvtt::cue_boxes::{CueBoxes, to_pixel_box};
+ use crate::dom::{RootedPromise, TracedPromise, referrer_policy_for_element};
+ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+ use crate::event_loop::script_thread::ScriptThread;
+@@ -293,6 +300,9 @@ pub(crate) struct HTMLMediaElement {
+     /// <https://html.spec.whatwg.org/multipage/#list-of-newly-introduced-cues>
+     newly_introduced_cues: DomRefCell<Vec<Dom<TextTrackCue>>>,
+     shadow_tree: DomRefCell<Option<ShadowTree>>,
++    /// The size of the cue container when the cues on screen were placed.
++    #[no_trace]
++    cue_area_size: Cell<Option<Size2D<Au, CSSPixel>>>,
+     /// Whether the [`MediaStream`] that is the source had something to play for this element when
+     /// that was last checked.
+     stream_was_playable: Cell<bool>,
+@@ -470,6 +480,7 @@ impl HTMLMediaElement {
+             position_when_time_marches_on_ran: Default::default(),
+             newly_introduced_cues: Default::default(),
+             shadow_tree: Default::default(),
++            cue_area_size: Default::default(),
+         }
+     }
+ 
+@@ -596,10 +607,138 @@ impl HTMLMediaElement {
+         }
+     }
+ 
+-    pub(crate) fn cue_container(&self, cx: &mut JSContext) -> DomRoot<Element> {
++    fn cue_container(&self, cx: &mut JSContext) -> DomRoot<Element> {
+         self.shadow_tree(cx).cue_container.as_rooted()
+     }
+ 
++    /// Place all the cues on screen again in the next rendering update.
++    pub(crate) fn reset_cue_placement(&self) {
++        self.cue_area_size.set(None);
++        self.owner_document()
++            .add_rendering_update_reason(RenderingUpdateReason::CueChanged);
++    }
++
++    /// Create the boxes of a cue, and put them in the cue container.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn show_cue(&self, cx: &mut JSContext, cue: &TextTrackCue) {
++        cue.hide(cx);
++        let container = self.cue_container(cx);
++        let language = cue
++            .get_text_track()
++            .map(|track| track.Language())
++            .unwrap_or_default();
++        let boxes = CueBoxes::new(
++            cx,
++            &self.owner_document(),
++            cue.downcast::<VTTCue>().expect("Can only have WebVTT cues"),
++            language,
++            self.current_playback_position.get(),
++        );
++        let root = boxes.root();
++        cue.set_display_state(boxes);
++        let _ = container.upcast::<Node>().AppendChild(cx, root.upcast());
++        self.owner_document().register_media_element_with_cues(self);
++    }
++
++    /// Place the cues that are not placed yet, or all of them if the video has another size.
++    /// Returns false when there is nothing to place until another cue is shown.
++    ///
++    /// <https://w3c.github.io/webvtt/#rules-for-updating-the-display-of-webvtt-text-tracks>
++    pub(crate) fn place_cues(&self, cx: &mut JSContext) -> bool {
++        if !self.upcast::<Node>().is_connected() {
++            return false;
++        }
++        let Some(text_tracks) = self.text_tracks_list.get() else {
++            return false;
++        };
++        // The number of showing tracks before the track of each cue is also needed.
++        let cues: Vec<(usize, DomRoot<TextTrackCue>)> = text_tracks
++            .iter(cx.no_gc())
++            .filter(|track| track.Mode() == TextTrackMode::Showing)
++            .enumerate()
++            .flat_map(|(index, track)| {
++                track
++                    .cues(cx.no_gc())
++                    .into_iter()
++                    .filter(|cue| cue.display_state().is_some())
++                    .map(|cue| (index, cue.as_rooted()))
++                    .collect::<Vec<_>>()
++            })
++            .collect();
++        if cues.is_empty() {
++            return false;
++        }
++        for (_, cue) in &cues {
++            if cue.display_state_is_stale() {
++                self.show_cue(cx, cue);
++            }
++        }
++        let container = self.cue_container(cx);
++        let Some(area) = container.upcast::<Node>().border_box(cx) else {
++            return true;
++        };
++        let size_changed = self.cue_area_size.replace(Some(area.size)) != Some(area.size);
++
++        let mut output = vec![];
++        let mut unplaced = vec![];
++        for (tracks_before, cue) in cues {
++            let (root, background, is_placed) = {
++                let display_state = cue.display_state();
++                let Some(boxes) = &*display_state else {
++                    continue;
++                };
++                let is_placed = boxes.is_placed() && !size_changed;
++                boxes.set_is_placed(true);
++                (boxes.root(), boxes.background(), is_placed)
++            };
++            if is_placed {
++                output.extend(
++                    root.upcast::<Node>()
++                        .border_box(cx)
++                        .filter(|boxes| !boxes.is_empty())
++                        .map(to_pixel_box),
++                );
++            } else {
++                unplaced.push((tracks_before, cue, root, background));
++            }
++        }
++        for (tracks_before, cue, root, background) in unplaced {
++            let settings = cue
++                .downcast::<VTTCue>()
++                .expect("Can only have WebVTT cues")
++                .settings(tracks_before);
++            output.extend(settings.place(cx, &container, &root, &background, &output));
++        }
++        true
++    }
++
++    /// Make new boxes for the cues on screen, so that a seek doesn't start transitions in them.
++    fn rebuild_cues(&self, cx: &JSContext) {
++        let Some(text_tracks) = self.text_tracks_list.get() else {
++            return;
++        };
++        for track in text_tracks.iter(cx.no_gc()) {
++            for cue in track.cues(cx.no_gc()) {
++                cue.invalidate_display_state();
++            }
++        }
++    }
++
++    /// Update which parts of the cues on screen are in the past.
++    fn update_cue_playback_position(&self, cx: &JSContext) {
++        let Some(text_tracks) = self.text_tracks_list.get() else {
++            return;
++        };
++        let position = self.current_playback_position.get();
++        for track in text_tracks.iter(cx.no_gc()) {
++            for cue in track.cues(cx.no_gc()) {
++                if let Some(boxes) = &*cue.display_state() {
++                    boxes.update_playback_position(cx, position);
++                }
++            }
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#time-marches-on>
+     fn current_and_other_cues<'no_gc>(
+         &self,
+@@ -617,13 +756,21 @@ impl HTMLMediaElement {
+         // Step 2. Let other cues be a list of cues, initialized to contain
+         // all the cues of hidden and showing text tracks of the media element
+         // that are not present in current cues.
++        //
++        // Cues can't be active once the ready state changes back to HAVE_NOTHING, because that
++        // unsets the text track cue active flag. The show poster flag tells that apart from a call
++        // of `play()` before the media has loaded, which runs the time marches on steps.
++        // <https://html.spec.whatwg.org/multipage/#text-track-cue-active-flag>
++        let has_media =
++            self.ready_state.get() != ReadyState::HaveNothing || !self.show_poster.get();
+         let current_playback_position = self.current_playback_position.get();
+         text_tracks_list
+             .iter(no_gc)
+             .filter(|text_track| text_track.Mode() != TextTrackMode::Disabled)
+             .flat_map(|text_track| text_track.cues(no_gc))
+             .partition(|cue| {
+-                cue.start_time() <= current_playback_position &&
++                has_media &&
++                    cue.start_time() <= current_playback_position &&
+                     cue.end_time() > current_playback_position
+             })
+     }
+@@ -633,6 +780,8 @@ impl HTMLMediaElement {
+         let playback_was_moved_monotonic_increase =
+             playback_was_moved == PlaybackPositionWasMoved::NormalPlayback;
+ 
++        self.update_cue_playback_position(cx);
++
+         // Step 1. Let current cues be a list of cues, initialized to contain all the cues of all
+         // the hidden or showing text tracks of the media element (not the disabled ones) whose
+         // start times are less than or equal to the current playback position and whose end times
+@@ -882,6 +1031,7 @@ impl HTMLMediaElement {
+             self.media_stream().is_none()
+         {
+             self.seek(
++                cx,
+                 self.earliest_possible_position(),
+                 /* approximate_for_speed */ false,
+             );
+@@ -2210,7 +2360,7 @@ impl HTMLMediaElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-seek>
+-    fn seek(&self, time: f64, _approximate_for_speed: bool) {
++    fn seek(&self, cx: &mut JSContext, time: f64, _approximate_for_speed: bool) {
+         // Step 1. Set the media element's show poster flag to false.
+         self.show_poster.set(false);
+ 
+@@ -2294,6 +2444,7 @@ impl HTMLMediaElement {
+ 
+         // Step 11. Set the current playback position to the new playback position.
+         self.current_playback_position.set(time);
++        self.rebuild_cues(cx);
+ 
+         if let Some(ref player) = *self.player.borrow() &&
+             let Err(error) = player.lock().unwrap().seek(time)
+@@ -2577,6 +2728,7 @@ impl HTMLMediaElement {
+         // posible position of the media resource and return.
+         if self.Loop() {
+             self.seek(
++                cx,
+                 self.earliest_possible_position(),
+                 /* approximate_for_speed */ false,
+             );
+@@ -2729,7 +2881,7 @@ impl HTMLMediaElement {
+                 .is_some_and(|stream| self.can_play_stream(&stream))
+         {
+             self.stream_ended.set(false);
+-            self.playback_duration_changed(None);
++            self.playback_duration_changed(cx, f64::INFINITY);
+             self.change_ready_state(cx, ReadyState::HaveEnoughData);
+         }
+     }
+@@ -2989,6 +3141,7 @@ impl HTMLMediaElement {
+         // seek to that time, and let jumped be true.
+         if self.default_playback_start_position.get() > 0. {
+             self.seek(
++                cx,
+                 self.default_playback_start_position.get(),
+                 /* approximate_for_speed */ false,
+             );
+@@ -3010,6 +3163,7 @@ impl HTMLMediaElement {
+                 !jumped
+             {
+                 self.seek(
++                    cx,
+                     initial_playback_position,
+                     /* approximate_for_speed */ false,
+                 )
+@@ -3034,9 +3188,7 @@ impl HTMLMediaElement {
+         );
+     }
+ 
+-    fn playback_duration_changed(&self, duration: Option<Duration>) {
+-        let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
+-
++    fn playback_duration_changed(&self, cx: &mut JSContext, duration: f64) {
+         if self.duration.get() == duration {
+             return;
+         }
+@@ -3054,7 +3206,7 @@ impl HTMLMediaElement {
+         // than the time of the end of the media resource, then the user agent must also seek to the
+         // time of the end of the media resource.
+         if self.current_playback_position.get() > duration {
+-            self.seek(duration, /* approximate_for_speed */ false);
++            self.seek(cx, duration, /* approximate_for_speed */ false);
+         }
+     }
+ 
+@@ -3090,7 +3242,7 @@ impl HTMLMediaElement {
+         }
+     }
+ 
+-    fn playback_need_data(&self) {
++    fn playback_need_data(&self, cx: &mut JSContext) {
+         // The media engine signals that the source needs more data. If we already have a valid
+         // fetch request, we do nothing. Otherwise, if we have no request and the previous request
+         // was cancelled because we got an EnoughData event, we restart fetching where we left.
+@@ -3104,6 +3256,7 @@ impl HTMLMediaElement {
+             // a new fetch request for the last rendered frame.
+             if *reason == CancelReason::Backoff {
+                 self.seek(
++                    cx,
+                     self.current_playback_position.get(),
+                     /* approximate_for_speed */ false,
+                 );
+@@ -3184,7 +3337,7 @@ impl HTMLMediaElement {
+         );
+     }
+ 
+-    fn playback_seek_done(&self, cx: &JSContext, position: f64) {
++    fn playback_seek_done(&self, cx: &mut JSContext, position: f64) {
+         // If the seek was initiated by script or by the user agent itself continue with the
+         // following steps, otherwise abort.
+         let delta = (position - self.current_seek_position.get()).abs();
+@@ -3991,7 +4144,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-currenttime>
+-    fn SetCurrentTime(&self, _cx: &mut JSContext, time: Finite<f64>) {
++    fn SetCurrentTime(&self, cx: &mut JSContext, time: Finite<f64>) {
+         // A stream is not seekable.
+         if self.media_stream().is_some() {
+             return;
+@@ -4000,7 +4153,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+             self.default_playback_start_position.set(*time);
+         } else {
+             self.official_playback_position.set(*time);
+-            self.seek(*time, /* approximate_for_speed */ false);
++            self.seek(cx, *time, /* approximate_for_speed */ false);
+         }
+     }
+ 
+@@ -4016,12 +4169,12 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
+-    fn FastSeek(&self, time: Finite<f64>) {
++    fn FastSeek(&self, cx: &mut JSContext, time: Finite<f64>) {
+         // A stream is not seekable.
+         if self.media_stream().is_some() {
+             return;
+         }
+-        self.seek(*time, /* approximate_for_speed */ true);
++        self.seek(cx, *time, /* approximate_for_speed */ true);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-played>
+@@ -4243,6 +4396,15 @@ impl VirtualMethods for HTMLMediaElement {
+         };
+     }
+ 
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++
++        // The cues stay in the shadow tree while the element is out of the document.
++        if context.tree_connected && self.text_tracks_list.get().is_some() {
++            self.owner_document().register_media_element_with_cues(self);
++        }
++    }
++
+     fn pop(&self, cx: &mut JSContext) {
+         self.super_type().unwrap().pop(cx);
+ 
+@@ -4283,6 +4445,7 @@ impl VirtualMethods for HTMLMediaElement {
+         self.super_type().unwrap().adopting_steps(cx, old_doc);
+ 
+         old_doc.unregister_active_media_element(self);
++        old_doc.unregister_media_element_with_cues(self);
+         self.update_keep_alive();
+ 
+         // The old document's observer would not see the element in its new document.
+@@ -4937,14 +5100,17 @@ impl HTMLMediaElementEventHandler {
+         }
+ 
+         match event {
+-            PlayerEvent::DurationChanged(duration) => element.playback_duration_changed(duration),
++            PlayerEvent::DurationChanged(duration) => {
++                let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
++                element.playback_duration_changed(cx, duration)
++            },
+             PlayerEvent::EndOfStream => element.playback_end(cx),
+             PlayerEvent::EnoughData => element.playback_enough_data(),
+             PlayerEvent::Error(ref error) => element.playback_error(cx, error),
+             PlayerEvent::MetadataUpdated(ref metadata) => {
+                 element.playback_metadata_updated(cx, metadata)
+             },
+-            PlayerEvent::NeedData => element.playback_need_data(),
++            PlayerEvent::NeedData => element.playback_need_data(cx),
+             PlayerEvent::PositionChanged(position) => {
+                 element.playback_position_changed(cx, position)
+             },
+diff --git a/components/script/dom/shadowroot/ua_shadowroot.rs b/components/script/dom/shadowroot/ua_shadowroot.rs
+index e4adc0c98d3b9ce94c2e1ed445dc03afa81851e4..a0810c741fe8959695d86a8e3273a62eae2fd307 100644
+--- a/components/script/dom/shadowroot/ua_shadowroot.rs
++++ b/components/script/dom/shadowroot/ua_shadowroot.rs
+@@ -19,14 +19,14 @@ use crate::dom::element::{CustomElementCreationMode, ElementCreator};
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+ 
+-fn create_ua_widget_element(
++pub(crate) fn create_ua_widget_element(
+     cx: &mut JSContext,
+     document: &Document,
+-    local_name: LocalName,
++    name: QualName,
+ ) -> DomRoot<Element> {
+     let element = Element::create(
+         cx,
+-        QualName::new(None, ns!(html), local_name),
++        name,
+         None,
+         document,
+         ElementCreator::ScriptCreated,
+@@ -62,7 +62,8 @@ pub(crate) trait CreateUAShadowRootForSelf<ShadowTree>:
+         cx: &mut JSContext,
+         local_name: LocalName,
+     ) -> DomRoot<Element> {
+-        create_ua_widget_element(cx, &self.owner_document(), local_name)
++        let name = QualName::new(None, ns!(html), local_name);
++        create_ua_widget_element(cx, &self.owner_document(), name)
+     }
+ 
+     fn shadow_tree(&self, cx: &mut JSContext) -> Ref<'_, ShadowTree>;
+@@ -84,7 +85,7 @@ pub(crate) trait SpecificShadowTree<ElementType, ShadowTreeHolder> {
+         document: &Document,
+         local_name: LocalName,
+     ) -> DomRoot<Element> {
+-        create_ua_widget_element(cx, document, local_name)
++        create_ua_widget_element(cx, document, QualName::new(None, ns!(html), local_name))
+     }
+ }
+ 
+diff --git a/components/script/dom/webvtt/cue_boxes.rs b/components/script/dom/webvtt/cue_boxes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b40c889ef32dbd4b409f2d29c8abe6b80673d81
+--- /dev/null
++++ b/components/script/dom/webvtt/cue_boxes.rs
+@@ -0,0 +1,569 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The boxes that show a WebVTT cue on a video, and where they go.
++
++use std::cell::Cell;
++
++use app_units::Au;
++use euclid::{Box2D, Rect, Size2D};
++use html5ever::{LocalName, QualName, local_name, ns};
++use js::context::JSContext;
++use script_bindings::root::{Dom, DomRoot};
++use servo_webvtt::cue::text::{
++    WebVTTNodeObjectIterable, WebVTTNodeObjectIteratorDirection, WebVTTNodeObjectKind,
++    webvtt_cue_text_parsing_rules,
++};
++use style::attr::AttrValue;
++use style::selector_parser::{CueObject, PseudoElement};
++use style_traits::CSSPixel;
++
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::codegen::Bindings::VTTCueBinding::{
++    AlignSetting, DirectionSetting, VTTCueMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::document::Document;
++use crate::dom::element::Element;
++use crate::dom::node::{Node, NodeDamage};
++use crate::dom::shadowroot::ua_shadowroot::create_ua_widget_element;
++use crate::dom::texttrackcue::TextTrackCue;
++use crate::dom::webvtt::vttcue::VTTCue;
++
++/// A WebVTT Internal Node Object of a cue that has timestamps.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct TimedObject {
++    element: Dom<Element>,
++    /// The latest of the timestamps before this object.
++    latest_before: f64,
++    /// The earliest of the timestamps after this object.
++    earliest_after: f64,
++}
++
++impl TimedObject {
++    /// Whether `:past` or `:future` matches this object.
++    ///
++    /// <https://w3c.github.io/webvtt/#the-past-and-future-pseudo-classes>
++    fn state_at(&self, position: f64) -> CueObject {
++        if self.earliest_after < position {
++            CueObject::Past
++        } else if self.latest_before > position {
++            CueObject::Future
++        } else {
++            CueObject::Current
++        }
++    }
++}
++
++/// The boxes of a cue, as elements in the shadow tree of the media element.
++///
++/// <https://html.spec.whatwg.org/multipage/#text-track-cue-display-state>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct CueBoxes {
++    /// The positioned box around the cue.
++    root: Dom<Element>,
++    /// The list of WebVTT Node Objects, which is also the WebVTT cue background box. This is what
++    /// `::cue` styles.
++    background: Dom<Element>,
++    timed_objects: Vec<TimedObject>,
++    is_placed: Cell<bool>,
++}
++
++impl CueBoxes {
++    /// <https://w3c.github.io/webvtt/#obtaining-css-boxes>
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        document: &Document,
++        cue: &VTTCue,
++        language: DOMString,
++        position: f64,
++    ) -> CueBoxes {
++        let root = create_ua_widget_element(
++            cx,
++            document,
++            QualName::new(None, ns!(html), local_name!("div")),
++        );
++        root.set_attribute(
++            cx,
++            &local_name!("class"),
++            AttrValue::from_serialized_tokenlist("cue".to_owned()),
++        );
++        let background = Self::create_object(cx, document, "", CueObject::List);
++        if !cue.upcast::<TextTrackCue>().id().is_empty() {
++            background.set_attribute(
++                cx,
++                &local_name!("id"),
++                AttrValue::from_atomic(String::from(cue.upcast::<TextTrackCue>().id())),
++            );
++        }
++        if !language.is_empty() {
++            background.set_attribute(
++                cx,
++                &local_name!("lang"),
++                String::from(language.clone()).into(),
++            );
++        }
++        let _ = root.upcast::<Node>().AppendChild(cx, background.upcast());
++
++        let objects = webvtt_cue_text_parsing_rules(
++            &cue.Text().str(),
++            Some(String::from(language)).filter(|language| !language.is_empty()),
++        );
++        // The elements, with the number of timestamps before and up to the end of each.
++        let mut elements: Vec<(DomRoot<Element>, usize, usize)> = vec![];
++        let mut timestamps: Vec<f64> = vec![];
++        // The parents of the next object, as indices into `elements`. A timestamp has no element,
++        // so its children go into its parent.
++        let mut open: Vec<Option<usize>> = vec![];
++        for direction in objects.into_iter() {
++            let object = match direction {
++                WebVTTNodeObjectIteratorDirection::NewChild(object) => object,
++                WebVTTNodeObjectIteratorDirection::BackToParent => {
++                    if let Some(Some(index)) = open.pop() {
++                        elements[index].2 = timestamps.len();
++                    }
++                    continue;
++                },
++            };
++            let parent = open
++                .iter()
++                .rev()
++                .find_map(|index| *index)
++                .map_or_else(|| background.clone(), |index| elements[index].0.clone());
++            let name = match &object.kind {
++                WebVTTNodeObjectKind::Text(text) => {
++                    let text = document.CreateTextNode(cx, DOMString::from(text.as_str()));
++                    let _ = parent.upcast::<Node>().AppendChild(cx, text.upcast());
++                    continue;
++                },
++                WebVTTNodeObjectKind::Timestamp(timestamp) => {
++                    timestamps.push(timestamp.seconds());
++                    open.push(None);
++                    continue;
++                },
++                WebVTTNodeObjectKind::List => {
++                    open.push(None);
++                    continue;
++                },
++                WebVTTNodeObjectKind::Class => "c",
++                WebVTTNodeObjectKind::Italic => "i",
++                WebVTTNodeObjectKind::Bold => "b",
++                WebVTTNodeObjectKind::Underline => "u",
++                WebVTTNodeObjectKind::Ruby => "ruby",
++                WebVTTNodeObjectKind::RubyText => "rt",
++                WebVTTNodeObjectKind::Voice(_) => "v",
++                WebVTTNodeObjectKind::Language => "lang",
++            };
++            let element = Self::create_object(cx, document, name, CueObject::Current);
++            match &object.kind {
++                WebVTTNodeObjectKind::Voice(voice) => {
++                    element.set_attribute(cx, &LocalName::from("voice"), voice.clone().into());
++                },
++                WebVTTNodeObjectKind::Language => {
++                    element.set_attribute(
++                        cx,
++                        &local_name!("lang"),
++                        object.applicable_language.clone().into(),
++                    );
++                },
++                _ => {},
++            }
++            if !object.applicable_classes.is_empty() {
++                element.set_attribute(
++                    cx,
++                    &local_name!("class"),
++                    AttrValue::from_serialized_tokenlist(object.applicable_classes.join(" ")),
++                );
++            }
++            let _ = parent.upcast::<Node>().AppendChild(cx, element.upcast());
++            open.push(Some(elements.len()));
++            elements.push((element, timestamps.len(), usize::MAX));
++        }
++
++        let mut timed_objects = vec![];
++        if !timestamps.is_empty() {
++            let mut latest_before = vec![f64::NEG_INFINITY];
++            for timestamp in &timestamps {
++                latest_before.push(timestamp.max(*latest_before.last().unwrap()));
++            }
++            let mut earliest_after = vec![f64::INFINITY; timestamps.len() + 1];
++            for (index, timestamp) in timestamps.iter().enumerate().rev() {
++                earliest_after[index] = timestamp.min(earliest_after[index + 1]);
++            }
++            timed_objects.extend(elements.iter().map(|(element, start, end)| TimedObject {
++                element: element.as_traced(),
++                latest_before: latest_before[*start],
++                earliest_after: earliest_after[(*end).min(timestamps.len())],
++            }));
++        }
++        let boxes = CueBoxes {
++            root: root.as_traced(),
++            background: background.as_traced(),
++            timed_objects,
++            is_placed: Cell::new(false),
++        };
++        boxes.update_playback_position(cx, position);
++        boxes
++    }
++
++    /// Create the element for a WebVTT Node Object. These have no namespace.
++    fn create_object(
++        cx: &mut JSContext,
++        document: &Document,
++        name: &'static str,
++        object: CueObject,
++    ) -> DomRoot<Element> {
++        let element = create_ua_widget_element(
++            cx,
++            document,
++            QualName::new(None, ns!(), LocalName::from(name)),
++        );
++        element
++            .upcast::<Node>()
++            .set_implemented_pseudo_element(PseudoElement::Cue(object));
++        element
++    }
++
++    pub(crate) fn root(&self) -> DomRoot<Element> {
++        self.root.as_rooted()
++    }
++
++    pub(crate) fn background(&self) -> DomRoot<Element> {
++        self.background.as_rooted()
++    }
++
++    pub(crate) fn is_placed(&self) -> bool {
++        self.is_placed.get()
++    }
++
++    pub(crate) fn set_is_placed(&self, is_placed: bool) {
++        self.is_placed.set(is_placed);
++    }
++
++    /// Update which objects are in the past and in the future.
++    pub(crate) fn update_playback_position(&self, cx: &JSContext, position: f64) {
++        for object in &self.timed_objects {
++            let node = object.element.upcast::<Node>();
++            let state = PseudoElement::Cue(object.state_at(position));
++            if node.implemented_pseudo_element() != Some(state) {
++                node.set_implemented_pseudo_element(state);
++                node.dirty(cx.no_gc(), NodeDamage::Style);
++            }
++        }
++    }
++}
++
++/// The inputs of [processing cue settings] that come from the cue.
++///
++/// [processing cue settings]: https://w3c.github.io/webvtt/#processing-cue-settings
++pub(crate) struct CueSettings {
++    pub(crate) direction: DirectionSetting,
++    pub(crate) snap_to_lines: bool,
++    /// <https://w3c.github.io/webvtt/#cue-computed-line>
++    pub(crate) line: f64,
++    /// How much of the box is before the line, from 0 to 1.
++    pub(crate) line_alignment: f64,
++    /// <https://w3c.github.io/webvtt/#cue-computed-position>
++    pub(crate) position: f64,
++    /// <https://w3c.github.io/webvtt/#cue-computed-position-alignment>, from 0 for line-left to 1
++    /// for line-right.
++    pub(crate) position_alignment: f64,
++    pub(crate) size: f64,
++    pub(crate) text_alignment: AlignSetting,
++}
++
++pub(crate) type PixelBox = Box2D<f64, CSSPixel>;
++
++pub(crate) fn to_pixel_box(rect: Rect<Au, CSSPixel>) -> PixelBox {
++    let rect = rect.to_box2d();
++    Box2D::new(
++        rect.min.map(|value| value.to_f64_px()),
++        rect.max.map(|value| value.to_f64_px()),
++    )
++}
++
++/// Layout rounds to 1/60 of a pixel.
++const TOLERANCE: f64 = 0.05;
++
++fn overlaps(first: &PixelBox, second: &PixelBox) -> bool {
++    first.min.x + TOLERANCE < second.max.x &&
++        second.min.x + TOLERANCE < first.max.x &&
++        first.min.y + TOLERANCE < second.max.y &&
++        second.min.y + TOLERANCE < first.max.y
++}
++
++fn is_inside(inner: &PixelBox, outer: &PixelBox) -> bool {
++    inner.min.x >= outer.min.x - TOLERANCE &&
++        inner.min.y >= outer.min.y - TOLERANCE &&
++        inner.max.x <= outer.max.x + TOLERANCE &&
++        inner.max.y <= outer.max.y + TOLERANCE
++}
++
++impl CueSettings {
++    fn is_horizontal(&self) -> bool {
++        self.direction == DirectionSetting::_empty
++    }
++
++    /// Steps 1 to 6 of [processing cue settings], with the initial position.
++    ///
++    /// [processing cue settings]: https://w3c.github.io/webvtt/#processing-cue-settings
++    fn style(&self, area: Size2D<f64, CSSPixel>, block_offset: Option<f64>) -> String {
++        let writing_mode = match self.direction {
++            DirectionSetting::_empty => "horizontal-tb",
++            DirectionSetting::Rl => "vertical-rl",
++            DirectionSetting::Lr => "vertical-lr",
++        };
++        let text_alignment = match self.text_alignment {
++            AlignSetting::Start => "start",
++            AlignSetting::Center => "center",
++            AlignSetting::End => "end",
++            AlignSetting::Left => "left",
++            AlignSetting::Right => "right",
++        };
++        let before = self.position_alignment;
++        // The largest size that keeps the box inside the video.
++        let maximum_size = if before == 0. {
++            100. - self.position
++        } else if before == 1. {
++            self.position
++        } else {
++            2. * self.position.min(100. - self.position)
++        };
++        let size = self.size.min(maximum_size);
++        let inline_position = self.position - size * before;
++        let block_position = match block_offset {
++            Some(offset) => format!("{offset}px"),
++            None if self.snap_to_lines => "0".to_owned(),
++            None => format!("{}%", self.line),
++        };
++        let font_size = area.height * 0.05;
++        let (left, top, dimension) = if self.is_horizontal() {
++            (format!("{inline_position}%"), block_position, "width")
++        } else {
++            (block_position, format!("{inline_position}%"), "height")
++        };
++        format!(
++            "writing-mode: {writing_mode}; text-align: {text_alignment}; \
++             font-size: {font_size}px; left: {left}; top: {top}; {dimension}: {size}%"
++        )
++    }
++
++    /// Place the boxes of a cue inside `container`, away from the boxes in `output`. Returns the
++    /// box around the cue, or `None` when it has no boxes or when they fit nowhere.
++    ///
++    /// <https://w3c.github.io/webvtt/#processing-cue-settings>
++    pub(crate) fn place(
++        &self,
++        cx: &mut JSContext,
++        container: &Element,
++        root: &Element,
++        background: &Element,
++        output: &[PixelBox],
++    ) -> Option<PixelBox> {
++        let area = to_pixel_box(container.upcast::<Node>().border_box(cx)?);
++        set_style(cx, root, self.style(area.size(), None));
++        // Step 7. Obtain a set of CSS boxes boxes.
++        let boxes = to_pixel_box(root.upcast::<Node>().border_box(cx)?);
++        if boxes.is_empty() {
++            // Step 8. If there are no line boxes in boxes, skip the remainder of these substeps.
++            return None;
++        }
++        // Step 9. Adjust the positions of boxes.
++        let horizontal = self.is_horizontal();
++        let placed = if self.snap_to_lines {
++            let lines = background.upcast::<Node>().border_boxes(cx);
++            let step = self.first_line_size(&boxes, &lines);
++            let Some(placed) = self.snap_to_lines(area, boxes, step, output) else {
++                set_style(cx, root, "display: none".to_owned());
++                return None;
++            };
++            placed
++        } else {
++            let shift = -self.line_alignment *
++                if horizontal {
++                    boxes.height()
++                } else {
++                    boxes.width()
++                };
++            avoid_boxes(area, moved(&boxes, horizontal, shift), output)
++        };
++        let block_offset = if horizontal {
++            placed.min.y - area.min.y
++        } else {
++            placed.min.x - area.min.x
++        };
++        let mut style = self.style(area.size(), Some(block_offset));
++        let inline_shift = if horizontal {
++            placed.min.x - boxes.min.x
++        } else {
++            placed.min.y - boxes.min.y
++        };
++        if inline_shift != 0. {
++            let margin = if horizontal {
++                "margin-left"
++            } else {
++                "margin-top"
++            };
++            style.push_str(&format!("; {margin}: {inline_shift}px"));
++        }
++        set_style(cx, root, style);
++        Some(placed)
++    }
++
++    /// The height of the first line, or its width in vertical text.
++    fn first_line_size(&self, boxes: &PixelBox, lines: &[Rect<Au, CSSPixel>]) -> f64 {
++        let position = |rect: &Rect<Au, CSSPixel>| {
++            if self.is_horizontal() {
++                rect.origin.y
++            } else {
++                rect.origin.x
++            }
++        };
++        let total = if self.is_horizontal() {
++            boxes.height()
++        } else {
++            boxes.width()
++        };
++        // The background has a box in each line.
++        let Some(first) = lines.first().map(position) else {
++            return total;
++        };
++        lines
++            .iter()
++            .map(position)
++            .find(|position| *position != first)
++            .map_or(total, |second| (second - first).to_f64_px().abs())
++    }
++
++    /// The adjustment for cues whose snap-to-lines flag is set.
++    fn snap_to_lines(
++        &self,
++        area: PixelBox,
++        boxes: PixelBox,
++        mut step: f64,
++        output: &[PixelBox],
++    ) -> Option<PixelBox> {
++        // 1. Horizontal: Let full dimension be the height of video's rendering area.
++        //    Vertical: Let full dimension be the width of video's rendering area.
++        let horizontal = self.is_horizontal();
++        let full_dimension = if horizontal {
++            area.height()
++        } else {
++            area.width()
++        };
++        // 3. If step is zero, then jump to the step labeled done positioning below.
++        if step <= 0. {
++            return Some(boxes);
++        }
++        // 4. Let line be cue's computed line.
++        // 5. Round line to an integer by adding 0.5 and then flooring it.
++        let mut line = (self.line + 0.5).floor();
++        // 6. Vertical Growing Left: Add one to line then negate it.
++        let growing_left = self.direction == DirectionSetting::Rl;
++        if growing_left {
++            line = -(line + 1.);
++        }
++        // 7. Let position be the result of multiplying step and line.
++        let mut position = step * line;
++        // 8. Vertical Growing Left: Decrease position by the width of the bounding box of the
++        //    boxes in boxes, then increase position by step.
++        if growing_left {
++            position += step - boxes.width();
++        }
++        // 9. If line is less than zero then increase position by max dimension, and negate step.
++        if line < 0. {
++            position += full_dimension;
++            step = -step;
++        }
++        // 10, 11. Move all the boxes in boxes by the distance given by position.
++        // 12. Remember the position of all the boxes in boxes as their specified position.
++        let specified = moved(&boxes, horizontal, position);
++        let mut boxes = specified;
++        let mut switched = false;
++        // 14. Step loop: If none of the boxes in boxes would overlap any of the boxes in output,
++        //     and all of the boxes in boxes are entirely within the title area box, then jump to
++        //     the step labeled done positioning below.
++        while !is_inside(&boxes, &area) || output.iter().any(|other| overlaps(&boxes, other)) {
++            // 15. If step is negative and the top of the first line box in boxes is now above the
++            //     top of the title area, or if step is positive and the bottom of the first line
++            //     box in boxes is now below the bottom of the title area, jump to the step labeled
++            //     switch direction.
++            let (first_line_start, area_start, area_end) = if horizontal {
++                (boxes.min.y, area.min.y, area.max.y)
++            } else if growing_left {
++                (boxes.max.x - step.abs(), area.min.x, area.max.x)
++            } else {
++                (boxes.min.x, area.min.x, area.max.x)
++            };
++            let is_outside = if step < 0. {
++                first_line_start < area_start - TOLERANCE
++            } else {
++                first_line_start + step > area_end + TOLERANCE
++            };
++            if !is_outside {
++                // 16. Move all the boxes in boxes by the distance given by step.
++                boxes = moved(&boxes, horizontal, step);
++                continue;
++            }
++            // 18. Switch direction: If switched is true, then remove all the boxes in boxes, and
++            //     jump to the step labeled done positioning below.
++            if switched {
++                return None;
++            }
++            // 19 to 21. Otherwise, move all the boxes in boxes back to their specified position,
++            // negate step and set switched to true.
++            boxes = specified;
++            step = -step;
++            switched = true;
++        }
++        Some(boxes)
++    }
++}
++
++fn moved(boxes: &PixelBox, vertically: bool, distance: f64) -> PixelBox {
++    boxes.translate(if vertically {
++        euclid::vec2(0., distance)
++    } else {
++        euclid::vec2(distance, 0.)
++    })
++}
++
++/// Move a box to the closest position where it is inside `area` and overlaps nothing in `output`.
++/// The box stays where it is if there is none.
++fn avoid_boxes(area: PixelBox, boxes: PixelBox, output: &[PixelBox]) -> PixelBox {
++    let is_free = |boxes: &PixelBox| {
++        is_inside(boxes, &area) && !output.iter().any(|other| overlaps(boxes, other))
++    };
++    if is_free(&boxes) {
++        return boxes;
++    }
++    // The closest position touches the area or another box on each axis that moves.
++    let mut lefts = vec![boxes.min.x, area.min.x, area.max.x - boxes.width()];
++    let mut tops = vec![boxes.min.y, area.min.y, area.max.y - boxes.height()];
++    for other in output {
++        lefts.extend([other.min.x - boxes.width(), other.max.x]);
++        tops.extend([other.min.y - boxes.height(), other.max.y]);
++    }
++    let distance = |candidate: &PixelBox| (candidate.min - boxes.min).square_length();
++    tops.iter()
++        .flat_map(|top| lefts.iter().map(move |left| euclid::point2(*left, *top)))
++        .map(|position| boxes.translate(position - boxes.min))
++        .filter(is_free)
++        .min_by(|first, second| {
++            distance(first)
++                .total_cmp(&distance(second))
++                .then(first.min.y.total_cmp(&second.min.y))
++                .then(first.min.x.total_cmp(&second.min.x))
++        })
++        .unwrap_or(boxes)
++}
++
++fn set_style(cx: &mut JSContext, element: &Element, style: String) {
++    element.set_attribute(cx, &local_name!("style"), AttrValue::String(style));
++}
+diff --git a/components/script/dom/webvtt/mod.rs b/components/script/dom/webvtt/mod.rs
+index aac540bbc91ca982f92435d9bb1858ecd7af8b2d..e77a7a104418dea4be7cf502ffe3767da7d8a3ed 100644
+--- a/components/script/dom/webvtt/mod.rs
++++ b/components/script/dom/webvtt/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod cue_boxes;
+ pub(crate) mod rules_for_rendering;
+ pub(crate) mod texttrack;
+ pub(crate) mod texttrackcue;
+diff --git a/components/script/dom/webvtt/rules_for_rendering.rs b/components/script/dom/webvtt/rules_for_rendering.rs
+index 8e9f0cd121c483d23c6133e31811b99c59e3a74b..12f61d9806e89c30ce95273b09ccb0a53d4d7089 100644
+--- a/components/script/dom/webvtt/rules_for_rendering.rs
++++ b/components/script/dom/webvtt/rules_for_rendering.rs
+@@ -7,15 +7,10 @@ use script_bindings::inheritance::Castable;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
+ 
+-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{TextTrackMethods, TextTrackMode};
+-use crate::dom::bindings::codegen::Bindings::VTTCueBinding::VTTCueMethods;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+-use crate::dom::node::Node;
+-use crate::dom::node::node::NodeTraits;
+ use crate::dom::texttrack::TextTrack;
+-use crate::dom::webvtt::vttcue::VTTCue;
+ 
+ #[derive(PartialEq)]
+ pub(crate) enum ShouldResetRenderingControls {
+@@ -56,9 +51,6 @@ impl RulesForUpdatingTheTextTrackRendering {
+         //
+         // All of these are handled by modifying the DOM, which in turn will invalidate
+         // the layout of the video element
+-        let cue_container = media_element.cue_container(cx);
+-        let cue_container = cue_container.upcast::<Node>();
+-
+         // Step 5. If the last time these rules were run,
+         // the user agent was not exposing a user interface for video,
+         // but now it is, optionally let reset be true.
+@@ -100,8 +92,6 @@ impl RulesForUpdatingTheTextTrackRendering {
+             .map(|cue| cue.as_rooted())
+             .collect();
+ 
+-        let document = media_element.owner_document();
+-
+         for cue in cues {
+             // Step 13. If reset is false, then, for each WebVTT cue cue in cues:
+             // if cue’s text track cue display state has a set of CSS boxes, then:
+@@ -112,43 +102,23 @@ impl RulesForUpdatingTheTextTrackRendering {
+             // This is written as a CSS spec, but it essentially means we should only
+             // reset a cue if either the controls are added/removed (in which case
+             // the size of the viewport has changed) or if the cue is no longer active.
+-            if let Some(current_display_state) = cue.display_state() {
+-                if reset == ShouldResetRenderingControls::No && cue.is_active() {
+-                    continue;
++            let has_boxes = cue.display_state().is_some();
++            if has_boxes && cue.is_active() {
++                if reset == ShouldResetRenderingControls::Yes {
++                    media_element.reset_cue_placement();
+                 }
+-
+-                current_display_state.remove_self(cx);
+-                cue.set_display_state(None);
++                continue;
+             }
++            cue.hide(cx);
+ 
+             // Step 14. For each WebVTT cue cue in cues that has not yet
+             // had corresponding CSS boxes added to output,
+             // in text track cue order, run the following substeps:
+-            if !cue.is_active() {
+-                continue;
+-            }
+-
+-            // Step 14.1. Let nodes be the list of WebVTT Node Objects obtained
+-            // by applying the WebVTT cue text parsing rules,
+-            // with the fallback language language if provided, to the cue’s cue text.
+-            let nodes = cue
+-                .downcast::<VTTCue>()
+-                .expect("Can only have WebVTT cues")
+-                .GetCueAsHTML(cx);
+-            // Step 14.2. If cue’s WebVTT cue region is null, run the following substeps:
+-            // TODO
+-            // Step 14.2.1. Apply WebVTT cue settings to obtain CSS boxes boxes from nodes.
+             //
+-            // We model boxes as a node that we add the document fragment to. Note that since
+-            // `nodes` is a document fragment, `appendChild` would have added all its children
+-            // rather than the fragment itself. That's why we use this wrapper `boxes` to keep
+-            // track of cues so that we can later remove it.
+-            let boxes = document.create_element(cx, "span");
+-            let _ = boxes.upcast::<Node>().AppendChild(cx, nodes.upcast());
+-            // Step 14.2.2. Let cue’s text track cue display state have the CSS boxes in boxes.
+-            cue.set_display_state(Some(boxes.upcast()));
+-            // Step 14.2.3. Add the CSS boxes in boxes to output.
+-            let _ = cue_container.AppendChild(cx, boxes.upcast());
++            // The boxes are placed in the next rendering update, see `place_cues`.
++            if cue.is_active() {
++                media_element.show_cue(cx, &cue);
++            }
+         }
+     }
+ }
+diff --git a/components/script/dom/webvtt/texttrackcue.rs b/components/script/dom/webvtt/texttrackcue.rs
+index 9843e300ab62bd75be87c9f076b0fd869265a25d..42da50c4dfa289719ae854605fd4a8dc7ddd112a 100644
+--- a/components/script/dom/webvtt/texttrackcue.rs
++++ b/components/script/dom/webvtt/texttrackcue.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, Ref};
+ use std::cmp::Ordering;
+ 
+ use dom_struct::dom_struct;
+@@ -11,14 +11,20 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
+ 
+ use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMethods;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult};
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::document::RenderingUpdateReason;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::node::Node;
+ use crate::dom::texttrack::TextTrack;
++use crate::dom::webvtt::cue_boxes::CueBoxes;
+ use crate::dom::webvtt::rules_for_rendering::RulesForUpdatingTheTextTrackRendering;
++use crate::dom::window::Window;
+ 
+ #[dom_struct]
+ pub(crate) struct TextTrackCue {
+@@ -42,7 +48,9 @@ pub(crate) struct TextTrackCue {
+     /// <https://html.spec.whatwg.org/multipage/#rules-for-updating-the-text-track-rendering>
+     rules_for_updating_the_text_track_rendering: RulesForUpdatingTheTextTrackRendering,
+     /// <https://html.spec.whatwg.org/multipage/#text-track-cue-display-state>
+-    display_state: MutNullableDom<Node>,
++    display_state: DomRefCell<Option<CueBoxes>>,
++    /// Whether the cue changed after its boxes were made.
++    display_state_is_stale: Cell<bool>,
+ }
+ 
+ impl TextTrackCue {
+@@ -64,6 +72,7 @@ impl TextTrackCue {
+             initial_index_in_list: Default::default(),
+             rules_for_updating_the_text_track_rendering,
+             display_state: Default::default(),
++            display_state_is_stale: Default::default(),
+         }
+     }
+ 
+@@ -97,8 +106,10 @@ impl TextTrackCue {
+ 
+     /// Remove the boxes that show this cue, if any.
+     pub(crate) fn hide(&self, cx: &mut JSContext) {
+-        if let Some(display_state) = self.display_state.take() {
+-            display_state.remove_self(cx);
++        self.display_state_is_stale.set(false);
++        let root = self.display_state.take().map(|boxes| boxes.root());
++        if let Some(root) = root {
++            root.upcast::<Node>().remove_self(cx);
+         }
+     }
+ 
+@@ -128,12 +139,29 @@ impl TextTrackCue {
+         self.rules_for_updating_the_text_track_rendering
+     }
+ 
+-    pub(crate) fn display_state(&self) -> Option<DomRoot<Node>> {
+-        self.display_state.get()
++    pub(crate) fn display_state(&self) -> Ref<'_, Option<CueBoxes>> {
++        self.display_state.borrow()
+     }
+ 
+-    pub(crate) fn set_display_state(&self, display_state: Option<&Node>) {
+-        self.display_state.set(display_state)
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn set_display_state(&self, boxes: CueBoxes) {
++        *self.display_state.borrow_mut() = Some(boxes);
++    }
++
++    pub(crate) fn display_state_is_stale(&self) -> bool {
++        self.display_state_is_stale.get()
++    }
++
++    /// Make new boxes in the next rendering update, if this cue is on screen.
++    pub(crate) fn invalidate_display_state(&self) {
++        if self.display_state.borrow().is_none() || self.display_state_is_stale.replace(true) {
++            return;
++        }
++        if let Some(window) = self.global().downcast::<Window>() {
++            window
++                .Document()
++                .add_rendering_update_reason(RenderingUpdateReason::CueChanged);
++        }
+     }
+ }
+ 
+@@ -146,6 +174,7 @@ impl TextTrackCueMethods<crate::DomTypeHolder> for TextTrackCue {
+     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-id>
+     fn SetId(&self, value: DOMString) {
+         *self.id.borrow_mut() = value.traced();
++        self.invalidate_display_state();
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-texttrackcue-track>
+diff --git a/components/script/dom/webvtt/vttcue.rs b/components/script/dom/webvtt/vttcue.rs
+index 39c706c1374083c851159f56a7fd483773dacc0d..9f5c594d8084e3b2c2a4c07c53d58031670b0ac2 100644
+--- a/components/script/dom/webvtt/vttcue.rs
++++ b/components/script/dom/webvtt/vttcue.rs
+@@ -20,6 +20,7 @@ use servo_webvtt::cue::text::{
+     WebVTTNodeObject, WebVTTNodeObjectIterable, WebVTTNodeObjectIteratorDirection,
+     WebVTTNodeObjectKind, webvtt_cue_text_parsing_rules,
+ };
++use unicode_bidi::{BidiClass, bidi_class};
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+@@ -40,6 +41,7 @@ use crate::dom::node::Node;
+ use crate::dom::texttrack::TextTrack;
+ use crate::dom::texttrackcue::TextTrackCue;
+ use crate::dom::vttregion::VTTRegion;
++use crate::dom::webvtt::cue_boxes::CueSettings;
+ use crate::dom::webvtt::rules_for_rendering::RulesForUpdatingTheTextTrackRendering;
+ use crate::dom::window::Window;
+ 
+@@ -166,6 +168,73 @@ impl VTTCue {
+         cue
+     }
+ 
++    /// The inputs for placing the boxes of this cue, which has `tracks_before` showing tracks
++    /// before its own.
++    pub(crate) fn settings(&self, tracks_before: usize) -> CueSettings {
++        let snap_to_lines = self.snap_to_lines.get();
++        // <https://w3c.github.io/webvtt/#cue-computed-line>
++        let line = match *self.line.borrow() {
++            LineAndPositionSetting::Double(line)
++                if !snap_to_lines && !(0. ..=100.).contains(&line) =>
++            {
++                100.
++            },
++            LineAndPositionSetting::Double(line) => line,
++            LineAndPositionSetting::Auto if !snap_to_lines => 100.,
++            LineAndPositionSetting::Auto => -(tracks_before as f64 + 1.),
++        };
++        let align = self.align.get();
++        // <https://w3c.github.io/webvtt/#cue-computed-position>
++        let position = match *self.position.borrow() {
++            LineAndPositionSetting::Double(position) => position,
++            LineAndPositionSetting::Auto => match align {
++                AlignSetting::Left => 0.,
++                AlignSetting::Right => 100.,
++                _ => 50.,
++            },
++        };
++        // <https://w3c.github.io/webvtt/#cue-computed-position-alignment>
++        let position_alignment = match self.position_align.get() {
++            PositionAlignSetting::Line_left => 0.,
++            PositionAlignSetting::Center => 0.5,
++            PositionAlignSetting::Line_right => 1.,
++            PositionAlignSetting::Auto => match align {
++                AlignSetting::Left => 0.,
++                AlignSetting::Right => 1.,
++                AlignSetting::Center => 0.5,
++                AlignSetting::Start | AlignSetting::End => {
++                    let is_rtl = self
++                        .text
++                        .borrow()
++                        .str()
++                        .chars()
++                        .map(bidi_class)
++                        .find(|class| matches!(class, BidiClass::L | BidiClass::R | BidiClass::AL))
++                        .is_some_and(|class| class != BidiClass::L);
++                    if (align == AlignSetting::End) == is_rtl {
++                        0.
++                    } else {
++                        1.
++                    }
++                },
++            },
++        };
++        CueSettings {
++            direction: self.vertical.get(),
++            snap_to_lines,
++            line,
++            line_alignment: match self.line_align.get() {
++                LineAlignSetting::Start => 0.,
++                LineAlignSetting::Center => 0.5,
++                LineAlignSetting::End => 1.,
++            },
++            position,
++            position_alignment,
++            size: self.size.get(),
++            text_alignment: align,
++        }
++    }
++
+     /// <https://w3c.github.io/webvtt/#dom-construction-rules>
+     fn webvtt_cue_text_dom_construction_rules(
+         &self,
+@@ -355,6 +424,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-vertical>
+     fn SetVertical(&self, value: DirectionSetting) {
+         self.vertical.set(value);
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-snaptolines>
+@@ -364,7 +434,8 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-snaptolines>
+     fn SetSnapToLines(&self, value: bool) {
+-        self.snap_to_lines.set(value)
++        self.snap_to_lines.set(value);
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-line>
+@@ -375,6 +446,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-line>
+     fn SetLine(&self, value: VTTCueBinding::LineAndPositionSetting) {
+         *self.line.borrow_mut() = value.into();
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-linealign>
+@@ -385,6 +457,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-linealign>
+     fn SetLineAlign(&self, value: LineAlignSetting) {
+         self.line_align.set(value);
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-position>
+@@ -401,6 +474,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+         }
+ 
+         *self.position.borrow_mut() = value.into();
++        self.texttrackcue.invalidate_display_state();
+         Ok(())
+     }
+ 
+@@ -412,6 +486,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-positionalign>
+     fn SetPositionAlign(&self, value: PositionAlignSetting) {
+         self.position_align.set(value);
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-size>
+@@ -426,6 +501,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+         }
+ 
+         self.size.set(*value);
++        self.texttrackcue.invalidate_display_state();
+         Ok(())
+     }
+ 
+@@ -437,6 +513,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-align>
+     fn SetAlign(&self, value: AlignSetting) {
+         self.align.set(value);
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-text>
+@@ -447,6 +524,7 @@ impl VTTCueMethods<crate::DomTypeHolder> for VTTCue {
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-text>
+     fn SetText(&self, value: DOMString) {
+         *self.text.borrow_mut() = value.traced();
++        self.texttrackcue.invalidate_display_state();
+     }
+ 
+     /// <https://w3c.github.io/webvtt/#dom-vttcue-getcueashtml>
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 996a91f946310861f6b20aa162b98c590607d6e6..55cadb3acc319e82a3a29eeec547fb6ef41e1f29 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1440,6 +1440,8 @@ impl ScriptThread {
+ 
+             document.react_to_auto_image_sizes(cx);
+ 
++            document.place_text_track_cues(cx);
++
+             // Run the resize observer steps. Note that this can cause a reflow
+             // of the Document.
+             // Step 16. For each doc of docs:
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index 2c754a542bf277a6df20876d2a9668eeb67c689c..43fc0d537a882c537a180ba42d32225d2846c1cb 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -31,8 +31,8 @@ use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
+ use style::properties::{ComputedValues, PropertyDeclarationBlock};
+ use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+ use style::selector_parser::{
+-    AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
+-    SelectorImpl, extended_filtering,
++    AttrValue as SelectorAttrValue, CueObject, Lang, NonTSPseudoClass, PseudoElement,
++    RestyleDamage, SelectorImpl, extended_filtering,
+ };
+ use style::shared_lock::Locked as StyleLocked;
+ use style::stylesheets::keyframes_rule::KeyframesAnimation;
+@@ -151,11 +151,11 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+     }
+ 
+     fn inheritance_parent(&self) -> Option<Self> {
+-        if self
+-            .implemented_pseudo_element()
+-            .is_some_and(|pseudo| pseudo.is_view_transition())
+-        {
+-            // The root element for `::view-transition`, and another pseudo-element for the rest.
++        if self.implemented_pseudo_element().is_some_and(|pseudo| {
++            pseudo.is_view_transition() || matches!(pseudo, PseudoElement::Cue(..))
++        }) {
++            // The root element for `::view-transition`, the box around the cue for `::cue`, and
++            // another pseudo-element for the rest.
+             return self.traversal_parent();
+         }
+         if self.is_pseudo_element() {
+@@ -943,7 +943,9 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+     }
+ 
+     fn is_root(&self) -> bool {
+-        self.element.is_root()
++        // `::cue(:root)` is the same as `::cue`: https://w3c.github.io/webvtt/#the-cue-pseudo-element
++        self.element.is_root() ||
++            self.implemented_pseudo_element() == Some(PseudoElement::Cue(CueObject::List))
+     }
+ 
+     fn is_empty(&self) -> bool {
+@@ -1004,6 +1006,12 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+                 .element
+                 .get_state_for_layout()
+                 .intersects(direction.element_state()),
++            NonTSPseudoClass::Future => {
++                self.implemented_pseudo_element() == Some(PseudoElement::Cue(CueObject::Future))
++            },
++            NonTSPseudoClass::Past => {
++                self.implemented_pseudo_element() == Some(PseudoElement::Cue(CueObject::Past))
++            },
+             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
+ 
+             NonTSPseudoClass::MozTableBorderNonzero => Element::is_table_border_nonzero(
+@@ -1068,6 +1076,9 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+                     .is_some_and(|captured| captured.has_classes(classes))
+             });
+         }
++        if let (PseudoElement::Cue(object), PseudoElement::Cue(selector)) = (implemented, *pseudo) {
++            return object.matches(selector);
++        }
+         implemented == *pseudo
+     }
+ 
+diff --git a/components/script/resources/media-controls.css b/components/script/resources/media-controls.css
+index 51f006961571f60370c38b3024edd5c1439aad5d..23d960a828bca32bf5f0c0ee4864867fb4f72dde 100644
+--- a/components/script/resources/media-controls.css
++++ b/components/script/resources/media-controls.css
+@@ -10,6 +10,30 @@
+   position: relative;
+ }
+ 
++/* https://w3c.github.io/webvtt/#applying-css-properties
++   The rest of the properties depend on the cue, see `CueSettings`. */
++.cue {
++  position: absolute;
++  font-family: sans-serif;
++  color: #fff;
++  overflow-wrap: break-word;
++  text-wrap: balance;
++  unicode-bidi: plaintext;
++  white-space: pre-line;
++  /* Only the text itself takes part in the line height, as its font can be another one. */
++  line-height: 0;
++}
++/* `:root` matches this too, and has a color in the user agent style sheet. */
++.cue > * { line-height: normal; color: inherit; }
++
++/* The elements inside have the names of the WebVTT Node Objects. */
++.cue > *, .cue rt { background: rgba(0, 0, 0, 0.8); }
++.cue i { font-style: italic; }
++.cue b { font-weight: bold; }
++.cue u { text-decoration: underline; }
++.cue ruby { display: ruby; unicode-bidi: isolate; }
++.cue rt { display: ruby-text; unicode-bidi: isolate; font-size: 50%; }
++
+ .controls-container {
+   display: flex;
+   gap: 6px;
+@@ -230,20 +254,3 @@
+   white-space: pre;
+   color: #929292;
+ }
+-
+-/* https://w3c.github.io/webvtt/#applying-css-properties */
+-.cue-container > span {
+-  position: absolute;
+-  unicode-bidi: plaintext;
+-  overflow-wrap: break-word;
+-  text-wrap: balance;
+-  font: 5vh sans-serif;
+-  color: rgba(255, 255, 255, 1);
+-  background: rgba(0, 0, 0, 0.8);
+-  white-space: pre-line;
+-}
+-
+-.cue-container > span > * {
+-  position: relative;
+-  width: auto;
+-}
+diff --git a/components/script/resources/media-controls.js b/components/script/resources/media-controls.js
+index a2b2ca1dd1b683d21a4b37ca6caa713d7c716f1b..351e253a9ebf261f8463fb10b80030a93318b782 100644
+--- a/components/script/resources/media-controls.js
++++ b/components/script/resources/media-controls.js
+@@ -37,7 +37,9 @@
+     play: {
+       buffering: PLAYING,
+       ended: PLAYING,
+-      paused: PLAYING
++      paused: PLAYING,
++      // The event can be from before these controls, which start in this state.
++      playing: PLAYING
+     }
+   };
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 00d7801c2e9bf0613daac325f0834521e4f7132f..8a48796c1835d2de7c13c451f43eb4f38e9f9786 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1171,7 +1171,7 @@ DOMInterfaces = {
+ 'HTMLMediaElement': {
+     'realm': ['Play'],
+     'weakReferenceable': True,
+-    'cx': ['AddTextTrack', 'AudioTracks', 'Buffered', 'Played', 'Seekable', 'TextTracks', 'Load', 'Pause', 'Remote', 'VideoTracks'],
++    'cx': ['AddTextTrack', 'AudioTracks', 'Buffered', 'FastSeek', 'Played', 'Seekable', 'TextTracks', 'Load', 'Pause', 'Remote', 'VideoTracks'],
+ },
+ 
+ 'HTMLMenuElement': {
+diff --git a/components/webvtt/src/cue/text.rs b/components/webvtt/src/cue/text.rs
+index e5dfa8671daf36de5eb5b5cd65b9d2c5a3f6e88f..afbc6f081b9b87e0db532bbe80b470a8f64430a5 100644
+--- a/components/webvtt/src/cue/text.rs
++++ b/components/webvtt/src/cue/text.rs
+@@ -46,6 +46,12 @@ pub enum WebVTTNodeObjectKind {
+ #[derive(Debug, Default, PartialEq)]
+ pub struct WebVTTTimestamp(f64);
+ 
++impl WebVTTTimestamp {
++    pub fn seconds(&self) -> f64 {
++        self.0
++    }
++}
++
+ impl fmt::Display for WebVTTTimestamp {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         // Step 1. Optionally (required if hours is non-zero):

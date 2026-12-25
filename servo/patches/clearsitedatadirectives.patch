@@ -1,0 +1,493 @@
+Subject: [PATCH] servo: Clear cookies and storage for the Clear-Site-Data header
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 282dee59e91a0d4c3877101f4b0445e9cefb594e..c29a6bf30f919801d8b75026d2be2df8c7bfd5f1 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -6,8 +6,8 @@ use std::collections::HashSet;
+ use std::iter::FromIterator;
+ use std::pin::Pin;
+ use std::str::FromStr;
+-use std::sync::Arc as StdArc;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc as StdArc, OnceLock};
+ use std::time::{Duration, SystemTime};
+ 
+ use async_recursion::async_recursion;
+@@ -72,7 +72,7 @@ use profile_traits::trace_span;
+ use rustc_hash::FxHashMap;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+-use servo_base::generic_channel::GenericSharedMemory;
++use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
+ use servo_base::id::HistoryStateId;
+ use servo_config::{compat, pref};
+ use servo_url::origin::Scheme;
+@@ -155,6 +155,8 @@ pub struct HttpState {
+     pub override_manager: CertificateErrorOverrideManager,
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+     pub opaque_response_media_urls: Mutex<MediaUrls>,
++    /// Deletes the storage of an origin. The storage threads start after the resource thread.
++    pub storage_clearer: OnceLock<GenericCallback<ImmutableOrigin>>,
+ }
+ 
+ impl HttpState {
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 57f064330df9abe457ef6470e70cb6b7392821b5..03c05914138f4f5440b40e6275ad42d389d12098 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -140,7 +140,7 @@ pub fn new_resource_threads(
+ /// Create a CoreResourceThread
+ ///
+ /// Returns the public and the private sender, and one that only accepts
+-/// [`CoreResourceMsg::NetworkMediator`]. The last one must not be given to content processes.
++/// [`CoreResourceMsg::NetworkMediator`] and [`CoreResourceMsg::SetStorageClearers`]. The last one must not be given to content processes.
+ #[expect(clippy::too_many_arguments)]
+ pub fn new_core_resource_thread(
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+@@ -261,6 +261,7 @@ fn create_http_states(
+         override_manager,
+         embedder_proxy: embedder_proxy.clone(),
+         opaque_response_media_urls: Default::default(),
++        storage_clearer: Default::default(),
+     };
+ 
+     let override_manager = CertificateErrorOverrideManager::new();
+@@ -280,6 +281,7 @@ fn create_http_states(
+         override_manager,
+         embedder_proxy,
+         opaque_response_media_urls: Default::default(),
++        storage_clearer: Default::default(),
+     };
+ 
+     (Arc::new(http_state), Arc::new(private_http_state))
+@@ -351,6 +353,11 @@ impl ResourceChannelManager {
+                             };
+                             let _ = refresh_request.new_token_sender.send(refreshed_token);
+                         } else if id == service_worker_id {
++                            if let CoreResourceMsg::SetStorageClearers(public, private) = msg {
++                                let _ = public_http_state.storage_clearer.set(public);
++                                let _ = private_http_state.storage_clearer.set(private);
++                                continue;
++                            }
+                             let CoreResourceMsg::NetworkMediator(
+                                 mediator_chan,
+                                 storage_key,
+@@ -752,6 +759,9 @@ impl ResourceChannelManager {
+                     .write()
+                     .remove_listener(cookie_store_id);
+             },
++            CoreResourceMsg::SetStorageClearers(..) => {
++                log::error!("Only the embedder can set what clears storage");
++            },
+             CoreResourceMsg::NetworkMediator(..) => {
+                 log::error!("Only the constellation can connect a service worker manager");
+             },
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 7a6f0cc7fed91dd74d218f18c2dd018f55b06883..1b996f411ed9a0b7e079f190bca32863af12f4bb 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -1118,27 +1118,37 @@ pub(crate) fn soft_update_after_navigation(
+     }
+ }
+ 
+-/// The part of <https://w3c.github.io/webappsec-clear-site-data/#clear-response> that
+-/// unregisters the service workers of the origin.
+-/// TODO: clear everything else that the header names too.
++/// <https://w3c.github.io/webappsec-clear-site-data/#clear-response>
++/// TODO: clear the cache, and reload the documents of the origin for "executionContexts".
+ pub(crate) async fn clear_site_data(
+     request: &Request,
+     headers: &HeaderMap,
+     context: &FetchContext,
+ ) {
+     // Let types be the result of parsing response’s Clear-Site-Data header.
+-    let clears_storage =
+-        get_decode_and_split_header_name("clear-site-data", headers).is_some_and(|types| {
+-            types
+-                .iter()
+-                .any(|type_| matches!(type_.as_str(), "\"storage\"" | "\"*\""))
+-        });
++    let Some(types) = get_decode_and_split_header_name("clear-site-data", headers) else {
++        return;
++    };
++    let clears = |name: &str| types.iter().any(|type_| type_ == name || type_ == "\"*\"");
+     // If response’s url is not an a priori authenticated URL, then break.
+     let url = request.current_url();
+-    if !clears_storage || !is_url_potentially_trustworthy(&context.protocols, &url) {
++    if !is_url_potentially_trustworthy(&context.protocols, &url) {
+         return;
+     }
+ 
++    if clears("\"cookies\"") {
++        // Note: this clears the cookies of the whole registrable domain.
++        context.state.cookie_jar.write().clear_storage(Some(&url));
++    }
++
++    if !clears("\"storage\"") {
++        return;
++    }
++    // TODO: only clear the partition of this response here too, once this storage has partitions.
++    if let Some(storage_clearer) = context.state.storage_clearer.get() {
++        let _ = storage_clearer.send(url.origin());
++    }
++
+     // Note: a response only clears the partition that it is used in. That is the one which a
+     // document with its URL would have, in the reserved client or in a child of the client.
+     let client_ancestor_sites;
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index 79b1c42bafe6bc2f62cef7fc41f07b6d22192409..97e695305eaa20511e9bfd60ade65799e546905b 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -141,6 +141,7 @@ fn create_http_state(
+         override_manager,
+         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
+         opaque_response_media_urls: Default::default(),
++        storage_clearer: Default::default(),
+     }
+ }
+ 
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index f67d1a9512cec04aa9446937f1ea8a0719b0fa29..bf6a99e8f739fd1900ae21519c49d885771ca228 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -40,7 +40,7 @@ use net::protocols::ProtocolRegistry;
+ use net::resource_thread::new_resource_threads;
+ #[cfg(feature = "multiprocess")]
+ use net_traits::FetchThread;
+-use net_traits::{CoreResourceThread, ResourceThreads};
++use net_traits::{CoreResourceMsg, CoreResourceThread, ResourceThreads};
+ use paint::{InitialPaintState, Paint};
+ pub use paint_api::rendering_context::RenderingContext;
+ use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+@@ -1246,6 +1246,20 @@ impl Servo {
+             Some(file_registry),
+         );
+ 
++        let storage_clearer = |storage_threads: &StorageThreads| {
++            let storage_threads = storage_threads.clone();
++            GenericCallback::new(move |origin: Result<servo_url::ImmutableOrigin, _>| {
++                if let Ok(origin) = origin {
++                    storage_threads.clear_data_for_origin(origin);
++                }
++            })
++            .expect("Could not create a callback")
++        };
++        let _ = service_worker_managers.send(CoreResourceMsg::SetStorageClearers(
++            storage_clearer(&public_storage_threads),
++            storage_clearer(&private_storage_threads),
++        ));
++
+         create_constellation(
+             embedder_to_constellation_receiver,
+             &paint.borrow(),
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 64a5f67aa3a154c27a48113175ac4152470477f6..26f0b67d2c37c14b3d075512083f35444149dbcf 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -37,7 +37,7 @@ use servo_base::generic_channel::{
+     SendResult,
+ };
+ use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+-use servo_url::ServoUrl;
++use servo_url::{ImmutableOrigin, ServoUrl};
+ use uuid::Uuid;
+ 
+ use crate::response::RedirectTaint;
+@@ -996,6 +996,13 @@ pub enum CoreResourceMsg {
+         StorageKey,
+         GenericSender<RegistrationPublisher>,
+     ),
++    /// Set what deletes the storage of an origin, for the `Clear-Site-Data` header: first for normal
++    /// and then for private browsing. This is only accepted from the channel of
++    /// [`Self::NetworkMediator`].
++    SetStorageClearers(
++        GenericCallback<ImmutableOrigin>,
++        GenericCallback<ImmutableOrigin>,
++    ),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),
+     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
+diff --git a/components/shared/storage/client_storage/mod.rs b/components/shared/storage/client_storage/mod.rs
+index 36a3d62271a1b9c271eff0eb5729bdf1eb39612c..7db683af36a021c2fa4cb7c7e60aee60c37a034f 100644
+--- a/components/shared/storage/client_storage/mod.rs
++++ b/components/shared/storage/client_storage/mod.rs
+@@ -105,6 +105,13 @@ impl ClientStorageThreadHandle {
+         receiver
+     }
+ 
++    pub fn database_names(&self, bottle_id: i64) -> GenericReceiver<Result<Vec<String>, String>> {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        let message = ClientStorageThreadMessage::DatabaseNames { bottle_id, sender };
++        self.sender.send_or_ignore(message);
++        receiver
++    }
++
+     pub fn persisted(
+         &self,
+         origin: ImmutableOrigin,
+@@ -190,6 +197,10 @@ pub enum ClientStorageThreadMessage {
+         name: String,
+         sender: GenericSender<Result<(), String>>,
+     },
++    DatabaseNames {
++        bottle_id: i64,
++        sender: GenericSender<Result<Vec<String>, String>>,
++    },
+     Persisted {
+         origin: ImmutableOrigin,
+         sender: GenericCallback<Result<bool, String>>,
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 4d6c84db9a57025d14a2381b55d8ba85bbc41e63..652313d18df3bb7620ef2e7f0a38dbb90f86a9e4 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -765,6 +765,9 @@ pub enum IndexedDBThreadMsg {
+         txn: u64,
+     },
+ 
++    /// Delete all databases of an origin.
++    DeleteDatabasesOfOrigin(ImmutableOrigin, StorageProxyMap),
++
+     /// Measure memory used by this thread and send the report over the provided channel.
+     CollectMemoryReport(ReportsChan),
+ }
+diff --git a/components/shared/storage/lib.rs b/components/shared/storage/lib.rs
+index f6371cd36379bf01f50efca55d21430bdc2cd0d1..fa3581c2ded695262af7d190f3f6a233745d320e 100644
+--- a/components/shared/storage/lib.rs
++++ b/components/shared/storage/lib.rs
+@@ -10,7 +10,10 @@ use servo_base::generic_channel::{
+ use servo_url::ImmutableOrigin;
+ 
+ use crate::cache_storage::{CacheStorageConnector, CacheStorageRequest};
+-use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
++use crate::client_storage::{
++    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageIdentifier, StorageKey,
++    StorageType,
++};
+ use crate::indexeddb::IndexedDBThreadMsg;
+ use crate::weblocks::{WebLocksConnect, WebLocksConnector};
+ use crate::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+@@ -133,6 +136,38 @@ impl StorageThreads {
+     }
+ }
+ 
++impl StorageThreads {
++    /// The part of <https://w3c.github.io/webappsec-clear-site-data/#clear-dom-accessible-storage>
++    /// about web storage and IndexedDB. Later messages to these threads see the cleared storage.
++    ///
++    /// TODO: clear the caches and the file system too.
++    pub fn clear_data_for_origin(&self, origin: ImmutableOrigin) {
++        let _ = self
++            .web_storage_thread
++            .send(WebStorageThreadMsg::ClearDataForOrigin(origin.clone()));
++
++        let Some(storage_key) = StorageKey::new(origin.clone()) else {
++            return;
++        };
++        if let Ok(Ok(proxy_map)) = self
++            .client_storage_handle()
++            .obtain_a_storage_bottle_map(
++                StorageType::Local,
++                None,
++                StorageIdentifier::IndexedDB,
++                storage_key,
++            )
++            .recv()
++        {
++            let _ = self
++                .idb_thread
++                .send(IndexedDBThreadMsg::DeleteDatabasesOfOrigin(
++                    origin, proxy_map,
++                ));
++        }
++    }
++}
++
+ impl GenericSend<ClientStorageThreadMessage> for StorageThreads {
+     fn send(&self, msg: ClientStorageThreadMessage) -> SendResult {
+         self.client_storage_thread.send(msg)
+diff --git a/components/shared/storage/webstorage_thread.rs b/components/shared/storage/webstorage_thread.rs
+index 89aa41ca204c442f4eb5fcfcb7fe2b78025a957e..45e74e8ec223956aa14b5999520c0fc79906822b 100644
+--- a/components/shared/storage/webstorage_thread.rs
++++ b/components/shared/storage/webstorage_thread.rs
+@@ -106,6 +106,9 @@ pub enum WebStorageThreadMsg {
+     /// clears storage data for given storage type and sites, affecting all matching origins
+     ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
+ 
++    /// Clears the local and session storage of an origin.
++    ClearDataForOrigin(ImmutableOrigin),
++
+     /// send a reply when done cleaning up thread resources and then shut it down
+     Exit(GenericSender<()>),
+ 
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index 3dfcd7a92910ce54ed87c3d0a3d39ef81acea7b4..79f4b5bb5f441b862fbfcfda188eb3ad0f3e3a89 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -251,6 +251,10 @@ where
+                     let result = self.engine.delete_database(bottle_id, name);
+                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                 },
++                ClientStorageThreadMessage::DatabaseNames { bottle_id, sender } => {
++                    let result = self.engine.database_names(bottle_id);
++                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
++                },
+                 ClientStorageThreadMessage::Persisted { origin, sender } => {
+                     let result = local_storage_origin(&origin)
+                         .and_then(|origin| self.engine.persisted(&origin));
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 668ed6ab9dc41967794ec80712d5df09be3d2b4e..24d3318a052188de0826c6daee5a5062c14dc273 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -1158,6 +1158,9 @@ impl IndexedDBManager {
+                         self.advance_pending_delete(key);
+                     }
+                 },
++                IndexedDBThreadMsg::DeleteDatabasesOfOrigin(origin, proxy_map) => {
++                    self.delete_databases_of_origin(origin, proxy_map);
++                },
+                 IndexedDBThreadMsg::CollectMemoryReport(sender) => {
+                     let reports = self.collect_memory_reports();
+                     sender.send(ProcessReports::new(reports));
+@@ -2220,6 +2223,35 @@ impl IndexedDBManager {
+         *processed = true;
+     }
+ 
++    /// Delete all databases of an origin. This includes those that were not used since the browser
++    /// started.
++    ///
++    /// TODO: close the open connections, and don't wait until the pages close them.
++    fn delete_databases_of_origin(&mut self, origin: ImmutableOrigin, proxy_map: StorageProxyMap) {
++        let Ok(Ok(names)) = proxy_map.handle.database_names(proxy_map.bottle_id).recv() else {
++            return warn!("Could not list the databases of an origin.");
++        };
++        for name in names {
++            let key = IndexedDBDescription {
++                origin: origin.clone(),
++                name: name.clone(),
++            };
++            if self.databases.contains_key(&key) || self.connection_queues.contains_key(&key) {
++                if let Ok(sender) = GenericCallback::new(|_| {}) {
++                    self.start_delete_database(key, Uuid::new_v4(), proxy_map.clone(), sender);
++                }
++            } else if !matches!(
++                proxy_map
++                    .handle
++                    .delete_database(proxy_map.bottle_id, name)
++                    .recv(),
++                Ok(Ok(()))
++            ) {
++                warn!("Could not delete a database of an origin.");
++            }
++        }
++    }
++
+     /// <https://w3c.github.io/IndexedDB/#closing-connection>
+     fn close_database(&mut self, origin: ImmutableOrigin, id: Uuid, name: String) {
+         let key = IndexedDBDescription { origin, name };
+diff --git a/components/storage/webstorage/mod.rs b/components/storage/webstorage/mod.rs
+index a887ba321d3b6d46bdd131485bf0eeaa5fdbac95..d912e2cb13b671d6c61de35f5cc5bab259e258d5 100644
+--- a/components/storage/webstorage/mod.rs
++++ b/components/storage/webstorage/mod.rs
+@@ -98,6 +98,13 @@ impl StorageOrigins {
+         self.origin_descriptors.values().cloned().collect()
+     }
+ 
++    /// Returns `true` if there was an origin descriptor for the origin.
++    fn remove_origin(&mut self, origin: &ImmutableOrigin) -> bool {
++        self.origin_descriptors
++            .remove(&*origin.ascii_serialization())
++            .is_some()
++    }
++
+     fn take_origins_for_sites(&mut self, sites: &[String]) -> Vec<ImmutableOrigin> {
+         // TODO: This can use `extract_if` once MSVR is bumbed (>=1.88)
+ 
+@@ -286,6 +293,13 @@ impl WebStorageManager {
+                     self.clear_data_for_sites(storage_type, &sites);
+                     let _ = sender.send(());
+                 },
++                WebStorageThreadMsg::ClearDataForOrigin(origin) => {
++                    for storage_type in [WebStorageType::Local, WebStorageType::Session] {
++                        if self.origins(storage_type).remove_origin(&origin) {
++                            self.clear_data_for_origins(storage_type, vec![origin.clone()]);
++                        }
++                    }
++                },
+                 WebStorageThreadMsg::CollectMemoryReport(sender) => {
+                     let reports = self.collect_memory_reports();
+                     sender.send(ProcessReports::new(reports));
+@@ -648,11 +662,26 @@ impl WebStorageManager {
+         }
+     }
+ 
++    fn origins(&mut self, storage_type: WebStorageType) -> &mut StorageOrigins {
++        match storage_type {
++            WebStorageType::Session => &mut self.session_storage_origins,
++            WebStorageType::Local => &mut self.local_storage_origins,
++        }
++    }
++
+     fn clear_data_for_sites(&mut self, storage_type: WebStorageType, sites: &[String]) {
++        let origins = self.origins(storage_type).take_origins_for_sites(sites);
++        self.clear_data_for_origins(storage_type, origins);
++    }
++
++    /// Clear the data of origins that are no longer in [`Self::origins`].
++    fn clear_data_for_origins(
++        &mut self,
++        storage_type: WebStorageType,
++        origins: Vec<ImmutableOrigin>,
++    ) {
+         match storage_type {
+             WebStorageType::Session => {
+-                let origins = self.session_storage_origins.take_origins_for_sites(sites);
+-
+                 self.session_data.retain(|_, origins_map| {
+                     for origin in &origins {
+                         origins_map.remove(origin);
+@@ -661,8 +690,6 @@ impl WebStorageManager {
+                 });
+             },
+             WebStorageType::Local => {
+-                let origins = self.local_storage_origins.take_origins_for_sites(sites);
+-
+                 if self.storage_directory.is_some() {
+                     for origin in origins {
+                         self.environments.remove(&origin);
+diff --git a/components/vedro/vedro/registry.rs b/components/vedro/vedro/registry.rs
+index 04ebda4c1c9240e9967d8cf7aedb18e4c40799b2..92ec3a0e579de37efe788c060ca17fe53b3502c6 100644
+--- a/components/vedro/vedro/registry.rs
++++ b/components/vedro/vedro/registry.rs
+@@ -34,6 +34,11 @@ pub trait RegistryEngine {
+         bottle_id: i64,
+         name: String,
+     ) -> Result<(), ClientStorageError<Self::Error>>;
++    /// Returns the names of all databases in a storage bottle.
++    fn database_names(
++        &mut self,
++        bottle_id: i64,
++    ) -> Result<Vec<String>, ClientStorageError<Self::Error>>;
+     /// Returns the id of the storage bottle; the caller selects the shed and wraps the
+     /// bottle in a storage proxy map.
+     fn obtain_a_storage_bottle_map(
+@@ -532,6 +537,19 @@ impl RegistryEngine for SqliteEngine {
+         Ok(())
+     }
+ 
++    fn database_names(
++        &mut self,
++        bottle_id: i64,
++    ) -> Result<Vec<String>, ClientStorageError<Self::Error>> {
++        let mut statement = self
++            .connection
++            .prepare("SELECT name FROM databases WHERE bottle_id = ?1;")?;
++        let names = statement
++            .query_map([bottle_id], |row| row.get(0))?
++            .collect::<Result<_, _>>()?;
++        Ok(names)
++    }
++
+     /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>
+     fn obtain_a_storage_bottle_map(
+         &mut self,

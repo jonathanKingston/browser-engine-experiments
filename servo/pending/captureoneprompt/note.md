@@ -1,1 +1,0 @@
-**Ask once for a camera and a microphone.** `getUserMedia()` with both used to ask twice. The user is asked only for what they have not answered, and one earlier “no” refuses the request without a prompt. See [the notes](notes/media-capture.md).

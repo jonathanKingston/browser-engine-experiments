@@ -1,1 +1,0 @@
-**Let tidy accept the File System and SVG Animations specifications.** The WebIDL files of twelve interfaces from earlier stages link to them, and Servo’s tidy check only knows a fixed list of places.

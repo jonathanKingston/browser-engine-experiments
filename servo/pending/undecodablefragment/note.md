@@ -1,1 +1,0 @@
-**Scroll to a fragment with bytes that are not UTF-8.** The bytes are decoded with replacement characters, as [HTML](https://html.spec.whatwg.org/multipage/browsing-the-web.html#find-a-potential-indicated-element) says, instead of giving up. Send upstream.

@@ -1,1 +1,0 @@
-**Fire a frame's `load` event before its `pageshow`.** This is the order in other browsers. `compat_frame_load_before_pageshow_enabled` turns it off. The parent can now run before the constellation has told the documents in the replaced one that they are not active, so ask their container too.

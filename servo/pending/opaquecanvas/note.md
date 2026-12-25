@@ -1,1 +1,0 @@
-**Support `getContext("2d", { alpha: false })`.** Servo reported the attribute but drew on a transparent canvas. The canvas now starts as opaque black, also after a resize or a reset, and stays opaque after `clearRect()`, `putImageData()` and every `globalCompositeOperation`. The `alpha` option of a paint worklet is still ignored. Drop when upstream supports it.

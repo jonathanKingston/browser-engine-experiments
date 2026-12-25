@@ -1,1 +1,0 @@
-**Match `:root` and `@media` in SVG image styles.** The CSS parser of the SVG renderer dropped rules with `:root`, and everything in `@media`, so images with such a stylesheet missed them. It now knows `all`, `screen` and a light `prefers-color-scheme`. Any other condition does not match. Drop when upstream supports them in `simplecss`.

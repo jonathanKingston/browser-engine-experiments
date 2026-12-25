@@ -1,0 +1,292 @@
+Subject: [PATCH] servo: Support CSS.highlights.highlightsFromPoint()
+
+diff --git a/components/script/dom/css/highlightregistry.rs b/components/script/dom/css/highlightregistry.rs
+index 9ced2bd9229e54c8dcff366bc3eaca7026a0b80b..7f5fb36bffd3e6af1715bc6fdc82c365259b882e 100644
+--- a/components/script/dom/css/highlightregistry.rs
++++ b/components/script/dom/css/highlightregistry.rs
+@@ -4,30 +4,43 @@
+ 
+ use std::cell::Cell;
+ use std::cmp::Ordering;
++use std::ffi::c_void;
+ use std::ops::Range;
+ use std::sync::Arc;
+ 
++use app_units::Au;
+ use dom_struct::dom_struct;
++use embedder_traits::UntrustedNodeAddress;
++use euclid::Point2D;
+ use indexmap::IndexMap;
+ use itertools::Itertools;
+ use js::context::{JSContext, NoGC};
+-use layout_api::HighlightedText;
++use layout_api::{HighlightedText, HitTestFlags};
+ use rustc_hash::FxBuildHasher;
+ use script_bindings::cell::DomRefCell;
++use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::dom::UnrootedDom;
+ use script_bindings::like::{EntryIds, Maplike};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::text::Utf32CodeUnits;
+ use style::selector_parser::PseudoElement;
+ use style::servo::selector_parser::HighlightNameSelector;
++use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
++use webrender_api::units::LayoutPoint;
+ 
+ use crate::dom::abstractrange::AbstractRange;
+ use crate::dom::bindings::codegen::Bindings::HighlightBinding::HighlightMethods;
+-use crate::dom::bindings::codegen::Bindings::HighlightRegistryBinding::HighlightRegistryMethods;
++use crate::dom::bindings::codegen::Bindings::HighlightRegistryBinding::{
++    HighlightHitResult, HighlightRegistryMethods, HighlightsFromPointOptions,
++};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::RootedTraceableBox;
+ use crate::dom::characterdata::CharacterData;
+ use crate::dom::css::highlight::Highlight;
+ use crate::dom::document::Document;
+@@ -38,7 +51,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+ use crate::dom::iterators::ShadowIncluding;
+-use crate::dom::node::Node;
++use crate::dom::node::{Node, from_untrusted_node_address};
+ use crate::dom::range::Range as DomRange;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::text::Text;
+@@ -97,6 +110,55 @@ impl HighlightRegistry {
+         self.set_dirty();
+     }
+ 
++    /// Whether `point` is in the viewport and not in a shadow tree that is missing from `options`.
++    ///
++    /// <https://drafts.csswg.org/css-highlight-api-1/#dom-highlightregistry-highlightsfrompoint>
++    #[expect(unsafe_code)]
++    fn can_hit_highlights_at(
++        &self,
++        cx: &mut JSContext,
++        document: &Document,
++        point: Point2D<f32, CSSPixel>,
++        options: &HighlightsFromPointOptions,
++    ) -> bool {
++        // > x is negative
++        // > y is negative
++        // > x is greater than the viewport width excluding the size of a rendered scroll bar
++        // > y is greater than the viewport height excluding the size of a rendered scroll bar
++        let window = document.window();
++        let viewport = window.viewport_details().size;
++        if point.x < 0. || point.y < 0. || point.x > viewport.width || point.y > viewport.height {
++            return false;
++        }
++
++        // > The topmost box in the viewport in paint order that would be a target for hit testing
++        // > at coordinates x,y when applying the transforms that apply to the descendants of the
++        // > viewport, has an element associated to it that’s in a shadow tree whose shadow root is
++        // > not contained by options.shadowRoots.
++        let hit_test = window.elements_from_point_query(
++            cx,
++            HitTestFlags::empty(),
++            LayoutPoint::new(point.x, point.y),
++        );
++        let Some(topmost) = hit_test.items.first() else {
++            return true;
++        };
++        // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
++        // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
++        let address = UntrustedNodeAddress(topmost.node.0 as *const c_void);
++        let mut node = unsafe { from_untrusted_node_address(address) };
++        while let Some(shadow_root) = node.containing_shadow_root() {
++            if !shadow_root.is_user_agent_widget() {
++                return options
++                    .shadowRoots
++                    .iter()
++                    .any(|allowed| **allowed == *shadow_root);
++            }
++            node = DomRoot::upcast(shadow_root.Host());
++        }
++        true
++    }
++
+     fn has_highlights(&self) -> bool {
+         !self.highlights.borrow().is_empty() ||
+             !self.target_text.borrow().is_empty() ||
+@@ -211,6 +273,84 @@ impl HighlightRegistryMethods<crate::DomTypeHolder> for HighlightRegistry {
+     fn Size(&self) -> u32 {
+         self.highlights.borrow().len() as u32
+     }
++
++    /// <https://drafts.csswg.org/css-highlight-api-1/#dom-highlightregistry-highlightsfrompoint>
++    fn HighlightsFromPoint(
++        &self,
++        cx: &mut JSContext,
++        x: Finite<f32>,
++        y: Finite<f32>,
++        options: &HighlightsFromPointOptions,
++    ) -> Vec<RootedTraceableBox<HighlightHitResult>> {
++        // Step 1. If any of the following are true, return the empty sequence:
++        let document = self.global().as_window().Document();
++        let point = Point2D::new(*x, *y);
++        if !self.can_hit_highlights_at(cx, &document, point, options) {
++            return Vec::new();
++        }
++
++        let point_in_app_units = point.map(Au::from_f32_px);
++
++        // Step 2. Otherwise, let results be an empty sequence.
++        let mut results = Vec::new();
++
++        // Step 3. For each Highlight highlight in this HighlightRegistry:
++        let highlights: Vec<_> = self
++            .highlights
++            .borrow()
++            .values()
++            .map(|highlight| highlight.as_rooted())
++            .collect();
++        for highlight in highlights {
++            // Step 3.2. For each AbstractRange abstractRange in highlight:
++            let mut ranges: Vec<_> = highlight.ranges().iter().map(Dom::as_rooted).collect();
++            ranges.retain(|abstract_range| {
++                // Step 3.2.1. If abstractRange is an invalid StaticRange, then continue.
++                if !has_highlighted_contents(cx.no_gc(), &document, abstract_range) {
++                    return false;
++                }
++                // Step 3.2.2. Let range be a new Range whose start node and end node are set to
++                // abstractRange's start node and end node respectively, and start offset and end
++                // offset are set to abstractRange's start offset and end offset respectively.
++                let (start, end) = (abstract_range.start(), abstract_range.end());
++                let range = DomRange::new(
++                    cx,
++                    &document,
++                    &start.node().get(),
++                    start.offset().0,
++                    &end.node().get(),
++                    end.offset().0,
++                );
++                // Step 3.2.3. If the coordinates x,y fall inside at least one of the DOMRects
++                // returned by calling getClientRects() on range, then append abstractRange to
++                // result.ranges.
++                range
++                    .client_rects(cx)
++                    .into_iter()
++                    .any(|rect| rect.contains(point_in_app_units))
++            });
++            // Step 3.3. If result.ranges is not empty, append result to results.
++            if !ranges.is_empty() {
++                results.push((highlight, ranges));
++            }
++        }
++
++        // Step 4. Sort results by descending order of priority of its HighlightHitResults'
++        // highlights. The highlight that was registered last is above others with its priority.
++        results.reverse();
++        results.sort_by_key(|(highlight, _)| std::cmp::Reverse(highlight.Priority()));
++
++        // Step 5. Return results.
++        results
++            .into_iter()
++            .map(|(highlight, ranges)| {
++                RootedTraceableBox::new(HighlightHitResult {
++                    highlight: Some(highlight.as_traced()),
++                    ranges: Some(ranges.iter().map(|range| range.as_traced()).collect()),
++                })
++            })
++            .collect()
++    }
+ }
+ 
+ impl Maplike for HighlightRegistry {
+@@ -317,6 +457,22 @@ fn is_replaced_element(node: &Node) -> bool {
+         node.is::<SVGSVGElement>()
+ }
+ 
++/// Whether there can be anything to highlight in this range.
++fn has_highlighted_contents(no_gc: &NoGC, document: &Document, range: &AbstractRange) -> bool {
++    let (start, end) = (range.start(), range.end());
++    let (start_node, end_node) = (start.node().get(), end.node().get());
++
++    // A `StaticRange` does not have to be valid, and either may be out of the document.
++    let is_in_document =
++        |node: &Node| node.is_connected() && node.owner_doc_unrooted(no_gc) == *document;
++    is_in_document(&start_node) &&
++        is_in_document(&end_node) &&
++        start.offset().0 <= start_node.len() &&
++        end.offset().0 <= end_node.len() &&
++        start_node.root_node_unrooted(no_gc) == end_node.root_node_unrooted(no_gc) &&
++        start.partial_cmp(no_gc, end) == Some(Ordering::Less)
++}
++
+ /// Add the replaced elements and the parts of the text nodes in `document` that `range` contains.
+ fn add_ranges_in_text_nodes<'a>(
+     no_gc: &'a NoGC,
+@@ -324,26 +480,13 @@ fn add_ranges_in_text_nodes<'a>(
+     range: &AbstractRange,
+     ranges_by_text_node: &mut RangesByTextNode<'a>,
+ ) {
++    if !has_highlighted_contents(no_gc, document, range) {
++        return;
++    }
+     let (start, end) = (range.start(), range.end());
+     let (start_node, start_offset) = (start.node().get(), start.offset().0);
+     let (end_node, end_offset) = (end.node().get(), end.offset().0);
+-
+-    // A `StaticRange` does not have to be valid, and either may be out of the document.
+-    let is_in_document =
+-        |node: &Node| node.is_connected() && node.owner_doc_unrooted(no_gc) == *document;
+-    if !is_in_document(&start_node) ||
+-        !is_in_document(&end_node) ||
+-        start_offset > start_node.len() ||
+-        end_offset > end_node.len()
+-    {
+-        return;
+-    }
+     let root = start_node.root_node_unrooted(no_gc);
+-    if root != end_node.root_node_unrooted(no_gc) ||
+-        start.partial_cmp(no_gc, end) != Some(Ordering::Less)
+-    {
+-        return;
+-    }
+ 
+     let mut add_range = |node: UnrootedDom<'a, Node>, range: Range<u32>| {
+         if (node.is::<Text>() || is_replaced_element(&node)) && !range.is_empty() {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 9e6fa08896210e0034f2d7f596840a62c768136b..c6fa122cdf658d90aeb33a9da7624e5fd4418f71 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -918,6 +918,10 @@ DOMInterfaces = {
+     'no_gc': ['SetLabel'],
+ },
+ 
++'HighlightRegistry': {
++    'cx': ['HighlightsFromPoint'],
++},
++
+ 'History': {
+     'cx': ['PushState', 'ReplaceState', 'GetState', 'Go']
+ },
+diff --git a/components/script_bindings/webidls/HighlightRegistry.webidl b/components/script_bindings/webidls/HighlightRegistry.webidl
+index 9fd2a6d67da7d57d915ce6a9aaab838fe4954a74..7a3205edc3dbbeb9d78bf0a50c898b7701869ad7 100644
+--- a/components/script_bindings/webidls/HighlightRegistry.webidl
++++ b/components/script_bindings/webidls/HighlightRegistry.webidl
+@@ -8,4 +8,16 @@ interface HighlightRegistry {
+   maplike<DOMString, Highlight>;
+ };
+ 
+-// TODO: highlightsFromPoint()
++partial interface HighlightRegistry {
++  sequence<HighlightHitResult> highlightsFromPoint(
++    float x, float y, optional HighlightsFromPointOptions options = {});
++};
++
++dictionary HighlightHitResult {
++  Highlight highlight;
++  sequence<AbstractRange> ranges;
++};
++
++dictionary HighlightsFromPointOptions {
++  sequence<ShadowRoot> shadowRoots = [];
++};

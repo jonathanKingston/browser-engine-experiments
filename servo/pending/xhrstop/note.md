@@ -1,1 +1,0 @@
-**Abort requests when `window.stop()` is called.** The fetch ended, but the `XMLHttpRequest` that made it never fired another event. It now fires `abort` and `loadend`, as in other browsers. `compat_stopped_request_abort_enabled` turns this off.

@@ -1,0 +1,287 @@
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index a9158e64640739ad270b7e9565d594e4c2141536..14d8645017dd2820e4017bdc575febaa7351996b 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -1007,6 +1007,7 @@ pub trait FontContextWebFontMethods {
+         &self,
+         webview_id: WebViewId,
+         stylist: &Stylist,
++        shadow_font_faces: &[ServoArc<LockedFontFaceRule>],
+         guards: &StylesheetGuards<'_>,
+         callback: StylesheetWebFontLoadFinishedCallback,
+         document_context: &WebFontDocumentContext,
+@@ -1105,6 +1106,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         &self,
+         webview_id: WebViewId,
+         stylist: &Stylist,
++        shadow_font_faces: &[ServoArc<LockedFontFaceRule>],
+         guards: &StylesheetGuards<'_>,
+         callback: StylesheetWebFontLoadFinishedCallback,
+         document_context: &WebFontDocumentContext,
+@@ -1112,7 +1114,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         let difference = self
+             .known_font_face_rules
+             .lock()
+-            .diff_old_and_new_font_face_rules(stylist, guards);
++            .diff_old_and_new_font_face_rules(stylist, shadow_font_faces, guards);
+ 
+         // Remove the old rule first, then load the new rule to avoid removing the overriden rule
+         for removed_rule in &difference.removed_font_faces {
+@@ -1960,6 +1962,7 @@ impl KnownFontFaceRules {
+     fn diff_old_and_new_font_face_rules(
+         &mut self,
+         stylist: &Stylist,
++        shadow_font_faces: &[ServoArc<LockedFontFaceRule>],
+         guards: &StylesheetGuards<'_>,
+     ) -> WebFontSetDifference {
+         let mut difference = WebFontSetDifference::default();
+@@ -1971,6 +1974,14 @@ impl KnownFontFaceRules {
+                 extra_data.font_faces.iter().rev().zip(iter::repeat(origin))
+             })
+             .map(|((rule, _layer), origin)| FontFaceRuleWithOrigin::new(rule.clone(), origin));
++        // TODO: A rule in a shadow tree must only apply to the font names in the styles of that
++        // tree. The rules of the document win until names have a tree.
++        // <https://drafts.csswg.org/css-shadow/#shadow-names>
++        let font_face_rules_in_cascade_order = font_face_rules_in_cascade_order.chain(
++            shadow_font_faces
++                .iter()
++                .map(|rule| FontFaceRuleWithOrigin::new(rule.clone(), Origin::Author)),
++        );
+ 
+         // First, find any *new* font families that were not defined previously
+         let mut number_of_unchanged_rules = 0;
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 2812adba76aed73c012673f884989cb44c9c7266..0f84dccc399b6fc97f0f074373cfea378257f8b7 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -97,7 +97,9 @@ use style::servo::media_features::PointerCapabilities;
+ use style::shared_lock::{SharedRwLock, StylesheetGuards};
+ use style::stylesheets::container_rule::ContainerConditions;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+-use style::stylesheets::{CssRule, DocumentStyleSheet, NavigationType, Origin, Stylesheet};
++use style::stylesheets::{
++    CssRule, DocumentStyleSheet, LockedFontFaceRule, NavigationType, Origin, Stylesheet,
++};
+ use style::stylist::{CascadeData, Stylist};
+ use style::traversal::DomTraversal;
+ use style::traversal_flags::TraversalFlags;
+@@ -502,6 +504,8 @@ pub struct LayoutThread {
+     svg_masks: layout_api::SVGMasks,
+     /// The shapes that `offset-path` refers to.
+     svg_paths: Rc<layout_api::SVGPaths>,
++    /// The `@font-face` rules in the shadow trees of the document.
++    shadow_font_faces: Vec<ServoArc<LockedFontFaceRule>>,
+ 
+     /// The custom highlights to paint. These are kept out of the box tree, so that they can change
+     /// without layout.
+@@ -1870,6 +1874,7 @@ impl LayoutThread {
+             cross_origin_frames: Default::default(),
+             svg_masks: Default::default(),
+             svg_paths: Default::default(),
++            shadow_font_faces: Default::default(),
+             highlighted_text: Default::default(),
+             font_palette_values: Default::default(),
+             color_glyph_images: Default::default(),
+@@ -2366,8 +2371,18 @@ impl LayoutThread {
+                 .force_stylesheet_origins_dirty(Origin::Author.into());
+         }
+ 
+-        let shadow_position_rules_changed =
+-            document.flush_shadow_root_stylesheets_if_necessary(&mut self.stylist, guards.author);
++        let (shadow_position_rules_changed, shadow_font_faces) = document
++            .flush_shadow_root_stylesheets_if_necessary(&mut self.stylist, guards.author)
++            .map_or((false, None), |(changed, font_faces)| {
++                (changed, Some(font_faces))
++            });
++        let shadow_font_faces = shadow_font_faces.filter(|font_faces| {
++            font_faces.len() != self.shadow_font_faces.len() ||
++                font_faces
++                    .iter()
++                    .zip(&self.shadow_font_faces)
++                    .any(|(new, old)| !ServoArc::ptr_eq(new, old))
++        });
+ 
+         let invalidation_set = self.stylist.flush(guards);
+         let position_rules_changed = shadow_position_rules_changed ||
+@@ -2379,21 +2394,27 @@ impl LayoutThread {
+             self.need_new_display_list.set(true);
+         }
+ 
+-        let changed_web_fonts =
+-            if need_user_agent_stylesheet_addition || reflow_request.stylesheets_changed() {
+-                self.font_context.invalidate_font_feature_values_map();
+-                // Load new @font-face rules and remove old ones if necessary.
+-                // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
+-                self.font_context.rebuild_font_face_set(
+-                    self.webview_id,
+-                    &self.stylist,
+-                    guards,
+-                    self.web_font_finished_loading_callback.clone(),
+-                    &reflow_request.document_context,
+-                )
+-            } else {
+-                WebFontSetDifference::default()
+-            };
++        let changed_web_fonts = if need_user_agent_stylesheet_addition ||
++            reflow_request.stylesheets_changed() ||
++            shadow_font_faces.is_some()
++        {
++            if let Some(font_faces) = shadow_font_faces {
++                self.shadow_font_faces = font_faces;
++            }
++            self.font_context.invalidate_font_feature_values_map();
++            // Load new @font-face rules and remove old ones if necessary.
++            // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
++            self.font_context.rebuild_font_face_set(
++                self.webview_id,
++                &self.stylist,
++                &self.shadow_font_faces,
++                guards,
++                self.web_font_finished_loading_callback.clone(),
++                &reflow_request.document_context,
++            )
++        } else {
++            WebFontSetDifference::default()
++        };
+ 
+         StylistStylesheetUpdate {
+             invalidation_set,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index c553bfda7c0e3a8752b84a10bf23ea274ca87122..935780460187f8ad013bd6de4ff8b36ba72156cb 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -100,7 +100,7 @@ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+ use style::str::{split_html_space_chars, str_join};
+ use style::stylesheet_set::DocumentStylesheetSet;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
+-use style::stylesheets::{CssRule, Origin, OriginSet, Stylesheet};
++use style::stylesheets::{CssRule, LockedFontFaceRule, Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
+ use style::values::CustomIdent;
+ use stylo_atoms::Atom;
+@@ -6827,7 +6827,7 @@ impl<'dom> LayoutDom<'dom, Document> {
+         self,
+         stylist: &mut Stylist,
+         guard: &SharedRwLockReadGuard,
+-    ) -> bool {
++    ) -> Option<(bool, Vec<Arc<LockedFontFaceRule>>)> {
+         (*self.unsafe_get()).flush_shadow_root_stylesheets_if_necessary_for_layout(stylist, guard)
+     }
+ 
+@@ -7841,8 +7841,11 @@ impl Document {
+     }
+ 
+     pub(crate) fn unregister_shadow_root(&self, shadow_root: &ShadowRoot) {
+-        let mut shadow_roots = self.shadow_roots.borrow_mut();
+-        shadow_roots.remove(&Dom::from_ref(shadow_root));
++        self.shadow_roots
++            .borrow_mut()
++            .remove(&Dom::from_ref(shadow_root));
++        // Fonts from its stylesheets no longer apply.
++        self.invalidate_shadow_roots_stylesheets();
+     }
+ 
+     pub(crate) fn invalidate_shadow_roots_stylesheets(&self) {
+@@ -7853,20 +7856,22 @@ impl Document {
+         &self,
+         stylist: &mut Stylist,
+         guard: &SharedRwLockReadGuard,
+-    ) -> bool {
++    ) -> Option<(bool, Vec<Arc<LockedFontFaceRule>>)> {
+         if !self.shadow_roots_styles_changed.get() {
+-            return false;
++            return None;
+         }
++        let mut font_faces = Vec::new();
+         let mut position_rules_changed = false;
+         #[expect(unsafe_code)]
+         unsafe {
+             for shadow_root in self.shadow_roots.borrow_for_layout().iter() {
+                 let layout: LayoutDom<'_, _> = shadow_root.to_layout();
+-                position_rules_changed |= layout.flush_stylesheets_for_layout(stylist, guard);
++                position_rules_changed |=
++                    layout.flush_stylesheets_for_layout(stylist, guard, &mut font_faces);
+             }
+         }
+         self.shadow_roots_styles_changed.set(false);
+-        position_rules_changed
++        Some((position_rules_changed, font_faces))
+     }
+ 
+     pub(crate) fn stylesheet_count(&self) -> usize {
+diff --git a/components/script/dom/shadowroot/shadowroot.rs b/components/script/dom/shadowroot/shadowroot.rs
+index bde52d55d763c9de951ec134c5a578869262e6e7..112cf009c7708f91213ea8cd5624f60439c94a11 100644
+--- a/components/script/dom/shadowroot/shadowroot.rs
++++ b/components/script/dom/shadowroot/shadowroot.rs
+@@ -18,8 +18,8 @@ use servo_arc::Arc;
+ use style::author_styles::AuthorStyles;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::shared_lock::SharedRwLockReadGuard;
+-use style::stylesheets::Stylesheet;
+ use style::stylesheets::scope_rule::ImplicitScopeRoot;
++use style::stylesheets::{LockedFontFaceRule, Stylesheet};
+ use style::stylist::{CascadeData, Stylist};
+ use stylo_atoms::Atom;
+ 
+@@ -798,21 +798,26 @@ impl<'dom> LayoutDom<'dom, ShadowRoot> {
+     // probably be revisited.
+     #[inline]
+     #[expect(unsafe_code)]
++    ///
++    /// Adds the `@font-face` rules to `font_faces`, those with the highest priority first.
+     pub(crate) unsafe fn flush_stylesheets_for_layout(
+         self,
+         stylist: &mut Stylist,
+         guard: &SharedRwLockReadGuard,
++        font_faces: &mut Vec<Arc<LockedFontFaceRule>>,
+     ) -> bool {
+         unsafe {
+             debug_assert!(self.upcast::<Node>().get_flag(NodeFlags::IS_CONNECTED));
+         };
+         let author_styles = unsafe { self.unsafe_get().author_styles.borrow_mut_for_layout() };
+-        author_styles.stylesheets.dirty() &&
++        let position_rules_changed = author_styles.stylesheets.dirty() &&
+             !author_styles
+                 .flush(stylist, guard)
+                 .cascade_data_difference
+                 .changed_position_try_names
+-                .is_empty()
++                .is_empty();
++        font_faces.extend(author_styles.data.font_faces().rev().cloned());
++        position_rules_changed
+     }
+ }
+ 
+diff --git a/components/script/layout_dom/servo_dangerous_style_document.rs b/components/script/layout_dom/servo_dangerous_style_document.rs
+index 2a11379aff1dfe36b656279e91db0fe298e43105..63b9093ae708f86af2f04ddf5d66c0228cea5ca9 100644
+--- a/components/script/layout_dom/servo_dangerous_style_document.rs
++++ b/components/script/layout_dom/servo_dangerous_style_document.rs
+@@ -7,10 +7,12 @@
+ use encoding_rs::Encoding;
+ use layout_api::DangerousStyleElement;
+ use selectors::matching::QuirksMode;
++use servo_arc::Arc as ServoArc;
+ use style::dom::{TDocument, TNode};
+ use style::shared_lock::{
+     SharedRwLock as StyleSharedRwLock, SharedRwLockReadGuard as StyleSharedRwLockReadGuard,
+ };
++use style::stylesheets::LockedFontFaceRule;
+ use style::stylist::Stylist;
+ use style::values::AtomIdent;
+ 
+@@ -96,12 +98,13 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
+     }
+ 
+     /// Flush the the stylesheets of all descendant shadow roots. Returns whether any of
+-    /// their `@position-try` rules changed.
++    /// their `@position-try` rules changed, and their `@font-face` rules, if any stylesheet of a
++    /// shadow root could have changed.
+     pub fn flush_shadow_root_stylesheets_if_necessary(
+         &self,
+         stylist: &mut Stylist,
+         guard: &StyleSharedRwLockReadGuard,
+-    ) -> bool {
++    ) -> Option<(bool, Vec<ServoArc<LockedFontFaceRule>>)> {
+         self.document
+             .flush_shadow_root_stylesheets_if_necessary(stylist, guard)
+     }

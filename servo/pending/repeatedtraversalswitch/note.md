@@ -1,1 +1,0 @@
-**Add a switch for rejecting a traversal repeated by its own navigate event.** Stage 972 fails that call with an `InvalidStateError`, as Chromium does, and HTML has no such step. Turn off `compat_repeated_traversal_error_enabled` to run the specified steps for the call.

@@ -1,1 +1,0 @@
-**Support `font: menu` and the other system font keywords.** Servo dropped the declaration. `caption`, `icon`, `menu`, `message-box`, `small-caption` and `status-bar` now use the `system-ui` font at 13px, or 11px for `small-caption`. They don’t follow the settings of the platform yet. Drop when upstream does this.

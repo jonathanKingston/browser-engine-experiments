@@ -1,1 +1,0 @@
-**Continue tabbing from an element that lost the focus.** When the focused element was hidden or removed, Tab started again at the top of the page. It now goes on from that place. Drop when upstream keeps the starting point.

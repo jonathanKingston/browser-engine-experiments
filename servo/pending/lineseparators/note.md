@@ -1,1 +1,0 @@
-**End a line at U+2028 and U+2029.** The line and paragraph separators were ordinary characters unless `white-space` preserved line breaks. They break a line [regardless of `white-space`](https://drafts.csswg.org/css-text-3/#line-break-details). Drop when upstream does this.

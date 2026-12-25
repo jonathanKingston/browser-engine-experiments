@@ -1,1 +1,0 @@
-**Serialize `innerHTML` like the specification.** The contents of `<noscript>` are escaped when scripting is off, as they are elements then. `<plaintext>`, `<noembed>` and `<noframes>` keep their text as it is. Drop when html5ever takes the scripting state from the caller.

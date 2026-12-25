@@ -1,1 +1,0 @@
-**Add the Pointer Lock API.** `requestPointerLock()` hides the cursor, keeps it in place and sends its movement to one element. Escape, `exitPointerLock()` and losing the system focus end the lock. An element in another script thread can hold a second lock. The API is behind `dom_pointer_lock_enabled`, on with the experimental features. Send upstream.

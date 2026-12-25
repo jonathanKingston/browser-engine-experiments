@@ -1,1 +1,0 @@
-**Decode JPEG XL.** Decode still and animated JPEG XL images with the [`jxl` crate](https://github.com/libjxl/jxl-rs), which Servo already uses for fonts. `image/jxl` is a supported type in CSS, and files are also recognized by their signature.

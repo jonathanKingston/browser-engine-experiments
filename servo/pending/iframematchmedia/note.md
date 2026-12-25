@@ -1,1 +1,0 @@
-**Update `MediaQueryList.matches` in frames.** `matchMedia()` in an `<iframe>` answered with the size from the last rendering. Reading `matches` now updates the layout of the parent documents first, as other browsers do. Drop when upstream flushes layout in `MediaQueryList.matches`.

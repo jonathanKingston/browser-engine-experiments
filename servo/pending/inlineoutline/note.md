@@ -1,1 +1,0 @@
-**Cover overflowing lines with automatic outlines.** The `auto` outline of a block container ended at its border box. Other browsers also include the text and the boxes in it that overflow, unless a box clips them. Drop when upstream does the same.

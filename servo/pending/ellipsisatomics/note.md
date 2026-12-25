@@ -1,1 +1,0 @@
-**Hide atomic inlines that don't fit next to a `text-overflow` ellipsis.** Images and inline blocks stayed visible under and after it. A hidden box can't be hit, but script still gets its geometry. `css-overflow/text-overflow-ruby.html` passed because its ruby is an atomic inline here, and fails now. Drop when upstream Servo hides them.

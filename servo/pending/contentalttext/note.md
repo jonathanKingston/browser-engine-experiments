@@ -1,1 +1,0 @@
-**Parse alternative text in the `content` property.** A `/` and strings after the generated content made the whole declaration invalid. Now the [alternative text](https://drafts.csswg.org/css-content-3/#alt) parses, and boxes only show the items before it. The accessibility tree doesn't use this text yet. Drop when upstream Stylo parses it for Servo.

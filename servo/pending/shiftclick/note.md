@@ -1,1 +1,0 @@
-**Extend the selection with Shift and a click.** This works in the page and in text controls. The middle button also moves the caret in editable content, where it only cleared the selection. Send upstream.

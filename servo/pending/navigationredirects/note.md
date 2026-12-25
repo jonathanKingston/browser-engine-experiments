@@ -1,1 +1,0 @@
-**Show redirects in Navigation Timing when they allow it.** Redirects through another origin were always hidden. Show them if every response allows the origin of the new document in `Timing-Allow-Origin`. The time when the final request started was hidden too, although it is not about a redirect.

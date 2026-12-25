@@ -1,1 +1,0 @@
-**Lay out form controls in vertical writing modes.** Date, number, file, range, button and progress controls kept their horizontal sizes, or centered along the wrong axis. Drop when upstream does this.

@@ -1,1 +1,0 @@
-**Add WebRTC Encoded Transform, on libwebrtc,** behind `dom_webrtc_encoded_transform_enabled`. A worker can read and change the encoded frames between the encoder and the network, and ask for key frames. See [the results](../../notes/safari-gap-media.md#webrtc).

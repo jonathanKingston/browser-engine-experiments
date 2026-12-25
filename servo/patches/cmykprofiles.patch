@@ -1,0 +1,322 @@
+Subject: [PATCH] servo: Apply the color profiles of CMYK images
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4ce2032dce613caa9383ff5425fad30d8c9fbc49..7e4578948e6ad4af2490517f69e3c7ad5b42b8cb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10175,6 +10175,8 @@ dependencies = [
+  "servo-malloc-size-of",
+  "webrender_api",
+  "yuv",
++ "zune-core",
++ "zune-jpeg",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index c12b95f11ae0fad99ab8823d60ad78855560b5ae..29cead3f749a4522b82a18c17feb421fab754690 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -319,6 +319,8 @@ xml5ever = "0.40"
+ yuv = { version = "0.8.14", features = ["rayon"] }
+ zbus = "5.19"
+ zeroize = "1.8"
++zune-core = "0.5"
++zune-jpeg = "0.5"
+ 
+ ############################################################################################
+ ## Workspace-local dependencies
+diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
+index ac1821892c35eb2c5503adb25bf26c80aeaffa84..a43a8b8c296dcd8b1dcd93f95fc82aa7a4b6cf0c 100644
+--- a/components/pixels/Cargo.toml
++++ b/components/pixels/Cargo.toml
+@@ -27,6 +27,8 @@ serde = { workspace = true, features = ["derive"] }
+ servo-base = { workspace = true }
+ webrender_api = { workspace = true }
+ yuv = { workspace = true }
++zune-core = { workspace = true }
++zune-jpeg = { workspace = true }
+ 
+ [dev-dependencies]
+ criterion = { workspace = true, features = ["html_reports"] }
+diff --git a/components/pixels/cmyk_jpeg.rs b/components/pixels/cmyk_jpeg.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49b73bd9bdbe82b387c11b4560b4d91f151011eb
+--- /dev/null
++++ b/components/pixels/cmyk_jpeg.rs
+@@ -0,0 +1,120 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use image::{DynamicImage, RgbaImage};
++use log::debug;
++use zune_core::bytestream::ZCursor;
++use zune_core::colorspace::ColorSpace;
++use zune_core::options::DecoderOptions;
++use zune_jpeg::JpegDecoder;
++
++use crate::color_profile::ColorConverter;
++use crate::compute_rgba8_byte_length_if_within_limit;
++
++/// Decode a JPEG image with cyan, magenta, yellow and black components, if it has a profile that
++/// describes them. The four components of the returned image are the amounts of ink, for the
++/// returned converter. Returns `None` if the image should be decoded as RGB instead.
++pub(crate) fn decode_cmyk_jpeg(buffer: &[u8]) -> Option<(DynamicImage, ColorConverter)> {
++    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(buffer), options());
++    decoder.decode_headers().ok()?;
++    let color_space = decoder.input_colorspace()?;
++    if !matches!(color_space, ColorSpace::CMYK | ColorSpace::YCCK) {
++        return None;
++    }
++    let color_converter = ColorConverter::from_cmyk_profile(&decoder.icc_profile()?)?;
++    let (width, height) = decoder.dimensions()?;
++    compute_rgba8_byte_length_if_within_limit(width, height)?;
++
++    // Get the components as they are in the file.
++    decoder.set_options(options().jpeg_set_out_colorspace(color_space));
++    let mut pixels = decoder
++        .decode()
++        .inspect_err(|error| debug!("Could not decode a CMYK image: {error:?}"))
++        .ok()?;
++
++    for pixel in pixels.as_chunks_mut::<4>().0 {
++        if color_space == ColorSpace::YCCK {
++            let [y, cb, cr, black] = *pixel;
++            let [red, green, blue] = ycbcr_to_rgb(y, cb, cr);
++            *pixel = [255 - red, 255 - green, 255 - blue, black];
++        }
++    }
++    // Adobe programs store the amount of ink inverted, and mark their files.
++    if color_space == ColorSpace::YCCK || has_adobe_marker(buffer) {
++        for component in &mut pixels {
++            *component = 255 - *component;
++        }
++    }
++
++    let image = RgbaImage::from_raw(width as u32, height as u32, pixels)?;
++    Some((image.into(), color_converter))
++}
++
++fn options() -> DecoderOptions {
++    DecoderOptions::default()
++        .set_strict_mode(false)
++        .set_max_width(usize::MAX)
++        .set_max_height(usize::MAX)
++}
++
++/// The conversion of <https://www.w3.org/Graphics/JPEG/jfif3.pdf>.
++fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
++    let (y, cb, cr) = (y as f32, cb as f32 - 128.0, cr as f32 - 128.0);
++    [
++        y + 1.402 * cr,
++        y - 0.344_136 * cb - 0.714_136 * cr,
++        y + 1.772 * cb,
++    ]
++    .map(|component| component.round() as u8)
++}
++
++/// Whether a JPEG image has the APP14 segment that Adobe programs write.
++fn has_adobe_marker(buffer: &[u8]) -> bool {
++    const START_OF_SCAN: u8 = 0xda;
++    const APP14: u8 = 0xee;
++    let mut rest = buffer.get(2..).unwrap_or_default();
++    while let [0xff, marker, high, low, ..] = *rest {
++        // The length includes its own two bytes.
++        let length = u16::from_be_bytes([high, low]) as usize;
++        match marker {
++            0xff => {
++                rest = &rest[1..];
++                continue;
++            },
++            START_OF_SCAN => return false,
++            APP14 if rest[4..].starts_with(b"Adobe") => return true,
++            _ => {},
++        }
++        rest = rest.get(2 + length.max(2)..).unwrap_or_default();
++    }
++    false
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    #[test]
++    fn test_adobe_marker() {
++        let adobe =
++            b"\xff\xd8\xff\xe0\x00\x04ab\xff\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00";
++        assert!(has_adobe_marker(adobe));
++        assert!(!has_adobe_marker(&adobe[..8]));
++        assert!(!has_adobe_marker(
++            b"\xff\xd8\xff\xda\x00\x02\xff\xee\x00\x0eAdobe"
++        ));
++        assert!(!has_adobe_marker(
++            b"\xff\xd8\xff\xe0\x00\x00\xff\xe0\xff\xff"
++        ));
++        assert!(!has_adobe_marker(b""));
++    }
++
++    #[test]
++    fn test_ycbcr() {
++        assert_eq!(ycbcr_to_rgb(76, 85, 255), [254, 0, 0]);
++        assert_eq!(ycbcr_to_rgb(0, 128, 128), [0, 0, 0]);
++        assert_eq!(ycbcr_to_rgb(255, 128, 128), [255, 255, 255]);
++        assert_eq!(ycbcr_to_rgb(255, 255, 255), [255, 121, 255]);
++    }
++}
+diff --git a/components/pixels/color_profile.rs b/components/pixels/color_profile.rs
+index 5d0a9fcdcb31590d3f98f2317b2b33ba4da2e8c4..0325ff3e5fa62b02b35d5b328635b502edc5f3c2 100644
+--- a/components/pixels/color_profile.rs
++++ b/components/pixels/color_profile.rs
+@@ -84,19 +84,8 @@ impl ColorConverter {
+         if profile.color_space != DataColorSpace::Rgb {
+             return None;
+         }
+-        let transform = |target: ColorProfile| {
+-            profile
+-                .create_transform_8bit(
+-                    Layout::Rgba,
+-                    &target,
+-                    Layout::Rgba,
+-                    TransformOptions::default(),
+-                )
+-                .inspect_err(|error| debug!("Ignoring a color profile: {error:?}"))
+-                .ok()
+-        };
+-        let to_srgb = transform(ColorProfile::new_srgb())?;
+-        let to_display_p3 = transform(ColorProfile::new_display_p3())?;
++        let to_srgb = create_transform(profile, ColorProfile::new_srgb())?;
++        let to_display_p3 = create_transform(profile, ColorProfile::new_display_p3())?;
+ 
+         let samples = sample_colors();
+         let mut srgb = samples.clone();
+@@ -113,6 +102,21 @@ impl ColorConverter {
+         })
+     }
+ 
++    /// A converter for an embedded ICC profile that describes four amounts of ink. It takes pixels
++    /// that have those in place of the RGBA components, and makes opaque ones.
++    pub(crate) fn from_cmyk_profile(profile: &[u8]) -> Option<Self> {
++        let profile = ColorProfile::new_from_slice(profile)
++            .inspect_err(|error| debug!("Ignoring an ICC profile: {error:?}"))
++            .ok()?;
++        if profile.color_space != DataColorSpace::Cmyk {
++            return None;
++        }
++        Some(Self {
++            to_srgb: Some(create_transform(&profile, ColorProfile::new_srgb())?),
++            to_display_p3: Some(create_transform(&profile, ColorProfile::new_display_p3())?),
++        })
++    }
++
+     /// Convert unpremultiplied RGBA pixels to sRGB.
+     pub(crate) fn convert_to_srgb(&self, pixels: &mut [u8]) {
+         if let Some(to_srgb) = &self.to_srgb {
+@@ -137,6 +141,21 @@ impl ColorConverter {
+     }
+ }
+ 
++fn create_transform(
++    source: &ColorProfile,
++    target: ColorProfile,
++) -> Option<Arc<Transform8BitExecutor>> {
++    source
++        .create_transform_8bit(
++            Layout::Rgba,
++            &target,
++            Layout::Rgba,
++            TransformOptions::default(),
++        )
++        .inspect_err(|error| debug!("Ignoring a color profile: {error:?}"))
++        .ok()
++}
++
+ fn convert(transform: &Arc<Transform8BitExecutor>, pixels: &mut [u8]) {
+     let mut source = [0; CONVERSION_CHUNK_LENGTH];
+     for chunk in pixels.chunks_mut(CONVERSION_CHUNK_LENGTH) {
+diff --git a/components/pixels/default_image_codec.rs b/components/pixels/default_image_codec.rs
+index a06a38753f880512124da7462e358f08f054df70..f4fbb46c0bcba6d7e201bcc391866c797bfc2827 100644
+--- a/components/pixels/default_image_codec.rs
++++ b/components/pixels/default_image_codec.rs
+@@ -11,6 +11,7 @@ use image::metadata::{LoopCount, Orientation};
+ use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageResult, Limits};
+ use log::debug;
+ 
++use crate::cmyk_jpeg::decode_cmyk_jpeg;
+ use crate::color_profile::{ColorConverter, png_cicp_chunk};
+ use crate::cur_decoder::RustIcoDecoder;
+ use crate::damaged_png::decode_damaged_png;
+@@ -228,19 +229,26 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
+ }
+ 
+ /// Decode an image that is not animated. If that fails, `recover` can return a part of the image.
++/// `ink` is the decoded image if it has CMYK components, which only `color_converter` makes into
++/// colors.
+ fn decode_static_image(
+     mut image_decoder: impl ImageDecoder,
+     color_converter: Option<ColorConverter>,
++    ink: Option<DynamicImage>,
+     recover: impl FnOnce() -> Option<DynamicImage>,
+ ) -> Option<DecodedRasterImage> {
+     let orientation = image_decoder.orientation();
+     let exif = image_decoder.exif_metadata().ok().flatten();
+ 
+-    let mut dynamic_image = match DynamicImage::from_decoder(image_decoder) {
+-        Ok(dynamic_image) => dynamic_image,
+-        Err(error) => {
+-            debug!("Image decoding error: {error}");
+-            recover()?
++    let is_cmyk = ink.is_some();
++    let mut dynamic_image = match ink {
++        Some(ink) => ink,
++        None => match DynamicImage::from_decoder(image_decoder) {
++            Ok(dynamic_image) => dynamic_image,
++            Err(error) => {
++                debug!("Image decoding error: {error}");
++                recover()?
++            },
+         },
+     };
+ 
+@@ -256,7 +264,7 @@ fn decode_static_image(
+     dynamic_image.apply_orientation(orientation);
+ 
+     // Without an alpha channel every pixel is opaque, so premultiplying would change nothing.
+-    let has_alpha = dynamic_image.color().has_alpha();
++    let has_alpha = !is_cmyk && dynamic_image.color().has_alpha();
+     let mut rgba = dynamic_image.into_rgba8();
+ 
+     let mut display_p3_bytes = None;
+@@ -462,8 +470,18 @@ impl ImageCodec for DefaultImageCodec {
+                 if image_decoder.is_animated() {
+                     decode_animated_image(image_decoder, color_converter)
+                 } else {
++                    if matches!(image_decoder, GenericImageDecoder::Jpeg(_)) &&
++                        let Some((ink, color_converter)) = decode_cmyk_jpeg(buffer)
++                    {
++                        return decode_static_image(
++                            image_decoder,
++                            Some(color_converter),
++                            Some(ink),
++                            || None,
++                        );
++                    }
+                     let is_png = matches!(image_decoder, GenericImageDecoder::Png(_));
+-                    decode_static_image(image_decoder, color_converter, || {
++                    decode_static_image(image_decoder, color_converter, None, || {
+                         is_png.then(|| decode_damaged_png(buffer)).flatten()
+                     })
+                 }
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index d45f8d9cc2aab5a925a5b7495e3293bbcc6c2956..1ec09f38ff42ccaef68dd526586690ed4da225b0 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod cmyk_jpeg;
+ mod color_profile;
+ mod color_space;
+ mod cur_decoder;

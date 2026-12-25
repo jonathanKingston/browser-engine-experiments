@@ -1,1 +1,0 @@
-**Don't break clipped content that overflows a box in a column.** Content after the end of a box with a fixed height that clips never moves to the next column. Nested columns can still use all the outer columns that the box is in. Drop when upstream Servo has CSS fragmentation.

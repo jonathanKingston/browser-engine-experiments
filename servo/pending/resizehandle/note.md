@@ -1,1 +1,0 @@
-**Let the user resize a box.** `resize` was behind a preference that Servo never set. It is now on, with a grip in the corner of a box that is a scroll container, or of an `<iframe>`. Dragging the grip writes `width` and `height` to the style attribute, within the minimum and maximum size. Drop when upstream supports `resize`.
