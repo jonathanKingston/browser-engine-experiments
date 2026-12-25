@@ -78,7 +78,28 @@ The last page timed out in some of these runs, and in none of 40 more runs of ea
 
 So `embed` fails more often with scroll anchoring. The extra scroll is the same on both builds, but what changes the timing was not found.
 
-`moveBefore-iframe-crash.html` timed out once with the overflow fixes and passed with all stages. `animated-opacity.html` ended in an error once with all stages, and once before any of them. Neither was repeated.
+Two more pages went wrong once in the saved comparisons, and were run 12 more times on each build. `moveBefore-iframe-crash.html` passed every time. `animated-opacity.html` ended in an error 6 times before and 8 times after.
+
+### Scrolling with the wheel
+
+WebDriver sent wheel input while a script inserted 24 to 32 blocks of 100px above. In three runs of each build, the text on screen ended 2,400px to 2,800px away from where the wheel alone would put it before these stages, and exactly there after.
+
+### Content processes
+
+With `--multiprocess`, the 86 `css-scroll-anchoring` pages give the same totals: 30 before, 84 after, and no panics.
+
+### Layout cost
+
+`servo/bench/scroll-anchoring-cost.html` changes the height of the first block above 5,000 others and forces a layout. These are milliseconds from 60 interleaved runs of each optimized build. The machine switched between a fast and a slow state, so the table has the lower quartile. The differences between the medians agree with these to within 0.3ms.
+
+| Page | Before | Overflow fixes | All stages, preference off | All stages |
+| --- | --- | --- | --- | --- |
+| Never scrolled | 4.63 | 5.00 | 4.92 | 4.93 |
+| Scrolled once | 4.72 | 5.03 | 4.96 | 4.97 |
+| Scrolled before each change | 4.88 | 5.19 | 5.10 | 6.48 |
+| 200 scrolled boxes as well | 4.92 | 5.31 | 5.25 | 5.37 |
+
+The overflow fixes add about 0.3ms (6–8%), because every block that moved has its overflow worked out again. Scroll anchoring adds next to nothing to that until the page scrolls. The next layout then has to look for a new anchor, which takes about 1.4ms here.
 
 ### Relayout
 
