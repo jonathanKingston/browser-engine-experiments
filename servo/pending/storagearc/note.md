@@ -1,0 +1,1 @@
+**Build the storage crate without its conformance check.** `opfsgetfile` uses `Arc`, which was imported only with the `storage-sql-conformance` feature. Production builds leave that feature out, so they did not compile. Fold this into `opfsgetfile` at the next rebase.
