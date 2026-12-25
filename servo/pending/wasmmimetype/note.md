@@ -1,0 +1,1 @@
+**Follow the MIME type rules for streaming WebAssembly.** `compileStreaming()` and `instantiateStreaming()` read the `Content-Type` header like Fetch, so repeated headers and surrounding spaces work, and parameters are rejected.

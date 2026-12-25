@@ -1,0 +1,1 @@
+**Break Thai, Lao, Khmer and Burmese between dictionary words.** The neural network that chose the breaks also broke inside common words. A closing parenthesis or other character that sticks to letters now stays with the word before it too. Drop when upstream does this.

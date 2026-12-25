@@ -1,1 +1,0 @@
-**Look past `<font>` elements without a size.** `queryCommandValue("fontSize")` returned an empty string in a `<font>` element without a `size`, instead of the size around it. It now also sees a `font-size` in the `style` attribute of a `<font>`. Send upstream.

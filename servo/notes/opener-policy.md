@@ -12,11 +12,23 @@ The new group starts without the agent cluster keys of the old one. With `same-o
 
 ## What it does not isolate
 
-- Documents on the two sides can share a script thread and a process. This is not a defense against Spectre.
-- `crossOriginIsolated` is always false for that reason, whatever the policies are. `same-origin` with COEP is stored as its own value, only to compare policies.
+- Without separate processes, documents on the two sides can share a script thread. This is not a defense against Spectre, and `crossOriginIsolated` is always false for that reason. With them, see below.
 - Access to a window that a report-only policy would cut off is not reported.
 - The URL of another origin is left out of a report.
 - Reports for navigations go straight to the endpoint. A `ReportingObserver` does not see them.
+
+## Cross-origin isolation
+
+`crossoriginisolated` gives documents the cross-origin isolated capability, but only with one process per site (`--multiprocess`). In one process nothing changes: `crossOriginIsolated` is false and `SharedArrayBuffer` is undefined.
+
+- A browsing context group with `same-origin` and COEP gets processes of its own. The policies arrive with the headers of the response, when another process has already started the navigation. The document then moves: a new event loop continues the navigation, and the old one passes on the rest of the response. Leaving such a group moves the document in the same way.
+- The capability is part of the JavaScript realm, so the process knows it before it makes a global object.
+- A frame needs `allow="cross-origin-isolated"` if it has another origin. Servo doesn't parse the `Permissions-Policy` header, so a page can't use that to turn the capability off.
+- Dedicated and shared workers follow their owner and their own embedder policy.
+
+`sharedmemoryclone` then lets `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` be posted within an agent cluster. The message holds a number, and the memory itself stays in a table of the process. A message that ends up in another process finds nothing there, and the receiver gets `messageerror`.
+
+With `--multiprocess`, 246 of 352 pages about these policies and shared memory pass with the batch and 210 without it. None is lost. Three subtests in `cross-origin-isolated-permission-iframe` and `cross-origin-isolated-permission-worker` fail now, because they turn the capability off with `Permissions-Policy: cross-origin-isolated=()`. This run isn't in the focused comparison, which uses one process.
 
 ## Where the standard and WPT disagree
 
@@ -38,5 +50,5 @@ These are the pages in `html/cross-origin-opener-policy` that Chrome and Safari 
 
 | Page | Cause |
 |---|---|
-| `coep-with-cross-origin`, `coep-with-same-origin`, `coep-with-same-site` | One assertion in each expects `crossOriginIsolated` to be true. That needs a process for each isolated group. |
+| `coep-with-cross-origin`, `coep-with-same-origin`, `coep-with-same-site` | One assertion in each expects `crossOriginIsolated` to be true. They pass with `--multiprocess` and `crossoriginisolated`. |
 | `header-parsing-failures?1-4` | The HTTP library rejects a response whose header has a vertical tab, form feed or carriage return. `responsebytes`, pending, accepts them. |

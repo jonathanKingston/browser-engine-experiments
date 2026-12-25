@@ -1,0 +1,34 @@
+# Patches to SpiderMonkey
+
+The entries whose names start with `js` and `wasm` patch [SpiderMonkey 153.8.0](https://github.com/servo/mozjs/tree/a60148537b7e5726722918e1a2769578dd0e84b4), the copy that Servo's `mozjs_sys` crate compiles. Each patch is one change, so it can go upstream or away on its own. The ones that Firefox already has name their source.
+
+## Building
+
+Compiling SpiderMonkey takes about seven minutes on four cores. `scripts/replay_servo.py` downloads a finished library instead, if `servo/mozjs-library.json` exists and has one for exactly these patches and this system. It checks the SHA-256 hash, and the tree of the patched source has to match. There is only a library for Linux on x86_64. Everywhere else, and after any change to a patch, the build compiles SpiderMonkey. That needs Clang and Python.
+
+The library holds object code, and the headers and bindings that `mozjs_sys` makes. None is published yet, so every build compiles SpiderMonkey for now. To publish one:
+
+1. Build `mozjs_sys` from the patched source with `MOZJS_CREATE_ARCHIVE=1`. It writes `libmozjs-x86_64-unknown-linux-gnu.tar.gz` to the target directory.
+2. Attach that file to a release of this repository.
+3. Put its URL and hash, and the output of `git write-tree` in `.runs/servo/mozjs`, in `servo/mozjs-library.json`, as `url`, `sha256` and `tree`. `system` is `x86_64-Linux`.
+
+A library is only as trustworthy as the machine that made it. Set `"tree"` to another value to compile the source instead.
+
+A sanitizer build always compiles SpiderMonkey, because the sanitizer has to see its code.
+
+## Checks
+
+All of test262 was run in a small program that links the engine, without modules. Before the patches 63,871 tests pass and 1,550 fail. After them 64,472 pass and 949 fail, and none is lost. 953 are skipped in both runs. The module tests ran in Servo, with the pages from WPT.
+
+## Deferred modules
+
+`import defer` has two halves. SpiderMonkey parses it, tracks which modules a deferred one waits for, and evaluates the module when a property of its namespace is read. Servo loads the files. Servo also had its own steps to link and evaluate the module of an `import()`, which did not know the phase. `jsdynamicimportdefer` removes them and lets the engine do it, once Servo has loaded every dependency.
+
+## What still fails
+
+| Pages | Cause |
+|---:|---|
+| 34 | `tco-*`: proper tail calls. The language requires them, but only Safari has them. |
+| 37 | The test harness. It fails a page on `unhandledrejection`, unless the `load` event has ended the test first. HTML queues the rejection first. See [the notes on test262](atomics.md#pages-still-failing). With [a fixed wrapper](../harness/README.md#unhandled-rejections-in-test262) they pass. |
+| 1 | `Intl.DateTimeFormat` with `era`, which needs newer data for the calendars in ICU. |
+| 2 | `wasm/jsapi/functions/entry*.html`: a start function that runs in a task of its own has no entry settings object. The realm would have to come from the outermost frame, which SpiderMonkey doesn't report to Servo. |

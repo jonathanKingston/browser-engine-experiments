@@ -1,0 +1,1 @@
+**Pass the lines of grid areas on to subgrids.** Named areas of the parent give names to the lines that they overlap. Items are moved into the shared span before they are placed. Drop when upstream Taffy has subgrid.
