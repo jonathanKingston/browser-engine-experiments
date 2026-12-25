@@ -5,7 +5,7 @@ import csv
 import io
 
 from parity import area, score
-from servo_score import BROWSERS, PINS, RESULTS, local_runs, passing, reference
+from servo_score import BROWSERS, PINS, RESULTS, local_runs, passing, reference, run_name
 
 PEERS = ("chrome", "firefox", "safari")
 NAMES = {"chrome": "Chrome", "firefox": "Firefox", "safari": "Safari", "servo": "Servo"}
@@ -148,7 +148,7 @@ def main():
     group.add_argument("--check", action="store_true", help="fail if the saved files are stale")
     args = parser.parse_args()
     servo, browsers = reference()
-    runs = [(entry["stage"], {test: row[0] for test, row in rows.items()})
+    runs = [(run_name(entry), {test: row[0] for test, row in rows.items()})
             for entry, _, rows in local_runs()]
     if args.missing:
         for test in missing_urls(browsers, runs[-1][1], args.missing):

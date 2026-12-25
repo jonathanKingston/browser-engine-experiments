@@ -20,6 +20,8 @@ REBASES = json.loads((DATA / "rebases.json").read_text())
 BROWSERS = json.loads((RESULTS / "browsers.json").read_text())
 REFERENCE = RESULTS / "reference.tsv.gz"
 FULL = RESULTS / "full"
+# What can change between full runs: the backends of the build, and pages in processes of their own.
+SETUP = ("webrtc", "media", "multiprocess")
 PRODUCTS = ("chrome", "safari", "firefox", "ladybird")
 
 
@@ -259,8 +261,19 @@ def focused_stages():
 
 
 def machine(platform):
-    """Leave out the WebRTC backend, the one part of a platform that can change between full runs."""
-    return {key: value for key, value in platform.items() if key != "webrtc"}
+    """Leave out the setup, the part of a platform that can change between full runs."""
+    return {key: value for key, value in platform.items() if key not in SETUP}
+
+
+def run_name(entry):
+    """Name a full run after its stage, and after what is new if the stage was run again with another setup."""
+    return entry["stage"] + (f"-{entry['build']}" if "build" in entry else "")
+
+
+def follows(stages, entry, platform, previous, before):
+    """Whether a full run can come after another: at a later stage, or at the same one with another setup."""
+    step = stages.index(entry["stage"]) - stages.index(previous["stage"])
+    return step > 0 or step == 0 and platform != before and run_name(entry) != run_name(previous)
 
 
 def local_runs(directory=FULL):
@@ -277,9 +290,7 @@ def local_runs(directory=FULL):
         name = entry["stage"]
         if name not in sources or (parent is None and name != "base"):
             raise ValueError(f"Invalid full run stage {name}")
-        if parent and stages.index(name) <= stages.index(parent["stage"]):
-            raise ValueError(f"Out-of-order full run {name}")
-        raw = lzma.decompress((directory / (name + ".json.xz")).read_bytes())
+        raw = lzma.decompress((directory / (run_name(entry) + ".json.xz")).read_bytes())
         if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise ValueError(f"Unexpected full report hash for {name}")
         data = json.loads(raw)
@@ -288,6 +299,8 @@ def local_runs(directory=FULL):
         if (data["wpt"], data["stage"], data["sources"], data["parent"]) != (
                 PINS["wpt"], name, expected, parent):
             raise ValueError(f"Unexpected revision, sources or parent for {name}")
+        if parent and not follows(stages, entry, data["platform"], parent, platform):
+            raise ValueError(f"Out-of-order full run {run_name(entry)}")
         if parent and machine(data["platform"]) != machine(platform):
             raise ValueError("Different platforms in full runs")
         platform = data["platform"]
@@ -306,7 +319,7 @@ def local_runs(directory=FULL):
 def full_scores(nightly):
     runs = [("Servo nightly", nightly)]
     for entry, _, rows in local_runs():
-        name = entry["stage"]
+        name = run_name(entry)
         runs.append((f"Local [{name}](full/{name}.json.xz)", {t: row[0] for t, row in rows.items()}))
     return runs
 

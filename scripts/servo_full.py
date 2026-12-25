@@ -9,7 +9,8 @@ import subprocess
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
 from servo_score import (
-    FULL, PINS, ROOT, check_inventory, full_sources, local_runs, machine, reference, targets,
+    FULL, PINS, ROOT, SETUP, check_inventory, follows, full_sources, local_runs, machine, reference,
+    run_name, targets,
 )
 
 
@@ -28,12 +29,16 @@ def record(stage, paths, directory=FULL):
             history.append(entry)
     if not history and stage != "base":
         raise ValueError("Record the base run first")
-    if history and list(sources).index(stage) <= list(sources).index(history[-1]["stage"]):
-        raise ValueError(f"Out-of-order full run {stage}")
-
     current, host = read(paths, stage)
     check_inventory(current)
+    entry = {"stage": stage}
     if history:
+        # A repeat of a stage with another setup shows what the setup changes, on the same patches.
+        new = [key if host[key] is True else host[key] for key in SETUP if key in host and host[key] != platform.get(key)]
+        if stage == history[-1]["stage"] and new:
+            entry["build"] = "-".join(new)
+        if not follows(list(sources), entry, host, history[-1], platform):
+            raise ValueError(f"Out-of-order full run {stage}")
         if machine(platform) != machine(host):
             raise ValueError("Different platforms in full runs")
         same_urls(previous, current)
@@ -42,9 +47,9 @@ def record(stage, paths, directory=FULL):
         "wpt": PINS["wpt"], "platform": host, "stage": stage, "sources": sources[stage],
         "parent": history[-1] if history else None, "rows": delta,
     })
-    history.append({"stage": stage, "sha256": hashlib.sha256(raw).hexdigest()})
+    history.append({**entry, "sha256": hashlib.sha256(raw).hexdigest()})
     directory.mkdir(exist_ok=True)
-    with (directory / (stage + ".json.xz")).open("xb") as stream:
+    with (directory / (run_name(entry) + ".json.xz")).open("xb") as stream:
         stream.write(lzma.compress(raw, preset=3))
     index.write_text(json.dumps(history, indent=2) + "\n")
 
@@ -138,7 +143,7 @@ def main():
         print(*HEADER, sep="\n")
     previous = None
     for entry, _, rows in local_runs():
-        stage = entry["stage"]
+        stage = run_name(entry)
         if previous is not None:
             if args.summary:
                 print(summary(stage, previous, rows, priority))

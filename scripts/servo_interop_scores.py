@@ -22,7 +22,7 @@ import lzma
 from urllib.request import urlopen
 
 from servo_latest import API, fetch, newest
-from servo_score import BROWSERS, PINS, RESULTS
+from servo_score import BROWSERS, PINS, RESULTS, run_name
 
 SCORES = RESULTS / "interop-scores.json.xz"
 OFFICIAL = "https://wpt.fyi/static/interop-{}-stable.csv"
@@ -139,7 +139,7 @@ def load(data, full, path=SCORES):
     for entry, _, rows in full:
         scores = local_scores(rows)
         latest = {year: area_scores(scores, found) for year, found in years.items()}
-        runs.append({"name": entry["stage"], "scores": {year: year_score(found) for year, found in latest.items()}})
+        runs.append({"name": run_name(entry), "scores": {year: year_score(found) for year, found in latest.items()}})
     pinned = {**saved["pinned"], "local": latest}
     return {"checked": saved["checked"], "official": saved["official"], "nightlies": saved["nightlies"], "runs": runs,
             "years": {year: {"scores": {name: year_score(scores[year]) for name, scores in pinned.items()},
