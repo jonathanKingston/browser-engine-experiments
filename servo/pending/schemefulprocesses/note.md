@@ -1,0 +1,1 @@
+**Keep http and https pages in separate processes.** Servo named a process by its registered domain only, so the `http` and `https` pages of a domain shared one. A network attacker controls the first, and must not reach the second. Processes are now named by the site, which includes the scheme. [Checks](notes/site-isolation.md#http-and-https).

@@ -1,0 +1,1 @@
+**Read the orientation in older PNG files.** ImageMagick and ExifTool wrote Exif data as compressed text before PNG had a chunk for it, and other browsers read it. The size of that text is limited to one JPEG segment. Drop when upstream reads this data in the `png` crate.
