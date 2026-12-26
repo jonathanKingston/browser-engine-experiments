@@ -1,0 +1,315 @@
+Subject: [PATCH] servo: Convert the colors of Rec. 2020 and Display P3 video for canvas
+
+diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
+index 6c847458eb4716a1c721c14fa37846024fa6d0f9..ecf5152907e8e9befb6dd76c871861c801ffae01 100644
+--- a/components/media/backends/gstreamer/render.rs
++++ b/components/media/backends/gstreamer/render.rs
+@@ -7,12 +7,15 @@ use std::time::Duration;
+ 
+ use glib::prelude::*;
+ use gstreamer_video::prelude::*;
+-use gstreamer_video::{VideoColorMatrix, VideoColorRange, VideoFormat};
++use gstreamer_video::{
++    VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoColorimetry, VideoFormat,
++    VideoTransferFunction,
++};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_media_gstreamer_render::Render;
+ use servo_media_player::PlayerError;
+ use servo_media_player::context::PlayerGLContext;
+-use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData};
++use servo_media_player::video::{Buffer, VideoFrame, VideoFrameColors, VideoFrameData};
+ use yuv::{YuvBiPlanarImage, YuvConversionMode, YuvPlanarImage, YuvRange, YuvStandardMatrix};
+ 
+ #[cfg(any(
+@@ -200,6 +203,19 @@ impl GStreamerBuffer {
+     }
+ }
+ 
++/// What the colors of a frame are after its conversion to BGRA, which only looks at the matrix.
++fn frame_colors(colorimetry: &VideoColorimetry) -> VideoFrameColors {
++    match (colorimetry.primaries(), colorimetry.transfer()) {
++        // TODO: These need tone mapping.
++        (_, VideoTransferFunction::Smpte2084 | VideoTransferFunction::AribStdB67) => {
++            VideoFrameColors::Srgb
++        },
++        (VideoColorPrimaries::Smpteeg432, _) => VideoFrameColors::DisplayP3,
++        (VideoColorPrimaries::Bt2020, _) => VideoFrameColors::Rec2020,
++        _ => VideoFrameColors::Srgb,
++    }
++}
++
+ impl Buffer for GStreamerBuffer {
+     fn to_vec(&self) -> Option<VideoFrameData> {
+         let data = match self.frame.format() {
+@@ -254,6 +270,7 @@ impl GStreamerRender {
+                 info.height() as i32,
+                 Arc::new(GStreamerBuffer { frame }),
+             )
++            .map(|frame| frame.with_colors(frame_colors(&info.colorimetry())))
+         };
+         frame.map(|frame| frame.with_media_time(media_time))
+     }
+diff --git a/components/media/player/video.rs b/components/media/player/video.rs
+index b0db30a128f75647442957b84e804ead5138ae46..d00ddfcfea8a5f18f939a2c127dfd0d112956351 100644
+--- a/components/media/player/video.rs
++++ b/components/media/player/video.rs
+@@ -16,6 +16,17 @@ pub enum VideoFrameData {
+     OESTexture(u32),
+ }
+ 
++/// How to read the red, green and blue of a [`VideoFrame`].
++#[derive(Clone, Copy, Debug, Default, Eq, MallocSizeOf, PartialEq)]
++pub enum VideoFrameColors {
++    /// This includes Rec. 709, and what is not known.
++    #[default]
++    Srgb,
++    DisplayP3,
++    /// Without high dynamic range.
++    Rec2020,
++}
++
+ pub trait Buffer: Send + Sync + MallocSizeOf {
+     fn to_vec(&self) -> Option<VideoFrameData>;
+ }
+@@ -25,6 +36,7 @@ pub struct VideoFrame {
+     width: i32,
+     height: i32,
+     data: VideoFrameData,
++    colors: VideoFrameColors,
+     /// The position of the frame in the media, if the source of the frame has one.
+     media_time: Option<Duration>,
+     /// What a peer connection knows about it.
+@@ -41,6 +53,7 @@ impl VideoFrame {
+             width,
+             height,
+             data,
++            colors: VideoFrameColors::default(),
+             media_time: None,
+             received: None,
+             _buffer: buffer,
+@@ -60,6 +73,14 @@ impl VideoFrame {
+         self.received
+     }
+ 
++    pub fn with_colors(self, colors: VideoFrameColors) -> Self {
++        Self { colors, ..self }
++    }
++
++    pub fn colors(&self) -> VideoFrameColors {
++        self.colors
++    }
++
+     pub fn with_media_time(self, media_time: Option<Duration>) -> Self {
+         Self { media_time, ..self }
+     }
+diff --git a/components/pixels/color_space.rs b/components/pixels/color_space.rs
+index 6632f9b4373d41e28917a288fb443fb6fe256d24..f80d4c3486e24934cf8f5334de703b9ba389d6df 100644
+--- a/components/pixels/color_space.rs
++++ b/components/pixels/color_space.rs
+@@ -33,6 +33,14 @@ const DISPLAY_P3_TO_SRGB: [[f32; 3]; 3] = [
+     [-0.019_637_555, -0.078_636_05, 1.098_273_6],
+ ];
+ 
++/// Converts linear Rec. 2020 to linear Display P3.
++/// <https://drafts.csswg.org/css-color-4/#color-conversion-code>
++const REC2020_TO_DISPLAY_P3: [[f32; 3]; 3] = [
++    [1.343_578_3, -0.282_179_67, -0.061_398_58],
++    [-0.065_297_45, 1.075_787_9, -0.010_490_463],
++    [0.002_821_787, -0.019_598_495, 1.016_776_7],
++];
++
+ /// The transfer function of both sRGB and Display P3.
+ fn decode_transfer(value: f32) -> f32 {
+     if value <= 0.040_45 {
+@@ -107,6 +115,39 @@ impl PixelColorSpace {
+     }
+ }
+ 
++/// Convert opaque Rec. 2020 colors, whose first component is blue, to Display P3. Colors outside of
++/// Display P3 are clipped.
++pub fn convert_rec2020_to_display_p3(bgra: &mut [u8]) {
++    /// The inverse of the transfer function in table 4 of
++    /// <https://www.itu.int/rec/R-REC-BT.2020-2-201510-I/en>
++    fn decode_rec2020_transfer(value: f32) -> f32 {
++        const ALPHA: f32 = 1.099_296_8;
++        const BETA: f32 = 0.018_053_968;
++        if value < 4.5 * BETA {
++            value / 4.5
++        } else {
++            ((value + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
++        }
++    }
++
++    let decoded: [f32; 256] =
++        std::array::from_fn(|value| decode_rec2020_transfer(value as f32 / 255.0));
++    // Neighbors often have the same color.
++    let mut previous = ([0; 3], [0; 3]);
++    for pixel in bgra.as_chunks_mut::<4>().0 {
++        let source = [pixel[2], pixel[1], pixel[0]];
++        if source != previous.0 {
++            let linear = source.map(|component| decoded[component as usize]);
++            let converted = multiply(&REC2020_TO_DISPLAY_P3, linear).map(|component| {
++                ENCODED[(component.clamp(0.0, 1.0) * ENCODED_STEPS as f32).round() as usize]
++            });
++            previous = (source, converted);
++        }
++        let [red, green, blue] = previous.1;
++        pixel[..3].copy_from_slice(&[blue, green, red]);
++    }
++}
++
+ fn multiply(matrix: &[[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
+     matrix.map(|row| row[0] * vector[0] + row[1] * vector[1] + row[2] * vector[2])
+ }
+@@ -178,6 +219,20 @@ mod test {
+         }
+     }
+ 
++    #[test]
++    fn test_convert_rec2020() {
++        let mut pixels = vec![
++            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 136, 255,
++        ];
++        convert_rec2020_to_display_p3(&mut pixels);
++        assert_eq!(
++            pixels,
++            [
++                0, 0, 0, 255, 255, 255, 255, 255, 9, 0, 255, 255, 3, 0, 168, 255
++            ]
++        );
++    }
++
+     #[test]
+     fn test_convert_pixels() {
+         let mut pixels = vec![255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 128, 0, 0, 128];
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index ef4fae9bd3028391428f98df44d7d04b2b457899..2d88480800dc711284bade60869e5d045c9b97a0 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -40,7 +40,7 @@ use webrender_api::{
+     ImageDescriptor, ImageDescriptorFlags, ImageFormat as WebRenderImageFormat, ImageKey,
+ };
+ 
+-pub use crate::color_space::PixelColorSpace;
++pub use crate::color_space::{PixelColorSpace, convert_rec2020_to_display_p3};
+ pub use crate::default_image_codec::DefaultImageCodec;
+ use crate::default_image_codec::ImageFormat;
+ pub use crate::traits::ImageCodec;
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index a27fbf058ad9dc95d248cc1453ac332e547e4a84..9ff7eec9b597b1d8e6ab30b5c93e16512a0e2a2d 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -888,7 +888,7 @@ impl CanvasState {
+         dw: Option<f64>,
+         dh: Option<f64>,
+     ) {
+-        let Some(snapshot) = video.get_current_frame_data() else {
++        let Some(snapshot) = video.get_color_managed_frame_data() else {
+             return;
+         };
+ 
+@@ -1725,7 +1725,7 @@ impl CanvasState {
+                     return Ok(None);
+                 }
+ 
+-                video.get_current_frame_data().ok_or_else(|| {
++                video.get_color_managed_frame_data().ok_or_else(|| {
+                     Error::InvalidState(Some("Could not get video pixels".to_string()))
+                 })?
+             },
+diff --git a/components/script/dom/canvas/imagebitmap.rs b/components/script/dom/canvas/imagebitmap.rs
+index b0e64427aaae03808e3504603e683dd2e0418ce8..a0312c8f3913f8f19ca77669c8c29c004f9c775e 100644
+--- a/components/script/dom/canvas/imagebitmap.rs
++++ b/components/script/dom/canvas/imagebitmap.rs
+@@ -485,7 +485,11 @@ impl ImageBitmap {
+                 }
+ 
+                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
+-                let Some(snapshot) = video.get_current_frame_data() else {
++                let snapshot = match options.colorSpaceConversion {
++                    ColorSpaceConversion::Default => video.get_color_managed_frame_data(),
++                    ColorSpaceConversion::None => video.get_current_frame_data(),
++                };
++                let Some(snapshot) = snapshot else {
+                     p.reject_error(realm, Error::InvalidState(None));
+                     return p;
+                 };
+diff --git a/components/script/dom/html/embedded_content/htmlvideoelement.rs b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+index bab3648d0a3c53e51bd01220f9828dd040ccd030..8ead3516fa62262dcdf9286f8e2c8d82f76d480c 100644
+--- a/components/script/dom/html/embedded_content/htmlvideoelement.rs
++++ b/components/script/dom/html/embedded_content/htmlvideoelement.rs
+@@ -28,13 +28,16 @@ use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestI
+ use net_traits::{
+     CoreResourceThread, FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming,
+ };
+-use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
++use pixels::{
++    PixelColorSpace, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat,
++    convert_rec2020_to_display_p3,
++};
+ use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::error::{Error, ErrorResult, Fallible};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::GenericCallback;
+-use servo_media::player::video::VideoFrame;
++use servo_media::player::video::{VideoFrame, VideoFrameColors};
+ use servo_media::streams::live;
+ use servo_url::ServoUrl;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+@@ -260,7 +263,7 @@ impl HTMLVideoElement {
+ 
+     /// Gets the copy of the video frame at the current playback position,
+     /// if that is available, or else (e.g. when the video is seeking or buffering)
+-    /// its previous appearance, if any.
++    /// its previous appearance, if any. This has the colors of the video, marked as sRGB.
+     pub(crate) fn get_current_frame_data(&self) -> Option<Snapshot> {
+         let frame = self.htmlmediaelement.get_current_frame();
+         if frame.is_some() {
+@@ -290,6 +293,20 @@ impl HTMLVideoElement {
+         }
+     }
+ 
++    /// Like [`Self::get_current_frame_data`], but converts the colors to a color space of canvas.
++    pub(crate) fn get_color_managed_frame_data(&self) -> Option<Snapshot> {
++        let mut snapshot = self.get_current_frame_data()?;
++        let color_space = match self.last_frame.borrow().as_ref()?.colors() {
++            VideoFrameColors::Srgb => PixelColorSpace::Srgb,
++            VideoFrameColors::DisplayP3 => PixelColorSpace::DisplayP3,
++            VideoFrameColors::Rec2020 => {
++                convert_rec2020_to_display_p3(snapshot.as_raw_bytes_mut());
++                PixelColorSpace::DisplayP3
++            },
++        };
++        Some(snapshot.with_color_space(color_space))
++    }
++
+     #[cfg(feature = "webgpu")]
+     pub(crate) fn planar_video_for_webgpu(
+         &self,
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index c7924850f4c5dd8b7f68b1d8daf8b70b7165065d..029d0b83479946dce52b88478fb304ea938853bd 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -1087,9 +1087,19 @@ impl WebGLRenderingContext {
+                     )));
+                 }
+ 
+-                let Some(snapshot) = video.get_current_frame_data() else {
++                let convert = self
++                    .texture_unpacking_settings
++                    .get()
++                    .contains(TextureUnpacking::CONVERT_COLORSPACE);
++                let snapshot = if convert {
++                    video.get_color_managed_frame_data()
++                } else {
++                    video.get_current_frame_data()
++                };
++                let Some(mut snapshot) = snapshot else {
+                     return Ok(None);
+                 };
++                snapshot.convert_color_space(PixelColorSpace::Srgb);
+ 
+                 let snapshot = snapshot.into_shared();
+                 let size = snapshot.size().cast();

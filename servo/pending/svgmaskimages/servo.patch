@@ -1,0 +1,728 @@
+Subject: [PATCH] servo: Mask SVG elements with images
+
+diff --git a/components/config/compat/compat_svg_failed_mask_ignored_enabled.md b/components/config/compat/compat_svg_failed_mask_ignored_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d601a82599938b08bd2966c260af0b78914ea5f
+--- /dev/null
++++ b/components/config/compat/compat_svg_failed_mask_ignored_enabled.md
+@@ -0,0 +1,2 @@
++Show an SVG element whose only mask layer is an image that failed to load, as WPT expects.
++CSS Masking treats such an image as transparent, which hides the element.
+diff --git a/components/script/dom/svg/drawnstyle.rs b/components/script/dom/svg/drawnstyle.rs
+index 72feafb0f8955f1c61eccc6f2d43bf7e2fed788d..cbea2e1570bff6f52939b8abed85e315e92ce5b7 100644
+--- a/components/script/dom/svg/drawnstyle.rs
++++ b/components/script/dom/svg/drawnstyle.rs
+@@ -281,7 +281,7 @@ fn color(style: &ComputedValues, color: &Color) -> String {
+ }
+ 
+ /// A reference to an element in the image, which has the same ID as in the page.
+-fn fragment_reference(url: &ComputedUrl) -> Option<String> {
++pub(super) fn fragment_reference(url: &ComputedUrl) -> Option<String> {
+     let id = percent_decode_str(url.url()?.fragment()?)
+         .decode_utf8()
+         .ok()?;
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index 3adce0023cccf7ae8e670d51ed27c96d2b029433..740fcf654fa19da7ad8a703ef5d1d29d40cbe6fa 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -29,6 +29,7 @@ mod matrix;
+ mod motion;
+ mod overlap;
+ 
++pub(super) use self::bounds::BoundsType;
+ pub use self::bounds::svg_style_matrix;
+ pub(super) use self::hit_test::MAX_USE_DEPTH;
+ pub(super) use self::matrix::{MatrixTarget, layout_view_box};
+diff --git a/components/script/dom/svg/geometry/bounds.rs b/components/script/dom/svg/geometry/bounds.rs
+index 2e1095e34c618e04e3e23dc673e6cc8fc9fcfa31..1ea334b7d71484e312815fd0d59e4194343525ae 100644
+--- a/components/script/dom/svg/geometry/bounds.rs
++++ b/components/script/dom/svg/geometry/bounds.rs
+@@ -97,7 +97,7 @@ struct StrokeBounds {
+ 
+ /// The parts of a shape that a bounding box contains.
+ #[derive(Clone, Copy, PartialEq)]
+-pub(super) enum BoundsType {
++pub(in crate::dom::svg) enum BoundsType {
+     Fill,
+     Stroke,
+ }
+@@ -204,7 +204,7 @@ impl SVGElement {
+         self.element_by_fragment(no_gc, value.trim().strip_prefix('#')?)
+     }
+ 
+-    pub(super) fn element_by_fragment(
++    pub(in crate::dom::svg) fn element_by_fragment(
+         &self,
+         no_gc: &NoGC,
+         fragment: &str,
+@@ -651,7 +651,7 @@ impl SVGGraphicsElement {
+                 })
+     }
+ 
+-    pub(super) fn object_bounds_with_style(
++    pub(in crate::dom::svg) fn object_bounds_with_style(
+         &self,
+         no_gc: &NoGC,
+         style: Option<&ComputedValues>,
+diff --git a/components/script/dom/svg/maskimages.rs b/components/script/dom/svg/maskimages.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..060abc0a2167cc5f15ced347efc657098e114b32
+--- /dev/null
++++ b/components/script/dom/svg/maskimages.rs
+@@ -0,0 +1,514 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The renderer can only mask an element with one `mask` element. For other mask layers, the
++//! image gets a `mask` element with the same effect.
++//! <https://drafts.csswg.org/css-masking-1/#positioned-masks>
++
++use app_units::Au;
++use html5ever::{LocalName, QualName, local_name, ns};
++use js::context::{JSContext, NoGC};
++use kurbo::Rect;
++use layout_api::image_tiles::{NaturalImageSize, get_cyclic, layout_tiles};
++use net_traits::image_cache::Image as CachedImage;
++use servo_config::compat;
++use style::attr::AttrValue;
++use style::computed_values::mask_clip::single_value::T as Clip;
++use style::computed_values::mask_origin::single_value::T as Origin;
++use style::properties::ComputedValues;
++use style::values::computed::Image;
++use style::values::computed::url::ComputedUrl;
++use style::values::specified::svg::{MaskComposite, MaskMode};
++use webrender_api::units::{LayoutPoint, LayoutRect};
++
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::document::Document;
++use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::svg::animation::override_image_style;
++use crate::dom::svg::drawnstyle::fragment_reference;
++use crate::dom::svg::geometry::BoundsType;
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgimageelement::encode_image;
++use crate::dom::svg::svgmaskelement::SVGMaskElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
++use crate::dom::window::MaskImage;
++
++/// What a mask layer shows.
++enum Layer {
++    /// Nothing, which hides the masked element.
++    Transparent,
++    /// An image that failed to load, which is also transparent.
++    Failed,
++    /// A reference to a `mask` element.
++    Element(String),
++    Image {
++        url: String,
++        /// Whether the image has to fill its tile, whatever its ratio.
++        stretches: bool,
++        tiles: Tiles,
++    },
++}
++
++/// The tiles of an image, in user units.
++struct Tiles {
++    /// The part of the painting area with tiles.
++    area: Rect,
++    /// The first tile.
++    tile: Rect,
++    /// The distance between the starts of two tiles.
++    stride: (f64, f64),
++}
++
++/// The reference boxes of an element, in its user units.
++struct Boxes {
++    fill: Rect,
++    stroke: Rect,
++    view: Rect,
++}
++
++impl Boxes {
++    fn new(no_gc: &NoGC, element: &SVGGraphicsElement, style: &ComputedValues) -> Self {
++        let bounds = |bounds_type| {
++            element
++                .object_bounds_with_style(no_gc, Some(style), bounds_type)
++                .filter(Rect::is_finite)
++                .unwrap_or_default()
++        };
++        let (width, height) = element
++            .upcast::<SVGElement>()
++            .animation_viewport_size(no_gc);
++        Self {
++            fill: bounds(BoundsType::Fill),
++            stroke: bounds(BoundsType::Stroke),
++            view: Rect::new(0., 0., f64::from(width), f64::from(height)),
++        }
++    }
++
++    /// > For SVG elements without associated CSS layout box, the values content-box, padding-box
++    /// > and border-box compute to fill-box.
++    fn origin(&self, origin: &Origin) -> Rect {
++        match origin {
++            Origin::StrokeBox => self.stroke,
++            Origin::ViewBox => self.view,
++            _ => self.fill,
++        }
++    }
++
++    /// > For SVG elements without associated CSS layout box, the used values for content-box and
++    /// > padding-box compute to fill-box and for border-box compute to stroke-box.
++    fn clip(&self, clip: &Clip) -> Rect {
++        match clip {
++            Clip::ContentBox | Clip::PaddingBox | Clip::FillBox => self.fill,
++            Clip::ViewBox => self.view,
++            Clip::NoClip => self.everything(),
++            _ => self.stroke,
++        }
++    }
++
++    /// What the element can draw. Markers can reach out of the stroke.
++    fn everything(&self) -> Rect {
++        self.stroke.union(self.view)
++    }
++}
++
++/// Creates the elements of a mask.
++struct MaskBuilder<'a> {
++    document: &'a Document,
++    /// Starts the IDs.
++    id: String,
++    /// The area of the mask.
++    region: Rect,
++    /// The bounding box of the masked element.
++    object: Rect,
++    /// The elements that others refer to.
++    resources: Vec<DomRoot<Element>>,
++}
++
++fn rect_attributes(rect: Rect) -> Vec<(&'static str, String)> {
++    vec![
++        ("x", rect.x0.to_string()),
++        ("y", rect.y0.to_string()),
++        ("width", rect.width().to_string()),
++        ("height", rect.height().to_string()),
++    ]
++}
++
++impl MaskBuilder<'_> {
++    fn element(
++        &self,
++        cx: &mut JSContext,
++        name: LocalName,
++        attributes: Vec<(&'static str, String)>,
++        children: &[DomRoot<Element>],
++    ) -> DomRoot<Element> {
++        let element = Element::create(
++            cx,
++            QualName::new(None, ns!(svg), name),
++            None,
++            self.document,
++            ElementCreator::ScriptCreated,
++            CustomElementCreationMode::Asynchronous,
++            None,
++        );
++        for (name, value) in attributes {
++            let value = if name == "id" {
++                AttrValue::from_atomic(value)
++            } else {
++                value.into()
++            };
++            element.set_attribute(cx, &LocalName::from(name), value);
++        }
++        for child in children {
++            let _ = element.upcast::<Node>().AppendChild(cx, child.upcast());
++        }
++        element
++    }
++
++    /// Add a `mask` element that covers the area, and return a reference to it.
++    fn mask(
++        &mut self,
++        cx: &mut JSContext,
++        mask_type: &str,
++        children: &[DomRoot<Element>],
++    ) -> String {
++        let id = format!("{}-{}", self.id, self.resources.len());
++        let mut attributes = rect_attributes(self.region);
++        attributes.extend([
++            ("id", id.clone()),
++            ("maskUnits", "userSpaceOnUse".to_owned()),
++            ("mask-type", mask_type.to_owned()),
++        ]);
++        let mask = self.element(cx, local_name!("mask"), attributes, children);
++        self.resources.push(mask);
++        format!("url(#{id})")
++    }
++
++    /// The whole area in one color.
++    fn fill(&self, cx: &mut JSContext, color: &str, mask: Option<&str>) -> DomRoot<Element> {
++        let mut attributes = rect_attributes(self.region);
++        attributes.push(("fill", color.to_owned()));
++        attributes.extend(mask.map(|mask| ("mask", mask.to_owned())));
++        self.element(cx, local_name!("rect"), attributes, &[])
++    }
++
++    /// The elements, seen through a mask.
++    fn masked(
++        &self,
++        cx: &mut JSContext,
++        mask: &str,
++        children: &[DomRoot<Element>],
++    ) -> DomRoot<Element> {
++        let attributes = vec![("mask", mask.to_owned())];
++        self.element(cx, local_name!("g"), attributes, children)
++    }
++
++    /// A mask that hides what another one shows.
++    fn inverted(&mut self, cx: &mut JSContext, mask: &str) -> String {
++        let children = [
++            self.fill(cx, "white", None),
++            self.fill(cx, "black", Some(mask)),
++        ];
++        self.mask(cx, "luminance", &children)
++    }
++
++    /// The content of a layer, which only counts with its alpha.
++    fn layer(
++        &mut self,
++        cx: &mut JSContext,
++        layer: Layer,
++        mode: MaskMode,
++    ) -> Option<DomRoot<Element>> {
++        let content = match layer {
++            Layer::Transparent | Layer::Failed => return None,
++            Layer::Element(reference) => {
++                // The element can refer to the bounding box. The stroke fills the rest.
++                let reach = (self.object.x0 - self.region.x0)
++                    .max(self.object.y0 - self.region.y0)
++                    .max(self.region.x1 - self.object.x1)
++                    .max(self.region.y1 - self.object.y1)
++                    .max(0.);
++                let mut attributes = rect_attributes(self.object);
++                attributes.extend([
++                    ("fill", "white".to_owned()),
++                    ("stroke", "white".to_owned()),
++                    ("stroke-width", (2. * reach.ceil()).to_string()),
++                    ("mask", reference),
++                ]);
++                // It has its own mode.
++                return Some(self.element(cx, local_name!("rect"), attributes, &[]));
++            },
++            Layer::Image {
++                url,
++                stretches,
++                tiles,
++            } => {
++                let mut attributes = vec![
++                    ("width", tiles.tile.width().to_string()),
++                    ("height", tiles.tile.height().to_string()),
++                    ("href", url),
++                ];
++                if stretches {
++                    attributes.push(("preserveAspectRatio", "none".to_owned()));
++                }
++                let image = self.element(cx, local_name!("image"), attributes, &[]);
++                let id = format!("{}-{}", self.id, self.resources.len());
++                let attributes = vec![
++                    ("id", id.clone()),
++                    ("patternUnits", "userSpaceOnUse".to_owned()),
++                    ("x", tiles.tile.x0.to_string()),
++                    ("y", tiles.tile.y0.to_string()),
++                    ("width", tiles.stride.0.to_string()),
++                    ("height", tiles.stride.1.to_string()),
++                ];
++                let pattern = self.element(cx, local_name!("pattern"), attributes, &[image]);
++                self.resources.push(pattern);
++                let mut attributes = rect_attributes(tiles.area);
++                attributes.push(("fill", format!("url(#{id})")));
++                self.element(cx, local_name!("rect"), attributes, &[])
++            },
++        };
++        if mode != MaskMode::Luminance {
++            return Some(content);
++        }
++        let mask = self.mask(cx, "luminance", &[content]);
++        Some(self.fill(cx, "white", Some(&mask)))
++    }
++
++    /// Combine a layer with the ones below it.
++    /// <https://drafts.csswg.org/css-masking-1/#the-mask-composite>
++    fn composite(
++        &mut self,
++        cx: &mut JSContext,
++        layer: Option<DomRoot<Element>>,
++        below: Vec<DomRoot<Element>>,
++        composite: MaskComposite,
++    ) -> Vec<DomRoot<Element>> {
++        let Some(layer) = layer else {
++            return if composite == MaskComposite::Intersect || composite == MaskComposite::Subtract
++            {
++                Vec::new()
++            } else {
++                below
++            };
++        };
++        if below.is_empty() {
++            return if composite == MaskComposite::Intersect {
++                Vec::new()
++            } else {
++                vec![layer]
++            };
++        }
++        match composite {
++            MaskComposite::Add => below.into_iter().chain([layer]).collect(),
++            MaskComposite::Intersect => {
++                let below = self.mask(cx, "alpha", &below);
++                vec![self.masked(cx, &below, &[layer])]
++            },
++            MaskComposite::Subtract => {
++                let below = self.mask(cx, "alpha", &below);
++                let outside = self.inverted(cx, &below);
++                vec![self.masked(cx, &outside, &[layer])]
++            },
++            // Exact for opaque and transparent masks, and close otherwise.
++            MaskComposite::Exclude => {
++                let below = self.mask(cx, "alpha", &below);
++                let layer = self.mask(cx, "alpha", &[layer]);
++                let outside_below = self.inverted(cx, &below);
++                let outside_layer = self.inverted(cx, &layer);
++                let layer = self.fill(cx, "white", Some(&layer));
++                let below = self.fill(cx, "white", Some(&below));
++                vec![
++                    self.masked(cx, &outside_below, &[layer]),
++                    self.masked(cx, &outside_layer, &[below]),
++                ]
++            },
++        }
++    }
++}
++
++impl SVGSVGElement {
++    /// Give the copy of an element a `mask` element with the effect of its mask layers, if they
++    /// need one, and return what the image needs for it.
++    pub(super) fn apply_mask_images(
++        &self,
++        cx: &mut JSContext,
++        original: &SVGGraphicsElement,
++        copy: &Element,
++        style: &ComputedValues,
++        index: usize,
++    ) -> Vec<DomRoot<Node>> {
++        let svg = style.get_svg();
++        let images = &*svg.mask_image.0;
++        // TODO: Draw gradients and the other images too.
++        let is_supported = |image: &Image| match image {
++            Image::None => true,
++            Image::Url(url) => url.is_fragment() || image_url(url).is_some(),
++            _ => false,
++        };
++        let is_drawn = |image: &Image| !matches!(image, Image::None);
++        let needs_element = match images {
++            [Image::Url(url)] => !url.is_fragment(),
++            _ => images.iter().any(is_drawn),
++        };
++        if !needs_element || !images.iter().all(is_supported) {
++            return Vec::new();
++        }
++
++        let boxes = Boxes::new(cx.no_gc(), original, style);
++        let mut region: Option<Rect> = None;
++        let mut layers = Vec::with_capacity(images.len());
++        for (index, image) in images.iter().enumerate() {
++            let layer = match image {
++                Image::Url(url) if url.is_fragment() => {
++                    let refers_to_mask = url
++                        .url()
++                        .and_then(|url| url.fragment())
++                        .and_then(|fragment| {
++                            original
++                                .upcast::<SVGElement>()
++                                .element_by_fragment(cx.no_gc(), fragment)
++                        })
++                        .is_some_and(|element| element.is::<SVGMaskElement>());
++                    fragment_reference(url)
++                        .filter(|_| refers_to_mask)
++                        .map_or(Layer::Transparent, Layer::Element)
++                },
++                Image::Url(url) => self.image_layer(cx, url, style, &boxes, index),
++                _ => Layer::Transparent,
++            };
++            let area = match &layer {
++                Layer::Transparent | Layer::Failed => None,
++                Layer::Element(_) => Some(boxes.everything()),
++                Layer::Image { tiles, .. } => Some(tiles.area),
++            };
++            region = match (region, area) {
++                (Some(region), Some(area)) => Some(region.union(area)),
++                (region, area) => region.or(area),
++            };
++            layers.push(layer);
++        }
++        // The specification hides the element. Other browsers only do that with several layers.
++        if matches!(layers[..], [Layer::Failed]) && compat!(compat_svg_failed_mask_ignored_enabled)
++        {
++            return Vec::new();
++        }
++
++        let mut builder = MaskBuilder {
++            document: &copy.owner_document(),
++            id: format!("{}-mask-{index}", self.uuid()),
++            region: region.unwrap_or_default(),
++            object: boxes.fill,
++            resources: Vec::new(),
++        };
++        let mut content = Vec::new();
++        let count = layers.len();
++        for (index, layer) in layers.into_iter().enumerate().rev() {
++            let layer = builder.layer(cx, layer, *get_cyclic(&svg.mask_mode.0, index));
++            // > All mask layers below the current mask layer must be composited before
++            // > applying the compositing operation for the current mask layer.
++            // The bottom layer has nothing below it.
++            let composite = if index + 1 == count {
++                MaskComposite::Add
++            } else {
++                *get_cyclic(&svg.mask_composite.0, index)
++            };
++            content = builder.composite(cx, layer, content, composite);
++        }
++        let mask = builder.mask(cx, "alpha", &content);
++        override_image_style(cx, copy, &format!("mask: {mask} !important;"));
++        builder.resources.into_iter().map(DomRoot::upcast).collect()
++    }
++
++    fn image_layer(
++        &self,
++        cx: &mut JSContext,
++        url: &ComputedUrl,
++        style: &ComputedValues,
++        boxes: &Boxes,
++        index: usize,
++    ) -> Layer {
++        let image = match self.owner_window().load_mask_image(cx, self, url) {
++            MaskImage::Loaded(image) => image,
++            MaskImage::Loading => return Layer::Transparent,
++            MaskImage::Failed => return Layer::Failed,
++        };
++        // Lengths in the style have the zoom.
++        let zoom = f64::from(style.effective_zoom.value());
++        let length = |length: f32| Au::from_f32_px(style.effective_zoom.zoom(length));
++        let natural_size = match &image {
++            CachedImage::Raster(image) => {
++                let size = image.natural_size();
++                let (width, height) = (size.width as f32, size.height as f32);
++                NaturalImageSize {
++                    width: Some(length(width)),
++                    height: Some(length(height)),
++                    ratio: (width > 0. && height > 0.).then(|| width / height),
++                }
++            },
++            CachedImage::Vector(image) => NaturalImageSize {
++                width: image.metadata.natural_width.map(length),
++                height: image.metadata.natural_height.map(length),
++                ratio: image.metadata.natural_ratio,
++            },
++        };
++        let zoomed = |rect: Rect| {
++            LayoutRect::new(
++                LayoutPoint::new((rect.x0 * zoom) as f32, (rect.y0 * zoom) as f32),
++                LayoutPoint::new((rect.x1 * zoom) as f32, (rect.y1 * zoom) as f32),
++            )
++        };
++        let unzoomed = |rect: LayoutRect| {
++            Rect::new(
++                f64::from(rect.min.x) / zoom,
++                f64::from(rect.min.y) / zoom,
++                f64::from(rect.max.x) / zoom,
++                f64::from(rect.max.y) / zoom,
++            )
++        };
++        let svg = style.get_svg();
++        let painting_area = zoomed(boxes.clip(get_cyclic(&svg.mask_clip.0, index)));
++        let Some((bounds, tile_size, tile_spacing, _)) = layout_tiles(
++            get_cyclic(&svg.mask_size.0, index),
++            get_cyclic(&svg.mask_repeat.0, index),
++            get_cyclic(&svg.mask_position_x.0, index),
++            get_cyclic(&svg.mask_position_y.0, index),
++            painting_area,
++            zoomed(boxes.origin(get_cyclic(&svg.mask_origin.0, index))),
++            natural_size,
++        ) else {
++            return Layer::Transparent;
++        };
++        let Some(area) = bounds.intersection(&painting_area) else {
++            return Layer::Transparent;
++        };
++        let stretches = matches!(image, CachedImage::Raster(_));
++        let Some(url) = encode_image(&self.owner_window(), image, false) else {
++            return Layer::Transparent;
++        };
++        let stride = tile_size + tile_spacing;
++        Layer::Image {
++            url,
++            stretches,
++            tiles: Tiles {
++                area: unzoomed(area),
++                tile: unzoomed(LayoutRect::from_origin_and_size(bounds.min, tile_size)),
++                stride: (
++                    f64::from(stride.width) / zoom,
++                    f64::from(stride.height) / zoom,
++                ),
++            },
++        }
++    }
++}
++
++/// The URL of an image. One with a fragment can refer to a `mask` element in another file.
++fn image_url(url: &ComputedUrl) -> Option<&url::Url> {
++    url.url()
++        .map(|url| &**url)
++        .filter(|url| url.fragment().is_none() || url.scheme() == "data")
++}
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index 998f2191211580d2c61aadb76c02b046a0a03b5c..a51f3f0ab18b5cbcacde5dd32f489e18d9f74399 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -10,6 +10,7 @@ mod filter;
+ pub(crate) mod foreignobjectimage;
+ mod geometry;
+ mod layers;
++mod maskimages;
+ mod numeric;
+ mod objectlist;
+ mod outline;
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 96f8b88ee8cfeed3183c8912686f9c294e04cfbe..5a8d19de696f295c316e054029a9175612555bbd 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -624,6 +624,7 @@ impl SVGSVGElement {
+                     )
+                 });
+         let mut outlines = Vec::new();
++        let mut clones = Vec::new();
+         let mut use_styles = Vec::new();
+         // The detached image sees its own stylesheets, but not rules from
+         // the surrounding document. Read the already computed styles in
+@@ -701,6 +702,10 @@ impl SVGSVGElement {
+                 strip_from_image(cx, element, &name);
+                 continue;
+             }
++            if let Some(graphics) = original.downcast::<SVGGraphicsElement>() {
++                let index = clones.len();
++                clones.extend(self.apply_mask_images(cx, graphics, element, &style, index));
++            }
+             // Links refer to elements by the same ID in the copy already. A shape or a box
+             // can also come from an animation or a stylesheet outside of the image.
+             let clip_path = style.slow_clone_clip_path();
+@@ -813,7 +818,6 @@ impl SVGSVGElement {
+ 
+         // Referenced content can contain text or refer to further elements.
+         let mut referenced = Vec::new();
+-        let mut clones = Vec::new();
+         let mut next_clone = 0;
+         let mut subtree = DomRoot::from_ref(root_node);
+         loop {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 5acf86782b5ca110101ab5ec7bcaf695366bcee5..459e4eb64c229c25ca66e9c7055f156a058bb4a5 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -59,14 +59,15 @@ use layout_api::{
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+     SVGStyleChange, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent,
+     ScrollSnapPreferences, ScrollTimelineGeometry, SegmentGranularity, TextSegmentQuery,
+-    TrustedNodeAddress, ViewTransitionElement, combine_id_with_fragment_type,
++    TrustedNodeAddress, ViewTransitionElement, anonymous_image_request_for_url,
++    combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+ use net_traits::image_cache::{
+-    ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
+-    ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
+-    RasterizationSize,
++    Image, ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageCacheResult,
++    ImageLoadListener, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
++    PendingImageResponse, RasterizationCompleteResponse, RasterizationSize,
+ };
+ use net_traits::request::{
+     InternalRequest, Origin, Referrer, RequestClient, UpgradeInsecureNavigations,
+@@ -121,6 +122,7 @@ use style::servo::selector_parser::HighlightNameSelector;
+ use style::str::HTML_SPACE_CHARACTERS;
+ use style::stylesheets::container_rule::ContainerConditions;
+ use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
++use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{ScrollBehavior as ComputedScrollBehavior, Zoom};
+ use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+@@ -353,6 +355,13 @@ struct PendingLayoutImageAncillaryData {
+     load_blocker: DomRefCell<Option<LoadBlocker>>,
+ }
+ 
++/// The state of the image of a mask layer.
++pub(crate) enum MaskImage {
++    Loaded(Image),
++    Loading,
++    Failed,
++}
++
+ #[dom_struct]
+ pub(crate) struct Window {
+     globalscope: GlobalScope,
+@@ -1052,6 +1061,52 @@ impl Window {
+         }
+     }
+ 
++    /// The image of a mask layer of an element in this `svg` element. If it has not loaded yet,
++    /// load it, and then draw the `svg` element again.
++    pub(crate) fn load_mask_image(
++        &self,
++        cx: &mut JSContext,
++        svg: &SVGSVGElement,
++        url: &ComputedUrl,
++    ) -> MaskImage {
++        let request = anonymous_image_request_for_url(url);
++        let Some(url) = url.url().map(|url| ServoUrl::from(url.clone())) else {
++            return MaskImage::Failed;
++        };
++        let document = svg.owner_document();
++        let origin = document.origin().immutable().clone();
++        let status =
++            self.image_cache()
++                .get_image_status_for_request(url.clone(), &origin, request.clone());
++        let (id, state) = match status {
++            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
++                image, ..
++            }) => return MaskImage::Loaded(image),
++            ImageCacheResult::FailedToLoadOrDecode => return MaskImage::Failed,
++            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
++            ImageCacheResult::Pending(id) => (id, PendingImageState::PendingResponse),
++            ImageCacheResult::ReadyForRequest(id) => {
++                (id, PendingImageState::Unrequested(url, request))
++            },
++        };
++        let image = PendingImage {
++            state,
++            node: svg.upcast::<Node>().to_opaque().into(),
++            id,
++            origin,
++            destination: LayoutImageDestination::BoxTreeConstruction,
++            is_internal_request: InternalRequest::No,
++        };
++        self.handle_pending_images_post_reflow(cx, vec![image], vec![], vec![], false);
++        let svg = Trusted::new(svg);
++        self.register_image_cache_listener(id, move |response, cx| {
++            if !matches!(response.response, ImageResponse::MetadataLoaded(_)) {
++                svg.root().invalidate_animated_image(cx.no_gc());
++            }
++        });
++        MaskImage::Loading
++    }
++
+     fn pending_layout_image_notification(
+         &self,
+         cx: &mut JSContext,

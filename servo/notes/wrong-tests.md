@@ -2,9 +2,10 @@
 
 Safari passes 558 pages that patched Servo fails at stage 2,978, `avifsignature`, with separate processes and without tentative tests. We compared the suspicious ones with their specifications.
 
-- 25 pages have a mistake in the test or its reference. [`wrong-tests.patch`](wrong-tests.patch) has a draft fix for each.
+- 34 pages have a mistake in the test or its reference. [`wrong-tests.patch`](wrong-tests.patch) has a fix for each. WPT has already corrected two of them, `update-recovery` and `response-consume`, after the revision that we use.
 - 39 test262 pages fail because of WPT's wrapper. [`unhandledrejections.patch`](../harness/README.md#unhandled-rejections-in-test262) covers them.
 - 15 pages test something that the specification leaves open, or where we have no fix.
+- 8 more pages have a mistake but aren't among the 558. The patch covers them too. See [Outside the 558](#outside-the-558).
 
 Nothing here has been sent to WPT. The scores use the unmodified tests.
 
@@ -38,14 +39,28 @@ git -C <WPT checkout> apply <this repository>/servo/notes/wrong-tests.patch
 | `text-overflow-with-selection` | The text says that everything is selected, but the reference leaves out the ellipsis. | [CSS Overflow](https://drafts.csswg.org/css-overflow-3/#text-overflow) | Select the ellipsis too |
 | `appearance-invalidate-author-styling-001-ref` | It fails if a plain text field looks the same with and without `appearance: none`. No rule says that they must differ. | [CSS UI](https://drafts.csswg.org/css-ui-4/#appearance-switching) | Remove the check |
 | `15.9.5.43-0-8`, `-9` and `-10` (test262) | They apply the time zone offset of 1970 to the year -271821. London was on summer time in January 1970, so they fail on a computer set to London time. | [ECMAScript](https://tc39.es/ecma262/#sec-time-zone-offset-strings) | Take the offset near the tested date |
+| `controlled-dedicatedworker-postMessage` (service workers) | Its service worker waits for `clients.get()` before it answers the request for a worker's script. That call waits until the worker is ready, which needs the script. | [Service Workers](https://w3c.github.io/ServiceWorker/#clients-get) | Answer first |
+| `update-recovery` (service workers) | It wants no `load` event from an `iframe` whose request failed. HTML shows an error page there, and that page loads. | [HTML](https://html.spec.whatwg.org/multipage/document-lifecycle.html#read-ua-inline) | WPT's own: wait for `load` |
+| `static-router-mutiple-conditions` | It waits for `load` on a style sheet sent as `text/plain`. In a page with a doctype, that is an `error`. | [HTML](https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet) | Accept either event |
+| `response-consume` | It wants a blob's type in lower case, with `charset=utf-8`. The value of a parameter keeps its case. | [Fetch](https://fetch.spec.whatwg.org/#dom-body-blob) | WPT's own: expect `UTF-8` |
+| `client-url-creation-url` | The `iframe` sends its message while it loads, and the page only starts to listen after the load. | [HTML](https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps) | Send it on `load` |
+| `sandbox-empty` (CSP) | The file with the `sandbox` header has the wrong name, so the server never sends it. The frame runs its script, and the test passes only if the `load` event beats the message. | [CSP](https://w3c.github.io/webappsec-csp/#directive-sandbox) | Rename the file |
+| `javascript-url-security-check-same-origin-domain` | It looks at the new document when the script's message arrives. The document replaces the old one some time later. | [HTML](https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url) | Wait for `load` too |
+| `roles-dynamic-switch` | One check asks for the role of an element that is no longer in the document. WPT's `testdriver` can't point to it and asks for the role of `html` instead. | none needed | Remove that check |
+| `pointerevent_touch-action-svg-none-test_touch` | It touches the center of the part of an SVG that is inside the window. The box around the SVG is smaller, so in an 800x600 window the touch lands on that box's scrollbar, which may scroll. | [Pointer Events](https://w3c.github.io/pointerevents/) | Touch the center of the box, which the SVG covers |
 
 The rules for `cssStyleValue-cssom`, `text-overflow-with-selection` and `appearance-invalidate-author-styling-001-ref` are less strict than the others, so those fixes are more a matter of judgment.
 
 ## Results
 
-Before the patch, a Linux build of the stage failed 21 of the 25 pages. The three test262 pages pass there, because the container uses UTC. They pass with the patch in Node.js under UTC and the time zones of London, Berlin, New York and Tokyo. The original ones fail under London time. The runner didn't pick up `appearance-invalidate-author-styling-001-ref`, and with the patch it is no longer a test.
+Before the patch, a Linux build of the stage failed 30 of the 34 pages. The three test262 pages pass there, because the container uses UTC. They pass with the patch in Node.js under UTC and the time zones of London, Berlin, New York and Tokyo. The original ones fail under London time. The runner didn't pick up `appearance-invalidate-author-styling-001-ref`, and with the patch it is no longer a test.
 
-With the patch, Servo passes all 21. We ran the same pages in Chrome 159.0.8154.112 and Firefox 164.0a1. Changes there:
+With the patch, Servo passes 28 of the 30. The other two then fail because of Servo:
+
+- `controlled-dedicatedworker-postMessage`: judging from its code, `clients.get()` answers with `undefined` while the script of a new worker loads. It should wait.
+- `response-consume`: the type of a blob made from form data has a space before `boundary`. [Serializing a MIME type](https://mimesniff.spec.whatwg.org/#serialize-a-mime-type) leaves it out.
+
+We ran the same pages in Chrome 159.0.8154.112 and Firefox 164.0a1. For `update-recovery` and `response-consume`, the results of the original test come from WPT's published runs. Changes there:
 
 | Page | Starts to pass | Stops passing |
 | --- | --- | --- |
@@ -58,8 +73,33 @@ With the patch, Servo passes all 21. We ran the same pages in Chrome 159.0.8154.
 | `first-line-first-letter-pseudo-elements-002` | Chrome | Firefox |
 | `sideways-inline-002` | Chrome, Firefox | none |
 | `text-overflow-with-selection` | none | Firefox |
+| `update-recovery` | Chrome, Firefox | none |
+| `response-consume` | none | Chrome |
+| `client-url-creation-url` | Firefox | none |
+| `roles-dynamic-switch` | Chrome | none |
 
 `stroke-color-interpolation` has the same wrong color, and the patch corrects it. Servo fails it for another reason: it doesn't support the property yet.
+
+`controlled-iframe-postMessage` shares its service worker with `controlled-dedicatedworker-postMessage`. Chrome passes it with the patch and fails it without. `sandbox-last-directive-csp` also has a header file with the wrong name. We left it alone, because every browser passes it.
+
+## Outside the 558
+
+Other threads came across these. Some are tentative tests, which the 558 leave out. Safari fails the others.
+
+| Page | What is wrong | Rule | Draft fix |
+| --- | --- | --- | --- |
+| `RTCEncodedAudioFrame-constructor` and `RTCEncodedVideoFrame-constructor` (tentative) | They edit the text of an offer before `setLocalDescription()`, which has to reject an edited offer. | [WebRTC](https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription) | Ask for the header extension with `setHeaderExtensionsToNegotiate()` |
+| `SpeechSynthesis-pause-resume` (tentative) | It wants `paused` to change some time after `pause()` returns. Its own comment says that the timing isn't defined. | [Web Speech](https://webaudio.github.io/web-speech-api/#dom-speechsynthesis-pause) | Remove the two checks |
+| `pointerevent_touch-action-inherit_parent-none_touch` (Safari fails) | It touches a button that is below an 800x600 window. | none needed | Scroll to the button |
+| `embedded_style_media_queries`, `_media_queries_resized`, `_selectors` and `_urls` (WebVTT, Safari fails) | Their caption files have no blank lines. The `STYLE` block is then part of the file's header and must be skipped, but the references show its styles. | [WebVTT](https://w3c.github.io/webvtt/#collect-a-webvtt-block) | Add the blank lines |
+
+Results in the same builds:
+
+- Servo starts to pass `pointerevent_touch-action-inherit_parent-none_touch`.
+- We couldn't judge the other seven in Servo on Linux. That build lacks encoded transforms, voices and video playback.
+- Chrome still passes all but `SpeechSynthesis-pause-resume`, which needs a voice. Nothing changes in Firefox.
+
+`portrait.tentative` (WebVTT) isn't a mistake. It sizes cues by the shorter side of a video, as [a proposal](https://github.com/w3c/webvtt/issues/529) asks. The specification still says 5% of the height.
 
 ## Unclear, or without a fix
 

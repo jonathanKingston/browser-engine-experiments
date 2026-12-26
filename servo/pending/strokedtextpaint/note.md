@@ -1,1 +1,1 @@
-**Count text that only has a stroke as largest contentful paint.** Text with a transparent fill was ignored even if it was drawn with `-webkit-text-stroke`. Fixes `transparent-text-with-text-stroke.html`. Send upstream.
+**Count transparent text with a visible stroke as painted.** Paint Timing skips transparent text only if it also has no shadow and no stroke, and the stroke was not checked. Largest Contentful Paint now reports such text. Send upstream.

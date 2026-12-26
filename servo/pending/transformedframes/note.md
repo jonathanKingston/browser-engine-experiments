@@ -1,1 +1,0 @@
-**Observe intersections through transformed frames.** An intersection observer took a frame for a rectangle that is only moved and zoomed. A rotated, skewed or 3D transformed frame now maps the target through its real transform and back. A frame in another process also gets the scroll margin. Fixes `scroll-margin-propagation` and `transformed-iframe-002` to `-004`. Send upstream.

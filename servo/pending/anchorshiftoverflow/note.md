@@ -1,0 +1,1 @@
+**Keep the shift of a sticky anchor out of the overflow.** A box that follows a sticky anchor added to the [scrollable overflow](https://drafts.csswg.org/css-anchor-position-1/#scroll) where it is painted, so the page got longer with every scroll to its end. It now adds to it where layout put it. Drop when upstream Servo has this.
