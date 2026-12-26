@@ -149,6 +149,24 @@ def free_port():
         return server.getsockname()[1]
 
 
+def stop_process_group(process):
+    """Reap an exited leader before cleaning up the group this helper created."""
+    process.poll()
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can return EPERM for a group containing only unreaped zombies.
+        # Do not suppress a failure to stop any live member, or a failed snapshot.
+        shown = subprocess.check_output(["ps", "-ax", "-o", "pgid=,stat="], text=True)
+        members = [state for group, state in map(str.split, shown.splitlines())
+                   if int(group) == process.pid]
+        if any(not state.startswith("Z") for state in members):
+            raise
+    process.wait()
+
+
 class Browser:
     """A WebDriver session in its own process."""
     def __init__(self, binary, mode, server_port, prefs=()):
@@ -249,8 +267,7 @@ class Browser:
             self.command("DELETE", self.session)
         except (OSError, RuntimeError, AttributeError):
             pass
-        os.killpg(self.process.pid, signal.SIGKILL)
-        self.process.wait()
+        stop_process_group(self.process)
         self.log.seek(0)
         panics = [line for line in self.log.read().splitlines() if PANIC.match(line)]
         self.log.close()
