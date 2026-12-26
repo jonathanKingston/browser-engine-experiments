@@ -24,13 +24,13 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | The containing block, trimmed sides, and whether margins collapse with the parent | Compared, as before. |
 | Positions near the limit of layout units, where sums are clamped | Laid out again if the position goes beyond a quarter of the limit at any time. It can be back in range at the end. |
 
-[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 67 kinds of page, and compares each layout with one from scratch. `?only=` picks some of them.
+[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 102 kinds of page, and compares each layout with one from scratch. `?only=` picks some of them. The first three entries were checked with the 67 kinds that it had then. `?show=PAGE&steps=CHANGE@INDEX` paints the changes one after the other for a screenshot, and `&fresh=1` paints only the last one.
 
 ## Checks
 
 Before is the series through `serializedbodytypes`. The three entries of this note and the [tree of floats](float-tree-in-place.md) were tested as one chain: each build adds one entry to the build before it.
 
-[`float-reuse-check.patch`](../bench/float-reuse-check.patch) makes a build also do each layout that the entries skip, and print a line if a box, a margin or the position after it differs. With `FLOAT_ABORT=1` in the environment it aborts too, and it adds a byte to the file in `FLOAT_COUNT` for each equal one. It is not part of the entries. It goes on top of `blocksbesidefloats`.
+[`float-reuse-check.patch`](../bench/float-reuse-check.patch) makes a build also do each layout that the entries skip, and print a line if a box, a margin or the position after it differs. With `FLOAT_ABORT=1` in the environment it aborts too, and it adds a byte to the file in `FLOAT_COUNT` for each equal one. It is not part of the entries. It went on top of `blocksbesidefloats` for these checks, and now goes on top of `blockswithfloats`.
 
 | Check | Result |
 |---|---|
@@ -152,6 +152,48 @@ What comes after the block can depend on its floats, so using a layout again als
 - the position that later floats can't be above
 - whether the next margin would move the last of them, which `clear` asks about
 
+### Checks
+
+Before is the series through `serializedbodytypes` with the three entries before this one.
+
+| Check | Result |
+|---|---|
+| Check page, two seeds with eight rounds | All 31,008 comparisons are equal for each seed with this entry, and for the one seed run before it. |
+| Check page in the checking build, three seeds with 30 rounds | 684,288 skipped layouts compared, also with the floats that they leave behind. None differ. |
+| Screenshots of the check page after one to four changes | 2,200 pages look the same as when only the last state is painted. |
+| `servo_fuzz.py --relayout`, 3,600 pages | The same four fail before and after: `canvas-15249`, `mixed-15288`, `svg-15303` and `layout-15380`. |
+| The same pages in the checking build | 10,510 skipped layouts compared. None differ. |
+| `append-children.html` and `block-changes.html` | All pass. |
+| `moved-overflow.html` | The "vertical" case fails, as before. |
+| Servo's tests for floats | All 16 pass. |
+
+`mixed-15081` failed once in the checking build. It fails some of the time on every build: in 12 of 60 runs without any of the entries, 8 with the three before this one and 12 with this one. An image in it is measured before it has loaded.
+
+The same 14,356 WPT pages as above give the same results, apart from four in `css-flexbox`: `flexbox-align-self-baseline-horiz-001a.xhtml`, `flexbox-align-self-baseline-horiz-001b.xhtml`, `flexbox-align-self-horiz-001-block.xhtml` and `flexbox-align-self-horiz-001-table.xhtml`. Two failed only before and two only after. All four pass in each of 12 more runs on both builds.
+
+To see whether the check page would notice a mistake, four rules were left out one at a time. Three of these builds fail it: without the comparison with the floats before the block, without the rule for `shape-outside`, and without repeating that the next margin moves the last float. No page is known that needs the margins that a float notes. That rule stays, since similar mistakes with margins were real for lines.
+
+The runs with 30 rounds had one failure in 133,416 comparisons, which is not from these entries. The page first had a box with an automatic position in a float at the inline end. Making the container narrower can leave the scroll width of its ancestors too large, also without any of these entries. That is another bug, and the page now gives the box a position.
+
+### Timings
+
+Medians in ms over eight paired rounds, for 8,000 sections with a float in each. The interval is for before/after. The [results](../bench/compare/blockswithfloats) have every round.
+
+| Change | Before | After | Ratio (95% interval) |
+|---|---:|---:|---|
+| Append a section | 69.7 | 12.5 | 5.54 (5.21–5.89) |
+| Change the first text | 64.4 | 6.33 | 10.2 (9.85–10.5) |
+| Change the last text | 64.1 | 6.28 | 10.2 (9.72–10.7) |
+| Change a padding | 63.7 | 9.81 | 6.67 (6.09–7.16) |
+
+Without floats, with one at the top, with one beside all sections and with sections that are formatting contexts, no change is clearly slower or faster, apart from one: appending to the last kind takes 11.2 ms instead of 11.7 (1.03, 1.01–1.13).
+
+What costs more:
+
+- Building all boxes of 2,000 sections again takes 2 to 4% longer with floats: 73.9 ms instead of 72.4 with one at the top (0.974, 0.958–0.991), 80 instead of 79.1 beside all sections (0.966, 0.946–0.99) and 110 instead of 107 with one in each (0.965, 0.94–0.998). Without floats there is no clear difference.
+- Peak memory was 1 to 2% higher on all pages. That is more of the program file being resident, which an empty page shows too. The memory that a page of 8,000 sections without floats allocates doesn't change clearly.
+- Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.869 to 1.12. `React-Stockcharts-SVG` is slower beyond its interval (0.935, 0.86–0.98).
+
 ## What is left
 
-Blocks with floats inside and those that `clear` are still laid out each time. So are list items whose first child has a margin of its own.
+Blocks that `clear`, or that have floats next to earlier floats, are still laid out each time. So are list items whose first child has a margin of its own.
