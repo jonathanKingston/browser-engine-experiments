@@ -87,7 +87,27 @@ The 32 crashtests that use testdriver, run in one process, went from 23 passes t
 
 Two [page pairs](../notes/webdriver-input-sources.md#reused-ids-between-crashtests) show the effect with and without the Servo fix.
 
-Reftests that send actions have the same gap. This patch leaves them alone. It also applies on top of `h2flow`, but `--harness` takes one patch at a time. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.
+This patch also applies on top of `h2flow`, but `--harness` takes one patch at a time. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.
+
+## Input state between reftests
+
+One page can hold a mouse button down for its screenshot. If the next document uses the same pointer ID, WebDriver can ignore its button press. [reftestactions.patch](reftestactions.patch) calls Release Actions before the Servo executor loads each test or reference for a screenshot. This costs a WebDriver command per uncached screenshot. A failed release stops that navigation.
+
+The [manifest](reftestactions.json) keeps this separate from `releaseactions` and the default runner. [The saved cases and local controls](../notes/wpt-repeat-evidence.md) distinguish a lost click from a page that still paints the wrong pixels. Use the same harness on both builds of a comparison. Drop this patch once the pinned runner isolates reftest input.
+
+Use a separate WPT checkout, an existing Servo binary and its WPT Python environment. The first two checks intentionally exit nonzero. Two of the 13 executor tests fail and the second document misses a click. With the patch all 13 pass and both clicks work. The red page must still fail against green.
+
+```sh
+python=.runs/servo-pair/servo/.venv/bin/python
+binary=.runs/servo-pair/servo/target/release/base
+wpt=.runs/reftest-actions
+"$python" scripts/replay_servo_harness.py --harness reftestactions --out "$wpt" --through base --test
+"$python" servo/harness/check_reftest_actions.py "$wpt" "$binary"
+"$python" scripts/replay_servo_harness.py --harness reftestactions --out "$wpt" --test
+"$python" servo/harness/check_reftest_actions.py "$wpt" "$binary"
+```
+
+Pass `--source PATH` on the first command to use a local WPT clone. For a focused run, use the patched checkout with `servo_wpt.py --harness reftestactions`. The local check serves only its fixtures on loopback and writes no WPT report.
 
 ## Unhandled rejections in test262
 
