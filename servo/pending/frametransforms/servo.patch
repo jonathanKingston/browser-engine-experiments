@@ -1,0 +1,464 @@
+Subject: [PATCH] layout: follow the transforms of frames in intersection observers
+
+diff --git a/components/script/dom/intersectionobserver/intersectionobserver.rs b/components/script/dom/intersectionobserver/intersectionobserver.rs
+index 69a3351105f615e6ff378e38fbb11f77dd6add72..1d2c79757a326ff63182233919f0f790f3c9260c 100644
+--- a/components/script/dom/intersectionobserver/intersectionobserver.rs
++++ b/components/script/dom/intersectionobserver/intersectionobserver.rs
+@@ -8,15 +8,17 @@ use std::time::Duration;
+ use app_units::Au;
+ use cssparser::{Parser, Token, match_ignore_ascii_case};
+ use dom_struct::dom_struct;
+-use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
++use euclid::default::{Box2D as UntypedBox2D, Transform3D as UntypedTransform3D};
++use euclid::{Point2D, Rect, SideOffsets2D, Size2D, Transform3D, Vector2D};
+ use js::context::{JSContext, NoGC};
+ use js::rust::{HandleObject, MutableHandleValue};
++use layout_api::BoxAreaType;
+ use script_bindings::callback::{RootedCallback, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::compat;
+-use servo_geometry::f32_rect_to_au_rect;
++use servo_geometry::{au_rect_to_f32_rect, f32_rect_to_au_rect};
+ use style::Zero;
+ use style::parser::{Parse, ParserContext};
+ use style::stylesheets::CssRuleType;
+@@ -677,6 +679,7 @@ impl IntersectionObserver {
+             root_intersection.as_ref(),
+             maybe_root_bounds,
+             target_rect,
++            FrameMapping::new(),
+             &self.scroll_margin.borrow(),
+         );
+         let intersection_rect = maybe_intersection_rect.unwrap_or_default();
+@@ -1084,25 +1087,176 @@ fn intersect_rectangle(
+     }
+ }
+ 
+-/// Map a rectangle to the coordinate space of a document nested in `<iframe>`s, given the
+-/// position and the zoom of that document in the coordinate space of the rectangle.
+-fn rect_to_inner_document(
+-    rect: Rect<Au, CSSPixel>,
++/// Maps the coordinate space of a document to the one of a document that it is nested in with
++/// `<iframe>`s.
++struct FrameMapping {
+     offset: Vector2D<Au, CSSPixel>,
+     zoom: f32,
+-) -> Rect<Au, CSSPixel> {
+-    let rect = rect.translate(-offset);
+-    // The product of tiny zoom factors can underflow.
+-    if zoom == 1.0 || !zoom.is_normal() {
+-        return rect;
++    /// The complete mapping, if one of the frames has a transform that does more than move it. The
++    /// mapping is exact without it.
++    transform: Option<UntypedTransform3D<f32>>,
++}
++
++impl FrameMapping {
++    fn new() -> Self {
++        Self {
++            offset: Vector2D::zero(),
++            zoom: 1.0,
++            transform: None,
++        }
++    }
++
++    /// Continue the mapping from the document in a frame to the document that has the frame. This
++    /// fails if the frame has no box.
++    fn leave_frame(&mut self, cx: &mut JSContext, frame_container: &Element) -> Option<()> {
++        let node = frame_container.upcast::<Node>();
++        let window = frame_container.owner_window();
++        let untransformed_offset = window
++            .box_area_query(cx, node, BoxAreaType::Content, true)?
++            .origin
++            .to_vector();
++        let zoom = frame_container.effective_zoom_without_reflow().value();
++        let plane = window.plane_to_viewport_transform_without_reflow(node);
++        let is_translation = plane == Transform3D::translation(plane.m41, plane.m42, 0.0);
++
++        if self.transform.is_some() || !is_translation {
++            let transform = self.transform.unwrap_or_else(|| {
++                Transform3D::scale(self.zoom, self.zoom, 1.0).then_translate(
++                    self.offset
++                        .map(|offset| offset.to_f32_px())
++                        .to_untyped()
++                        .to_3d(),
++                )
++            });
++            self.transform = Some(
++                transform
++                    .then_scale(zoom, zoom, 1.0)
++                    .then_translate(
++                        untransformed_offset
++                            .map(|offset| offset.to_f32_px())
++                            .to_untyped()
++                            .to_3d(),
++                    )
++                    .then(&plane),
++            );
++            return Some(());
++        }
++        let offset = node.content_box(cx)?.origin.to_vector();
++        self.offset = self.offset.map(|offset| offset.scale_by(zoom)) + offset;
++        self.zoom *= zoom;
++        Some(())
++    }
++
++    /// Intersect a rectangle in the inner document with one in the outer document, except in the
++    /// axes that are not clipped. The result is in the inner document.
++    fn clip(
++        &self,
++        rect: Rect<Au, CSSPixel>,
++        outer_clip: Rect<Au, CSSPixel>,
++        clips_axes: Vector2D<bool, CSSPixel>,
++    ) -> Option<Rect<Au, CSSPixel>> {
++        if let Some(transform) = &self.transform {
++            return clip_with_transform(rect, outer_clip, clips_axes, transform);
++        }
++
++        let mut clip = outer_clip.translate(-self.offset);
++        // The product of tiny zoom factors can underflow.
++        if self.zoom != 1.0 && self.zoom.is_normal() {
++            let unzoom = |length: Au| Au::from_f32_px(length.to_f32_px() / self.zoom);
++            clip = Rect::new(
++                clip.origin.map(unzoom),
++                clip.size.to_vector().map(unzoom).to_size(),
++            );
++        }
++        if !clips_axes.x {
++            clip.origin.x = rect.origin.x;
++            clip.size.width = rect.size.width;
++        }
++        if !clips_axes.y {
++            clip.origin.y = rect.origin.y;
++            clip.size.height = rect.size.height;
++        }
++        intersect_rectangle(&rect, &clip)
++    }
++}
++
++/// See [`FrameMapping::clip`].
++fn clip_with_transform(
++    rect: Rect<Au, CSSPixel>,
++    outer_clip: Rect<Au, CSSPixel>,
++    clips_axes: Vector2D<bool, CSSPixel>,
++    transform: &UntypedTransform3D<f32>,
++) -> Option<Rect<Au, CSSPixel>> {
++    let to_f32 = |rect: Rect<Au, CSSPixel>| au_rect_to_f32_rect(rect).to_untyped().to_box2d();
++    let (outer_rect, is_edge_on) = project_box(transform, &to_f32(rect))?;
++    // Nothing of a frame shows if it is perpendicular to the viewport.
++    if is_edge_on && !rect.is_empty() {
++        return None;
++    }
++
++    let mut outer_clip = to_f32(outer_clip);
++    if !clips_axes.x {
++        outer_clip.min.x = f32::NEG_INFINITY;
++        outer_clip.max.x = f32::INFINITY;
++    }
++    if !clips_axes.y {
++        outer_clip.min.y = f32::NEG_INFINITY;
++        outer_clip.max.y = f32::INFINITY;
++    }
++    // Don't lose precision if there is nothing to clip.
++    if outer_clip.contains_box(&outer_rect) {
++        return Some(rect);
++    }
++    let visible_rect = outer_rect.intersection_unchecked(&outer_clip);
++    if visible_rect.is_negative() {
++        return None;
+     }
+-    let unzoom = |length: Au| Au::from_f32_px(length.to_f32_px() / zoom);
+-    Rect::new(
+-        rect.origin.map(unzoom),
+-        rect.size.to_vector().map(unzoom).to_size(),
++    let (inner_clip, _) = project_box(&transform.inverse()?, &visible_rect)?;
++    intersect_rectangle(
++        &rect,
++        &f32_rect_to_au_rect(inner_clip.to_rect().cast_unit()),
+     )
+ }
+ 
++/// The bounding box of what is in front of the viewer after a transform of the plane of a box, and
++/// whether it has no area there. Returns `None` if everything is behind the viewer.
++fn project_box(
++    transform: &UntypedTransform3D<f32>,
++    rect: &UntypedBox2D<f32>,
++) -> Option<(UntypedBox2D<f32>, bool)> {
++    const MIN_W: f32 = 1e-4;
++    let corners = [
++        rect.min,
++        Point2D::new(rect.max.x, rect.min.y),
++        rect.max,
++        Point2D::new(rect.min.x, rect.max.y),
++    ]
++    .map(|point| transform.transform_point2d_homogeneous(point));
++
++    let mut points = Vec::with_capacity(corners.len() + 2);
++    for (index, corner) in corners.iter().enumerate() {
++        let next = &corners[(index + 1) % corners.len()];
++        if corner.w >= MIN_W {
++            points.push(Point2D::new(corner.x / corner.w, corner.y / corner.w));
++        }
++        if (corner.w >= MIN_W) != (next.w >= MIN_W) {
++            let progress = (MIN_W - corner.w) / (next.w - corner.w);
++            points.push(Point2D::new(
++                (corner.x + (next.x - corner.x) * progress) / MIN_W,
++                (corner.y + (next.y - corner.y) * progress) / MIN_W,
++            ));
++        }
++    }
++    let first = *points.first()?;
++    let double_area: f32 = points
++        .windows(2)
++        .map(|points| (points[0] - first).cross(points[1] - first))
++        .sum();
++    let bounds = UntypedBox2D::from_points(&points);
++    let is_edge_on = double_area.abs() <= bounds.size().to_vector().length() * Au(1).to_f32_px();
++    Some((bounds, is_edge_on))
++}
++
+ /// Whether the implicit root of a document is in this `ScriptThread`, or the nearest ancestor in
+ /// another `ScriptThread` has sent the part of its frame that is visible.
+ pub(crate) fn is_visible_rect_known(document: &Document) -> bool {
+@@ -1130,7 +1284,22 @@ pub(crate) fn visible_rect_of_frame(
+     cx: &mut JSContext,
+     container: &Element,
+ ) -> Option<Rect<Au, CSSPixel>> {
+-    let content_box = container.upcast::<Node>().content_box(cx)?;
++    let content_size = container
++        .owner_window()
++        .box_area_query(cx, container.upcast(), BoxAreaType::Content, true)?
++        .size;
++    let zoom = container.effective_zoom_without_reflow().value();
++    // The size of the viewport in the frame.
++    let frame_rect = Rect::from_size(if zoom.is_normal() {
++        content_size
++            .to_vector()
++            .map(|length| Au::from_f32_px(length.to_f32_px() / zoom))
++            .to_size()
++    } else {
++        content_size
++    });
++    let mut mapping = FrameMapping::new();
++    mapping.leave_frame(cx, container)?;
+     let root = container
+         .owner_window()
+         .top_level_document_if_local()
+@@ -1141,19 +1310,15 @@ pub(crate) fn visible_rect_of_frame(
+         },
+         ElementOrDocument::Element(_) => unreachable!("The implicit root is a document"),
+     });
+-    let visible_rect = compute_the_intersection(
++    compute_the_intersection(
+         cx,
+         container,
+         root.as_ref(),
+         root_bounds,
+-        content_box,
++        frame_rect,
++        mapping,
+         &IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero())),
+-    )?;
+-    Some(rect_to_inner_document(
+-        visible_rect,
+-        content_box.origin.to_vector(),
+-        container.effective_zoom_without_reflow().value(),
+-    ))
++    )
+ }
+ 
+ /// <https://drafts.csswg.org/cssom-view/#element-get-the-bounding-box>
+@@ -1166,7 +1331,8 @@ fn target_bounding_box(cx: &mut JSContext, target: &Element) -> Option<Rect<Au,
+ /// Compute the intersection rectangle of the target [`Element`] returning the results of intersection in the coordinate
+ /// space of the target's owning [`Document`]. Additionally, we assume that both the target and the root is connected.
+ ///
+-/// The root is `None` if it is an implicit root in another `ScriptThread`.
++/// The root is `None` if it is an implicit root in another `ScriptThread`. The intersection rectangle can also start in
++/// the document inside the target, with a `mapping` to the one that the target is in.
+ ///
+ /// <https://w3c.github.io/IntersectionObserver/#compute-the-intersection>
+ fn compute_the_intersection(
+@@ -1175,6 +1341,7 @@ fn compute_the_intersection(
+     root: Option<&ElementOrDocument>,
+     root_bounds: Option<Rect<Au, CSSPixel>>,
+     mut intersection_rect: Rect<Au, CSSPixel>,
++    mut mapping: FrameMapping,
+     scroll_margin: &IntersectionObserverMargin,
+ ) -> Option<Rect<Au, CSSPixel>> {
+     // > 1. Let intersectionRect be the result of getting the bounding box for target.
+@@ -1192,13 +1359,9 @@ fn compute_the_intersection(
+         None => ElementOrDocument::Document(target.owner_document()),
+     };
+ 
+-    // Total offsets and zoom gained from traversing through multiple navigables. We use this to map the coordinate
+-    // space. The clips are mapped to the target's document, rather than mapping the target, so that a target that
++    // The clips are mapped to the target's document, rather than mapping the target, so that a target that
+     // isn't clipped keeps its exact size.
+-    // TODO: We should store the product sum of transformation matrices instead. But this should be enough to handle
+-    // scrolling, simple translation, and offset from containing block.
+-    let mut total_inter_document_offset = Vector2D::zero();
+-    let mut total_inter_document_zoom = 1.0;
++    let clips_both_axes = Vector2D::new(true, true);
+ 
+     // The scroll margin applies up to the first frame that is cross-origin-domain with the target.
+     let no_scroll_margin = IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero()));
+@@ -1233,25 +1396,9 @@ fn compute_the_intersection(
+                         scroll_margin = &no_scroll_margin;
+                     }
+ 
+-                    intersection_rect = intersect_rectangle(
+-                        &intersection_rect,
+-                        &rect_to_inner_document(
+-                            viewport_rect,
+-                            total_inter_document_offset,
+-                            total_inter_document_zoom,
+-                        ),
+-                    )?;
+-
+-                    let current_offset = frame_container
+-                        .upcast::<Node>()
+-                        .content_box(cx)?
+-                        .origin
+-                        .to_vector();
+-                    let zoom = frame_container.effective_zoom_without_reflow();
+-                    total_inter_document_offset = total_inter_document_offset
+-                        .map(|offset| offset.scale_by(zoom.value())) +
+-                        current_offset;
+-                    total_inter_document_zoom *= zoom.value();
++                    intersection_rect =
++                        mapping.clip(intersection_rect, viewport_rect, clips_both_axes)?;
++                    mapping.leave_frame(cx, &frame_container)?;
+ 
+                     frame_container
+                 } else if containing_document.window().is_top_level() {
+@@ -1264,14 +1411,7 @@ fn compute_the_intersection(
+                         .window()
+                         .visible_rect_from_remote_parent()
+                         .flatten()?;
+-                    return intersect_rectangle(
+-                        &intersection_rect,
+-                        &rect_to_inner_document(
+-                            visible_rect,
+-                            total_inter_document_offset,
+-                            total_inter_document_zoom,
+-                        ),
+-                    );
++                    return mapping.clip(intersection_rect, visible_rect, clips_both_axes);
+                 }
+             },
+             ElementOrDocument::Element(ref root) => root.clone(),
+@@ -1304,26 +1444,18 @@ fn compute_the_intersection(
+                     container_padding_box
+                 };
+ 
+-            let mut clip_rect = rect_to_inner_document(
+-                container_padding_box,
+-                total_inter_document_offset,
+-                total_inter_document_zoom,
+-            );
+             // `overflow: clip` can apply to one axis while the other one is `visible`.
+-            if let Some(overflow) = containing_element
++            let clips_axes = containing_element
+                 .upcast::<Node>()
+                 .effective_overflow_without_reflow()
+-            {
+-                if overflow.x == Overflow::Visible {
+-                    clip_rect.origin.x = intersection_rect.origin.x;
+-                    clip_rect.size.width = intersection_rect.size.width;
+-                }
+-                if overflow.y == Overflow::Visible {
+-                    clip_rect.origin.y = intersection_rect.origin.y;
+-                    clip_rect.size.height = intersection_rect.size.height;
+-                }
+-            }
+-            intersection_rect = intersect_rectangle(&intersection_rect, &clip_rect)?;
++                .map_or(clips_both_axes, |overflow| {
++                    Vector2D::new(
++                        overflow.x != Overflow::Visible,
++                        overflow.y != Overflow::Visible,
++                    )
++                });
++            intersection_rect =
++                mapping.clip(intersection_rect, container_padding_box, clips_axes)?;
+         }
+ 
+         // > 3.5. If container is the root element of a browsing context, update container to be the
+@@ -1355,14 +1487,7 @@ fn compute_the_intersection(
+         ),
+         _ => root_bounds?,
+     };
+-    intersection_rect = intersect_rectangle(
+-        &intersection_rect,
+-        &rect_to_inner_document(
+-            root_bounds,
+-            total_inter_document_offset,
+-            total_inter_document_zoom,
+-        ),
+-    )?;
++    intersection_rect = mapping.clip(intersection_rect, root_bounds, clips_both_axes)?;
+ 
+     // Step 6
+     // > Map intersectionRect to the coordinate space of the viewport of the document containing target.
+@@ -1404,6 +1529,7 @@ pub(crate) fn is_close_to_the_viewport(cx: &mut JSContext, element: &Element) ->
+         Some(&ElementOrDocument::Document(root)),
+         Some(viewport_with_margin),
+         target_rect,
++        FrameMapping::new(),
+         &IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero())),
+     )
+     .is_some()
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index a7afff44ba6eb21065d5fb49dc07a0b889e24252..5acf86782b5ca110101ab5ec7bcaf695366bcee5 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -4083,22 +4083,19 @@ impl Window {
+         ))
+     }
+ 
+-    /// A point in the viewport in the box's own coordinates, and the border box there. This
+-    /// undoes the transforms of the box and its ancestors.
+-    pub(crate) fn border_box_and_point_query(
++    /// The matrix that maps the plane of a box, in the box's own coordinates, to the document's
++    /// viewport.
++    pub(crate) fn plane_to_viewport_transform_without_reflow(
+         &self,
+-        cx: &mut JSContext,
+         node: &Node,
+-        point: Point2D<f32, CSSPixel>,
+-    ) -> Option<(UntypedPoint2D<f32>, UntypedRect<f32>)> {
+-        let rect = self.box_area_query(cx, node, BoxAreaType::Border, true)?;
++    ) -> Transform3D<f32, UnknownUnit, UnknownUnit> {
+         let transform = self
+             .layout
+             .borrow()
+             .query_node_to_viewport_transform(node.to_trusted_node_address())
+             .unwrap_or_default();
+         // Only the points in the plane of the box matter, so leave out its Z axis.
+-        let plane = Transform3D::<f32, UnknownUnit, UnknownUnit>::new(
++        Transform3D::new(
+             transform.m11,
+             transform.m12,
+             0.0,
+@@ -4115,7 +4112,19 @@ impl Window {
+             transform.m42,
+             0.0,
+             transform.m44,
+-        );
++        )
++    }
++
++    /// A point in the viewport in the box's own coordinates, and the border box there. This
++    /// undoes the transforms of the box and its ancestors.
++    pub(crate) fn border_box_and_point_query(
++        &self,
++        cx: &mut JSContext,
++        node: &Node,
++        point: Point2D<f32, CSSPixel>,
++    ) -> Option<(UntypedPoint2D<f32>, UntypedRect<f32>)> {
++        let rect = self.box_area_query(cx, node, BoxAreaType::Border, true)?;
++        let plane = self.plane_to_viewport_transform_without_reflow(node);
+         let point = plane.inverse()?.transform_point2d(point.to_untyped())?;
+         let rect = UntypedRect::new(
+             Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),

@@ -1,0 +1,1 @@
+**Rebuild a first letter inside another formatting context.** The [first letter](https://drafts.csswg.org/css-pseudo-4/#first-letter-pseudo) of a box can be in a child that has its own formatting context. When the text or the style changed, that child kept its contents or built them without the letter. Drop when upstream Servo has this.
