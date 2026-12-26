@@ -45,6 +45,13 @@ new IPC source. The official private-index format check reports no new rustfmt
 changes across 27 Servo and five IPC Rust file changes. These are source checks,
 not runtime outcomes.
 
+The restored sanitizer scripts preserve earlier snapshots when source or WPT
+pins change and honor explicit bindgen compiler/library settings. The targeted
+landing, replay, parity and sanitizer tooling suite passes all 129 tests; the
+recovered close and relayout harness suites pass all 12 checks. Their
+[records](../results/security-integration/tooling-tests/targeted.json) preserve
+the initial loopback sandbox refusal and the successful authorized retries.
+
 Fresh stage-3110 baseline and seven-stage candidate builds, custom checks,
 172 policy WPT pages, 42 preference-enabled balance WPT pages, select/table
 controls, relayout checks and Crown are recorded separately in the

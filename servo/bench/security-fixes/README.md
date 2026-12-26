@@ -38,3 +38,7 @@ See [mode validation](modes-README.md) for the separate full-page/tab matrix and
 [security status](../../notes/security-fixes.md) for measured results, source
 boundaries and outstanding gates. A successful narrow selection does not replace
 the full matrix or sanitizer checks.
+
+The restored [sanitizer tooling](../../results/security-integration/sanitizer-tooling/README.md)
+preserves historical snapshots and supports explicit bindgen compiler settings.
+Its unit-test results are separate from the engine sanitizer gates.
