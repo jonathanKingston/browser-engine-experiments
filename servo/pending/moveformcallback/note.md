@@ -1,1 +1,0 @@
-**Queue `connectedMoveCallback` before `formAssociatedCallback`.** During `moveBefore()`, queue the move reaction for each custom element before its [moving steps](https://dom.spec.whatwg.org/#move) can change its form owner. Drop when upstream follows this order.

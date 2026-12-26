@@ -1,1 +1,0 @@
-**Keep the last line the short one with `text-wrap: balance`,** if two ways to break the lines are equally balanced. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

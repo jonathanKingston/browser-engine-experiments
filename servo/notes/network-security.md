@@ -45,7 +45,7 @@ These pages passed before and fail now. None shows a mistake in the patches.
 * `html/syntax/charset/xhr.html` goes from 11 to 15 tests out of 22, but loses the ones with a `<meta charset>` in a script, a style sheet or a title. Other browsers skip these elements when they look for it.
 * `html/anonymous-iframe/embedding.tentative.https.window.html?3-3`, `5-5`, `7-7` and `9-9`, and `require-corp-embed-anonymous-iframe.tentative.https.window.html` passed because a page with an embedder policy did not check frames of its own origin. Now they need the `credentialless` attribute of frames. Firefox fails all of them. Safari passes `5-5` and `9-9`.
 * `fetch/h1-parsing/h1-parsing.tentative.html` and `lone-cr.window.html` want an error for lines that are not valid. Servo skips many of them now. Safari, Chrome and Firefox fail these pages too, most of them with fewer passes than Servo.
-* `mimesniff/mime-types/parsing.any.html` and its worker variant go from 942 to 1032 passes out of 1904, as many as Firefox, but lose one test each. It wants no space before the parameters of the type that a `Response` gives to its `Blob`.
+* `mimesniff/mime-types/parsing.any.html` and its worker variant go from 942 to 1032 passes out of 1904, as many as Firefox, but lose one test each, for a space before the parameters of a blob's type. `serializedbodytypes` wins it back.
 * `subresource-integrity/integrity-policy/tentative/signature.https.html` runs a script that has a signature instead of a hash. Servo doesn't check signatures, so `Integrity-Policy` blocks the script. Safari and Firefox fail the page too.
 
 ## Saved comparison
@@ -71,3 +71,25 @@ It also lists pages that changed for other reasons:
 
 * `content-security-policy/img-src/{css-filter,svg-use}-blocked.tentative.html` need external SVG filters and `<use>` targets.
 * `service-workers/service-worker/update-recovery.https.html` expects no `load` event for a frame whose service worker rejected the request. Servo shows an error page and fires the event.
+
+## Second batch
+
+The batch that ends at `serializedbodytypes` covers pages that still failed at stage 2,978, `avifsignature`, with a process for each site.
+
+* `preconnectlinks` opens one connection for each origin at a time, and closes it after 10 seconds without a request. The connection pool is not partitioned, and does not depend on credentials.
+* `preconnecthints` only reads `rel=preconnect` of the first early hints response. Preloads in it wait for the final response.
+
+The saved comparison has 5,848 related pages, run with a process for each site on top of stage 3,054, `quietprocessexit`. 5,048 passed before and 5,062 pass after.
+
+Six pages got worse in that run. When repeated, five pass or come and go on both builds. `navigation-timing/test-timing-attributes-dependent-on-document-load.html` failed in 4 of 14 runs with the batch and in none of 14 without. The unload time of a frame is missing then, and the cause is not known. Two pages that failed before lose one test each:
+
+* `html/browsers/windows/clear-window-name.https.html`: when a page sets `opener` to null just after `window.open()`, a document in another process can still get the opener back. `remoteopener` causes this.
+* `fetch/api/response/response-consume.html` expects the form of the MIME type from before `serializedbodytypes`.
+
+These pages still fail, and no patch is planned:
+
+* `content-security-policy/frame-ancestors/frame-ancestors-from-serviceworker-cross-site.https.sub.html` wants a service worker for a frame that has a cross-site ancestor. Its storage is partitioned, as in Chrome, so no service worker controls it.
+* `html/anonymous-iframe/embedding.tentative.https.window.html?5-5`, `6-6`, `9-9` and `10-10` need the `credentialless` attribute of frames. Safari passes them because it doesn't support that value of `Cross-Origin-Embedder-Policy`.
+* `reporting/reporting-isolated-across-navigations.https.sub.html` reports a violation just before the document navigates, which never reaches the document.
+* `content-security-policy/securitypolicyviolation/blockeduri-inline.html` wants the column of an inline script. The parser only counts lines.
+* Strings from script are UTF-8, so pages that keep unpaired surrogates in form data or storage fail.

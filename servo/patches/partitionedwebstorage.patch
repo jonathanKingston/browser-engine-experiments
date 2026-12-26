@@ -1,0 +1,1325 @@
+Subject: [PATCH] servo: Partition web storage by top-level site
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index df3405d2fbc76344716f9c23e650552841204741..88b56aecc497f8b337438bff84fb070cee9fab3f 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -4553,6 +4553,8 @@ where
+             );
+         }
+ 
++        let storage_key = self.pipeline_storage_key(pipeline_id);
++
+         let interested = match self
+             .pipeline_interests
+             .get(&ConstellationInterest::StorageEvent)
+@@ -4564,9 +4566,7 @@ where
+         .filter_map(|interested_id| self.pipelines.get(interested_id));
+ 
+         for pipeline in interested {
+-            if pipeline.id == pipeline_id ||
+-                self.pipeline_origin(pipeline.id).as_ref() != Some(&origin)
+-            {
++            if pipeline.id == pipeline_id || self.pipeline_storage_key(pipeline.id) != storage_key {
+                 continue;
+             }
+ 
+@@ -4574,6 +4574,7 @@ where
+             // "Step 3. Let remoteStorages be all Storage objects excluding storage whose:
+             // type is storage's type
+             // relevant settings object's origin is same origin with storage's relevant settings object's origin
++            // Note: this goes by storage key, as the storage itself does.
+             // and, if type is "session", whose relevant settings object's associated Document's
+             // node navigable's traversable navigable is thisDocument's node navigable's
+             // traversable navigable."
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 045b9162adb4b919b5c7cfa214e83261b3b8c3ee..1fb2fcea0e818b5372ff49abccc568654fd4b16c 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -61,6 +61,7 @@ use net_traits::request::{
+     is_cors_safelisted_request_header,
+ };
+ use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
++use net_traits::storage_key::StorageKey;
+ use net_traits::{
+     ConnectionTimingInfo, CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError,
+     RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+@@ -161,7 +162,7 @@ pub struct HttpState {
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+     pub opaque_response_media_urls: Mutex<MediaUrls>,
+     /// Deletes the storage of an origin. The storage threads start after the resource thread.
+-    pub storage_clearer: OnceLock<GenericCallback<(ImmutableOrigin, GenericCallback<()>)>>,
++    pub storage_clearer: OnceLock<GenericCallback<(StorageKey, GenericCallback<()>)>>,
+     pub navigational_prefetches: NavigationalPrefetches,
+ }
+ 
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index c1be3ad251c39effd73966fbfb1fe7f9ae9216af..6e2d47c9209744def1a47a5297d59ce6db49ca80 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -1147,11 +1147,6 @@ pub(crate) async fn clear_site_data(
+     if !clears_prefetches && !clears_storage {
+         return;
+     }
+-    // TODO: only clear the partition of this response here too, once this storage has partitions.
+-    if clears_storage && let Some(storage_clearer) = context.state.storage_clearer.get() {
+-        wait_until_done(|done| storage_clearer.send((url.origin(), done))).await;
+-    }
+-
+     // Note: a response only clears the partition that it is used in. That is the one which a
+     // document with its URL would have, in the reserved client or in a child of the client.
+     let client_ancestor_sites;
+@@ -1187,6 +1182,9 @@ pub(crate) async fn clear_site_data(
+     if !clears_storage {
+         return;
+     }
++    if let Some(storage_clearer) = context.state.storage_clearer.get() {
++        wait_until_done(|done| storage_clearer.send((storage_key.clone(), done))).await;
++    }
+ 
+     let Some(manager) = context.state.service_workers.read().manager(&storage_key) else {
+         return;
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index a31e55dbf992dbcb1c3584989e910b794adc4fb9..d126933e3efc54e1e1bee1d109ad7fe38f2069e7 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -54,7 +54,7 @@ use net_traits::request::{
+     UpgradeInsecureNavigations,
+ };
+ use net_traits::service_workers::ServiceWorkerController;
+-use net_traits::storage_key::AncestorSites;
++use net_traits::storage_key::{AncestorSites, StorageKey};
+ use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
+ use profile_traits::{
+     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
+@@ -521,6 +521,12 @@ impl GlobalScope {
+         Some(key)
+     }
+ 
++    /// The key of the storage that this global uses, which has the top-level site if this global
++    /// is in a third-party context. `None` if its origin is opaque.
++    pub(crate) fn partitioned_storage_key(&self) -> Option<StorageKey> {
++        StorageKey::with_ancestors(self.origin().immutable().clone(), self.ancestor_sites())
++    }
++
+     pub(crate) fn webview_id(&self) -> Option<WebViewId> {
+         if let Some(window) = self.downcast::<Window>() {
+             return Some(window.webview_id());
+diff --git a/components/script/dom/storage/storage.rs b/components/script/dom/storage/storage.rs
+index 3f28d7ed71847e23c44edb43b11a4603488518de..23c35bae774e9b0b9c466a47f686a1a045eb26cf 100644
+--- a/components/script/dom/storage/storage.rs
++++ b/components/script/dom/storage/storage.rs
+@@ -9,7 +9,8 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::{GenericSend, SendResult};
+ use servo_base::id::WebViewId;
+ use servo_constellation_traits::ScriptToConstellationMessage;
+-use servo_url::{ImmutableOrigin, ServoUrl};
++use servo_url::ServoUrl;
++use storage_traits::client_storage::StorageKey;
+ use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+ 
+ use crate::dom::bindings::codegen::Bindings::StorageBinding::StorageMethods;
+@@ -55,8 +56,10 @@ impl Storage {
+         self.global().get_url()
+     }
+ 
+-    fn get_immutable_origin(&self) -> ImmutableOrigin {
+-        self.global().origin().immutable().clone()
++    fn storage_key(&self) -> StorageKey {
++        self.global()
++            .partitioned_storage_key()
++            .expect("Documents with an opaque origin have no Storage objects")
+     }
+ 
+     fn send_storage_msg(&self, msg: WebStorageThreadMsg) -> SendResult {
+@@ -74,7 +77,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+         ))
+         .unwrap();
+         receiver.recv().unwrap() as u32
+@@ -89,7 +92,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+             index,
+         ))
+         .unwrap();
+@@ -106,7 +109,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+             name,
+         );
+         self.send_storage_msg(msg).unwrap();
+@@ -124,7 +127,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+             name.clone(),
+             value.clone(),
+         );
+@@ -153,7 +156,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+             name.clone(),
+         );
+         self.send_storage_msg(msg).unwrap();
+@@ -171,7 +174,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+         ))
+         .unwrap();
+         if receiver.recv().unwrap() {
+@@ -188,7 +191,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
+             sender,
+             self.storage_type,
+             self.webview_id(),
+-            self.get_immutable_origin(),
++            self.storage_key(),
+         ))
+         .unwrap();
+         receiver
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index b75c79c7f7c3443fc3a3119707575f98131859d7..1df47edfa004d6ede07b324f65cbdb1a7ed725ce 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -96,13 +96,13 @@ use servo_geometry::{
+ };
+ use servo_media::ServoMedia;
+ use servo_media::player::context::GlContext;
+-use servo_url::ImmutableOrigin;
+ use servo_wakelock::DefaultWakeLockDelegate;
+ use storage::{
+     CacheStorageThreadFactory, DataDirectory, new_storage_threads, new_web_locks_thread,
+ };
+ use storage_traits::StorageThreads;
+ use storage_traits::cache_storage::CacheStorageThreadHandle;
++use storage_traits::client_storage::StorageKey;
+ #[cfg(feature = "multiprocess")]
+ use style::global_style_data::StyleThreadPool;
+ #[cfg(feature = "storage-sql-conformance")]
+@@ -1651,14 +1651,14 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
+ /// multiprocess mode the callback runs on the router too, so it can't wait there.
+ fn launch_storage_clearer(
+     storage_threads: &StorageThreads,
+-) -> GenericCallback<(ImmutableOrigin, GenericCallback<()>)> {
++) -> GenericCallback<(StorageKey, GenericCallback<()>)> {
+     let storage_threads = storage_threads.clone();
+-    let (sender, receiver) = unbounded::<(ImmutableOrigin, GenericCallback<()>)>();
++    let (sender, receiver) = unbounded::<(StorageKey, GenericCallback<()>)>();
+     thread::Builder::new()
+         .name("StorageClearer".to_owned())
+         .spawn(move || {
+-            for (origin, done) in receiver {
+-                storage_threads.clear_data_for_origin(origin);
++            for (storage_key, done) in receiver {
++                storage_threads.clear_data_for_storage_key(storage_key);
+                 let _ = done.send(());
+             }
+         })
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 37aceaaf56875f1fec57f531dd16f249a9307a98..2fdc70cd7f33fe04265c7907ca640c17443d667d 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -37,7 +37,7 @@ use servo_base::generic_channel::{
+     SendResult,
+ };
+ use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+-use servo_url::{ImmutableOrigin, ServoUrl};
++use servo_url::ServoUrl;
+ use uuid::Uuid;
+ 
+ use crate::authenticator::AuthenticatorMsg;
+@@ -1017,12 +1017,12 @@ pub enum CoreResourceMsg {
+         StorageKey,
+         GenericSender<RegistrationPublisher>,
+     ),
+-    /// Set what deletes the storage of an origin, for the `Clear-Site-Data` header: first for normal
+-    /// and then for private browsing. It uses the callback in the message when it is done. This is
+-    /// only accepted from the channel of [`Self::NetworkMediator`].
++    /// Set what deletes the storage of a storage key, for the `Clear-Site-Data` header: first for
++    /// normal and then for private browsing. It uses the callback in the message when it is done.
++    /// This is only accepted from the channel of [`Self::NetworkMediator`].
+     SetStorageClearers(
+-        GenericCallback<(ImmutableOrigin, GenericCallback<()>)>,
+-        GenericCallback<(ImmutableOrigin, GenericCallback<()>)>,
++        GenericCallback<(StorageKey, GenericCallback<()>)>,
++        GenericCallback<(StorageKey, GenericCallback<()>)>,
+     ),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),
+diff --git a/components/shared/storage/lib.rs b/components/shared/storage/lib.rs
+index fa3581c2ded695262af7d190f3f6a233745d320e..8ad7c7794a0decde485084a664877a713f2f795b 100644
+--- a/components/shared/storage/lib.rs
++++ b/components/shared/storage/lib.rs
+@@ -141,11 +141,15 @@ impl StorageThreads {
+     /// about web storage and IndexedDB. Later messages to these threads see the cleared storage.
+     ///
+     /// TODO: clear the caches and the file system too.
+-    pub fn clear_data_for_origin(&self, origin: ImmutableOrigin) {
++    pub fn clear_data_for_storage_key(&self, storage_key: StorageKey) {
+         let _ = self
+             .web_storage_thread
+-            .send(WebStorageThreadMsg::ClearDataForOrigin(origin.clone()));
++            .send(WebStorageThreadMsg::ClearDataForStorageKey(
++                storage_key.clone(),
++            ));
+ 
++        // TODO: IndexedDB has no partitions yet, so this clears the databases of the origin.
++        let origin = storage_key.origin().clone();
+         let Some(storage_key) = StorageKey::new(origin.clone()) else {
+             return;
+         };
+diff --git a/components/shared/storage/webstorage_thread.rs b/components/shared/storage/webstorage_thread.rs
+index 45e74e8ec223956aa14b5999520c0fc79906822b..1cf35bc4fcdd925725eaf145eca4531b9071e811 100644
+--- a/components/shared/storage/webstorage_thread.rs
++++ b/components/shared/storage/webstorage_thread.rs
+@@ -7,7 +7,8 @@ use profile_traits::mem::ReportsChan;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::GenericSender;
+ use servo_base::id::WebViewId;
+-use servo_url::ImmutableOrigin;
++
++use crate::client_storage::StorageKey;
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, PartialEq, MallocSizeOf, Serialize)]
+ pub enum WebStorageType {
+@@ -26,23 +27,18 @@ impl OriginDescriptor {
+     }
+ }
+ 
+-/// Request operations on the storage data associated with a particular url
++/// Request operations on the storage data associated with a particular storage key
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebStorageThreadMsg {
+     /// gets the number of key/value pairs present in the associated storage data
+-    Length(
+-        GenericSender<usize>,
+-        WebStorageType,
+-        WebViewId,
+-        ImmutableOrigin,
+-    ),
++    Length(GenericSender<usize>, WebStorageType, WebViewId, StorageKey),
+ 
+     /// gets the name of the key at the specified index in the associated storage data
+     Key(
+         GenericSender<Option<String>>,
+         WebStorageType,
+         WebViewId,
+-        ImmutableOrigin,
++        StorageKey,
+         u32,
+     ),
+ 
+@@ -51,7 +47,7 @@ pub enum WebStorageThreadMsg {
+         GenericSender<Vec<String>>,
+         WebStorageType,
+         WebViewId,
+-        ImmutableOrigin,
++        StorageKey,
+     ),
+ 
+     /// gets the value associated with the given key in the associated storage data
+@@ -59,7 +55,7 @@ pub enum WebStorageThreadMsg {
+         GenericSender<Option<String>>,
+         WebStorageType,
+         WebViewId,
+-        ImmutableOrigin,
++        StorageKey,
+         String,
+     ),
+ 
+@@ -68,7 +64,7 @@ pub enum WebStorageThreadMsg {
+         GenericSender<Result<(bool, Option<String>), ()>>,
+         WebStorageType,
+         WebViewId,
+-        ImmutableOrigin,
++        StorageKey,
+         String,
+         String,
+     ),
+@@ -78,17 +74,12 @@ pub enum WebStorageThreadMsg {
+         GenericSender<Option<String>>,
+         WebStorageType,
+         WebViewId,
+-        ImmutableOrigin,
++        StorageKey,
+         String,
+     ),
+ 
+     /// clears the associated storage data by removing all the key/value pairs
+-    Clear(
+-        GenericSender<bool>,
+-        WebStorageType,
+-        WebViewId,
+-        ImmutableOrigin,
+-    ),
++    Clear(GenericSender<bool>, WebStorageType, WebViewId, StorageKey),
+ 
+     /// clones all storage data of the given top-level browsing context for a new browsing context.
+     /// should only be used for sessionStorage.
+@@ -106,8 +97,8 @@ pub enum WebStorageThreadMsg {
+     /// clears storage data for given storage type and sites, affecting all matching origins
+     ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
+ 
+-    /// Clears the local and session storage of an origin.
+-    ClearDataForOrigin(ImmutableOrigin),
++    /// Clears the local and session storage of a storage key.
++    ClearDataForStorageKey(StorageKey),
+ 
+     /// send a reply when done cleaning up thread resources and then shut it down
+     Exit(GenericSender<()>),
+diff --git a/components/storage/tests/webstorage.rs b/components/storage/tests/webstorage.rs
+index e21f34f1f2d427af1aeb838c02e9c25fe6d70fd6..ec4f5b714ab8297e88d650c9249162c24b328e5d 100644
+--- a/components/storage/tests/webstorage.rs
++++ b/components/storage/tests/webstorage.rs
+@@ -2,16 +2,22 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use net_traits::storage_key::AncestorSites;
+ use profile::mem as profile_mem;
+ use servo_base::generic_channel as base_channel;
+ use servo_base::generic_channel::GenericSend;
+ use servo_base::id::TEST_WEBVIEW_ID;
+ use servo_default_resources as _;
+-use servo_url::{ImmutableOrigin, ServoUrl};
++use servo_url::ServoUrl;
+ use storage::DataDirectory;
+ use storage_traits::StorageThreads;
++use storage_traits::client_storage::StorageKey;
+ use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
+ 
++fn storage_key(url: &ServoUrl) -> StorageKey {
++    StorageKey::new(url.origin()).unwrap()
++}
++
+ pub(crate) struct WebStorageTest {
+     data_directory: Option<DataDirectory>,
+     private_data_directory: Option<DataDirectory>,
+@@ -80,14 +86,14 @@ impl WebStorageTest {
+         self.threads.clone()
+     }
+ 
+-    pub(crate) fn length(&self, storage_type: WebStorageType, origin: &ImmutableOrigin) -> usize {
++    pub(crate) fn length(&self, storage_type: WebStorageType, storage_key: &StorageKey) -> usize {
+         let (sender, receiver) = base_channel::channel().unwrap();
+         self.threads
+             .send(WebStorageThreadMsg::Length(
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+             ))
+             .unwrap();
+         receiver.recv().unwrap()
+@@ -96,7 +102,7 @@ impl WebStorageTest {
+     pub(crate) fn key(
+         &self,
+         storage_type: WebStorageType,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         index: u32,
+     ) -> Option<String> {
+         let (sender, receiver) = base_channel::channel().unwrap();
+@@ -105,7 +111,7 @@ impl WebStorageTest {
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+                 index,
+             ))
+             .unwrap();
+@@ -115,7 +121,7 @@ impl WebStorageTest {
+     pub(crate) fn keys(
+         &self,
+         storage_type: WebStorageType,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+     ) -> Vec<String> {
+         let (sender, receiver) = base_channel::channel().unwrap();
+         self.threads
+@@ -123,7 +129,7 @@ impl WebStorageTest {
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+             ))
+             .unwrap();
+         receiver.recv().unwrap()
+@@ -132,7 +138,7 @@ impl WebStorageTest {
+     pub(crate) fn get_item(
+         &self,
+         storage_type: WebStorageType,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         key: &str,
+     ) -> Option<String> {
+         let (sender, receiver) = base_channel::channel().unwrap();
+@@ -141,7 +147,7 @@ impl WebStorageTest {
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+                 key.into(),
+             ))
+             .unwrap();
+@@ -151,7 +157,7 @@ impl WebStorageTest {
+     pub(crate) fn set_item(
+         &self,
+         storage_type: WebStorageType,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         key: &str,
+         value: &str,
+     ) -> Result<(bool, Option<String>), ()> {
+@@ -161,7 +167,7 @@ impl WebStorageTest {
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+                 key.into(),
+                 value.into(),
+             ))
+@@ -172,7 +178,7 @@ impl WebStorageTest {
+     pub(crate) fn remove_item(
+         &self,
+         storage_type: WebStorageType,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+         key: &str,
+     ) -> Option<String> {
+         let (sender, receiver) = base_channel::channel().unwrap();
+@@ -181,21 +187,21 @@ impl WebStorageTest {
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+                 key.into(),
+             ))
+             .unwrap();
+         receiver.recv().unwrap()
+     }
+ 
+-    pub(crate) fn clear(&self, storage_type: WebStorageType, origin: &ImmutableOrigin) -> bool {
++    pub(crate) fn clear(&self, storage_type: WebStorageType, storage_key: &StorageKey) -> bool {
+         let (sender, receiver) = base_channel::channel().unwrap();
+         self.threads
+             .send(WebStorageThreadMsg::Clear(
+                 sender,
+                 storage_type,
+                 TEST_WEBVIEW_ID,
+-                origin.clone(),
++                storage_key.clone(),
+             ))
+             .unwrap();
+         receiver.recv().unwrap()
+@@ -224,11 +230,11 @@ fn set_and_get_item() {
+     let url = ServoUrl::parse("https://example.com").unwrap();
+ 
+     // Set a value.
+-    let result = test.set_item(WebStorageType::Local, &url.origin(), "foo", "bar");
++    let result = test.set_item(WebStorageType::Local, &storage_key(&url), "foo", "bar");
+     assert_eq!(result, Ok((true, None)));
+ 
+     // Retrieve the value.
+-    let result = test.get_item(WebStorageType::Local, &url.origin(), "foo");
++    let result = test.get_item(WebStorageType::Local, &storage_key(&url), "foo");
+     assert_eq!(result, Some("bar".into()));
+ }
+ 
+@@ -238,11 +244,11 @@ fn set_and_get_item_in_private() {
+     let url = ServoUrl::parse("https://example.com").unwrap();
+ 
+     // Set a value.
+-    let result = test.set_item(WebStorageType::Local, &url.origin(), "foo", "bar");
++    let result = test.set_item(WebStorageType::Local, &storage_key(&url), "foo", "bar");
+     assert_eq!(result, Ok((true, None)));
+ 
+     // Retrieve the value.
+-    let result = test.get_item(WebStorageType::Local, &url.origin(), "foo");
++    let result = test.get_item(WebStorageType::Local, &storage_key(&url), "foo");
+     assert_eq!(result, Some("bar".into()));
+ }
+ 
+@@ -253,20 +259,20 @@ fn length_key_and_keys() {
+ 
+     // Insert two items.
+     for (k, v) in [("foo", "v1"), ("bar", "v2")] {
+-        let _ = test.set_item(WebStorageType::Local, &url.origin(), k, v);
++        let _ = test.set_item(WebStorageType::Local, &storage_key(&url), k, v);
+     }
+ 
+     // Verify length.
+-    let result = test.length(WebStorageType::Local, &url.origin());
++    let result = test.length(WebStorageType::Local, &storage_key(&url));
+     assert_eq!(result, 2);
+ 
+     // Verify key(0) returns one of the inserted keys.
+-    let result = test.key(WebStorageType::Local, &url.origin(), 0);
++    let result = test.key(WebStorageType::Local, &storage_key(&url), 0);
+     let key0 = result.unwrap();
+     assert!(key0 == "foo" || key0 == "bar");
+ 
+     // Verify keys vector contains both keys.
+-    let result = test.keys(WebStorageType::Local, &url.origin());
++    let result = test.keys(WebStorageType::Local, &storage_key(&url));
+     assert_eq!(result.len(), 2);
+     assert!(result.contains(&"foo".to_string()));
+     assert!(result.contains(&"bar".to_string()));
+@@ -279,23 +285,23 @@ fn remove_item_and_clear() {
+ 
+     // Insert items.
+     for (k, v) in [("foo", "v1"), ("bar", "v2")] {
+-        let _ = test.set_item(WebStorageType::Local, &url.origin(), k, v);
++        let _ = test.set_item(WebStorageType::Local, &storage_key(&url), k, v);
+     }
+ 
+     // Remove one item and verify old value is returned.
+-    let result = test.remove_item(WebStorageType::Local, &url.origin(), "foo");
++    let result = test.remove_item(WebStorageType::Local, &storage_key(&url), "foo");
+     assert_eq!(result, Some("v1".into()));
+ 
+     // Removing again should return None.
+-    let result = test.remove_item(WebStorageType::Local, &url.origin(), "foo");
++    let result = test.remove_item(WebStorageType::Local, &storage_key(&url), "foo");
+     assert_eq!(result, None);
+ 
+     // Clear storage and verify it reported change.
+-    let result = test.clear(WebStorageType::Local, &url.origin());
++    let result = test.clear(WebStorageType::Local, &storage_key(&url));
+     assert!(result);
+ 
+     // Length should now be zero.
+-    let result = test.length(WebStorageType::Local, &url.origin());
++    let result = test.length(WebStorageType::Local, &storage_key(&url));
+     assert_eq!(result, 0);
+ }
+ 
+@@ -308,7 +314,7 @@ fn test_origin_descriptors(
+     let url = ServoUrl::parse("https://example.com").unwrap();
+ 
+     // Set a value.
+-    let _ = test.set_item(storage_type, &url.origin(), "foo", "bar");
++    let _ = test.set_item(storage_type, &storage_key(&url), "foo", "bar");
+ 
+     // Verify descriptors.
+     let descriptors = threads.webstorage_origins(storage_type);
+@@ -354,10 +360,10 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
+     let url = ServoUrl::parse("https://example.com").unwrap();
+ 
+     // Set a value.
+-    let _ = test.set_item(storage_type, &url.origin(), "foo", "bar");
++    let _ = test.set_item(storage_type, &storage_key(&url), "foo", "bar");
+ 
+     // Verify length.
+-    let result = test.length(storage_type, &url.origin());
++    let result = test.length(storage_type, &storage_key(&url));
+     assert_eq!(result, 1);
+ 
+     // Verify descriptors.
+@@ -368,7 +374,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
+     threads.clear_webstorage_for_sites(storage_type, &["example.com"]);
+ 
+     // Length should now be zero.
+-    let result = test.length(storage_type, &url.origin());
++    let result = test.length(storage_type, &storage_key(&url));
+     assert_eq!(result, 0);
+ 
+     // There should now be no descriptors.
+@@ -388,7 +394,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
+     let threads = test.threads();
+ 
+     // Length should still be zero.
+-    let result = test.length(storage_type, &url.origin());
++    let result = test.length(storage_type, &storage_key(&url));
+     assert_eq!(result, 0);
+ 
+     // There should still be no descriptors.
+@@ -404,10 +410,10 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
+     }
+ 
+     // Set a different value.
+-    let _ = test.set_item(storage_type, &url.origin(), "foo2", "bar2");
++    let _ = test.set_item(storage_type, &storage_key(&url), "foo2", "bar2");
+ 
+     // Verify the original value doesn't exist.
+-    let result = test.get_item(storage_type, &url.origin(), "foo");
++    let result = test.get_item(storage_type, &storage_key(&url), "foo");
+     assert_eq!(result, None);
+ }
+ 
+@@ -436,7 +442,7 @@ fn no_storage_type_conflict() {
+     let url = ServoUrl::parse("https://example.com").unwrap();
+     test.set_item(
+         WebStorageType::Local,
+-        &url.origin(),
++        &storage_key(&url),
+         "key".into(),
+         "local_value".into(),
+     )
+@@ -444,16 +450,66 @@ fn no_storage_type_conflict() {
+     // Set session storage item.
+     test.set_item(
+         WebStorageType::Session,
+-        &url.origin(),
++        &storage_key(&url),
+         "key".into(),
+         "session_value".into(),
+     )
+     .unwrap();
+     // Shutdown threads to ensure data is cleared from session storage and local storage is loaded from disk
+     test = test.restart();
+-    let result = test.get_item(WebStorageType::Local, &url.origin(), "key".into());
++    let result = test.get_item(WebStorageType::Local, &storage_key(&url), "key".into());
+     assert_eq!(result, Some("local_value".into()));
+     // Get session storage item.
+-    let result = test.get_item(WebStorageType::Session, &url.origin(), "key".into());
++    let result = test.get_item(WebStorageType::Session, &storage_key(&url), "key".into());
+     assert_eq!(result, None);
+ }
++
++fn test_partitions(test: WebStorageTest, storage_type: WebStorageType) {
++    let threads = test.threads();
++    let url = ServoUrl::parse("https://example.com").unwrap();
++    let first_party = storage_key(&url);
++    let embedder = ServoUrl::parse("https://embedder.test").unwrap();
++    let third_party = StorageKey::with_ancestors(
++        url.origin(),
++        Some(&AncestorSites::for_child_of(&embedder.origin(), None)),
++    )
++    .unwrap();
++
++    // The data of a third-party frame is separate from that of the first party.
++    let _ = test.set_item(storage_type, &first_party, "foo", "first");
++    assert_eq!(test.get_item(storage_type, &third_party, "foo"), None);
++    let _ = test.set_item(storage_type, &third_party, "foo", "third");
++    assert_eq!(
++        test.get_item(storage_type, &first_party, "foo").as_deref(),
++        Some("first")
++    );
++
++    // The origin is only listed once.
++    let descriptors = threads.webstorage_origins(storage_type);
++    assert_eq!(descriptors.len(), 1);
++    assert_eq!(descriptors[0].name, "https://example.com");
++
++    // A storage key can be cleared by itself.
++    threads.clear_data_for_storage_key(third_party.clone());
++    assert_eq!(test.get_item(storage_type, &third_party, "foo"), None);
++    assert_eq!(
++        test.get_item(storage_type, &first_party, "foo").as_deref(),
++        Some("first")
++    );
++
++    // Clearing a site clears all partitions.
++    let _ = test.set_item(storage_type, &third_party, "foo", "third");
++    threads.clear_webstorage_for_sites(storage_type, &["example.com"]);
++    assert_eq!(test.length(storage_type, &first_party), 0);
++    assert_eq!(test.length(storage_type, &third_party), 0);
++}
++
++#[test]
++fn partitions_session() {
++    test_partitions(WebStorageTest::new(), WebStorageType::Session);
++}
++
++#[test]
++fn partitions_local() {
++    test_partitions(WebStorageTest::new(), WebStorageType::Local);
++}
+diff --git a/components/storage/webstorage/mod.rs b/components/storage/webstorage/mod.rs
+index d912e2cb13b671d6c61de35f5cc5bab259e258d5..16577eeabfd608416e12ec4c627cb5f852bfb8fc 100644
+--- a/components/storage/webstorage/mod.rs
++++ b/components/storage/webstorage/mod.rs
+@@ -19,13 +19,14 @@ use profile_traits::mem::{
+     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
+ };
+ use profile_traits::path;
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
+ use servo_base::id::WebViewId;
+ use servo_base::threadpool::ThreadPool;
+ use servo_base::{read_json_from_file, write_json_to_file};
+-use servo_url::{ImmutableOrigin, ServoUrl};
++use servo_url::ServoUrl;
++use storage_traits::client_storage::StorageKey;
+ use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+ use uuid::Uuid;
+ 
+@@ -68,7 +69,8 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
+ #[derive(Default, Deserialize, MallocSizeOf, Serialize)]
+ pub struct StorageOrigins {
+     // TODO: Consider grouping by eTLD+1
+-    // TODO: Consider ImmutableOrigin instead of String for tracking origins
++    /// The origins that use storage, by [serialized storage key](StorageKey::serialize). An
++    /// origin is here once for each partition that it uses.
+     origin_descriptors: FxHashMap<String, OriginDescriptor>,
+ }
+ 
+@@ -79,56 +81,53 @@ impl StorageOrigins {
+         }
+     }
+ 
+-    /// Ensures that an origin descriptor exists for the given origin.
++    /// Ensures that an origin descriptor exists for the given storage key.
+     ///
+     /// Returns `true` if a new origin descriptor was created, or `false` if
+     /// one already existed.
+-    fn ensure_origin_descriptor(&mut self, origin: &ImmutableOrigin) -> bool {
+-        let origin = origin.ascii_serialization().into_owned();
+-        match self.origin_descriptors.entry(origin.clone()) {
++    fn ensure_origin_descriptor(&mut self, storage_key: &StorageKey) -> bool {
++        match self.origin_descriptors.entry(storage_key.serialize()) {
+             Entry::Occupied(_) => false,
+             Entry::Vacant(entry) => {
++                let origin = storage_key.origin().ascii_serialization().into_owned();
+                 entry.insert(OriginDescriptor::new(origin));
+                 true
+             },
+         }
+     }
+ 
++    /// The descriptors of all origins. Each origin is only listed once.
+     fn origin_descriptors(&self) -> Vec<OriginDescriptor> {
+-        self.origin_descriptors.values().cloned().collect()
++        let mut names = FxHashSet::default();
++        self.origin_descriptors
++            .values()
++            .filter(|descriptor| names.insert(&descriptor.name))
++            .cloned()
++            .collect()
+     }
+ 
+-    /// Returns `true` if there was an origin descriptor for the origin.
+-    fn remove_origin(&mut self, origin: &ImmutableOrigin) -> bool {
++    /// Removes the origin descriptor for a serialized storage key, if there is one.
++    fn take_storage_key(&mut self, storage_key: &str) -> FxHashMap<String, OriginDescriptor> {
+         self.origin_descriptors
+-            .remove(&*origin.ascii_serialization())
+-            .is_some()
++            .remove_entry(storage_key)
++            .into_iter()
++            .collect()
+     }
+ 
+-    fn take_origins_for_sites(&mut self, sites: &[String]) -> Vec<ImmutableOrigin> {
+-        // TODO: This can use `extract_if` once MSVR is bumbed (>=1.88)
+-
+-        let mut result = Vec::new();
+-
+-        self.origin_descriptors.retain(|_, descriptor| {
+-            let url =
+-                ServoUrl::parse(&descriptor.name).expect("Should always be able to parse origins.");
+-
+-            let Some(domain) = registered_domain_name(&url) else {
+-                warn!("Failed to get a registered domain name for: {url}");
+-                return true;
+-            };
+-            let domain = domain.to_string();
+-
+-            if sites.contains(&domain) {
+-                result.push(url.origin());
+-                false
+-            } else {
+-                true
+-            }
+-        });
+-
+-        result
++    /// Removes the origin descriptors for all partitions of the origins with the given sites.
++    fn take_sites(&mut self, sites: &[String]) -> FxHashMap<String, OriginDescriptor> {
++        self.origin_descriptors
++            .extract_if(|_, descriptor| {
++                let url = ServoUrl::parse(&descriptor.name)
++                    .expect("Should always be able to parse origins.");
++
++                let Some(domain) = registered_domain_name(&url) else {
++                    warn!("Failed to get a registered domain name for: {url}");
++                    return false;
++                };
++                sites.contains(&domain.to_string())
++            })
++            .collect()
+     }
+ }
+ 
+@@ -216,10 +215,10 @@ struct WebStorageManager {
+     port: GenericReceiver<WebStorageThreadMsg>,
+     session_storage_origins: StorageOrigins,
+     local_storage_origins: StorageOrigins,
+-    session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
++    session_data: FxHashMap<WebViewId, FxHashMap<StorageKey, OriginEntry>>,
+     storage_directory: Option<PathBuf>,
+     thread_pool: Arc<ThreadPool>,
+-    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
++    environments: FxHashMap<StorageKey, WebStorageEnvironment<SqliteEngine>>,
+ }
+ 
+ impl WebStorageManager {
+@@ -250,33 +249,43 @@ impl WebStorageManager {
+     fn start(&mut self) {
+         loop {
+             match self.port.recv().unwrap() {
+-                WebStorageThreadMsg::Length(sender, storage_type, webview_id, url) => {
+-                    self.length(sender, storage_type, webview_id, url)
++                WebStorageThreadMsg::Length(sender, storage_type, webview_id, storage_key) => {
++                    self.length(sender, storage_type, webview_id, storage_key)
+                 },
+-                WebStorageThreadMsg::Key(sender, storage_type, webview_id, url, index) => {
+-                    self.key(sender, storage_type, webview_id, url, index)
++                WebStorageThreadMsg::Key(sender, storage_type, webview_id, storage_key, index) => {
++                    self.key(sender, storage_type, webview_id, storage_key, index)
+                 },
+-                WebStorageThreadMsg::Keys(sender, storage_type, webview_id, url) => {
+-                    self.keys(sender, storage_type, webview_id, url)
++                WebStorageThreadMsg::Keys(sender, storage_type, webview_id, storage_key) => {
++                    self.keys(sender, storage_type, webview_id, storage_key)
+                 },
+                 WebStorageThreadMsg::SetItem(
+                     sender,
+                     storage_type,
+                     webview_id,
+-                    url,
++                    storage_key,
+                     name,
+                     value,
+                 ) => {
+-                    self.set_item(sender, storage_type, webview_id, url, name, value);
++                    self.set_item(sender, storage_type, webview_id, storage_key, name, value);
+                 },
+-                WebStorageThreadMsg::GetItem(sender, storage_type, webview_id, url, name) => {
+-                    self.request_item(sender, storage_type, webview_id, url, name)
+-                },
+-                WebStorageThreadMsg::RemoveItem(sender, storage_type, webview_id, url, name) => {
+-                    self.remove_item(sender, storage_type, webview_id, url, name);
++                WebStorageThreadMsg::GetItem(
++                    sender,
++                    storage_type,
++                    webview_id,
++                    storage_key,
++                    name,
++                ) => self.request_item(sender, storage_type, webview_id, storage_key, name),
++                WebStorageThreadMsg::RemoveItem(
++                    sender,
++                    storage_type,
++                    webview_id,
++                    storage_key,
++                    name,
++                ) => {
++                    self.remove_item(sender, storage_type, webview_id, storage_key, name);
+                 },
+-                WebStorageThreadMsg::Clear(sender, storage_type, webview_id, url) => {
+-                    self.clear(sender, storage_type, webview_id, url);
++                WebStorageThreadMsg::Clear(sender, storage_type, webview_id, storage_key) => {
++                    self.clear(sender, storage_type, webview_id, storage_key);
+                 },
+                 WebStorageThreadMsg::Clone {
+                     sender,
+@@ -293,11 +302,11 @@ impl WebStorageManager {
+                     self.clear_data_for_sites(storage_type, &sites);
+                     let _ = sender.send(());
+                 },
+-                WebStorageThreadMsg::ClearDataForOrigin(origin) => {
++                WebStorageThreadMsg::ClearDataForStorageKey(storage_key) => {
++                    let storage_key = storage_key.serialize();
+                     for storage_type in [WebStorageType::Local, WebStorageType::Session] {
+-                        if self.origins(storage_type).remove_origin(&origin) {
+-                            self.clear_data_for_origins(storage_type, vec![origin.clone()]);
+-                        }
++                        let removed = self.origins(storage_type).take_storage_key(&storage_key);
++                        self.clear_data(storage_type, removed);
+                     }
+                 },
+                 WebStorageThreadMsg::CollectMemoryReport(sender) => {
+@@ -341,71 +350,64 @@ impl WebStorageManager {
+         }
+     }
+ 
+-    fn get_origin_location(&self, origin: &ImmutableOrigin) -> Option<PathBuf> {
++    fn get_data_location(&self, storage_key: &str) -> Option<PathBuf> {
+         match &self.storage_directory {
+             Some(storage_directory) => {
+                 const NAMESPACE_SERVO_WEBSTORAGE: &uuid::Uuid = &Uuid::from_bytes([
+                     0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5,
+                     0xc8, 0xa3, 0x5d,
+                 ]);
+-                let origin_uuid = Uuid::new_v5(
+-                    NAMESPACE_SERVO_WEBSTORAGE,
+-                    origin.ascii_serialization().as_bytes(),
+-                );
+-                Some(
+-                    storage_directory
+-                        .join("webstorage")
+-                        .join(origin_uuid.to_string()),
+-                )
++                let uuid = Uuid::new_v5(NAMESPACE_SERVO_WEBSTORAGE, storage_key.as_bytes());
++                Some(storage_directory.join("webstorage").join(uuid.to_string()))
+             },
+             None => None,
+         }
+     }
+ 
+-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
+-        let origin_location = self.get_origin_location(origin);
++    fn add_new_environment(&mut self, storage_key: &StorageKey) -> Result<(), rusqlite::Error> {
++        let location = self.get_data_location(&storage_key.serialize());
+ 
+-        let engine = SqliteEngine::new(&origin_location, self.thread_pool.clone())?;
++        let engine = SqliteEngine::new(&location, self.thread_pool.clone())?;
+         let environment = WebStorageEnvironment::new(engine);
+-        self.environments.insert(origin.clone(), environment);
++        self.environments.insert(storage_key.clone(), environment);
+         Ok(())
+     }
+ 
+     fn get_environment(
+         &mut self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+     ) -> Result<&WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+-        if self.environments.contains_key(origin) {
++        if self.environments.contains_key(storage_key) {
+             return Ok(self
+                 .environments
+-                .get(origin)
++                .get(storage_key)
+                 .expect("environment should exist after contains_key check"));
+         }
+ 
+-        self.add_new_environment(origin)?;
++        self.add_new_environment(storage_key)?;
+ 
+         Ok(self
+             .environments
+-            .get(origin)
++            .get(storage_key)
+             .expect("environment should exist after add_new_environment"))
+     }
+ 
+     fn get_environment_mut(
+         &mut self,
+-        origin: &ImmutableOrigin,
++        storage_key: &StorageKey,
+     ) -> Result<&mut WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+-        if self.environments.contains_key(origin) {
++        if self.environments.contains_key(storage_key) {
+             return Ok(self
+                 .environments
+-                .get_mut(origin)
++                .get_mut(storage_key)
+                 .expect("environment should exist after contains_key check"));
+         }
+ 
+-        self.add_new_environment(origin)?;
++        self.add_new_environment(storage_key)?;
+ 
+         Ok(self
+             .environments
+-            .get_mut(origin)
++            .get_mut(storage_key)
+             .expect("environment should exist after add_new_environment"))
+     }
+ 
+@@ -413,22 +415,25 @@ impl WebStorageManager {
+         &mut self,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) -> Option<&OriginEntry> {
+         match storage_type {
+             WebStorageType::Session => self
+                 .session_data
+                 .get(&webview_id)
+-                .and_then(|origin_map| origin_map.get(&origin)),
++                .and_then(|origin_map| origin_map.get(&storage_key)),
+             WebStorageType::Local => {
+                 // FIXME: Selecting data for read only operations should not
+                 // create a new origin descriptor. However, this currently
+                 // needs to happen because get_environment always creates an
+                 // environment, even for read only operations.
+-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
++                if self
++                    .local_storage_origins
++                    .ensure_origin_descriptor(&storage_key)
++                {
+                     self.save_local_storage_origins();
+                 }
+-                match self.get_environment(&origin) {
++                match self.get_environment(&storage_key) {
+                     Ok(env) => Some(&env.data),
+                     Err(e) => {
+                         warn!("Failed to get storage environment: {:?}", e);
+@@ -443,22 +448,25 @@ impl WebStorageManager {
+         &mut self,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) -> Option<&mut OriginEntry> {
+         match storage_type {
+             WebStorageType::Session => self
+                 .session_data
+                 .get_mut(&webview_id)
+-                .and_then(|origin_map| origin_map.get_mut(&origin)),
++                .and_then(|origin_map| origin_map.get_mut(&storage_key)),
+             WebStorageType::Local => {
+                 // FIXME: Selecting data for read only operations should not
+                 // create a new origin descriptor. However, this currently
+                 // needs to happen because get_environment always creates an
+                 // environment, even for read only operations.
+-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
++                if self
++                    .local_storage_origins
++                    .ensure_origin_descriptor(&storage_key)
++                {
+                     self.save_local_storage_origins();
+                 }
+-                match self.get_environment_mut(&origin) {
++                match self.get_environment_mut(&storage_key) {
+                     Ok(env) => Some(&mut env.data),
+                     Err(e) => {
+                         warn!("Failed to get storage environment: {:?}", e);
+@@ -473,25 +481,28 @@ impl WebStorageManager {
+         &mut self,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) -> Option<&mut OriginEntry> {
+         match storage_type {
+             WebStorageType::Session => {
+                 self.session_storage_origins
+-                    .ensure_origin_descriptor(&origin);
++                    .ensure_origin_descriptor(&storage_key);
+                 Some(
+                     self.session_data
+                         .entry(webview_id)
+                         .or_default()
+-                        .entry(origin)
++                        .entry(storage_key)
+                         .or_default(),
+                 )
+             },
+             WebStorageType::Local => {
+-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
++                if self
++                    .local_storage_origins
++                    .ensure_origin_descriptor(&storage_key)
++                {
+                     self.save_local_storage_origins();
+                 }
+-                match self.get_environment_mut(&origin) {
++                match self.get_environment_mut(&storage_key) {
+                     Ok(env) => Some(&mut env.data),
+                     Err(e) => {
+                         warn!("Failed to get storage environment: {:?}", e);
+@@ -507,9 +518,9 @@ impl WebStorageManager {
+         sender: GenericSender<usize>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) {
+-        let data = self.select_data(storage_type, webview_id, origin);
++        let data = self.select_data(storage_type, webview_id, storage_key);
+         sender
+             .send(data.map_or(0, |entry| entry.inner().len()))
+             .unwrap();
+@@ -520,10 +531,10 @@ impl WebStorageManager {
+         sender: GenericSender<Option<String>>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         index: u32,
+     ) {
+-        let data = self.select_data(storage_type, webview_id, origin);
++        let data = self.select_data(storage_type, webview_id, storage_key);
+         let key = data
+             .and_then(|entry| entry.inner().keys().nth(index as usize))
+             .cloned();
+@@ -535,9 +546,9 @@ impl WebStorageManager {
+         sender: GenericSender<Vec<String>>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) {
+-        let data = self.select_data(storage_type, webview_id, origin);
++        let data = self.select_data(storage_type, webview_id, storage_key);
+         let keys = data.map_or(vec![], |entry| entry.inner().keys().cloned().collect());
+ 
+         sender.send(keys).unwrap();
+@@ -552,11 +563,12 @@ impl WebStorageManager {
+         sender: GenericSender<Result<(bool, Option<String>), ()>>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         name: String,
+         value: String,
+     ) {
+-        let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin.clone()) else {
++        let Some(entry) = self.ensure_data_mut(storage_type, webview_id, storage_key.clone())
++        else {
+             sender.send(Err(())).unwrap();
+             return;
+         };
+@@ -577,7 +589,7 @@ impl WebStorageManager {
+             Err(())
+         } else if storage_type == WebStorageType::Local {
+             let old_value = entry.insert(name.clone(), value.clone());
+-            if let Ok(env) = self.get_environment_mut(&origin) {
++            if let Ok(env) = self.get_environment_mut(&storage_key) {
+                 env.set(&name, &value);
+             }
+             Ok((true, old_value))
+@@ -592,10 +604,10 @@ impl WebStorageManager {
+         sender: GenericSender<Option<String>>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         name: String,
+     ) {
+-        let data = self.select_data(storage_type, webview_id, origin);
++        let data = self.select_data(storage_type, webview_id, storage_key);
+         sender
+             .send(data.and_then(|entry| entry.inner().get(&name)).cloned())
+             .unwrap();
+@@ -607,14 +619,14 @@ impl WebStorageManager {
+         sender: GenericSender<Option<String>>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+         name: String,
+     ) {
+-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
++        let data = self.select_data_mut(storage_type, webview_id, storage_key.clone());
+         let old_value = data.and_then(|entry| entry.remove(&name));
+         sender.send(old_value).unwrap();
+         if storage_type == WebStorageType::Local &&
+-            let Ok(env) = self.get_environment_mut(&origin)
++            let Ok(env) = self.get_environment_mut(&storage_key)
+         {
+             env.delete(&name);
+         }
+@@ -625,9 +637,9 @@ impl WebStorageManager {
+         sender: GenericSender<bool>,
+         storage_type: WebStorageType,
+         webview_id: WebViewId,
+-        origin: ImmutableOrigin,
++        storage_key: StorageKey,
+     ) {
+-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
++        let data = self.select_data_mut(storage_type, webview_id, storage_key.clone());
+         sender
+             .send(data.is_some_and(|entry| {
+                 if !entry.inner().is_empty() {
+@@ -639,7 +651,7 @@ impl WebStorageManager {
+             }))
+             .unwrap();
+         if storage_type == WebStorageType::Local &&
+-            let Ok(env) = self.get_environment_mut(&origin)
++            let Ok(env) = self.get_environment_mut(&storage_key)
+         {
+             env.clear();
+         }
+@@ -670,45 +682,46 @@ impl WebStorageManager {
+     }
+ 
+     fn clear_data_for_sites(&mut self, storage_type: WebStorageType, sites: &[String]) {
+-        let origins = self.origins(storage_type).take_origins_for_sites(sites);
+-        self.clear_data_for_origins(storage_type, origins);
++        let removed = self.origins(storage_type).take_sites(sites);
++        self.clear_data(storage_type, removed);
+     }
+ 
+-    /// Clear the data of origins that are no longer in [`Self::origins`].
+-    fn clear_data_for_origins(
++    /// Clear the data of storage keys whose descriptors were taken out of [`Self::origins`].
++    fn clear_data(
+         &mut self,
+         storage_type: WebStorageType,
+-        origins: Vec<ImmutableOrigin>,
++        removed: FxHashMap<String, OriginDescriptor>,
+     ) {
++        if removed.is_empty() {
++            return;
++        }
++        let is_kept = |storage_key: &StorageKey| !removed.contains_key(&storage_key.serialize());
+         match storage_type {
+             WebStorageType::Session => {
+-                self.session_data.retain(|_, origins_map| {
+-                    for origin in &origins {
+-                        origins_map.remove(origin);
+-                    }
+-                    !origins_map.is_empty()
++                self.session_data.retain(|_, entries| {
++                    entries.retain(|storage_key, _| is_kept(storage_key));
++                    !entries.is_empty()
+                 });
+             },
+             WebStorageType::Local => {
+-                if self.storage_directory.is_some() {
+-                    for origin in origins {
+-                        self.environments.remove(&origin);
++                self.environments
++                    .retain(|storage_key, _| is_kept(storage_key));
+ 
+-                        let origin_location = self
+-                            .get_origin_location(&origin)
+-                            .expect("Should always be able to get origin location.");
+-
+-                        if let Err(error) = std::fs::remove_dir_all(&origin_location) {
+-                            warn!("Failed to delete origin location: {:?}", error);
+-                            self.local_storage_origins.ensure_origin_descriptor(&origin);
++                if self.storage_directory.is_some() {
++                    for (storage_key, descriptor) in removed {
++                        let location = self
++                            .get_data_location(&storage_key)
++                            .expect("Should always be able to get the location of the data.");
++
++                        if let Err(error) = std::fs::remove_dir_all(&location) {
++                            warn!("Failed to delete local storage: {:?}", error);
++                            self.local_storage_origins
++                                .origin_descriptors
++                                .insert(storage_key, descriptor);
+                         }
+                     }
+ 
+                     self.save_local_storage_origins();
+-                } else {
+-                    for origin in origins {
+-                        self.environments.remove(&origin);
+-                    }
+                 }
+             },
+         }

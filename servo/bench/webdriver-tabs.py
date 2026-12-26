@@ -104,6 +104,7 @@ onmessage = async ({data, ports, origin}) => {
   ports[0].postMessage(result);
 };
 const channel = new BroadcastChannel("frames");
+channel.onmessage = ({data}) => parent.postMessage({heard: data}, "*");
 for (const type of ["focus", "keydown", "click", "pagehide"])
   addEventListener(type, event => channel.postMessage(event.key || type));
 parent.postMessage("frame", "*");
@@ -749,9 +750,11 @@ def processes_of_frames(browser):
 @case({"events": ["a", "click", "focus"], "moved to this site": "t", "moved back": "t",
        "unload": "pagehide"})
 def input_and_navigation_in_a_frame(browser):
-    other, tab = browser.tab(1), browser.tab()
-    # A tab of the frame's site hears what the frame saw, whichever process it is in.
-    browser.js(other, """new BroadcastChannel("frames").onmessage = ({data}) => seen.push(data)""")
+    other, tab = browser.tab(), browser.tab()
+    # The same frame in another tab hears what the frame saw, whichever process it is in. A tab of the
+    # frame's own site wouldn't, because channels are partitioned by the top-level site.
+    browser.js(other, FRAME_ON, browser.origins[1])
+    browser.js(other, "addEventListener('message', ({data}) => data.heard && seen.push(data.heard))")
     browser.js(tab, FRAME_ON, browser.origins[1])
     x, y = browser.js(tab, """const box = frame.getBoundingClientRect();
         return [Math.round(box.x + 20), Math.round(box.y + 20)]""")

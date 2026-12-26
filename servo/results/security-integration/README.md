@@ -1,6 +1,8 @@
 # Security integration evidence
 
-This directory preserves distinct measurement scopes:
+This directory preserves distinct measurement scopes. The frozen3110 activation
+remains historical while `reconciliation-main3177/` prepares the newer-source
+composition and its separate validation:
 
 * `adjacent-3054/`: seven actual adjacent patch measurements on the original
   stage-3054 source. Raw logs, focused conversions and custom results retain

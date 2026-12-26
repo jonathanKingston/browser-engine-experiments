@@ -1,0 +1,161 @@
+diff --git a/components/config/compat/compat_csp_adopted_handler_policy_enabled.md b/components/config/compat/compat_csp_adopted_handler_policy_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a25ae107f4978c13278c27c19e61a7d80d029f7f
+--- /dev/null
++++ b/components/config/compat/compat_csp_adopted_handler_policy_enabled.md
+@@ -0,0 +1,4 @@
++Check an inline handler whose assignment in an inert document skipped CSP against its current
++document's policy before compilation. HTML specifies a policy check when the attribute changes,
++but no later check when adoption makes an inert handler executable. Disabling this leaves those
++handlers unchecked; it does not disable CSP for ordinary or window-forwarded handler assignment.
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 68a1bafd32fb18d46f69396bb98ec93d9fb3404a..90f30c1fae991ce89ea13b99ac6890f545896e7d 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -3698,6 +3698,7 @@ impl Element {
+                 let source_line = 1; // TODO(#9604) get current JS execution line
+                 evtarget.set_event_handler_uncompiled(
+                     cx,
++                    self,
+                     self.owner_window_unrooted(cx.no_gc()).get_url(),
+                     source_line,
+                     event_name,
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 181662238db896288b53c1cc42981d277abd0646..6e073975df9069ee22241c993c2bfd018147f977 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -125,6 +125,8 @@ struct InternalRawUncompiledHandler {
+     #[no_trace]
+     url: ServoUrl,
+     line: usize,
++    /// The inert source document had no policy to check at attribute assignment.
++    csp_check_deferred: bool,
+ }
+ 
+ /// A representation of an event handler, either compiled or uncompiled raw source, or null.
+@@ -147,14 +149,24 @@ fn get_compiled_handler(
+     owner: &EventTarget,
+     ty: &Atom,
+ ) -> Option<CommonEventHandler> {
+-    rooted!(&in(cx) let listener = mem::replace(
++    rooted!(&in(cx) let mut listener = Some(mem::replace(
+         &mut *inline_listener.borrow_mut(),
+         InlineEventListener::Null,
+-    ));
+-    rooted!(&in(cx) let mut compiled = match &*listener {
++    )));
++    rooted!(&in(cx) let mut compiled = match (*listener).as_ref().unwrap() {
+         InlineEventListener::Null => None,
+         InlineEventListener::Uncompiled(handler) => {
+-            owner.get_compiled_event_handler(cx, handler, ty)
++            // Steps 3.1-3.2: a scripting-disabled document must retain the raw
++            // handler so it can still be compiled after adoption.
++            let document = match owner.downcast::<Element>() {
++                Some(element) => element.owner_document(),
++                None => owner.downcast::<Window>().unwrap().Document(),
++            };
++            if !document.scripting_enabled() {
++                *inline_listener.borrow_mut() = listener.take().unwrap();
++                return None;
++            }
++            owner.get_compiled_event_handler(cx, &document, handler, ty)
+         },
+         InlineEventListener::Compiled(handler) => Some(handler.clone()),
+     });
+@@ -699,34 +711,36 @@ impl EventTarget {
+     pub(crate) fn set_event_handler_uncompiled(
+         &self,
+         cx: &mut JSContext,
++        element: &Element,
+         url: ServoUrl,
+         line: usize,
+         ty: &str,
+         source: &str,
+     ) {
+-        if let Some(element) = self.downcast::<Element>() {
+-            let doc = element.owner_document();
+-            let global = &doc.global();
+-            if doc.has_policy_of_global() &&
+-                global.call_on_csp_list(|csp_list| {
+-                    csp_list.should_elements_inline_type_behavior_be_blocked(
+-                        cx,
+-                        global,
+-                        element.upcast(),
+-                        InlineCheckType::ScriptAttribute,
+-                        source,
+-                        line as u32,
+-                    )
+-                })
+-            {
+-                return;
+-            }
+-        };
++        // The source element matters even when body/frameset handlers target Window.
++        let doc = element.owner_document();
++        let global = &doc.global();
++        let csp_check_deferred = !doc.has_policy_of_global();
++        if !csp_check_deferred &&
++            global.call_on_csp_list(|csp_list| {
++                csp_list.should_elements_inline_type_behavior_be_blocked(
++                    cx,
++                    global,
++                    element.upcast(),
++                    InlineCheckType::ScriptAttribute,
++                    source,
++                    line as u32,
++                )
++            })
++        {
++            return;
++        }
+ 
+         let handler = InternalRawUncompiledHandler {
+             source: DOMString::from(source),
+             line,
+             url,
++            csp_check_deferred,
+         };
+         self.set_inline_event_listener(
+             Self::event_type_for_handler(ty),
+@@ -740,19 +754,33 @@ impl EventTarget {
+     fn get_compiled_event_handler(
+         &self,
+         cx: &mut JSContext,
++        document: &Document,
+         handler: &InternalRawUncompiledHandler,
+         ty: &Atom,
+     ) -> Option<CommonEventHandler> {
+-        // Step 3.1
++        // Steps 3.1-3.2 are handled by get_compiled_handler without clearing the raw value.
+         let element = self.downcast::<Element>();
+-        let document = match element {
+-            Some(element) => element.owner_document(),
+-            None => self.downcast::<Window>().unwrap().Document(),
+-        };
+ 
+-        // Step 3.2
+-        if !document.scripting_enabled() {
+-            return None;
++        // An inert document retains the source without checking CSP. Once its element is
++        // adopted into a scripting document, enforce that document's policy before compiling.
++        // Handlers already checked at assignment must not report the same violation twice.
++        if handler.csp_check_deferred &&
++            servo_config::compat!(compat_csp_adopted_handler_policy_enabled) &&
++            let Some(element) = element
++        {
++            let global = &document.global();
++            if global.call_on_csp_list(|csp_list| {
++                csp_list.should_elements_inline_type_behavior_be_blocked(
++                    cx,
++                    global,
++                    element.upcast(),
++                    InlineCheckType::ScriptAttribute,
++                    &handler.source.str(),
++                    handler.line as u32,
++                )
++            }) {
++                return None;
++            }
+         }
+ 
+         // Step 3.3

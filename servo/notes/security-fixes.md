@@ -1,11 +1,13 @@
 # Security fixes and validation
 
-Eight reviewed Servo stages are active as stages 3111–3118 on the frozen
-repository revision `b637f7cb` (stage 3110, `verticaltextareascrollbar`). The final
-`nestedopenerlookup` source is `afd63dc8`. Normal landing and replay verify all
-28 pinned sources and every focused comparison. The corrected full mode matrix
-passes with no persistent baseline loss. Final ASan/TSan validation and
-reconciliation with the later mainline remain separate gates.
+The completed eight-stage Servo integration is preserved at frozen stage 3118
+(`afd63dc8`) with its exact replay and runtime evidence. This branch reconciles
+that work onto newer main revision `9c16cf3f` (stage 3177, `serializedbodytypes`).
+Seven retained stages are pending on this newer source; the nested-opener
+correction is incorporated into the unified authorization patch. The resulting
+source is `823fa512`. Fresh runtime validation and final ASan/TSan checks remain
+separate gates. The table below describes the completed earlier integration;
+newer-source results are recorded separately as they finish.
 
 | Finding | Fix | Current evidence and remaining work |
 |---|---|---|
@@ -25,7 +27,7 @@ cases, with 55/56 table controls unchanged. The remaining table failure is
 
 Each of the seven stages retains its own actual adjacent measurement on the
 previous stage-3054 source, starting at Servo tree `53a65a71`. These are not
-relabeled as measurements on the newer source. Each active stage records the
+relabeled as measurements on the newer source. Each retained stage records the
 old full source maps under `recorded_sources`, while its patch and current
 `before`/`trees` maps describe the clean replay on stage 3110. The resulting
 seven-stage Servo tree is `0e7d2054` with 28 pinned source trees, including
@@ -97,10 +99,21 @@ endpoint has no persistent mainline loss or varying candidate result. Two
 intermittent baseline clipboard assertions remain recorded separately.
 
 The normal landing workflow appended the eight stages in order, preserving the
-seven original comparisons and the correction's current-source pair. The final
-active stage is 3118, `nestedopenerlookup`. The separate newer-main reconciliation
-will review overlapping opener, memory and balance changes before any new
-source or runtime claim.
+seven original comparisons and the correction's current-source pair. That completed composition ended at stage 3118, `nestedopenerlookup`.
+Its source, focused records and stage metadata are preserved under
+[frozen3110](../results/security-integration/activation/frozen3110/stage-records.json).
+
+## Newer main reconciliation
+
+The [source review](../results/security-integration/reconciliation-main3177/README.md)
+retains the newer balancing tie rule and storage-key broadcast routing. It
+consolidates remote and local opener access into one recorded-group policy,
+keeps navigation opener caches synchronized, and preserves noopener isolation.
+The old separate nested-opener stage becomes redundant in that getter; its
+measurement and source remain archived. The seven retained patches pass the
+official formatter across 28 Rust file changes. Full source object closure and
+normal landing planning are verified before runtime validation. Earlier
+3054/3110 comparisons remain explicitly historical in `recorded_sources`.
 
 The external worktree was preserved when its volume stopped responding. This
 internal review checkout starts from the exact frozen upstream commit and uses

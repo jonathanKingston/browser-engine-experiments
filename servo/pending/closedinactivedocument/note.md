@@ -1,1 +1,0 @@
-**Don't crash when script closes a document that lost its frame.** `reopenedframeload` makes the load event of the parent wait after `document.close()`. It looked up the frame of the document without checking that there still is one. `close()` in a frame that was removed or navigated away then crashed the page, as in WPT's `active.window.html`. Drop with `reopenedframeload`.
