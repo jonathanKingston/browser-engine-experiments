@@ -119,7 +119,8 @@ class RunInfoTest(unittest.TestCase):
     def test_reports_record_the_wpt_pin_and_harness(self):
         expected = {"product": "servo", "revision": PINS["wpt"]}
         self.assertEqual(self.start()[0], expected)
-        self.assertEqual(self.start("--harness", "h2flow")[0], {**expected, "harness": "h2flow"})
+        for harness in ("h2flow", "reftestactions"):
+            self.assertEqual(self.start("--harness", harness)[0], {**expected, "harness": harness})
 
     def test_a_libwebrtc_build_is_kept_apart(self):
         info, _, options = self.start("--webrtc", "libwebrtc", binary="base-libwebrtc", built="WebRTC-Bwe-")
