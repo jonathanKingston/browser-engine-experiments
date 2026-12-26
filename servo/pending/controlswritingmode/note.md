@@ -1,0 +1,1 @@
+**Lay out media controls the same way on every page.** The [controls](https://html.spec.whatwg.org/multipage/#user-interface) inherited the writing mode and the direction of the page, so they were turned on their side in vertical text. They now always run from left to right, as in other browsers. Drop when upstream does.
