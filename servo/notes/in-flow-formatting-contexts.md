@@ -27,6 +27,8 @@ Before is the series through `svgusecustompaint` with `blockswithfloats`.
 
 | Check | Result |
 |---|---|
+| Check page, three seeds with 30 rounds | 188 or 189 of 20,124 comparisons fail for each seed. The same ones fail before and after. |
+| Check page in a build that also lays out each kept box and compares the two, two seeds with 30 rounds | 46,449 kept boxes compared. None differ. |
 | Screenshots of the check page after changes | 1,000 pages look the same as when only the last state is painted, on both builds. |
 | `servo_fuzz.py --relayout`, 3,600 pages | The same six fail before and after: `layout-18041`, `typed-18061`, `canvas-18086`, `canvas-18212`, `canvas-18322` and `mathml-18394`. |
 | `blocks-below-floats.html`, `append-children.html` and `block-changes.html` | All pass. |
@@ -35,6 +37,13 @@ The 14,356 WPT pages in the directories that #139's other entries used give the 
 
 - `flexbox-align-self-baseline-horiz-001b.xhtml` and `flexbox-align-self-horiz-001-table.xhtml` in `css-flexbox` failed after, and `scroll-marker-focus-scroll-crash.html` in `css-overflow` timed out after. All three pass in each of 12 more runs on both builds.
 - `caption-orthogonal-margin-in-table-block-axis.html` in `css-tables` had different subtest results. It passes only some of the time on both builds: in 4 of 12 more runs before and 3 of 12 after.
+
+The failures on the check page are older. Most have an absolutely positioned box that moves with its container. Its fragment is used again and its saved overflow still includes the old position. The others are with subgrids and haven't been looked into.
+
+To see whether the check page would notice a mistake, five rules were left out one at a time. Without the comparison of `text-align`, ten more comparisons fail. The page passes the same comparisons as before without the other four:
+
+- Forgetting a saved box before the box is laid out in another way, also with sequences written for that. The rule comes from reading the code: a change that only repairs fragments would miss the saved box.
+- Not keeping fieldsets with a legend, boxes at a right angle to the parent, or boxes with size containment. These only leave out boxes that depend on more than the saved box is compared with.
 
 ## Timings
 
