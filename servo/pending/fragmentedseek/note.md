@@ -1,0 +1,1 @@
+**Seek in fragmented MP4 files.** GStreamer can't do that while it reads the file as a stream. The player now starts again with a download to a temporary file when a seek fails. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

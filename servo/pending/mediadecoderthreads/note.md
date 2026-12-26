@@ -1,0 +1,1 @@
+**Limit the video decoders of Media Source to four threads.** On a machine with many cores, FFmpeg could reach the end of a short stream before it output a frame, which stopped playback with an error. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

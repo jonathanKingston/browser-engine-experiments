@@ -1,0 +1,1 @@
+**Start audio worklet nodes after the script that makes them.** A processor could run before script had connected its node. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).
