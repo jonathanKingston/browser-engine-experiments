@@ -14,19 +14,20 @@ Set `layout_svg_direct_drawing_enabled` and `layout_css_svg_properties_enabled` 
 - Text, `image`, and shapes with gradients or patterns go through resvg one element at a time. Real charts have these, so shapes alone would not have helped them.
 - Clip paths made of shapes are applied to what they clip. Animated shapes are drawn from their current values.
 - `use`, filters, masks, markers, text on a path and other clip paths also go through resvg, as one document for the element with everything in it. The document is a part of the copy that the single image would be made from, so both ways read the same markup. It is only made again when the element, or something it refers to, changes.
+- An element that blends with what is below it gets a layer of its own, and the page blends the layers. Inside an element that keeps blending to itself, such as one with opacity, all of that element is drawn as one document.
 - An SVG with anything else becomes one image, as before.
 
 Three changes also apply with the preference off. A percentage of the viewport is no longer off by a rounding error, the diagonal that a circle's `r` refers to is exact, and a nested `svg` without a size gives its contents 100% instead of 0.
 
 ## Speed
 
-Time from moving the pointer over a bar until the new color is on the screen, on Linux with software rendering and a quick build. Both columns are the same build, with 12 to 16 moves each.
+Time from moving the pointer over a bar until the new color is on the screen, on Linux with software rendering and a quick build. Both columns are the same build, with 14 moves each.
 
 | Page | Off, median | On, median |
 |---|---:|---:|
-| A chart with 12 bars | 50 ms | 30 ms |
-| The same chart with 4,000 more paths | 193 ms | 34 ms |
-| That chart with clip paths, a blur, a marker and a `use` | 287 ms | 36 ms |
+| A chart with 12 bars | 52 ms | 30 ms |
+| The same chart with 4,000 more paths | 185 ms | 33 ms |
+| That chart with clip paths, a blur, a marker and a `use` | 308 ms | 36 ms |
 
 With two SMIL animations next to the 4,000 paths, a bar changed 3.5 to 4 times a second with it off and 80 to 90 times with it on.
 
@@ -45,23 +46,24 @@ We ran the 3,171 WPT pages in the `svg` folder or with `<svg` in their source.
 - `mask-nested-clip-path-010.svg` fails. It has a 10,000 pixel wide SVG, which still becomes one image that is blurry at that size. The reference is drawn directly now, and is sharp.
 - `old-content-object-view-box-clip-path-reference.html` failed in some runs of the first version, only with it on. It passed in the runs of this one. We did not find out why it failed.
 
-[`svg-changes.py`](../bench/svg-changes.py) makes random changes to SVGs from script. What script measures is the same with it on and off, on all 51 pages. The pictures differ on 24 of them, by at most 143 pixels at the edges of shapes. That run was one build before the last, which only changed when an element gets an image of its own.
+[`svg-changes.py`](../bench/svg-changes.py) makes random changes to SVGs from script. What script measures is the same with it on and off, on all 51 pages. The pictures differ on 24 of them, by at most 143 pixels at the edges of shapes.
 
-39 of the 3,171 pages still became one image at least once:
+A page with ten kinds of blending looks the same both ways, apart from a group with both `opacity` and a blend mode. The single image leaves out its blend mode, which is wrong.
+
+18 of the 3,171 pages still became one image at least once:
 
 | Reason | Pages |
 |---|---:|
-| Blend mode | 9 |
-| Another element | 8 |
 | `vector-effect` on text, or with a gradient or marker | 7 |
 | `currentScale` or `currentTranslate` | 4 |
-| `display: contents` on text or a shape | 4 |
 | An animated `viewBox` | 3 |
 | Larger than 8,192 pixels | 3 |
 | An SVG document as an image | 1 |
 
+These are rare on real pages, and still draw as they did before, so we left them.
+
 ## What is left
 
-- Blend modes, and the other reasons above that are worth it. Then a full Mac run before turning it on.
+- A full Mac run before turning it on.
 - The first image of a page waits for a key from the painting thread, once for 237 ms while the page loaded.
 - We did not run it on macOS, or as an optimized build. It has no unit tests of its own.
