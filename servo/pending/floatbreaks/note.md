@@ -1,1 +1,0 @@
-**Undo the effect of floats that go to a later column.** A block that made way for a float kept its place when the float was pushed to the next column. It now moves back if its size doesn't depend on the float. Drop when upstream Servo lays out each column for itself.

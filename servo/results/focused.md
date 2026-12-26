@@ -1007,3 +1007,8 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [fieldsetscrollbar – reopenedframeload](focused/reopenedframeload.json.gz) on `fieldsetscrollarea` (recorded trees) | 11,909 / 13,498 (88.23%) | 11,913 / 13,498 (88.26%) | 4 | 0 | 3 | 0 | 4 | 1 | 0 | 0 | 2 | 0 |
 | [closingremotewindow](focused/closingremotewindow.json.gz) on `reopenedframeload` (recorded trees) | 134 / 158 (84.81%) | 134 / 158 (84.81%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [storageclearer – quietprocessexit](focused/quietprocessexit.json.gz) on `avifsignature` (recorded trees) | 168 / 298 (56.38%) | 198 / 298 (66.44%) | 31 | 1 | 27 | 1 | 852 | 1 | 41 | 0 | 1 | 1 |
+| [typeddates – lateclientresults](focused/lateclientresults.json.gz) | 2,224 / 2,636 (84.37%) | 2,229 / 2,636 (84.56%) | 5 | 0 | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [wdframeids](focused/wdframeids.json.gz) on `unchangedtransitions` (recorded trees) | 9 / 12 (75.00%) | 10 / 12 (83.33%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [featureissuenumbers – screenshotimagestall](focused/screenshotimagestall.json.gz) on `avifsignature` (recorded trees) | 7,105 / 7,841 (90.61%) | 7,105 / 7,841 (90.61%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [subtreefilter – treewalkerroot](focused/treewalkerroot.json.gz) on `attributenames` (recorded trees) | 5,840 / 6,724 (86.85%) | 5,843 / 6,724 (86.90%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [swashsupports – verticaltextareascrollbar](focused/verticaltextareascrollbar.json.gz) on `unchangedtransitions` (recorded trees) | 34,995 / 39,257 (89.14%) | 35,082 / 39,257 (89.36%) | 91 | 4 | 61 | 2 | 74 | 0 | 0 | 0 | 0 | 0 |

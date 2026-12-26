@@ -1,1 +1,0 @@
-**Restore the scroll position when a page reloads.** A reload went back to the top or to the fragment. It now [restores the position](https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-scroll-position-data) that the entry had, unless scroll restoration is manual. Drop when upstream Servo has this.

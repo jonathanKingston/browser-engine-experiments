@@ -79,7 +79,9 @@ A second WebDriver client used the same binaries and a loopback HTTP page. Both 
 
 The series advanced during the build. On stage 3044 (`stacklimitrace`, experiments `f8d8d8e821173a2bf168b0660a930dd43765f47c`, #775), `scripts/land_servo.py --check` verified application and Rust formatting. It warned that the recorded measurements use the earlier sources. There was no runtime measurement on 3044 and no change to full scores.
 
-### Navigation still needs a behavior test
+### Navigation at stage 2994
+
+The [stage 3054 follow-up](webdriver-navigation.md) measures all three strategies with delayed document and subresource responses.
 
 The pinned [session test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/webdriver/tests/classic/new_session/page_load_strategy.py) checks that Servo echoes `eager`. In a fresh session, request `pageLoadStrategy=none` with `timeouts.pageLoad=600` ms, then navigate to a loopback page that holds the response until the command returns or two seconds elapse. On both builds the server saw the request. Servo reported `none` and returned `timeout` on navigation.
 

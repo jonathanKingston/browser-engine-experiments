@@ -1,0 +1,280 @@
+Subject: [PATCH] servo: Seek in fragmented MP4 files
+
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index e603d7e14c987aafc174895d50780072a78c7d95..c4dec284180cfbc04eb094ccbe3850fef812fff8 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -7,7 +7,7 @@ use std::ops::Range;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc::{self, Sender};
+ use std::sync::{Arc, Mutex, Once};
+-use std::time;
++use std::{mem, time};
+ 
+ use byte_slice_cast::AsSliceOf;
+ use glib;
+@@ -16,6 +16,7 @@ use gstreamer;
+ use gstreamer_app;
+ use gstreamer_play;
+ use gstreamer_play::prelude::*;
++use log::warn;
+ use malloc_size_of::MallocSizeOf;
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::generic_channel::{self, GenericCallback, GenericReceiver};
+@@ -157,6 +158,12 @@ struct PlayerInner {
+     enough_data: Arc<AtomicBool>,
+     /// To allow teardown to free seek_data that is waiting for the script thread.
+     seek_lock: Option<SeekLock>,
++    /// The position of the last seek, until it is done.
++    #[ignore_malloc_size_of = "External Type"]
++    seek_position: Option<gstreamer::ClockTime>,
++    has_progressive_download: bool,
++    /// Whether the pipeline starts again to seek with a progressive download.
++    is_restarting: bool,
+ }
+ 
+ impl PlayerInner {
+@@ -213,6 +220,11 @@ impl PlayerInner {
+         // message is posted to bus.
+         if self.last_metadata.is_some() {
+             self.player.set_rate(playback_rate);
++            // The rate is set with a seek to the current position, which replaces the one that is
++            // still pending.
++            if let Some(position) = self.seek_position {
++                self.player.seek(position);
++            }
+         }
+         Ok(())
+     }
+@@ -289,11 +301,49 @@ impl PlayerInner {
+         }
+ 
+         let time = time * 1_000_000_000.;
+-        self.player
+-            .seek(gstreamer::ClockTime::from_nseconds(time as u64));
++        let position = gstreamer::ClockTime::from_nseconds(time as u64);
++        self.seek_position = Some(position);
++        if !self.is_restarting {
++            self.player.seek(position);
++        }
+         Ok(())
+     }
+ 
++    /// Demuxers can only seek in some formats, such as fragmented MP4, when they can read any part
++    /// of the resource. Return whether the pipeline starts again with a download that allows that.
++    fn restart_to_seek(&mut self) -> bool {
++        if self.stream_type != StreamType::Seekable ||
++            !self.seekable ||
++            self.has_progressive_download ||
++            self.last_metadata.is_none() ||
++            cfg!(target_os = "android") ||
++            !ensure_download_directory()
++        {
++            return false;
++        }
++        if self.seek_position.is_none() {
++            self.seek_position = self.player.position();
++        }
++        if let Err(error) = enable_progressive_download(&self.player.pipeline()) {
++            warn!("Could not enable downloads: {error:?}");
++            return false;
++        }
++        self.has_progressive_download = true;
++        self.is_restarting = true;
++        // The player only stops after the caller has handled the error. On its own thread, these
++        // would take effect before that.
++        let player = self.player.clone();
++        let is_paused = self.paused.get();
++        self.player.pipeline().call_async(move |_| {
++            if is_paused {
++                player.pause();
++            } else {
++                player.play();
++            }
++        });
++        true
++    }
++
+     pub fn set_volume(&mut self, volume: f64) -> Result<(), PlayerError> {
+         if self.volume.get() == volume {
+             return Ok(());
+@@ -500,6 +550,31 @@ fn ensure_download_directory() -> bool {
+     }
+ }
+ 
++/// Set player to perform progressive downloading. This will make the
++/// player store the downloaded media in a local temporary file for
++/// faster playback of already-downloaded chunks.
++fn enable_progressive_download(pipeline: &gstreamer::Element) -> Result<(), PlayerError> {
++    let error = || PlayerError::Backend("FlagsClass creation failed".to_owned());
++    let flags = pipeline.property_value("flags");
++    let flags = glib::FlagsClass::with_type(flags.type_())
++        .and_then(|class| {
++            class
++                .builder_with_value(flags)?
++                .set_by_nick("download")
++                .build()
++        })
++        .ok_or_else(error)?;
++    pipeline.set_property_from_value("flags", &flags);
++    // Sources that exist already do not follow the flags.
++    if let Some(bin) = pipeline.downcast_ref::<gstreamer::Bin>() {
++        let sources = bin.iterate_all_by_element_factory_name("urisourcebin");
++        for source in sources.into_iter().flatten() {
++            source.set_property("download", true);
++        }
++    }
++    Ok(())
++}
++
+ impl GStreamerPlayer {
+     #[allow(clippy::too_many_arguments)]
+     pub fn new(
+@@ -556,36 +631,11 @@ impl GStreamerPlayer {
+         let pipeline = player.pipeline();
+ 
+         // FIXME(#43421): The progressive downloading breaks playback on Android.
+-        if !cfg!(target_os = "android") &&
++        let has_progressive_download = !cfg!(target_os = "android") &&
+             self.download_buffering_enabled.load(Ordering::Relaxed) &&
+-            ensure_download_directory()
+-        {
+-            // Set player to perform progressive downloading. This will make the
+-            // player store the downloaded media in a local temporary file for
+-            // faster playback of already-downloaded chunks.
+-            let flags = pipeline.property_value("flags");
+-            let flags_class = match glib::FlagsClass::with_type(flags.type_()) {
+-                Some(flags) => flags,
+-                None => {
+-                    return Err(PlayerError::Backend(
+-                        "FlagsClass creation failed".to_owned(),
+-                    ));
+-                },
+-            };
+-            let flags_class = match flags_class.builder_with_value(flags) {
+-                Some(class) => class,
+-                None => {
+-                    return Err(PlayerError::Backend(
+-                        "FlagsClass creation failed".to_owned(),
+-                    ));
+-                },
+-            };
+-            let Some(flags) = flags_class.set_by_nick("download").build() else {
+-                return Err(PlayerError::Backend(
+-                    "FlagsClass creation failed".to_owned(),
+-                ));
+-            };
+-            pipeline.set_property_from_value("flags", &flags);
++            ensure_download_directory();
++        if has_progressive_download {
++            enable_progressive_download(&pipeline)?;
+         }
+ 
+         // Set max size for the player buffer.
+@@ -706,6 +756,9 @@ impl GStreamerPlayer {
+             cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
+             enough_data: Arc::new(AtomicBool::new(false)),
+             seek_lock: None,
++            seek_position: None,
++            has_progressive_download,
++            is_restarting: false,
+         })));
+ 
+         let inner = self.inner.borrow();
+@@ -718,7 +771,15 @@ impl GStreamerPlayer {
+ 
+         let observer = self.observer.clone();
+         // Handle `error` signal
++        let weak_inner_ = Arc::downgrade(inner);
+         signal_adapter.connect_error(move |_self, error, _details| {
++            if error.message().starts_with("Failed to seek") &&
++                weak_inner_
++                    .upgrade()
++                    .is_some_and(|inner| inner.lock().unwrap().restart_to_seek())
++            {
++                return;
++            }
+             let _ = notify!(observer, PlayerEvent::Error(error.to_string()));
+         });
+ 
+@@ -729,7 +790,14 @@ impl GStreamerPlayer {
+             let Some(inner_clone) = weak_inner.upgrade() else {
+                 return;
+             };
+-            inner_clone.lock().unwrap().play_state = play_state;
++            {
++                let mut inner = inner_clone.lock().unwrap();
++                inner.play_state = play_state;
++                // The media element does not have to know.
++                if inner.is_restarting {
++                    return;
++                }
++            }
+ 
+             let state = match play_state {
+                 gstreamer_play::PlayState::Buffering => Some(PlaybackState::Buffering),
+@@ -751,9 +819,13 @@ impl GStreamerPlayer {
+             }
+         });
+ 
++        let weak_inner_ = Arc::downgrade(inner);
+         let observer = self.observer.clone();
+         // Handle `seek-done` signal.
+         signal_adapter.connect_seek_done(move |_, position| {
++            if let Some(inner) = weak_inner_.upgrade() {
++                inner.lock().unwrap().seek_position = None;
++            }
+             let _ = notify!(observer, PlayerEvent::SeekDone(position.seconds_f64()));
+         });
+ 
+@@ -781,6 +853,12 @@ impl GStreamerPlayer {
+                     .map(Into::into);
+             }
+ 
++            if mem::take(&mut inner.is_restarting) &&
++                let Some(position) = inner.seek_position
++            {
++                inner.player.seek(position);
++            }
++
+             if inner.last_metadata.as_ref() == Some(&metadata) {
+                 return;
+             }
+@@ -955,6 +1033,10 @@ impl GStreamerPlayer {
+                             servosrc.set_size(inner.input_size as i64);
+                         }
+                         servosrc.set_seekable(inner.seekable);
++                        if inner.is_restarting {
++                            inner.enough_data.store(false, Ordering::Relaxed);
++                            servosrc.request_data_from_start();
++                        }
+ 
+                         let sender_clone = sender.clone();
+                         let is_ready = is_ready_clone.clone();
+diff --git a/components/media/backends/gstreamer/source.rs b/components/media/backends/gstreamer/source.rs
+index e019c4b8ee3b6843a60a1aa53ac95239407231bc..b034d5e290217da0791f8a7e473729d4c64dda1b 100644
+--- a/components/media/backends/gstreamer/source.rs
++++ b/components/media/backends/gstreamer/source.rs
+@@ -89,6 +89,11 @@ mod imp {
+             }
+         }
+ 
++        /// The data that comes next is not from the start of the resource.
++        pub fn request_data_from_start(&self) {
++            self.position.lock().unwrap().offset = u64::MAX;
++        }
++
+         pub fn set_seek_done(&self) {
+             self.seeking.store(false, Ordering::Relaxed);
+ 
+@@ -408,6 +413,10 @@ impl ServoSrc {
+         self.imp().set_seek_offset(self, offset)
+     }
+ 
++    pub fn request_data_from_start(&self) {
++        self.imp().request_data_from_start();
++    }
++
+     pub fn set_seek_done(&self) {
+         self.imp().set_seek_done();
+     }

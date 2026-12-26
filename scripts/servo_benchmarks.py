@@ -343,8 +343,7 @@ def add_run(entry, stage, path=None):
     """Add a run to its benchmark's history, in place of an earlier one of the same stage.
 
     Every browser keeps its score and its times in each round, so that rounds can be compared in pairs.
-    A round that failed is null. JetStream only gives scores, so its times are worked out from them.
-    Unpatched Servo can't finish JetStream, so a browser may leave tests out there, and the run says which."""
+    A round that failed is null. JetStream only gives scores, so its times are worked out from them."""
     setup = entry["setup"]
     suite = setup["suite"]
     path = path or HISTORIES[suite]
@@ -359,8 +358,7 @@ def add_run(entry, stage, path=None):
                  if record["browser"] == browser and record["status"] == "ok"}
         if not found:
             raise ValueError(f"{browser} finished no round")
-        left_out = {tuple(record.get("skipped", ())) for record in found.values()}
-        if any(record["alone"] for record in found.values()) or len(left_out) > 1 or (left_out != {()} and suite != "jetstream"):
+        if any(record["alone"] or record.get("skipped") for record in found.values()):
             raise ValueError("The history only has whole runs")
         times = {key: record["ms"] if suite == "speedometer" else
                  {test: round(JETSTREAM_SCALE / score, 3) for test, score in record["scores"].items()}
@@ -369,8 +367,6 @@ def add_run(entry, stage, path=None):
         results[browser] = {
             "scores": [found[key]["score"] and round(found[key]["score"], 3) if key in found else None for key in rounds],
             "ms": {test: [times[key][test] if key in found else None for key in rounds] for test in tests}}
-        if skipped := left_out.pop():
-            results[browser]["skipped"] = list(skipped)
     run = {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
            "results": results}
     runs = [old for old in history if old["stage"] != stage] + [run]

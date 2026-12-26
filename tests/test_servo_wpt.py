@@ -81,6 +81,8 @@ class ServoWptTest(unittest.TestCase):
     def test_an_unknown_tree_uses_the_checkout(self):
         self.stage("{}")
         self.assertEqual(stage_prefs(self.out, "archived", "0" * 40), self.engine / WPT_PREFS)
+        with self.assertRaisesRegex(ValueError, "Missing WPT preferences"):
+            stage_prefs(self.out, "base", "0" * 40, required=True)
 
 
 class RunInfoTest(unittest.TestCase):
@@ -130,6 +132,16 @@ class RunInfoTest(unittest.TestCase):
         self.assertEqual(self.start()[0], expected)
         for harness in ("h2flow", "reftestactions"):
             self.assertEqual(self.start("--harness", harness)[0], {**expected, "harness": harness})
+
+    def test_a_refreshed_series_supplies_its_own_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pins.json"
+            pins = {"wpt": "wrong", "servo": "0" * 40, "stylo": "1" * 40, "patches": []}
+            path.write_text(json.dumps(pins))
+            self.start("--series", directory, error="Wrong WPT pin")
+            pins["wpt"] = PINS["wpt"]
+            path.write_text(json.dumps(pins))
+            self.start("--series", directory, error="Missing WPT preferences for base at " + pins["servo"])
 
     def test_a_libwebrtc_build_is_kept_apart(self):
         info, _, options = self.start("--webrtc", "libwebrtc", binary="base-libwebrtc", built="WebRTC-Bwe-")

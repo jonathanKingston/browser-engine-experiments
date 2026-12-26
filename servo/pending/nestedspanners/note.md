@@ -1,1 +1,0 @@
-**Break nested columns that a spanner splits.** An outer multicol container kept an inner one in one piece if a box inside a descendant had `column-span: all`. It now breaks at and inside the [spanners](https://drafts.csswg.org/css-multicol-1/#spanning-columns), and continues the last row of columns. The rows before a spanner stay in one piece. Drop when upstream Servo does this.
