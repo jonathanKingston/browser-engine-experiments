@@ -1029,3 +1029,11 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [blocksbesidefloats](focused/blocksbesidefloats.json.gz) | 13,410 / 14,356 (93.41%) | 13,412 / 14,356 (93.42%) | 3 | 1 | 2 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
 | [floattreeinplace](focused/floattreeinplace.json.gz) | 13,412 / 14,356 (93.42%) | 13,411 / 14,356 (93.42%) | 1 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [framegroups – svgusecustompaint](focused/svgusecustompaint.json.gz) | 2,559 / 3,223 (79.40%) | 2,560 / 3,223 (79.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [cspadoption](focused/cspadoption.json.gz) on `quietprocessexit` (recorded trees) | 139 / 172 (80.81%) | 139 / 172 (80.81%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [csphandlerpositions](focused/csphandlerpositions.json.gz) on `cspadoption` (recorded trees) | 139 / 172 (80.81%) | 141 / 172 (81.98%) | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [balancework](focused/balancework.json.gz) on `csphandlerpositions` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [processlocaldelivery](focused/processlocaldelivery.json.gz) on `balancework` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [closingwindowgroups](focused/closingwindowgroups.json.gz) on `processlocaldelivery` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [remotecloseauth](focused/remotecloseauth.json.gz) on `closingwindowgroups` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [selecttextrestore](focused/selecttextrestore.json.gz) on `remotecloseauth` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [popupopener](focused/popupopener.json.gz) | 792 / 1,134 (69.84%) | 798 / 1,134 (70.37%) | 6 | 0 | 2 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
