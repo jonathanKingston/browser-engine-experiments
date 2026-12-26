@@ -24,6 +24,7 @@ The original audit did not produce a shared-message lifetime candidate.
 | [CSP adoption](csp-adoption-validated.patch) | Standalone build/Crown pass; 662/972 to 972/972 assertions; 50 WPT pages complete with unchanged 1105/1109 passing subtests. Newer-main integration is pending. |
 | [Signed-width balancing](balancework-signed-widths.patch) | Source/component checks pass; engine pair pending. Expanded tests reject the original draft on three hanging-indent quality checks. |
 | [Current Blitz counter bytes](blitz-counter-bytes-current.patch) | Exact source replay and original-pin diagnostic verified; renderer and WPT pairs pending. |
+| [CSP reporting positions](csp-handler-positions-validated.patch) | Separate conformance follow-up: standalone build passes, WPT 435/441 to 437/441, functional 274/274 and observer 96/96. Newer-main composition pending. |
 
 Keep findings open until the fix is in the active series and matching engine
 builds pass the same regression tests before and after each patch. Application and component checks are insufficient

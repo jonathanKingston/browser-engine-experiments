@@ -113,6 +113,43 @@ class SecurityReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown"):
             pending_measure(bad)
 
+    def test_conformance_followups_preserve_findings_candidates_and_scores(self):
+        saved, pins = self.review()
+        saved["findings"][0]["candidate"] = {"state": "draft", "paired_runtime": "pass"}
+        saved["findings"].append({"id": "resolved", "engine": "servo", "status": "fixed", "priority": "P2"})
+        before = review_measure(saved, pins)
+        self.assertEqual(before["followup_validations"], [])
+        saved["followup_validations"] = [
+            {"id": "csp-positions", "status": "verified", "source_commit": "positionfix1234",
+             "summary": "Two CSP reporting conformance failures pass on the standalone candidate.",
+             "evidence": ["positions-comparison.json"]}]
+        original = copy.deepcopy(saved)
+        result = review_measure(saved, pins)
+        self.assertEqual(result["value"], "1 open finding")
+        for key in ("value", "historical", "candidates", "validation_blockers"):
+            self.assertEqual(result[key], before[key])
+        self.assertEqual(result["followup_validations"], saved["followup_validations"])
+        self.assertIn("Separate verified validation at positionfi", result["note"])
+        self.assertIn("Two CSP reporting conformance failures pass", result["note"])
+        self.assertIn("do not change security finding counts or WPT scores", result["note"])
+        self.assertTrue({"passed", "urls", "expected", "score"}.isdisjoint(result))
+        self.assertEqual(saved, original)
+
+    def test_invalid_review_followups_are_rejected(self):
+        saved, pins = self.review()
+        followup = {"id": "positions", "status": "verified", "source_commit": "source-commit",
+                    "summary": "Two reporting fixes validated.", "evidence": ["report.json"]}
+        for field, value, expected in [("id", " ", "identity"), ("summary", "", "summary"),
+                                       ("status", "pass", "Unknown"), ("evidence", [], "evidence"),
+                                       ("source_commit", " ", "source commit")]:
+            with self.subTest(field=field):
+                saved["followup_validations"] = [{**followup, field: value}]
+                with self.assertRaisesRegex(ValueError, expected):
+                    review_measure(saved, pins)
+        saved["followup_validations"] = [followup, dict(followup)]
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            review_measure(saved, pins)
+
     def test_verified_followups_do_not_replace_historical_pending_counts(self):
         saved = {"date": "2026-12-26", "commit": "abcdef012345",
                  "summary": {"tracked_patch_files": 2},
@@ -154,6 +191,9 @@ class SecurityReviewTests(unittest.TestCase):
             for path in row["evidence"]:
                 self.assertTrue((ROOT / path).is_file(), path)
         for row in saved.get("validation_blockers", []):
+            for path in row["evidence"]:
+                self.assertTrue((ROOT / path).is_file(), path)
+        for row in saved.get("followup_validations", []):
             for path in row["evidence"]:
                 self.assertTrue((ROOT / path).is_file(), path)
         pending = json.loads((ROOT / "servo/results/pending-validation.json").read_text())

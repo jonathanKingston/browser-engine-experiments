@@ -18,6 +18,14 @@ def _validation_records(saved, key, label, statuses, text_key):
     return [dict(row) for row in records]
 
 
+def _followup_validations(saved, label):
+    followups = _validation_records(saved, "followup_validations", label, {"verified"}, "summary")
+    if any(not isinstance(row.get("source_commit"), str) or not row["source_commit"].strip()
+           for row in followups):
+        raise ValueError(f"Missing {label} source commit")
+    return followups
+
+
 def review_measure(saved, pins):
     findings = saved["findings"]
     if len({row["id"] for row in findings}) != len(findings):
@@ -42,6 +50,7 @@ def review_measure(saved, pins):
     blockers = [row for row in _validation_records(
         saved, "validation_blockers", "validation blocker", {"open", "resolved"}, "title")
         if row["status"] == "open"]
+    followups = _followup_validations(saved, "security review follow-up validation")
     opened = [row for row in findings if row["engine"] == "servo" and row["status"] == "open"]
     blitz = sum(row["engine"] == "blitz" and row["status"] == "open" for row in findings)
     blitz_noun = "finding" if blitz == 1 else "findings"
@@ -68,6 +77,10 @@ def review_measure(saved, pins):
         noun = "blocker" if len(blockers) == 1 else "blockers"
         note += (f"{len(blockers)} open validation {noun}, separate from security findings: "
                  + "; ".join(row["title"] for row in blockers) + ". ")
+    for row in followups:
+        note += f"Separate verified validation at {row['source_commit'][:10]}: {row['summary'].strip()} "
+    if followups:
+        note += "These follow-ups do not change security finding counts or WPT scores. "
     if saved.get("same_pin_unpatched_browser_comparison"):
         note += "Separate unpatched-pin policy probes confirm patch attribution. "
     else:
@@ -77,7 +90,7 @@ def review_measure(saved, pins):
         note += " The active source trees have changed since this review."
     noun = "finding" if len(opened) == 1 else "findings"
     return {"value": f"{len(opened)} open {noun}", "note": note, "historical": historical,
-            "candidates": candidates, "validation_blockers": blockers}
+            "candidates": candidates, "validation_blockers": blockers, "followup_validations": followups}
 
 
 def pending_measure(saved):
@@ -89,11 +102,7 @@ def pending_measure(saved):
     allowed = {"pass", "tree_mismatch", "apply_failed", "before_object_missing"}
     if counts.keys() - allowed:
         raise ValueError("Unknown pending validation outcome")
-    followups = _validation_records(saved, "followup_validations", "pending follow-up validation",
-                                    {"verified"}, "summary")
-    if any(not isinstance(row.get("source_commit"), str) or not row["source_commit"].strip()
-           for row in followups):
-        raise ValueError("Missing pending follow-up validation source commit")
+    followups = _followup_validations(saved, "pending follow-up validation")
     note = (f"Recorded-input replay on {saved['date']}, repository {saved['commit'][:10]}: "
             f"{counts['pass']} matched, {counts['tree_mismatch']} output-tree mismatches, "
             f"{counts['apply_failed']} application failures, {counts['before_object_missing']} unavailable input trees. "
