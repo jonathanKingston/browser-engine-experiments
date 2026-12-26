@@ -25,7 +25,9 @@ Both builds ran on Linux with software rendering, at the end of the series (`ser
 
 All 3,171 WPT pages in the `svg` folder or with `<svg` in their source give the same results, down to each assertion. 2,769 of them pass.
 
-We did not run the patch on the site itself.
+We also recorded a chart on artificialanalysis.ai itself for 14 seconds, with the pointer moving over it. The bars were missing from 139 of 420 frames before, and from none with the patch.
+
+We did not run it on macOS.
 
 ## What is left
 
