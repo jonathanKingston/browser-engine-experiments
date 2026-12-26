@@ -129,6 +129,29 @@ Pages without floats, or with one at the top, show no clear difference. Peak mem
 
 At stage 2994, list items beside a float were timed with all three entries. A change of text takes 2.3 ms instead of 151 with only text in each item, and 39.8 ms instead of 130 with a paragraph in each. Building all boxes again shows no clear difference. Speedometer 3 over five rounds has a geometric mean of 0.996 for before/after across 32 suites, which range from 0.904 to 1.14.
 
+## Blocks with floats inside: `blockswithfloats`
+
+A block that has floats inside was laid out after every change, also if it was the same as before. With a float in each of 8,000 sections, that was 64% of the time of a change once the entries above and the [tree of floats](float-tree-in-place.md) are in place. It now keeps its layout too, together with the floats that it placed. Using the layout again places the same floats at the new position.
+
+| What it depends on | How a change to it is noticed |
+|---|---|
+| Floats before the block | The layout is only kept if all of them end above anything that it looked at, and only used again if that is still so. None of them can then hold a float of the block back, push it aside or be cleared by it. |
+| Where the search for the place of a float starts | It is noted like the other searches, from the position before any earlier float is taken into account. |
+| The margins before the block | A float next to margins that collapse is placed from the start of its containing block, also after those margins were added to the position. So the margins at that start are kept, and the float notes them together with those of the contents. The layout is only kept if they are the ones at the start of the block. |
+| The inline offsets of the containing block | Compared, since the edges of floats are relative to the formatting context. |
+| `shape-outside` in the block or before it | Laid out again. Lines then use other edges than floats do. |
+| Floats without inline size in the block | Laid out again. |
+| `clear` on a block inside, a column spanner, `margin-trim`, `line-clamp`, absolutely positioned contents | Laid out again, as before. `clear` on a float is fine. |
+| Positions near the limit of layout units | Laid out again. The end of each float counts too. |
+| Many floats | Laid out again if there are more than eight. |
+
+What comes after the block can depend on its floats, so using a layout again also repeats what they leave behind:
+
+- the space that they take
+- the position that content has to be below to clear them
+- the position that later floats can't be above
+- whether the next margin would move the last of them, which `clear` asks about
+
 ## What is left
 
 Blocks with floats inside and those that `clear` are still laid out each time. So are list items whose first child has a margin of its own.
