@@ -14,7 +14,17 @@ Three tests pass or fail. In each, script blocks the page for 400 ms after a scr
 - `content-visibility: auto` has no blank part after a scroll by one viewport. This fails without the entry: 40% of the viewport stays blank for 408 ms.
 - With no margin, most of the viewport is blank. This checks that the file can see checkerboarding.
 
+Nine more are small pages in the style of [Firefox's own tests](https://github.com/mozilla-firefox/firefox/tree/main/gfx/layers/apz/test/mochitest), listed [below](#small-pages).
+
 `cargo test` would run them in one process. Run each on its own, or use nextest, as `./mach test-unit -p servo` does.
+
+## Small pages
+
+Firefox has about ten tests for this. Each is one small page: a plain tall box, a nested scroller, a wide one that scrolls sideways, a scroller inside a filter, a page zoomed by a pinch, and scrolling with a held scrollbar button. They scroll in steps and ask the compositor after each whether its painted area covers the view. Most guard the rules for how much of a page Firefox paints ahead. Servo has no such area, because WebRender gets the whole page.
+
+We made pages of the same kinds, and added the things articles have: numbered text, sticky and fixed headers, scrollers in a scrolling page, an iframe, rounded clips, tall layers with opacity, filters and 3D transforms, and pages that grow or change color while they scroll. That is 17 pages at 4,800 px/s, idle and with 50 ms of script in every frame. No frame of any of them had a blank pixel, before or after these entries. Nine of the pages are now tests, which also check that the picture moved.
+
+So these kinds of contents do not explain the report. The cases in the next table do go blank.
 
 ## What goes blank
 
@@ -59,6 +69,27 @@ It lays out and paints four viewport heights of these boxes instead of two. We d
 The margin breaks no WPT page. Of 420 pages that use `content-visibility` or `contain-intrinsic-size`, 401 pass at either margin, with every subtest the same, in two runs each.
 
 These are quick builds (`opt-level` 1) on an Apple silicon Mac with a software rendering context, so compare the columns and not the times with a release build.
+
+## What a scroll draws again
+
+The small pages showed something else. WebRender keeps drawn tiles so that a scroll only has to move them, but in Servo every scrolled frame drew the whole view again. A nested scroller kept its tiles. The page did not, because Servo scrolls it with the root scroll node of its pipeline. WebRender stopped its search for a scroll root there without choosing it, and cached the page relative to the screen. [`pagetilecache`](../pending/pagetilecache/note.md) chooses that node for contents that have no other scroll root.
+
+Area drawn in a typical scrolled frame, as a share of the viewport, on an idle page:
+
+| Page | Before | After |
+|---|---:|---:|
+| Plain box, text, text that changes color, page that grows | 1.02–1.08 | 0 |
+| Sticky or fixed header over text | 1.08 | 0 |
+| Tall filter, opacity or 3D layer, many small layers, rounded clips | 1.02–1.08 | 0 |
+| Nested scrollers | 0 | 0 |
+| 40 sticky headers, 60 small scrollers | 1.08 | 1.08 |
+| Scroller in a filter, iframe | 1.00–1.05 | 1.00–1.05 |
+
+These are medians. When a new tile comes into view it is still drawn. The last two rows are not fixed.
+
+On 7,887 WPT reftests of drawing, clipping and scrolling, no page stops passing. Three start to pass, in three runs of three: `contain-paint-clip-002.html`, `overflow-clip-rounded-table.html` and `drop-shadow-currentcolor-dynamic-003.html`. A fourth difference, `old-content-captures-clip-path.html`, did not repeat.
+
+A frame that takes too long to draw arrives late, which looks like a stutter. We have not shown that it leaves blank areas, or measured the time saved on a GPU.
 
 ## Not checked
 
