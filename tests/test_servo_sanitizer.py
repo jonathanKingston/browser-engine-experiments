@@ -52,6 +52,63 @@ RACE = """WARNING: ThreadSanitizer: data race (pid=5)
 
 
 class SanitizerTest(unittest.TestCase):
+    def save_result(self, saved, servo="servo-new", wpt="wpt-new", sanitizer_kind="asan"):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            result = directory / "sanitizer.json"
+            result.write_text(json.dumps(saved))
+            (directory / "runs.jsonl").write_text(json.dumps({"kind": "dom", "seed": 0}) + "\n")
+            with patch.object(sanitizer, "SAVED", result), \
+                    patch.object(sanitizer, "PINS", {"servo": servo, "wpt": wpt, "patches": []}), \
+                    patch.object(sys, "argv", ["servo_sanitizer.py", "--stage", "base", "--sanitizer",
+                                              sanitizer_kind, "--fuzz", str(directory), "--save"]), \
+                    patch("builtins.print"):
+                sanitizer.main()
+            return json.loads(result.read_text())
+
+    def test_saving_with_a_new_servo_pin_archives_the_complete_previous_snapshot(self):
+        previous = {"servo": "servo-old", "wpt": "wpt-new", "builds": {"base-asan": {"pages": {"fuzz": 5}}},
+                    "platform": {"os": "Linux", "architecture": "x86_64"}, "notes": ["partial coverage"]}
+        saved = self.save_result(previous)
+        self.assertEqual(saved["history"], [previous])
+        self.assertEqual((saved["servo"], saved["wpt"]), ("servo-new", "wpt-new"))
+        self.assertEqual(saved["builds"], {"base-asan": {"pages": {"fuzz": 1}, "kinds": {}, "reports": {}}})
+        self.assertNotIn("platform", saved)
+
+    def test_saving_with_a_new_wpt_pin_archives_the_previous_snapshot(self):
+        previous = {"servo": "servo-new", "wpt": "wpt-old", "builds": {"base-tsan": {"pages": {"fuzz": 5}}}}
+        saved = self.save_result(previous)
+        self.assertEqual(saved["history"], [previous])
+        self.assertEqual(saved["wpt"], "wpt-new")
+        self.assertEqual(set(saved["builds"]), {"base-asan"})
+
+    def test_saving_for_the_same_sources_merges_builds_and_keeps_history(self):
+        previous = {"servo": "servo-new", "wpt": "wpt-new",
+                    "builds": {"base-asan": {"pages": {"fuzz": 5}}, "base-tsan": {"pages": {"fuzz": 2}}},
+                    "notes": ["partial coverage"],
+                    "history": [{"servo": "servo-old", "wpt": "wpt-old", "builds": {}}]}
+        saved = self.save_result(previous, sanitizer_kind="tsan")
+        self.assertEqual(saved["builds"]["base-asan"], previous["builds"]["base-asan"])
+        self.assertEqual(saved["builds"]["base-tsan"], {"pages": {"fuzz": 1}, "kinds": {}, "reports": {}})
+        self.assertEqual(saved["notes"], previous["notes"])
+        self.assertEqual(saved["history"], previous["history"])
+
+    def test_saving_multiple_generations_keeps_a_flat_complete_history(self):
+        oldest = {"servo": "servo-0", "wpt": "wpt-0", "builds": {}, "notes": ["original"]}
+        first = {"servo": "servo-1", "wpt": "wpt-1", "builds": {"base-asan": {"pages": {"fuzz": 5}}},
+                 "notes": ["first refresh"], "history": [oldest]}
+        second = self.save_result(first, servo="servo-2", wpt="wpt-2")
+        third = self.save_result(second, servo="servo-3", wpt="wpt-2")
+        self.assertEqual(third["history"], [oldest, {k: v for k, v in first.items() if k != "history"},
+                                          {k: v for k, v in second.items() if k != "history"}])
+        self.assertTrue(all("history" not in snapshot for snapshot in third["history"]))
+        self.assertEqual((third["servo"], third["wpt"]), ("servo-3", "wpt-2"))
+
+    def test_the_first_save_does_not_archive_an_empty_snapshot(self):
+        saved = self.save_result({})
+        self.assertEqual(saved.get("history", []), [])
+        self.assertEqual(set(saved["builds"]), {"base-asan"})
+
     def test_a_report_is_named_by_its_first_frames_in_browser_code(self):
         [report] = sanitizer.reports(ASAN)
         self.assertEqual(report["kind"], "use after free")
