@@ -1,1 +1,0 @@
-**Only match the nearest link against `:visited` in `@scope`.** Inside a link, a scope root that is another link around it could match `:visited`. Selectors with combinators already treat the outer link as unvisited. Drop when upstream Stylo does this for scope roots.

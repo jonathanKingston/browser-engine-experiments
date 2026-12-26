@@ -1,1 +1,0 @@
-**Round filter regions to device pixels.** They were rounded to whole pixels of the element, which moves an edge by a pixel or more in a box that is scaled up. Drop when upstream paints these filters.

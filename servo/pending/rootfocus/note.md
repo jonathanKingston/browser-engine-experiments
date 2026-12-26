@@ -1,1 +1,0 @@
-**Do not scroll when the root element gets the focus.** Focusing `<html>` gives the focus to the [viewport](https://html.spec.whatwg.org/multipage/#focusable-area), but Servo scrolled to the top of the page. Drop when upstream leaves the scroll position alone.

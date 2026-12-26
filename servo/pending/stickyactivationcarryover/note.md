@@ -1,1 +1,0 @@
-**Keep the sticky activation in navigations within an origin.** `navigator.userActivation.hasBeenActive` was false again in a frame that navigated itself to a page of the same origin. The [steps](https://html.spec.whatwg.org/multipage/#activate-history-entry) carry it over, unless a redirect crossed origins. Drop when upstream does.
