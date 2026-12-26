@@ -119,7 +119,7 @@ Shares of the time of the suites, on average, with all entries but `asciiscripts
 
 The rest is spread over other DOM calls, and no single function has more than 2%. Firefox 153, with the same script engine, scores 15.6 here. Its compiled script takes about as long as in Servo, so most of the difference is in the other rows and in the calls between them.
 
-Time that is spread this thinly is what a compiler profile helps with. [A build with one](profiled-builds.md) takes 8 to 13% less time. The other browsers ship such builds, and the timings here don't use it.
+Time that is spread this thinly is what a compiler profile helps with. [A build with one](profiled-builds.md) takes 8 to 14% less time. The other browsers ship such builds, and the timings here don't use it.
 
 Smaller ones that were found but not changed:
 
