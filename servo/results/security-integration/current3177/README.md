@@ -24,11 +24,12 @@ baseline pair. Relayout signatures, style and line observations are unchanged.
 The [baseline build](build/current3177-build.json),
 [candidate build](build/current3177-combined-build.json), and
 [baseline Crown check](build/current3177-crown.json) completed with exit zero and
-exact source postchecks. Candidate Crown was still waiting for the build lock
-when this packet was made. The 173-page policy comparison, one-page multiprocess
-isolation supplement, full404 mode matrix/tabs, and sanitizer checks are separate
-gates. [The packaging-time status](gates-at-core-packaging.json) makes no pass
-claim for them.
+exact source postchecks. The [candidate Crown check](build/current3177-combined-crown.json) also completed
+with exit zero and exact source postchecks. Its [append-only proof](candidate-crown-proof.json)
+leaves the earlier waiting snapshot unchanged. The [full mode pair](modes/README.md)
+and [173-page policy / one-page isolation pair](policy/README.md) now complete
+this runtime scope. Native sanitizer checks remain separate. The original
+[packaging-time status](gates-at-core-packaging.json) remains historically scoped.
 
 The original full-mode baseline tab result remains 51/52. Its sole failure was
 classified from the retained original log as a WebDriver `AddrInUse` startup

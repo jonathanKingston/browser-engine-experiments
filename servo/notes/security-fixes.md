@@ -5,8 +5,8 @@ The completed eight-stage Servo integration is preserved at frozen stage 3118
 that work onto newer main revision `9c16cf3f` (stage 3177, `serializedbodytypes`).
 Seven retained stages are pending on this newer source; the nested-opener
 correction is incorporated into the unified authorization patch. The resulting
-source is `823fa512`. Fresh runtime validation and final ASan/TSan checks remain
-separate gates. The table below describes the completed earlier integration;
+source is `823fa512`. Fresh runtime validation and Crown are complete; normal activation follows
+the reviewed evidence. Final ASan/TSan checks remain separate gates. The table below describes the completed earlier integration;
 newer-source results are recorded separately as they finish.
 
 | Finding | Fix | Current evidence and remaining work |
@@ -115,8 +115,12 @@ official formatter across 28 Rust file changes. Full source object closure and
 normal landing planning are verified. The fresh [3177 core pair](../results/security-integration/current3177/README.md)
 passes all 1,552 candidate custom assertions (1,222 before), with no lost pass or
 missing case. Select improves 27 → 49; table remains 55/56; closure/race/identity
-and relayout checks complete. Both builds and baseline Crown pass; candidate
-Crown and the remaining WPT, full-mode and sanitizer gates are separate. Earlier
+and relayout checks complete. Both builds and Crown checks pass. The [full-mode pair](../results/security-integration/current3177/modes/README.md)
+has no changed WPT status and the candidate passes all 52 tab checks; the baseline
+startup collision remains separately classified. The [173-page policy comparison](../results/security-integration/current3177/policy/README.md)
+has exactly two CSP reporting gains, and the one-page multiprocess isolation
+supplement passes four assertions on both endpoints. Native sanitizer gates
+remain separate. Earlier
 3054/3110 comparisons remain explicitly historical in `recorded_sources`.
 
 The external worktree was preserved when its volume stopped responding. This
