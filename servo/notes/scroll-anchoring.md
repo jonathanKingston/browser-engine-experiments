@@ -29,7 +29,7 @@ It depends on two things. Every caller that moves such a fragment has to go thro
 
 [`moved-absolute-overflow.html`](../bench/moved-absolute-overflow.html) changes the container or the box in 144 ways and compares the scroll size of all boxes with a fresh layout. The series through `svgusecustompaint` fails 11, for a box in a float at the end, in a flex item at the end, below text that needs fewer lines, and at the bottom of such a container. With this entry all pass. An earlier version with 72 of the changes fails the same 11 with and without `movedoverflow` and `absoluteoverflow`.
 
-The unpatched pin sets the position in the same way. That was only read so far, not run.
+The bug is upstream's: the unpatched pin fails 61 of the 144. Thirteen are changes of the container, among them the same 11. The other 48 move the box itself, which `absoluteoverflow` fixed in the series.
 
 | Check, with this entry on the series through `svgusecustompaint` | Result |
 |---|---|
