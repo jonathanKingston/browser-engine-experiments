@@ -24,7 +24,7 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | The containing block, trimmed sides, and whether margins collapse with the parent | Compared, as before. |
 | Positions near the limit of layout units, where sums are clamped | Laid out again if the position goes beyond a quarter of the limit at any time. It can be back in range at the end. |
 
-[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 102 kinds of page, and compares each layout with one from scratch. `?only=` picks some of them. The first three entries were checked with the 67 kinds that it had then. `?show=PAGE&steps=CHANGE@INDEX` paints the changes one after the other for a screenshot, and `&fresh=1` paints only the last one.
+[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 132 kinds of page, and compares each layout with one from scratch. `?only=` picks some of them. The first three entries were checked with the 67 kinds that it had then. `?show=PAGE&steps=CHANGE@INDEX` paints the changes one after the other for a screenshot, and `&fresh=1` paints only the last one.
 
 ## Checks
 
@@ -195,6 +195,73 @@ What costs more:
 - Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.869 to 1.12. In those, `React-Stockcharts-SVG` was slower beyond its interval (0.935, 0.86–0.98) and `TodoMVC-WebComponents-Complex-DOM` had the lowest ratio.
 - Both ran again in 24 pairs, with this entry on top of the series through `svgusecustompaint`. `React-Stockcharts-SVG` takes 288 ms instead of 286 (0.981, 0.952–1.01), which is no clear difference. Its first paint may be later: 164 ms instead of 143 (0.877, 0.795–1). `TodoMVC-WebComponents-Complex-DOM` takes 106 ms on both (1.03, 1.01–1.06).
 
+## Blocks that clear floats: `clearedblocks`
+
+A block with `clear`, or with one inside, was laid out after every change. Such a block asks how far down the lowest float ends, which could be any float before it. But if all earlier floats end above it, only floats inside it can answer that. Its layout is now kept in that case.
+
+| What it depends on | How a change to it is noticed |
+|---|---|
+| The position that the block would have without clearance | It is noted as the start of a search, like the others. The margins that it assumes are noted too, so the layout is only kept if they are the ones at the start of the block. |
+| The end of the lowest float | Every float that ends below that position can matter, so the search has no end. The layout is only kept, and only used again, if all earlier floats end above it. That also leaves out floats on the side that isn't cleared. |
+| An earlier float that the same margins would move | The block is then cleared although the float isn't below it. Such a layout is not kept. A layout that was kept without one is not used again if there now is one. It remembers that it clears before any margin is final. |
+| A layout that is used again inside a block | It passes all of this on to the layout of that block. |
+| `clear` itself, and the direction that it follows | The block is laid out again for the first, and the writing mode of the container is compared, as before. |
+
+### Checks
+
+Before is the series through `popupopener` with `blockswithfloats` and `inflowcontexts`.
+
+The check page has 30 more kinds of page. It also makes several changes in a row now, and only compares after the last one. A comparison builds all boxes again, so before this no layout was tested that several changes had led to.
+
+| Check | Result |
+|---|---|
+| Check page | All 41,185 comparisons are equal, before and after. Six rounds of one seed. |
+| Check page in the checking build | Three seeds with six rounds: 728,353 skipped layouts compared. None differ, and the page passes. Longer runs compared another 1,180,521 before they ran out of time, and none of those differ. |
+| `servo_fuzz.py --relayout`, 3,600 pages | The same six fail before and after: `typed-21007`, `canvas-21024`, `edit-21054`, `idb-21150`, `mixed-21224` and `canvas-21397`. |
+| The same pages in the checking build | 9,408 skipped layouts compared. None differ, and the same six pages fail. |
+| Other pages that compare layouts | `append-children.html` and `block-changes.html` pass. In `moved-overflow.html` the "vertical" case fails before and after. |
+
+Of the 14,356 WPT pages above, five differ. These are their failures in 12 more runs on each build:
+
+| Page | Before | After |
+|---|---:|---:|
+| `caption-orthogonal-margin-in-table-block-axis.html` | 8 | 7 |
+| `moveBefore-range-iframe-crash.html` | 7 | 4 |
+| `inline-block-baseline-with-block-in-inline-001.html` | 3 | 5 |
+| `flexbox-align-self-horiz-001-table.xhtml` | 0 | 0 |
+| `scroll-marker-focus-scroll-crash.html` | 0 | 0 |
+
+To see whether the check page would notice a mistake, five rules were left out one at a time, and each of these builds fails it:
+
+- noting the margins
+- a search without an end
+- not keeping a layout with an earlier float that the margins would move
+- not using a layout again when there now is such a float
+- passing that on from a layout inside, which only the changes in a row find
+
+### Timings
+
+Medians in ms over eight paired rounds, for 8,000 sections with a float in each. The interval is for before/after. The [results](../bench/compare/clearedblocks) have every round.
+
+| `clear` | Change | Before | After | Ratio (95% interval) |
+|---|---|---:|---:|---|
+| On each section | Append a section | 41.2 | 16.3 | 2.52 (2.4–2.62) |
+| On each section | Change the first text | 35.4 | 8.6 | 4.14 (4.03–4.36) |
+| On each section | Change the last text | 35.1 | 8.37 | 4.22 (4.11–4.34) |
+| On each section | Change a padding | 35.8 | 12.9 | 2.81 (2.61–2.94) |
+| On a block at the end of each | Append a section | 53.7 | 16.6 | 3.28 (3.05–3.39) |
+| On a block at the end of each | Change the first text | 48 | 8.25 | 5.91 (5.69–6.69) |
+| On a block at the end of each | Change the last text | 48.9 | 8.04 | 6.16 (5.85–7.88) |
+| On a block at the end of each | Change a padding | 50.8 | 13.7 | 3.68 (3.53–4.61) |
+| On each section, with a float taller than it | Append a section | 39.9 | 39.4 | 1.01 (0.97–1.05) |
+| On each section, with a float taller than it | Change the first text | 34.7 | 33.2 | 1.05 (1.02–1.08) |
+
+In the last two rows the float of the section before pushes each section down, so all of them are still laid out again.
+
+No change is clearly slower without `clear`, for the pages without floats, with one at the top, beside all sections or in each, and with sections that are formatting contexts. Peak memory doesn't change clearly. Building all boxes of 2,000 sections again shows no clear difference, apart from sections that clear a float: 107 ms instead of 110 (1.02, 1.01–1.03).
+
+Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.939 to 1.11. `TodoMVC-JavaScript-ES6-Webpack` was slower beyond its interval (0.968, 0.93–0.98). In 24 more pairs it is not (0.999, 0.994–1.01).
+
 ## What is left
 
-Blocks that `clear`, or that have floats next to earlier floats, are still laid out each time. So are list items whose first child has a margin of its own.
+Blocks that a float of an earlier section pushes down with `clear`, or that have floats next to earlier floats, are still laid out each time. So are list items whose first child has a margin of its own.
