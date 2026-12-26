@@ -1,1 +1,0 @@
-**Give all text on macOS the same weight.** WebRender only used the system's font smoothing, which makes stems heavier, where it could draw subpixel text. Text in a layer without an opaque background came out lighter than in Safari. That was the case for pages with no background colour, and for text in or after a box with `overflow: hidden`. Servo now asks for smoothing itself.
