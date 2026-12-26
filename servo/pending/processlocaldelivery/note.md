@@ -1,0 +1,1 @@
+**Own process-local values during IPC delivery.** Keep shared-memory and Wasm owners alive for queued deliveries, release discarded or failed deliveries, and drain registrations before engine shutdown. The matching ipc-channel lease patch is required; see [validation](notes/security-fixes.md).

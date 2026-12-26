@@ -1,0 +1,1 @@
+**Authorize remote window closing in the constellation.** Check sandbox permission and familiarity against the sending pipeline’s retained origin and group, synchronize opener changes, and reject replacement-group authority. See [validation](notes/security-fixes.md).

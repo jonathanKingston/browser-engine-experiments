@@ -43,6 +43,8 @@ class Crate(NamedTuple):
 
 
 CRATES = {
+    "ipc-channel": Crate("https://github.com/servo/ipc-channel.git", "ipc-channel", "0.23.2",
+                         "65bc10d8e621bb8225c07c04b8e650c4a1b35fff5de8f5ede8facc6c795e5fcc"),
     "taffy": Crate("https://github.com/DioxusLabs/taffy.git", "taffy", "0.17.0",
                    "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"),
     "csp": Crate("https://github.com/rust-ammonia/rust-content-security-policy.git",
