@@ -173,7 +173,7 @@ The same 14,356 WPT pages as above give the same results, apart from four in `cs
 
 To see whether the check page would notice a mistake, four rules were left out one at a time. Three of these builds fail it: without the comparison with the floats before the block, without the rule for `shape-outside`, and without repeating that the next margin moves the last float. No page is known that needs the margins that a float notes. That rule stays, since similar mistakes with margins were real for lines.
 
-The runs with 30 rounds had one failure in 133,416 comparisons, which is not from these entries. The page first had a box with an automatic position in a float at the inline end. Making the container narrower can leave the scroll width of its ancestors too large, also without any of these entries. That is another bug, and the page now gives the box a position.
+The runs with 30 rounds had one failure in 133,416 comparisons, which is not from these entries. The page first had a box with an automatic position in a float at the inline end. Making the container narrower can leave the scroll width of its ancestors too large, also without any of these entries. That is another bug, and the page now gives the box a position. The seed that failed passes with it.
 
 ### Timings
 
