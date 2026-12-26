@@ -1,13 +1,18 @@
 """Carry the series onto newer upstream sources and list the saved tests they changed, without building."""
 import argparse
 from collections import Counter
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import tomllib
+from urllib.request import urlopen
 
 from replay_servo import CRATES, SOURCES, locked_crate
 from servo_index import label, pairs, patched_files, patched_paths, test_urls, url_index
@@ -48,6 +53,11 @@ def fetch(repo, url, *revisions, trees=False):
         if trees:
             git(repo, "config", "remote.origin.promisor", "true")
             git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
+    # A survey runs after every resolution. An unreferenced shallow commit would
+    # otherwise be downloaded again for every stop, even when its ID is unchanged.
+    if all(re.fullmatch("[0-9a-f]{40}", rev) and
+           not run(repo, "cat-file", "-e", rev + "^{commit}").returncode for rev in revisions):
+        return
     options = ["--filter=blob:none"] if trees else []
     git(repo, "fetch", "-q", "--depth=1", *options, "origin", *revisions)
 
@@ -87,6 +97,59 @@ def locked(lock, crates):
     return revisions.pop().decode(), moved
 
 
+def upstream_lock(servo, revision):
+    fetch(servo, SOURCES["servo"], PINS["servo"], revision)
+    crates = sorted({repo for stage in PINS["patches"] for repo in stage["files"]} & CRATES.keys())
+    # Some stages add the crate that they patch, so Servo does not lock it on either side.
+    _, added = locked(show(servo, PINS["servo"], "Cargo.lock"), crates)
+    lock = show(servo, revision, "Cargo.lock")
+    stylo, moved = locked(lock, crates)
+    return lock, stylo, {key: versions for key, versions in moved.items() if key not in added}
+
+
+def crate_revision(crate):
+    """Read the original commit from the exact package Cargo selected, without unpacking it."""
+    name = f"{crate.package}-{crate.version}"
+    with urlopen(f"https://static.crates.io/crates/{crate.package}/{name}.crate", timeout=120) as response:
+        raw = response.read()
+    if hashlib.sha256(raw).hexdigest() != crate.checksum:
+        raise ValueError(f"Unexpected checksum for {name}")
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        members = [m for m in archive if m.name == f"{name}/.cargo_vcs_info.json"]
+        if len(members) != 1 or not members[0].isfile():
+            raise ValueError(f"Expected one .cargo_vcs_info.json for {name}")
+        info = json.load(archive.extractfile(members[0]))
+    source = info.get("git", {})
+    revision = source.get("sha1", "")
+    directory = "" if crate.directory == "." else crate.directory
+    if (source.get("dirty", False) is not False or info.get("path_in_vcs") != directory or
+            not re.fullmatch("[0-9a-f]{40}", revision) or revision == "0" * 40):
+        raise ValueError(f"Unexpected source revision or path for {name}")
+    return revision
+
+
+def crate_targets(out: Path, servo_revision: str) -> dict[str, dict]:
+    """Identify unambiguous moves of patched crates in Servo's lockfile."""
+    lock, _, moved = upstream_lock(out / "servo", servo_revision)
+    targets = {}
+    if not moved:
+        return targets
+    packages = tomllib.loads(lock.decode())["package"]
+    for key, versions in moved.items():
+        crate = locked_crate(key)
+        matches = [item for item in packages if item["name"] == crate.package]
+        if len(matches) != 1 or versions != [matches[0]["version"]]:
+            raise ValueError(f"Expected one locked version of {crate.package}")
+        crate = crate._replace(version=versions[0], checksum=matches[0].get("checksum", ""))
+        if (not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:[-+][a-zA-Z0-9.+-]+)?", crate.version) or
+                not re.fullmatch("[0-9a-f]{64}", crate.checksum) or
+                lock.count(crate.header() + crate.source()) != 1):
+            raise ValueError(f"Expected a checksummed crates.io package for {crate.package}")
+        targets[key] = {"revision": crate_revision(crate), "version": crate.version,
+                        "checksum": crate.checksum}
+    return targets
+
+
 def run(repo, *args, index=None, data=None):
     env = {**os.environ, "GIT_INDEX_FILE": str(index.resolve())} if index else None
     return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True, env=env)
@@ -118,12 +181,13 @@ def materialize(repos, pins, work, read=read_patch):
     stages = pins["patches"]
     work.mkdir(parents=True, exist_ok=True)
     for name, repo in repos.items():
-        wanted = "".join(pinned_tree(repo, pins, stage, name) + "\n" for stage in stages).encode()
+        base = tree(repo, pins[name])
+        wanted = "".join(stage["trees"].get(name, base) + "\n" for stage in stages).encode()
         if b" missing" not in run(repo, "cat-file", "--batch-check", data=wanted).stdout:
             continue
         index = work / f"{name}.index"
         index.unlink(missing_ok=True)
-        run(repo, "read-tree", tree(repo, pins[name]), index=index)
+        run(repo, "read-tree", base, index=index)
         for stage in stages:
             if name in stage["files"] and apply(
                     repo, index, read(stage["files"][name])) != pinned_tree(repo, pins, stage, name):
@@ -137,6 +201,46 @@ def diff(repo, before, after):
 def same_hunks(left, right):
     """Compare two diffs apart from their blob names and line numbers."""
     return POSITIONS.sub(b"", left) == POSITIONS.sub(b"", right)
+
+
+def already_replaced(repo, base, patch, upstream):
+    """Recognize a crate fix upstream prefixed with additional lines, such as an assertion.
+
+    Only accept an ordinary edit to one file. Every replacement must remove the same
+    original lines at the same position and end with the complete local replacement.
+    """
+    def replacements(revision, *paths):
+        raw = run(repo, "diff", "--no-renames", "--unified=0", base, revision, "--", *paths)
+        lines = raw.stdout.splitlines()
+        if (raw.returncode or len(lines) < 5 or not lines[2].startswith(b"--- a/") or
+                lines[3] != b"+++ b/" + lines[2][6:]):
+            return None, {}
+        hunks = {}
+        for line in lines[4:]:
+            if line.startswith(b"@@ -"):
+                position = line.split()[1]
+                hunks[position] = ([], [])
+            elif hunks and line.startswith(b"-"):
+                hunks[position][0].append(line[1:])
+            elif hunks and line.startswith(b"+"):
+                hunks[position][1].append(line[1:])
+            else:
+                return None, {}
+        return lines[2][6:], hunks
+
+    path, ours = replacements(patch)
+    if not ours:
+        return False
+    source, theirs = replacements(upstream, path)
+    if source != path:
+        return False
+    for pos, (removed, added) in ours.items():
+        if not removed or not any(line.strip() for line in added) or pos not in theirs:
+            return False
+        before, after = theirs[pos]
+        if before != removed or after[-len(added):] != added:
+            return False
+    return True
 
 
 def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patch):
@@ -185,6 +289,8 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
                 raise ValueError(merge.stderr.decode(errors="replace").strip())
             # After a conflict the tree holds the markers, and the files follow it.
             after[name], *files = merge.stdout.decode().splitlines()
+            if files and name in CRATES and already_replaced(repo, base, target, trees[name]):
+                after[name], files = trees[name], []
             failures += [f"{name}:{file}" for file in files]
             if after[name] == trees[name]:
                 landed.append(name)
@@ -204,7 +310,7 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
                 entry.update(result="landed", files=landed)
             trees = {**trees, **after}
             entry["trees"] = trees
-        pinned = {name: pinned_tree(repo, pins, stage, name) for name, repo in repos.items()}
+        pinned.update({name: stage["trees"][name] for name in repos.keys() & stage["trees"].keys()})
         results.append(entry)
     return results
 
@@ -240,8 +346,9 @@ def write_series(series, repos, pins, revisions, results, read=read_patch, crate
             **stage["trees"], **{name: trees[name] for name in stage["trees"].keys() & trees}}})
     refreshed = {**pins, **{name: revisions[name] for name in repos}, "patches": kept}
     if crates:
-        refreshed["crates"] = {name: {key: crate[key] for key in ("version", "checksum")}
-                               for name, crate in crates.items()}
+        refreshed["crates"] = pins.get("crates", {}).copy()
+        for name, crate in crates.items():
+            refreshed["crates"][name] = {key: crate[key] for key in ("version", "checksum")}
     (series / "pins.json").write_text(json.dumps(refreshed, indent=2) + "\n")
     return len(kept)
 
@@ -308,13 +415,7 @@ def survey(out, revisions, resolved=None, targets=None):
     targets = targets or {}
     stages = PINS["patches"]
     servo, stylo, wpt = out / "servo", out / "stylo", out / "wpt"
-    fetch(servo, SOURCES["servo"], PINS["servo"], revisions["servo"])
-    crates = sorted({repo for stage in stages for repo in stage["files"]} & CRATES.keys())
-    # Some stages add the crate that they patch, so Servo does not lock it on either side.
-    _, added = locked(show(servo, PINS["servo"], "Cargo.lock"), crates)
-    lock = show(servo, revisions["servo"], "Cargo.lock")
-    revisions["stylo"], moved = locked(lock, crates)
-    moved = {key: versions for key, versions in moved.items() if key not in added}
+    lock, revisions["stylo"], moved = upstream_lock(servo, revisions["servo"])
     fetch(stylo, SOURCES["stylo"], PINS["stylo"], revisions["stylo"])
     fetch(wpt, WPT, PINS["wpt"], revisions["wpt"], trees=True)
 
