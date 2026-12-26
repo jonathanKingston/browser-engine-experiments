@@ -24,7 +24,8 @@ def touches_webrtc(patch):
 def load_parents():
     """Map every pending entry to the ones it builds on."""
     parents = {}
-    for directory in (DATA / PENDING).iterdir():
+    # The directory is missing when nothing is pending. glob() finds nothing then.
+    for directory in (DATA / PENDING).glob("*/"):
         entry = metadata(directory)
         parents[directory.name] = {entry["after"], entry.get("lands_after", entry["after"])}
     return parents

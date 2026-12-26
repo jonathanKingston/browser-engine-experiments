@@ -1025,3 +1025,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [textchangeonblur](focused/textchangeonblur.json.gz) on `quietprocessexit` (recorded trees) | 2 / 3 (66.67%) | 3 / 3 (100.00%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [workletrequests – tapandemphasis](focused/tapandemphasis.json.gz) on `quietprocessexit` (recorded trees) | 2,144 / 2,702 (79.35%) | 2,166 / 2,702 (80.16%) | 22 | 0 | 14 | 0 | 52 | 0 | 0 | 0 | 0 | 0 |
 | [workletupgrade – serializedbodytypes](focused/serializedbodytypes.json.gz) on `quietprocessexit` (recorded trees) | 5,048 / 5,848 (86.32%) | 5,062 / 5,848 (86.56%) | 20 | 6 | 8 | 5 | 64 | 10 | 0 | 0 | 0 | 0 |
+| [blocksbelowfloats](focused/blocksbelowfloats.json.gz) | 13,412 / 14,356 (93.42%) | 13,410 / 14,356 (93.41%) | 0 | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [blocksbesidefloats](focused/blocksbesidefloats.json.gz) | 13,410 / 14,356 (93.41%) | 13,412 / 14,356 (93.42%) | 3 | 1 | 2 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [floattreeinplace](focused/floattreeinplace.json.gz) | 13,412 / 14,356 (93.42%) | 13,411 / 14,356 (93.42%) | 1 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [framegroups – svgusecustompaint](focused/svgusecustompaint.json.gz) | 2,559 / 3,223 (79.40%) | 2,560 / 3,223 (79.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
