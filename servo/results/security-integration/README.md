@@ -19,6 +19,9 @@ composition and its separate validation:
   lifecycle, select/table, relayout, build/Crown results and the actual eighth
   173-page adjacent comparison. The accepted corrected full mode matrix is preserved under
   `nestedopenerlookup/modes-corrected/`; sanitizer results remain a separate gate.
+* `current3177/`: fresh exact newer-main baseline/candidate core checks and
+  supplements, both builds, baseline Crown, and the preserved startup-collision
+  diagnosis. Remaining gates are explicit; earlier evidence is unchanged.
 * `recovery/` and `historical-author-packets/`: exact source reconstruction,
   normal landing preflight, provenance and original standalone author packets.
   Historical prose and measurements remain historical; see the current

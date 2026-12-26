@@ -112,7 +112,11 @@ keeps navigation opener caches synchronized, and preserves noopener isolation.
 The old separate nested-opener stage becomes redundant in that getter; its
 measurement and source remain archived. The seven retained patches pass the
 official formatter across 28 Rust file changes. Full source object closure and
-normal landing planning are verified before runtime validation. Earlier
+normal landing planning are verified. The fresh [3177 core pair](../results/security-integration/current3177/README.md)
+passes all 1,552 candidate custom assertions (1,222 before), with no lost pass or
+missing case. Select improves 27 → 49; table remains 55/56; closure/race/identity
+and relayout checks complete. Both builds and baseline Crown pass; candidate
+Crown and the remaining WPT, full-mode and sanitizer gates are separate. Earlier
 3054/3110 comparisons remain explicitly historical in `recorded_sources`.
 
 The external worktree was preserved when its volume stopped responding. This
