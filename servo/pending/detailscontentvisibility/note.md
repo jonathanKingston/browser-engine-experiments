@@ -1,0 +1,1 @@
+**Lay out closed details as specified.** The contents of a closed `details` have [`content-visibility: hidden`](https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements) instead of `display: none`, now that Servo supports it. Script can ask for their size and position. Drop when upstream does.
