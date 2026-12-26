@@ -1,0 +1,275 @@
+Subject: [PATCH] servo: Let the drawing of a changing SVG finish before the next one
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 84ee7dc6eaeeb0b5dfcd8485475388eb1e8e1697..31f3c73020a88a709bc3fd19e1683cd8a446e2d9 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -786,6 +786,10 @@ impl SvgRasterizationTaskStore {
+         self.0.remove(&(pending_image_id, size));
+     }
+ 
++    fn has_task_for(&self, pending_image_id: PendingImageId) -> bool {
++        self.0.iter().any(|(id, _size)| *id == pending_image_id)
++    }
++
+     fn remove_all_for_id(&mut self, pending_image_id: PendingImageId) {
+         self.0.retain(|(id, _size)| *id != pending_image_id);
+     }
+@@ -1714,6 +1718,31 @@ impl ImageCache for ImageCacheImpl {
+         })
+     }
+ 
++    fn is_drawing_svg(&self, svg_id: &Uuid, url: &ServoUrl, origin: &ImmutableOrigin) -> bool {
++        let store = self.store.lock();
++        let current = self.svg_image_uses.lock().current.get(svg_id).copied();
++        if let Some((image_id, size)) = current {
++            // Layout may not have used a finished drawing yet.
++            let has_drawing = || {
++                store
++                    .rasterized_vector_images
++                    .iter()
++                    .any(|((id, _), task)| *id == image_id && task.result.is_some())
++            };
++            return size.is_none() &&
++                (store.svg_rasterization_task_store.has_task_for(image_id) || has_drawing());
++        }
++        let key = (url.clone(), origin.clone(), ImageCacheRequest::Image(None));
++        if store.pending_loads.url_to_load_key.contains_key(&key) {
++            return true;
++        }
++        // Layout has not used a loaded image yet.
++        store.completed_loads.get(&key).is_some_and(|load| {
++            matches!(&load.image_response, ImageResponse::Loaded(Image::Vector(image), _)
++                if store.vector_images.contains_key(&image.id))
++        })
++    }
++
+     fn remove_replaced_svg_drawings(&self) {
+         let replaced = std::mem::take(&mut self.svg_image_uses.lock().replaced);
+         for image_id in replaced {
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index dc8f2193c9a4f198366260bcd5196d410a875f28..86af10db676d3282349b14718b353a734d7d53dc 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -914,14 +914,21 @@ fn test_svg_eviction_keeps_last_drawing() {
+             .last_svg_drawing(&svg_id)
+             .map(|drawing| (drawing.image_id, Some(drawing.key)))
+     };
+-    let load = |name: &str| {
+-        let url = ServoUrl::parse(&format!("http://example.com/{name}.svg")).unwrap();
+-        load_test_vector_image_from(cache.as_ref(), url)
+-    };
++    let url = |name: &str| ServoUrl::parse(&format!("http://example.com/{name}.svg")).unwrap();
++    let load = |name: &str| load_test_vector_image_from(cache.as_ref(), url(name));
++    let is_drawing = |name: &str| cache.is_drawing_svg(&svg_id, &url(name), &mock_origin());
+ 
++    assert!(!is_drawing("first"));
+     let first = load("first");
+     assert!(last_drawing().is_none());
++    assert!(is_drawing("first"));
++    assert!(matches!(
++        cache.rasterize_vector_image(first, size, Some(svg_id)),
++        RasterizationResult::PendingRasterization
++    ));
++    assert!(is_drawing("first"));
+     let first_key = draw(first);
++    assert!(!is_drawing("first"));
+     assert_eq!(last_drawing(), Some((first, first_key)));
+ 
+     // The content can change again before the second image is finished.
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 1c66016c590df43639b998b7fff0e4d8ad369b85..a4607476eaaf6859156ad28f6a4a907854a36817 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -147,6 +147,10 @@ pub(crate) struct SVGSVGElement {
+     animations: DomRefCell<Option<Box<AnimationSet>>>,
+     /// Whether layout has requested an image of this element before.
+     image_requested: Cell<bool>,
++    /// Whether the window waits for the drawing of the last serialization.
++    awaits_drawing: Cell<bool>,
++    /// Whether this element changed while it waited for that drawing.
++    changed_since_serialization: Cell<bool>,
+     current_scale: Cell<f32>,
+     current_translate: MutNullableDom<DOMPoint>,
+     animated_view_box: MutNullableDom<SVGAnimatedRect>,
+@@ -229,6 +233,8 @@ impl SVGSVGElement {
+             is_being_parsed: Cell::new(creator.is_parser_created()),
+             animations: Default::default(),
+             image_requested: Default::default(),
++            awaits_drawing: Default::default(),
++            changed_since_serialization: Default::default(),
+             current_scale: Cell::new(1.),
+             current_translate: Default::default(),
+             view_box: Default::default(),
+@@ -414,6 +420,7 @@ impl SVGSVGElement {
+             }
+             self.evict_decoded_image(true);
+         }
++        self.changed_since_serialization.set(false);
+         // Keep the IDs, so that the last drawings show until the new ones are finished.
+         let old_layers = std::mem::take(&mut *self.layers.borrow_mut());
+         self.serialized_viewport.set(viewport);
+@@ -1347,6 +1354,12 @@ impl SVGSVGElement {
+         if self.cached_serialized_data_url.borrow().is_none() {
+             return;
+         }
++        // Let a drawing finish. If every change started another one, an element that changes
++        // faster than it can be drawn would never look different.
++        if self.awaits_drawing.get() {
++            self.changed_since_serialization.set(true);
++            return;
++        }
+         self.evict_decoded_image(true);
+         *self.cached_serialized_data_url.borrow_mut() = None;
+         for layer in self.layers.borrow_mut().iter_mut() {
+@@ -1359,6 +1372,50 @@ impl SVGSVGElement {
+         }
+     }
+ 
++    /// Wait for the drawing of the last serialization before the next one. Returns whether there
++    /// is anything to wait for.
++    pub(crate) fn await_drawing(&self) -> bool {
++        let is_serialized = matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(_)));
++        self.awaits_drawing.set(is_serialized);
++        is_serialized
++    }
++
++    /// Returns whether this element still waits for a drawing. If not, this applies the changes
++    /// that came in the meantime.
++    pub(crate) fn update_awaited_drawing(&self, no_gc: &NoGC) -> bool {
++        if !self.awaits_drawing.get() {
++            return false;
++        }
++        if self.is_being_drawn() {
++            return true;
++        }
++        self.stop_awaiting_drawing(no_gc);
++        false
++    }
++
++    fn stop_awaiting_drawing(&self, no_gc: &NoGC) {
++        self.awaits_drawing.set(false);
++        if self.changed_since_serialization.replace(false) {
++            self.invalidate_animated_image(no_gc);
++        }
++    }
++
++    fn is_being_drawn(&self) -> bool {
++        let window = self.owner_window();
++        let image_cache = window.image_cache();
++        let is_drawing = |svg_id: &Uuid, url: &ServoUrl| {
++            image_cache.is_drawing_svg(svg_id, url, window.origin().immutable())
++        };
++        let source = self.cached_serialized_data_url.borrow();
++        matches!(&*source, Some(Ok(url)) if is_drawing(&self.uuid, url)) ||
++            self.layers.borrow().iter().any(|layer| {
++                layer
++                    .url
++                    .as_ref()
++                    .is_some_and(|url| is_drawing(&layer.svg_id, url))
++            })
++    }
++
+     pub(super) fn content_size_without_reflow(&self) -> Option<(f32, f32)> {
+         self.owner_window()
+             .box_area_query_without_reflow(self.upcast(), BoxAreaType::Content, true)
+@@ -1940,6 +1997,7 @@ impl VirtualMethods for SVGSVGElement {
+             clock.started = None;
+             self.clock.set(clock);
+         }
++        self.stop_awaiting_drawing(cx.no_gc());
+         self.invalidate_serialized_subtree(cx.no_gc());
+         self.evict_decoded_image(false);
+         self.layers.borrow_mut().clear();
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 01e10d1a231b137045287739b7c129dd26778f7e..f265d5e9349480e4008552aeb5f557444bd12e9f 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -523,6 +523,9 @@ pub(crate) struct Window {
+     /// serialized for the next rendering update, because no query needs their image.
+     #[no_trace]
+     svg_elements_to_serialize: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
++    /// The SVG elements that wait for a drawing before they can change again.
++    #[no_trace]
++    svg_elements_awaiting_drawing: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
+     /// The SVG elements with lengths that can depend on the viewport or on the root element.
+     svg_elements_with_relative_lengths: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
+ 
+@@ -5630,6 +5633,11 @@ impl Window {
+             }
+         }
+ 
++        // This layout has used the drawings that were finished, and asked for the next ones.
++        if is_rendering_update {
++            self.update_awaited_svg_drawings(cx.no_gc());
++        }
++
+         // The `load` event waits for the images of the SVG elements, so do not put them off
+         // before it.
+         let serialize_now =
+@@ -5638,7 +5646,7 @@ impl Window {
+             let node = unsafe { from_untrusted_node_address(node) };
+             let svg = node.downcast::<SVGSVGElement>().unwrap();
+             if serialize_now {
+-                svg.serialize_and_cache_subtree(cx);
++                self.serialize_svg_element(cx, svg);
+             } else {
+                 self.svg_elements_to_serialize
+                     .safe_borrow_mut(cx.no_gc())
+@@ -5692,9 +5700,33 @@ impl Window {
+         for svg in svg_elements.iter().filter_map(WeakRef::root) {
+             // Another document lays out an element that has moved there.
+             if svg.upcast::<Node>().is_connected() && *svg.owner_window() == *self {
+-                svg.serialize_and_cache_subtree(cx);
++                self.serialize_svg_element(cx, &svg);
++            }
++        }
++    }
++
++    fn serialize_svg_element(&self, cx: &mut JSContext, svg: &SVGSVGElement) {
++        svg.serialize_and_cache_subtree(cx);
++        if svg.await_drawing() {
++            self.svg_elements_awaiting_drawing
++                .safe_borrow_mut(cx.no_gc())
++                .insert(WeakRef::new(svg));
++        }
++    }
++
++    fn update_awaited_svg_drawings(&self, no_gc: &NoGC) {
++        let svg_elements =
++            std::mem::take(&mut *self.svg_elements_awaiting_drawing.safe_borrow_mut(no_gc));
++        let mut waiting = IndexSet::default();
++        for svg in svg_elements {
++            if svg
++                .root()
++                .is_some_and(|svg| svg.update_awaited_drawing(no_gc))
++            {
++                waiting.insert(svg);
+             }
+         }
++        *self.svg_elements_awaiting_drawing.safe_borrow_mut(no_gc) = waiting;
+     }
+ 
+     #[expect(unsafe_code)]
+@@ -5989,6 +6021,7 @@ impl Window {
+             pending_layout_images: Default::default(),
+             pending_images_for_rasterization: Default::default(),
+             svg_elements_to_serialize: Default::default(),
++            svg_elements_awaiting_drawing: Default::default(),
+             svg_elements_with_selection: Default::default(),
+             showing_payment_request: Default::default(),
+             svg_elements_with_relative_lengths: Default::default(),
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 07bff7ca058b45b27b60837c9bc2ff9d6dc975e1..0430b2485f567b1840223d96e2c338421bc398d0 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -457,6 +457,9 @@ pub trait ImageCache: Sync + Send {
+     /// The last finished drawing for an SVG element, to show while the next one is not ready.
+     fn last_svg_drawing(&self, svg_id: &Uuid) -> Option<SVGDrawing>;
+ 
++    /// Whether the first drawing of an SVG element from this source is still to come.
++    fn is_drawing_svg(&self, svg_id: &Uuid, url: &ServoUrl, origin: &ImmutableOrigin) -> bool;
++
+     /// Remove the drawings that newer ones have replaced. Only call this after sending a display
+     /// list, because the one before it can still show them.
+     fn remove_replaced_svg_drawings(&self);
