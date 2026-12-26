@@ -76,7 +76,6 @@ It also lists pages that changed for other reasons:
 
 The batch that ends at `serializedbodytypes` covers pages that still failed at stage 2,978, `avifsignature`, with a process for each site.
 
-* `storagepartitions` and `bloburlpartitions` use the same storage key as other storage: the origin, the top-level site and whether there is a cross-site ancestor. Data that a page stored in a cross-site frame before is not moved to the partition.
 * `preconnectlinks` opens one connection for each origin at a time, and closes it after 10 seconds without a request. The connection pool is not partitioned, and does not depend on credentials.
 * `preconnecthints` only reads `rel=preconnect` of the first early hints response. Preloads in it wait for the final response.
 
