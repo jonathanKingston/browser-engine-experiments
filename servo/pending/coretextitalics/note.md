@@ -1,0 +1,1 @@
+**Keep every italic weight on macOS.** Servo turned the slant that Core Text gives each face into an angle. Helvetica Neue's light italic leans a little more than the others, and font matching compares angles before weights, so that face was used for every weight. All italic faces now count as 14 degrees, the angle that `oblique` means.

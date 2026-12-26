@@ -1,0 +1,1 @@
+**Support `-webkit-font-smoothing` on macOS.** By default macOS draws glyphs with heavier stems. Many sites ask for `antialiased` to turn that off, as they can in Safari and Chrome, but Servo ignored it and their text looked too bold. As in those browsers, other systems parse the property and ignore it. It isn't in any specification.
