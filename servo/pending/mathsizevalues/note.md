@@ -1,0 +1,1 @@
+**Ignore `mathsize` values that are negative or have no unit.** The [`mathsize`](https://w3c.github.io/mathml-core/#dfn-mathsize) attribute sets `font-size`, which takes neither. A negative font size also gave columns a negative gap, and layout could then divide by zero. Drop when upstream Servo parses the attribute like the property.
