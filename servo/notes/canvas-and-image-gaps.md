@@ -37,22 +37,23 @@ Two subtests expect a constructor that accepts the type `junk/type`. The [specif
 
 Text follows the attributes of the context, then the `font` attribute. The [differences from the specification](specification-differences.md) list what happens where WPT and the standard disagree about them.
 
+## HTML in SVG images
+
+Servo gives the HTML in a `foreignObject` of an SVG image a layout of its own, and draws the display list from it into the image. With several processes, the display list goes through another thread, and Servo drew the image without the HTML if the list had not arrived yet. `foreignobjectprocesses` waits for it. A page that draws 150 such images on a canvas got 34 of them right with several processes before, and all 150 after. With one process it always got all of them.
+
 ## Pages that still fail
+
+This counts the full run of `avifsignature` on macOS with GStreamer and a process for each site, and the entries up to `islamiceras`.
 
 | Pages | Cause |
 |---:|---|
-| 5 | They draw a video. The recorded build has the dummy media backend, which plays nothing. [With GStreamer](#pages-that-draw-a-video) two of them pass. |
-| 1 | `createImageBitmap.svg.dataURI.html` has HTML in a `foreignObject` of an SVG image, which `resvg` doesn't draw. |
-| 1 | `drawImage-from-blob.tentative.html` compares a scaled canvas image with a scaled `img`. They differ by up to 2 of 255 along the edges, because two different scalers draw them. |
+| 1 | `drawImage-from-blob.tentative.html` compares a scaled canvas image with a scaled `img`. They differ by up to 2 of 255 in 762 pixels, because two different scalers draw them. The page should allow that. |
 
 ### Pages that draw a video
 
-On Linux x86_64 with GStreamer 1.24.2, before `imagedecoder`:
+Five pages draw a video, and need a build with GStreamer. All five pass with these entries:
 
-| Page in `html/canvas/element/manual/` | Result |
-|---|---|
-| `fill-and-stroke-styles/pattern-from-video-cross-origin-taint.https.sub.html` | Passes |
-| `imagebitmap/createImageBitmap-origin.sub.html` | Passes |
-| `imagebitmap/canvas-createImageBitmap-video-resize.html` | Two pixels of a frame at half size differ by up to 46 of 255, and the page allows 33. `resizeQuality: "low"` averages more pixels than `drawImage()` does. |
-| `wide-gamut-canvas/canvas-display-p3-drawImage-video.html` | The Rec. 2020 colors are wrong. The player converts frames to RGB without looking at their primaries and transfer function. |
-| `wide-gamut-canvas/canvas-display-p3-drawImage-ImageBitmap-video.html` | Crashed in `gst_object_replace` while a pipeline changed state. The media work saw the same crash in a build without patches. |
+* `bilinearbitmaps`: `resizeQuality: "low"` averaged more pixels than `drawImage()` does. In `canvas-createImageBitmap-video-resize.html`, two pixels of a frame at half size differed by up to 46 of 255, and the page allows 33. It is bilinear now. `medium`, `high` and the default didn't change.
+* `rec2020video`: the player converts frames to RGB, and only looks at their matrix, not at their primaries and transfer function. So `canvas-display-p3-drawImage-video.html` and `canvas-display-p3-drawImage-ImageBitmap-video.html` got pale colors from a Rec. 2020 video. A frame now remembers what its colors are. A 2D canvas and `createImageBitmap()` get them in Display P3, and WebGL in sRGB. Colors outside of that are clipped. `colorSpaceConversion: "none"` and `UNPACK_COLORSPACE_CONVERSION_WEBGL` turn the conversion off. WebGPU and `VideoFrame` still get the colors of the file.
+
+The video on the page itself still shows Rec. 2020 as if it were sRGB. Video with a high dynamic range is not converted anywhere, because it needs tone mapping.
