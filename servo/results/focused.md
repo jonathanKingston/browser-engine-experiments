@@ -1041,3 +1041,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [svglastdrawing](focused/svglastdrawing.json.gz) on `serializedbodytypes` (recorded trees) | 2,769 / 3,171 (87.32%) | 2,769 / 3,171 (87.32%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [svgdrawinprogress](focused/svgdrawinprogress.json.gz) on `svglastdrawing` (recorded trees) | 2,769 / 3,171 (87.32%) | 2,769 / 3,171 (87.32%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [pinchzoomcenter – framecanvas](focused/framecanvas.json.gz) | 3,646 / 4,466 (81.64%) | 3,647 / 4,466 (81.66%) | 1 | 0 | 1 | 0 | 1 | 1 | 0 | 0 | 0 | 0 |
+| [inflowcontexts](focused/inflowcontexts.json.gz) on `blockswithfloats` (recorded trees) | 13,414 / 14,356 (93.44%) | 13,410 / 14,356 (93.41%) | 0 | 4 | 0 | 3 | 0 | 1 | 0 | 0 | 1 | 0 |
