@@ -15,6 +15,8 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | Floats inside the block | It is laid out again, as before. |
 | `clear` on the block or inside | Laid out again. It also changes which margins collapse. |
 | The margins before the block | It is only kept if they were added to the position together with exactly the margins at its start. What follows then only depends on the sum. |
+| Margins that weren't all known when a line or box looked for floats | The position that the search started from leaves some out, so a later change to one moves the block but not the search. The layout notes the margins that each search assumed. It is only kept if they are the ones at the start of the block. |
+| A heading inside that spans all columns | Laid out again. The columns drop the floats before it, and keeping the block would not repeat that. |
 | Where the next block starts | The change that the full layout made is stored and repeated. With `height: 0` and contents that overflow, this is not the size of the box. |
 | `margin-trim` that removes margins next to floats | Laid out again. |
 | `line-clamp`, which counts lines across blocks | Laid out again. |
@@ -22,72 +24,73 @@ A layout next to floats reads them in few places. Each of them now notes how hig
 | The containing block, trimmed sides, and whether margins collapse with the parent | Compared, as before. |
 | Positions near the limit of layout units, where sums are clamped | Laid out again if the position goes beyond a quarter of the limit at any time. It can be back in range at the end. |
 
-[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 56 kinds of page, and compares each layout with one from scratch.
+[`blocks-below-floats.html`](../bench/blocks-below-floats.html) changes floats and blocks on 67 kinds of page, and compares each layout with one from scratch. `?only=` picks some of them.
 
 ## Checks
 
-Before is the series through `firstletterfloat` with `blockrebuild`, and after adds this entry.
+Before is the series through `serializedbodytypes`. The three entries of this note and the [tree of floats](float-tree-in-place.md) were tested as one chain: each build adds one entry to the build before it.
 
-[`float-reuse-check.patch`](../bench/float-reuse-check.patch) makes a build also do each layout that the entry skips, and print a line if a box, a margin or the position after it differs. With `FLOAT_ABORT=1` in the environment it aborts too, and it adds a byte to the file in `FLOAT_COUNT` for each equal one. It is not part of the entry.
+[`float-reuse-check.patch`](../bench/float-reuse-check.patch) makes a build also do each layout that the entries skip, and print a line if a box, a margin or the position after it differs. With `FLOAT_ABORT=1` in the environment it aborts too, and it adds a byte to the file in `FLOAT_COUNT` for each equal one. It is not part of the entries. It goes on top of `blocksbesidefloats`.
 
-- An earlier version worked out where the next block starts from the size of the box. The check page found that wrong for `height: 0` with contents that overflow. The change that the layout made is now stored.
-- The next version failed on one of 3,600 fuzz pages in the checking build. A padding of 33,554,431px inside `max-height: 1px` took the position to the limit and back. Such layouts are now not kept, and the check page covers them.
-- In the final version, the checking build compared 191,641 layouts on the check page with three seeds, 4,661 on 3,600 pages of `servo_fuzz.py --relayout` and 288 on 14,356 WPT pages. None differ. Few WPT pages change after they load, so those say little about this entry.
-- All 17,952 comparisons of the check page, which had 34 kinds of page then, are equal before and after.
-- On 3,600 fuzz pages from other seeds, the same two fail before and after. `canvas-4210` hangs and `dom-4357` has a stale layout.
-- `layout-2226` had a stale layout once in the checking build. With eight copies at once it fails in 5 of 1,195 runs before and 17 of 1,199 after. It has no floats and does not get to the new code. The cause is an image that finishes decoding between the two layouts that are compared. A page with only that image fails in 78 of 600 runs before and 80 of 600 after. When both pages wait for the image, neither fails in 400 runs on either build.
+| Check | Result |
+|---|---|
+| Check page, two seeds with eight rounds | All 19,296 comparisons are equal for each seed, before and after each entry. |
+| Check page in the checking build, three seeds with 30 rounds | 346,913 skipped layouts compared. None differ. |
+| `servo_fuzz.py --relayout`, 3,600 pages | The same five fail before and after each entry: `edit-12108`, `svg-12111`, `edit-12337`, `typed-12357` and `mathml-12370`. |
+| The same pages in the checking build | 9,540 skipped layouts compared. None differ. |
+| `append-children.html` and `block-changes.html` | All pass, before and with all three entries. |
+| `moved-overflow.html` | The "vertical" case fails before and with all three entries. |
+| Servo's tests for floats | All 15 pass with `blocksbelowfloats`, and all 16 with the three entries. |
 
-- WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom` differs on four of 14,356 pages. The counts are from repeated runs, some of the page and some of its whole directory:
+An earlier fuzz run at stage 2994 used the same pages. `layout-12271` fails some of the time there, on every build. `edit-12002` failed once with all three entries and not again in 320 runs. It has no floats, and the cause isn't known.
 
-| Page | Fails before | Fails after |
-|---|---:|---:|
-| `flexbox-align-self-baseline-horiz-001b.xhtml` | 3 of 32 | 2 of 32 |
-| `flexbox-align-self-horiz-001-block.xhtml` | 1 of 20 | 0 of 20 |
-| `iframe-document-preserve.window.html` | 6 of 12 | 5 of 12 |
-| `moveBefore-legend-input-crash.html` | 0 of 24 | 0 of 24 |
+WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom` runs 14,356 pages. Two differ between the series and `blocksbelowfloats`, four between that and `blocksbesidefloats`, and three between that and `floattreeinplace`. These are the six pages in question, run 12 times more on each build:
 
-The last one timed out once in the full run after. It fails whenever the same browser ran a test with a keyboard before, such as `scroll-marker-focus-scroll-crash.html`, on both builds. The test helper gives its devices the names 0, 1 and so on, and the browser refuses a mouse with the name of an earlier keyboard. So it depends on the order of the tests.
+| Page | Fails before | `blocksbelowfloats` | `blocksbesidefloats` | `floattreeinplace` |
+|---|---:|---:|---:|---:|
+| `caption-orthogonal-margin-in-table-block-axis.html` | 6 | 9 | 8 | 10 |
+| `scroll-marker-in-display-none-column-crash.html` | 4 | 4 | 2 | 3 |
+| `moveBefore-range-iframe-crash.html` | 1 | 2 | 2 | 2 |
+| `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 | 0 |
+| `flexbox-align-self-baseline-horiz-001a.xhtml` | 0 | 0 | 0 | 0 |
+| `flexbox-align-self-horiz-001-table.xhtml` | 0 | 0 | 0 | 0 |
 
-An earlier full run had six pages that differ. Two of the four are the same. The others fail some of the time on both builds, except for `scroll-marker-focus-scroll-crash.html`, which timed out once before and never after.
+The first fails more often after here, so it ran 60 more times on the first and last build. It fails 55 times before and 50 times with all three entries. It has no floats, and measures boxes in a web font without waiting for the font. The two `flexbox` pages only failed in a full run on a build with an entry this time, and not in the repeats. Pages of that directory also failed now and then on builds without any of the entries, as `flexbox-align-self-horiz-001-block.xhtml` did in 1 of 20 runs.
 
-The timings, the fuzz pages and the checking build used `usvg` from before `svgusecycle` on both sides. The WPT runs in the table and in the saved comparison use the one at the end of the series.
+### Mistakes that the checks found
+
+- An early version worked out where the next block starts from the size of the box. That is wrong for `height: 0` with contents that overflow. The change that the layout made is now stored.
+- A padding of 33,554,431px inside `max-height: 1px` took the position to the limit of layout units and back. Such layouts are not kept.
+- The first parked versions could leave a stale layout in two ways. The search for the edges beside the marker of a list item didn't note how far down it looked. And a search that starts before all margins are known was taken to move with the block. The check page has cases for both, and the old builds fail them.
+- A stage that landed later drops floats at a column spanner. Without the line that notes it, 16 of 19,296 comparisons fail.
+- `blocksbelowfloats` as first parked broke the build of Servo's own tests for floats. Two closures there now say that they are safe to unwind.
 
 ## Timings
 
-Medians in ms on a 4-core Linux container, over eight rounds. The interval is for before/after. The [results](../bench/compare/blocksbelowfloats) have every round.
+Medians in ms for 8,000 sections, on a 4-core Linux container over five paired rounds. The interval is for before/after. The [results](../bench/compare/blocksbelowfloats) have every round, for the four builds of the chain.
 
-| Sections | Float | Change | Before | After | Ratio (95% interval) |
-|---|---|---|---:|---:|---|
-| 500 | 20px, at the top | Append a section | 8.46 | 1.13 | 7.37 (7.25–7.73) |
-| 500 | 20px, at the top | Change the last text | 7.87 | 0.7 | 11.1 (10.8–11.7) |
-| 8,000 | 20px, at the top | Append a section | 154 | 15.9 | 9.72 (9.23–10.8) |
-| 8,000 | 20px, at the top | Change the last text | 149 | 9.21 | 16.2 (15.7–16.5) |
-| 8,000 | 20px, at the top | Change a padding | 149 | 9.12 | 16.3 (15.4–16.6) |
-| 8,000 | Beside all sections | Append a section | 155 | 158 | 0.992 (0.963–1.02) |
-| 8,000 | Beside all sections | Change the last text | 150 | 152 | 0.987 (0.966–1) |
-| 8,000 | One in each section | Append a section | 237 | 222 | 1.06 (1.05–1.14) |
-| 8,000 | One in each section | Change the last text | 230 | 218 | 1.05 (1.01–1.07) |
-
-Peak memory with the float at the top of 8,000 sections falls from 526 to 419 MB, since fewer fragments are built.
-
-On builds that also have the pending `appendinplace`, `plainboxes` and others, with the float at the top of 8,000 sections:
-
-| Change | Before | After | Ratio (95% interval) |
-|---|---:|---:|---|
-| Append a section | 109 | 6.45 | 16.7 (15.9–17.6) |
-| Change the last text | 103 | 2.16 | 47.8 (47.4–48.7) |
-| Change a padding | 104 | 2.79 | 37.1 (36.1–37.7) |
+| Float | Change | Before | After | Ratio (95% interval) |
+|---|---|---:|---:|---|
+| 20px, at the top | Append a section | 137 | 8.56 | 16.1 (15.2–18.6) |
+| 20px, at the top | Change the first text | 133 | 2.13 | 62.6 (48.4–63.9) |
+| 20px, at the top | Change the last text | 133 | 2.09 | 63.4 (46.6–64.5) |
+| 20px, at the top | Change a padding | 132 | 3.78 | 35 (26.4–36.1) |
+| One in each section | Append a section | 207 | 186 | 1.12 (1.1–1.31) |
+| One in each section | Change the last text | 201 | 184 | 1.1 (1.06–1.29) |
 
 What costs more:
 
-- In `inv-listops`, changing the `display` of a sibling takes 6.7 ms instead of 6.56, a ratio of 0.976 (0.868–0.994). The other operations show no clear difference.
-- Without floats, changing the last of 2,000 texts has a ratio of 0.987 (0.948–0.996). With 8,000 sections and 24 rounds, the same change is not slower.
-- On the builds with other entries, changing the last text with a float beside all of the sections has a ratio of 0.984 (0.87–0.989).
-- Peak memory is up to 1.2% higher with 500 to 8,000 plain sections. On the builds with other entries it is 3.4% higher with 8,000, and 4.7% with a float above 500.
+- With a float beside all of the sections, which this entry doesn't help, a change of the first text takes 134 ms instead of 132 (0.964, 0.954–0.988) and one of a padding 134 instead of 131 (0.976, 0.943–0.984). `blocksbesidefloats` takes both to about 4 ms or less.
+- Without floats no change is clearly slower here. In eight rounds at stage 2994, changing the last text takes 1.94 ms with all three entries instead of 1.9 (0.982, 0.975–0.99).
+- Peak memory with list items is up to 1.8% higher. With sections it doesn't change clearly, or falls by 1% with a float in each.
 
-An earlier version stored its values in each cached layout. That made changes on pages without floats up to 7% slower, so they are now in a box of their own, which only blocks after a float have.
+These were measured at stage 2994, before the entries were moved to the end of the series:
 
-Building all boxes of 2,000 sections again takes the same time before and after, with each kind of float and without. Speedometer 3 over six rounds has a geometric mean of 0.998 for before/after across 32 suites, which range from 0.941 to 1.05.
+- **List items.** With a float at the top and only text in each of 8,000 items, a change of text takes 3.42 ms instead of 141. With a paragraph in each item it takes 35.9 ms instead of 142, and an append 41.2 instead of 140. The marker looks for floats before the margin of the paragraph is known, so those items are laid out again.
+- **Building all boxes** of 2,000 sections again shows no clear difference, with each kind of float and without.
+- **Speedometer 3** over five rounds has a geometric mean of 1.01 for before/after across 32 suites, which range from 0.876 to 1.14.
+
+An early version stored its values in each cached layout. That made changes on pages without floats up to 7% slower, so they are now in a box of their own, which only blocks after a float have.
 
 ## Blocks beside floats: `blocksbesidefloats`
 
@@ -96,6 +99,8 @@ A block without floats of its own can also keep its layout beside floats, if wha
 | What is read | How a change to it is noticed |
 |---|---|
 | Where a search for space starts | It is the start of the range, as before. |
+| Where the marker of a list item goes | The height that it is placed at is in the range. |
+| Whether lines are balanced | They only are if no float is level with them or below. That question reads everything below, so it counts as if the range had no end. |
 | Whether a line or box fits at a position | Each height that is compared with the free height is in the range, also if it fits. |
 | The free height itself | It is only used to compare. So it doesn't matter where a float ends that reaches the end of the range. |
 | Content that fits beside no float and goes below all of them | Laid out again. |
@@ -106,54 +111,24 @@ A block without floats of its own can also keep its layout beside floats, if wha
 | Positions near the limit of layout units | Laid out again. The end of the range counts too. |
 | Many floats | Laid out again if there are more than eight bands of floats in the range. |
 
-### Checks
-
-Before is the series through `firstletterfloat` with `blockrebuild` and `blocksbelowfloats`, and after adds this entry.
-
-- The check page has 22 more kinds of page and seven more changes for this. All 15,232 comparisons with `?rounds=8&seed=41` are equal before and after.
-- A build with `float-reuse-check.patch` compared 643,861 layouts on this page and its earlier version, 5,014 on 3,600 pages of `servo_fuzz.py --relayout` and 318 on 14,356 WPT pages. None differ.
-- On the same 3,600 fuzz pages, three fail before and four after. `mathml-5110` is the one more. In repeated runs it fails 23 of 40 times before and 27 of 40 after, it has no floats, and it also fails without any of the entries for this issue. `layout-5226` and `dom-5363` also fail without those.
-- WPT on the directories above differs on five of 14,356 pages:
-
-| Page | Fails before | Fails after |
-|---|---:|---:|
-| `inline-block-baseline-with-block-in-inline-001.html` | 4 of 12 | 5 of 12 |
-| `caption-orthogonal-margin-in-table-block-axis.html` | 7 of 12 | 6 of 12 |
-| `iframe-document-preserve.window.html` | 3 of 12 | 5 of 12 |
-| `flexbox-align-self-baseline-horiz-001b.xhtml` | 0 of 12 | 0 of 12 |
-| `moveBefore-range-iframe-crash.html` | 0 of 12 | 0 of 12 |
-
-The last two each failed once here, and in the runs for `blocksbelowfloats` they failed some of the time both with and without that entry.
-
 ### Timings
 
-Medians in ms over eight rounds, for 8,000 sections. The interval is for before/after. The [results](../bench/compare/blocksbesidefloats) have every round.
+Medians in ms over five rounds, for 8,000 sections. Before has `blocksbelowfloats`. The interval is for before/after. The rounds are in the [same file](../bench/compare/blocksbelowfloats) as above.
 
 | Float | Change | Before | After | Ratio (95% interval) |
 |---|---|---:|---:|---|
-| Beside all sections | Append a section | 154 | 17.1 | 8.97 (8.71–9.19) |
-| Beside all sections | Change the last text | 149 | 10.8 | 13.9 (13.1–15.3) |
-| Beside all sections | Change a padding | 148 | 10.2 | 14.7 (13.5–15.1) |
-| One in each section | Append a section | 227 | 121 | 1.89 (1.86–1.93) |
-| One in each section | Change the last text | 224 | 114 | 1.96 (1.95–2) |
-| One in each section | Change a padding | 222 | 114 | 1.95 (1.92–1.98) |
+| Beside all sections | Append a section | 139 | 7.84 | 17.8 (12.9–19.2) |
+| Beside all sections | Change the first text | 134 | 2.41 | 56 (33.9–58.1) |
+| Beside all sections | Change the last text | 135 | 2.33 | 57.8 (41.4–61.3) |
+| Beside all sections | Change a padding | 134 | 4.02 | 34.6 (25.3–35.5) |
+| One in each section | Append a section | 186 | 95.7 | 1.95 (1.91–1.98) |
+| One in each section | Change the last text | 184 | 91 | 2.01 (1.99–2.04) |
+| One in each section | Change a padding | 184 | 90.6 | 2.04 (1.97–2.07) |
 
-Peak memory falls from 515 to 412 MB with the float beside all sections, and from 532 to 468 MB with one in each.
+Pages without floats, or with one at the top, show no clear difference. Peak memory with a float in each section is 0.6% higher.
 
-A first set of 24 rounds has appends 4 to 5% slower after, without floats (0.959, 0.935–0.976) and with a small float at the top (0.948, 0.934–0.968). With that float, a change of text or padding was 3% slower. Another 24 rounds also ran a copy of the build before, to see how much the same program differs from itself:
-
-| Float | Change | Copy of before | After |
-|---|---|---|---|
-| None | Append a section | 1.01 (0.98–1.06) | 0.976 (0.942–1.01) |
-| None | Change the last text | 1.02 (1–1.02) | 0.985 (0.968–1.01) |
-| 20px, at the top | Append a section | 1.02 (0.982–1.05) | 1.01 (0.959–1.06) |
-| 20px, at the top | Change the last text | 0.982 (0.959–1.01) | 0.977 (0.955–0.989) |
-| 20px, at the top | Change a padding | 0.978 (0.956–1.01) | 0.977 (0.967–0.991) |
-
-So a cost of 2% or so can't be told from noise here, and a small one is possible. Peak memory is up to 1.4% higher on the other pages.
-
-Building all boxes of 2,000 sections again shows no clear difference. Speedometer 3 over six rounds has a geometric mean of 1.001 for before/after across 32 suites, which range from 0.954 to 1.061.
+At stage 2994, list items beside a float were timed with all three entries. A change of text takes 2.3 ms instead of 151 with only text in each item, and 39.8 ms instead of 130 with a paragraph in each. Building all boxes again shows no clear difference. Speedometer 3 over five rounds has a geometric mean of 0.996 for before/after across 32 suites, which range from 0.904 to 1.14.
 
 ## What is left
 
-Blocks with floats inside and those that `clear` are still laid out each time.
+Blocks with floats inside and those that `clear` are still laid out each time. So are list items whose first child has a margin of its own.
