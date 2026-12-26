@@ -83,6 +83,18 @@ WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css
 | `moveBefore-range-iframe-crash.html` | 1 | 5 | 3 |
 | `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 |
 
+After the series grew to `blankframecanvas`, these ran again on that, with `measuredlayouts` and with both entries:
+
+| Check | Before | `measuredlayouts` | Both |
+|---|---:|---:|---:|
+| `subgrid-measured-items.html` with another seed: failures of 3,410 | 290 | 2 | 0 |
+| `in-flow-formatting-contexts.html`: failures of 27,864 | 11 | 0 | 0 |
+| `servo_fuzz.py --relayout`: failures of 1,800 pages, the same ones | 4 | 4 | 4 |
+
+The 2 failures with only `measuredlayouts` are the widths that `orthogonalheight` fixes. `blocks-below-floats.html`, `append-children.html` and `block-changes.html` pass with both.
+
+A run of the 6,632 WPT pages in `css-writing-modes`, `css-sizing`, `css-grid`, `css-tables` and `css-flexbox` gives the same results, apart from `flexbox-align-self-horiz-001-block.xhtml` and `flexbox-align-self-horiz-001-table.xhtml`. Each failed once, and both pass in 12 more runs on each build.
+
 ## Timings
 
 Medians in ms over eight paired rounds on a 4-core Linux container. The first two kinds of page have 2,000 sections in a float, which are laid out to measure them. The others have 8,000 sections. The [results](../bench/compare/measuredlayouts) have every round. The interval is for before/both.
