@@ -1,0 +1,300 @@
+Subject: [PATCH] servo: Remove the images of changed SVG elements that were never drawn
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 31f3c73020a88a709bc3fd19e1683cd8a446e2d9..b323be72063670ad3764e5a1d0ee38c87cefbc29 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -662,6 +662,10 @@ struct PendingLoad {
+ 
+     /// The MIME type from the `Content-type` header of the HTTP response, if any.
+     content_type: Option<Mime>,
++
++    /// Whether the SVG element that this is for has changed or is gone. The listeners still
++    /// get a response, but nothing would ever remove the image, so don't keep it.
++    abandoned: bool,
+ }
+ 
+ impl PendingLoad {
+@@ -678,6 +682,7 @@ impl PendingLoad {
+             request,
+             cors_status: CorsStatus::Unsafe,
+             content_type: None,
++            abandoned: false,
+         }
+     }
+ 
+@@ -989,7 +994,9 @@ impl ImageCacheStore {
+                 ImageResponse::Loaded(Image::Raster(Arc::new(raster_image)), url.unwrap())
+             },
+             LoadResult::LoadedVectorImage(vector_image) => {
+-                self.vector_images.insert(key, vector_image.clone());
++                if !pending_load.abandoned {
++                    self.vector_images.insert(key, vector_image.clone());
++                }
+                 let viewport = vector_image.svg_tree.size().to_int_size();
+                 let intrinsic = vector_image.svg_tree.intrinsic_dimensions();
+                 let metadata = Arc::new(VectorImageMetadata {
+@@ -1013,32 +1020,32 @@ impl ImageCacheStore {
+             LoadResult::FailedToLoadOrDecode => ImageResponse::FailedToLoadOrDecode,
+         };
+ 
+-        let completed_load = CompletedLoad::new(image_response.clone(), key);
+-        self.completed_loads.insert(
+-            (
+-                pending_load.url,
+-                pending_load.load_origin,
+-                pending_load.request.clone(),
+-            ),
+-            completed_load,
+-        );
++        if !pending_load.abandoned {
++            let completed_load = CompletedLoad::new(image_response.clone(), key);
++            self.completed_loads.insert(
++                (
++                    pending_load.url,
++                    pending_load.load_origin,
++                    pending_load.request.clone(),
++                ),
++                completed_load,
++            );
++        }
+ 
+         for listener in pending_load.listeners {
+             listener.respond(image_response.clone());
+         }
+     }
+ 
+-    fn remove_loaded_image(
+-        &mut self,
+-        url: &ServoUrl,
+-        origin: &ImmutableOrigin,
+-        cors_setting: &Option<CorsSettings>,
+-    ) {
+-        if let Some(loaded_image) = self.completed_loads.remove(&(
+-            url.clone(),
+-            origin.clone(),
+-            ImageCacheRequest::Image(*cors_setting),
+-        )) && let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
++    fn pending_load_mut(&mut self, key: &ImageKey) -> Option<&mut PendingLoad> {
++        let id = *self.pending_loads.url_to_load_key.get(key)?;
++        self.pending_loads.get_by_key_mut(&id)
++    }
++
++    /// Returns the ID of the image. If it is a vector image, that and its drawings stay.
++    fn remove_loaded_image(&mut self, key: &ImageKey) -> Option<PendingImageId> {
++        let loaded_image = self.completed_loads.remove(key)?;
++        if let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
+             let Some(id) = image.id
+         {
+             let unoriented = self.unoriented_images.remove(&id);
+@@ -1058,6 +1065,7 @@ impl ImageCacheStore {
+                     .collect(),
+             );
+         }
++        Some(loaded_image.id)
+     }
+ 
+     fn remove_rasterized_vector_image(
+@@ -1193,6 +1201,10 @@ struct SVGImageUses {
+     outdated: FxHashMap<Uuid, (PendingImageId, RasterizationSize)>,
+     /// The images from `outdated` that the last display list can still show.
+     replaced: Vec<PendingImageId>,
++    /// What each element draws, also before layout has used the image.
++    sources: FxHashMap<Uuid, ImageKey>,
++    /// Evicted images from sources that another element still had at that time.
++    shared: Vec<(ImageKey, PendingImageId)>,
+ }
+ 
+ impl SVGImageUses {
+@@ -1662,14 +1674,41 @@ impl ImageCache for ImageCacheImpl {
+         self.add_listener_with_store(&mut store, listener);
+     }
+ 
+-    fn evict_completed_image(
+-        &self,
+-        url: &ServoUrl,
+-        origin: &ImmutableOrigin,
+-        cors_setting: &Option<CorsSettings>,
+-    ) {
++    fn set_svg_source(&self, svg_id: &Uuid, url: &ServoUrl, origin: &ImmutableOrigin) {
++        let key = (url.clone(), origin.clone(), ImageCacheRequest::Image(None));
+         let mut store = self.store.lock();
+-        store.remove_loaded_image(url, origin, cors_setting);
++        if let Some(load) = store.pending_load_mut(&key) {
++            load.abandoned = false;
++        }
++        self.svg_image_uses.lock().sources.insert(*svg_id, key);
++    }
++
++    fn evict_svg_source(&self, svg_id: &Uuid) {
++        let mut unused = Vec::new();
++        {
++            let mut store = self.store.lock();
++            let mut uses = self.svg_image_uses.lock();
++            let Some(key) = uses.sources.remove(svg_id) else {
++                return;
++            };
++            let image_id = store.remove_loaded_image(&key);
++            if uses.sources.values().any(|other| *other == key) {
++                uses.shared.extend(image_id.map(|image_id| (key, image_id)));
++                return;
++            }
++            if let Some(load) = store.pending_load_mut(&key) {
++                load.abandoned = true;
++            }
++            unused.extend(image_id);
++            unused.extend(
++                uses.shared
++                    .extract_if(.., |(other, _)| *other == key)
++                    .map(|(_, image_id)| image_id),
++            );
++        }
++        for image_id in unused {
++            self.remove_unused_svg_image(image_id);
++        }
+     }
+ 
+     fn evict_vector_image_rasterization(&self, image_id: PendingImageId, size: RasterizationSize) {
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 86af10db676d3282349b14718b353a734d7d53dc..68e9bb8262ecdd44f46ceff330195f7731d190c0 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -959,6 +959,61 @@ fn test_svg_eviction_keeps_last_drawing() {
+     assert_ne!(second, third);
+ }
+ 
++#[test]
++fn test_svg_source_eviction_removes_unused_images() {
++    let (cache, _key_receiver) = create_test_image_cache();
++    let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
++    let origin = mock_origin();
++    let size = webrender_api::units::DeviceIntSize::new(100, 100).into();
++    let has_image = |image_id| {
++        !matches!(
++            cache.rasterize_vector_image(image_id, size, None),
++            RasterizationResult::InvalidSvgParameters
++        )
++    };
++    let svg_ids = [Uuid::new_v4(), Uuid::new_v4()];
++
++    // Layout has not used this image yet. It stays while another element has the same source.
++    for svg_id in &svg_ids {
++        cache.set_svg_source(svg_id, &url, &origin);
++    }
++    let image_id = load_test_vector_image_from(cache.as_ref(), url.clone());
++    cache.evict_svg_source(&svg_ids[0]);
++    assert!(has_image(image_id));
++    cache.evict_svg_source(&svg_ids[1]);
++    assert!(!has_image(image_id));
++
++    // The element changes before its image has loaded.
++    let ImageCacheResult::ReadyForRequest(image_id) =
++        cache.get_cached_image_status(url.clone(), &origin, None)
++    else {
++        panic!("Expected ReadyForRequest");
++    };
++    let (sender, receiver) = unbounded();
++    cache.add_listener(create_test_listener(image_id, sender));
++    cache.set_svg_source(&svg_ids[0], &url, &origin);
++    cache.evict_svg_source(&svg_ids[0]);
++    for message in [
++        FetchResponseMsg::ProcessResponse(
++            create_request_id(),
++            Ok(create_test_metadata(Some(mime::IMAGE_SVG))),
++        ),
++        FetchResponseMsg::ProcessResponseChunk(create_request_id(), svg_image_bytes().into()),
++        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
++    ] {
++        cache.notify_pending_response(image_id, message);
++    }
++    assert!(matches!(
++        receiver.recv_timeout(Duration::from_secs(5)),
++        Ok(ImageResponse::Loaded(..))
++    ));
++    assert!(!has_image(image_id));
++    assert!(matches!(
++        cache.get_cached_image_status(url, &origin, None),
++        ImageCacheResult::ReadyForRequest(_)
++    ));
++}
++
+ #[test]
+ fn test_svg_eviction_completes_rasterization_listeners() {
+     // Withhold image keys so the rasterization cannot finish before eviction.
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index a4607476eaaf6859156ad28f6a4a907854a36817..3c2ea1a436708218b5d22c82b8954e41c26fd370 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -517,6 +517,23 @@ impl SVGSVGElement {
+         for svg_id in old_ids {
+             image_cache.evict_rasterized_image(&svg_id, false);
+         }
++        self.set_image_sources();
++    }
++
++    /// Tell the image cache what this element draws, so that it can remove the images later.
++    fn set_image_sources(&self) {
++        let window = self.owner_window();
++        let image_cache = window.image_cache();
++        let origin = window.origin();
++        let origin = origin.immutable();
++        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
++            image_cache.set_svg_source(&self.uuid, url, origin);
++        }
++        for layer in self.layers.borrow().iter() {
++            if let Some(url) = &layer.url {
++                image_cache.set_svg_source(&layer.svg_id, url, origin);
++            }
++        }
+     }
+ 
+     fn serialize_layers(
+@@ -1298,6 +1315,7 @@ impl SVGSVGElement {
+             matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(_)))
+         {
+             self.evict_decoded_image(true);
++            self.set_image_sources();
+         }
+     }
+ 
+@@ -1314,11 +1332,10 @@ impl SVGSVGElement {
+         let owner_window = self.owner_window();
+         let image_cache = owner_window.image_cache();
+         image_cache.evict_rasterized_image(svg_id, keep_drawing);
+-        let Some(url) = url else {
+-            return;
+-        };
+-        owner_window.layout_mut().remove_cached_image(url);
+-        image_cache.evict_completed_image(url, owner_window.origin().immutable(), &None);
++        image_cache.evict_svg_source(svg_id);
++        if let Some(url) = url {
++            owner_window.layout_mut().remove_cached_image(url);
++        }
+     }
+ 
+     /// The markup of the image that shows this element, if a single image does.
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 0430b2485f567b1840223d96e2c338421bc398d0..61563ce395d4d71dd78af7fce858d85b79f0dcba 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -464,13 +464,13 @@ pub trait ImageCache: Sync + Send {
+     /// list, because the one before it can still show them.
+     fn remove_replaced_svg_drawings(&self);
+ 
+-    /// Removes the completed image from the image_cache, identified by url, origin, and cors
+-    fn evict_completed_image(
+-        &self,
+-        url: &ServoUrl,
+-        origin: &ImmutableOrigin,
+-        cors_setting: &Option<CorsSettings>,
+-    );
++    /// Remember the source that an SVG element draws, so that its image can be removed even if the
++    /// element changes before layout has used it.
++    fn set_svg_source(&self, svg_id: &Uuid, url: &ServoUrl, origin: &ImmutableOrigin);
++
++    /// Remove the image from the source that an SVG element had. If the image is still loading, it
++    /// is not kept afterwards. Another element with the same source keeps its image.
++    fn evict_svg_source(&self, svg_id: &Uuid);
+ 
+     /// Synchronously get the broken image icon for this [`ImageCache`]. This will
+     /// allocate space for this icon and upload it to WebRender.
