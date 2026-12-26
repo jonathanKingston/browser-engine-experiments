@@ -58,7 +58,7 @@ Medians in ms over eight paired rounds, for 8,000 sections with `display: flow-r
 
 No change on the pages with other sections is clearly slower or faster, but the intervals are wide: several reach 0.65, and changing the last text with a float beside all sections reaches 1.78. Building all boxes again takes about the same time, with and without formatting contexts.
 
-Loading the page for that, which only has an empty element until the timings start, took longer in those rounds. Over 30 more rounds the load event comes at 65.3 ms instead of 62 (0.961, 0.888–1) with formatting contexts and at 64.3 instead of 62.9 (0.983, 0.958–1.01) without. The first frame is slower beyond its interval on both: 69.4 instead of 64.5 (0.932, 0.89–0.99) and 69.7 instead of 65.5 (0.982, 0.913–0.998). That comes from the setup, not from this entry. In 30 more rounds, each build also ran against an exact copy of itself, and before against after for both copies:
+Loading the page for that, which only has an empty element until the timings start, took longer in those rounds. Over 30 more rounds the load event comes at 65.3 ms instead of 62 (0.961, 0.888–1) with formatting contexts and at 64.3 instead of 62.9 (0.983, 0.958–1.01) without. The first frame is slower beyond its interval on both: 69.4 instead of 64.5 (0.932, 0.89–0.99) and 69.7 instead of 65.5 (0.982, 0.913–0.998). That didn't happen again, and looks like the setup rather than this entry. In 30 more rounds, each build also ran against an exact copy of itself, and before against after for both copies:
 
 | Compared | Load event, ratio (95% interval) | First frame, ratio (95% interval) |
 |---|---|---|
