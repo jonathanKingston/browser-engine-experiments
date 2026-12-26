@@ -8,7 +8,7 @@ Each full run scores Servo on the shared WPT inventory. The priority score count
 
 The pin includes all 128,648 URLs selected by the Servo WPT runner for testharness, reftest, crashtest, wdspec and test262. The public Servo, Safari and Ladybird reports contain exactly that set. Chrome and Firefox each have 762 more, which do not enter the comparison. Query variants count separately.
 
-A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score.
+A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score. [Some tests that Safari passes and Servo fails are wrong](notes/wrong-tests.md). They count too.
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [second rebased revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) and the [current replay revision](https://github.com/servo/servo/tree/158dd1a9887feeb86dae5d533e8e57273a1ee848) have separate focused comparisons below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
