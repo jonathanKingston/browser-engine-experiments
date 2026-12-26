@@ -1,6 +1,6 @@
 # Storage partitioned by top-level site
 
-`storagekeymove` to `partitionedcaches` give a cross-site frame its own service workers, shared workers and caches for each top-level site. They are pending, and apply after `weblocksnames`.
+`storagekeymove` to `partitionedcaches` give a cross-site frame its own service workers, shared workers and caches for each top-level site. The [other stores](#the-other-stores) followed later.
 
 Five pages start to pass: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
 
@@ -36,7 +36,7 @@ A storage key is an origin and, for some documents, the top-level site. The site
 The constellation records the ancestors of a pipeline when it creates it. Whether the document itself is same-site with them depends on its origin, so that is decided when the key is needed, after redirects. A document with an opaque origin has no key. A frame whose top-level document has an opaque origin gets a key that nothing else shares.
 
 * **Dedicated workers** use the key of their document, and so do workers nested in them.
-* **Shared workers** use the key of the document that started them. Each key has its own manager, so frames under different sites never connect to the same worker. Web Locks, `BroadcastChannel` and the other stores in such a worker still go by origin.
+* **Shared workers** use the key of the document that started them. Each key has its own manager, so frames under different sites never connect to the same worker. The locks, channels and databases of such a worker belong to that key too.
 * **Service workers** use the key they were registered with.
 
 Data on disk stays where it is. A key without a site has the same name in the registry as before, and service worker registrations and cache contents are only kept in memory.
@@ -56,18 +56,24 @@ A `Cache` object keeps a channel to its own cache. It only comes from opening th
 
 The constellation can't tell that a response made its document's origin opaque through CSP `sandbox`. Script refuses storage to such a document before asking.
 
-## Stores that should follow
+## The other stores
 
-| Store | What it needs | Pages that Chrome and Firefox pass |
-|---|---|---|
-| IndexedDB | Script talks to its thread directly, with an origin. It needs the same route through the constellation first. The registry already takes keys | `IndexedDB/idb-partitioned-basic.sub.html` |
-| `localStorage` and `sessionStorage` | The same. Storage events must also go by key | `localstorage-basic-partitioned`, `sessionStorage-basic-partitioned`, `localstorage-about-blank-3P-iframe-opens-3P-window.partitioned` |
-| `BroadcastChannel` | The constellation already routes the messages, and keeps the channels by origin | `webmessaging/broadcastchannel/cross-partition.https.tentative.html` |
-| Web Locks | The connection request has to name a pipeline, as cache requests do now. The lock thread already uses `StorageKey` | `web-locks/partitioned-web-locks.tentative.https.html` |
-| `navigator.storage` | The connection already gets its key from the constellation. Estimates should change together with IndexedDB, or a frame would be told about the wrong data | None. Chrome alone passes the three `partitioned-estimate-usage-details` pages |
-| Private file system, [#292](https://github.com/jonathanKingston/browser-engine-experiments/pull/292) | It uses the `navigator.storage` connection, so it follows with that | None |
+These pending entries partition the rest. The pages in the table start to pass, and Chrome and Firefox pass them too.
 
-I would do `BroadcastChannel` and Web Locks first, as they are small and keep nothing on disk. IndexedDB and web storage need a decision about data that third-party frames have already saved: it stays with the first party, so those frames start empty.
+| Store | Entry | How it gets the key | Pages |
+|---|---|---|---|
+| `localStorage` and `sessionStorage` | `partitionedwebstorage` | Script names it. Storage events go by key as well | `localstorage-basic-partitioned`, `sessionStorage-basic-partitioned`, `localstorage-about-blank-3P-iframe-opens-3P-window.partitioned` |
+| `BroadcastChannel` | `partitionedbroadcast` | The constellation works it out. Documents in one event loop reach each other without it, and compare their keys | `webmessaging/broadcastchannel/cross-partition.https.tentative.html` |
+| IndexedDB | `partitionedindexeddb` | Script names it | `IndexedDB/idb-partitioned-basic.sub.html` |
+| `navigator.storage`, with the private file system | `partitionedindexeddb` | The constellation works it out | None |
+| Web Locks | `partitionedlocks` | A connection names the pipeline of its client, and the constellation works out the key | `web-locks/partitioned-web-locks.tentative.https.html` |
+| `blob:` URLs | `partitionedblobs` | The entry of a URL keeps the key of the document that made it | The four `FileAPI/BlobURL/cross-partition` pages |
+
+**Data that is already saved stays with the first party.** A third-party frame that saved something in an older version starts empty.
+
+**Script still talks to IndexedDB and web storage directly**, as it did with an origin. A compromised content process could name any key, as it could name any origin before.
+
+**`blob:` URLs of another partition** can't be fetched, shown in a frame or revoked. A top-level page can still open one, but without an opener, as [File API](https://w3c.github.io/FileAPI/#check-for-same-partition-blob-url-usage) and [HTML](https://html.spec.whatwg.org/multipage/#get-noopener-for-window-open) say. That rule about the opener goes by site, so the preference does not turn it off.
 
 ## Storage Access API
 

@@ -1,0 +1,1 @@
+**Count text that only has a stroke as largest contentful paint.** Text with a transparent fill was ignored even if it was drawn with `-webkit-text-stroke`. Fixes `transparent-text-with-text-stroke.html`. Send upstream.

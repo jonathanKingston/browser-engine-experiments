@@ -1,0 +1,631 @@
+Subject: [PATCH] servo: Observe intersections through transformed frames
+
+diff --git a/components/script/dom/document/iframe_collection.rs b/components/script/dom/document/iframe_collection.rs
+index 57f71732fedc19851f02f1760934935d75d484b3..1b8a5a8d7bf0a347b3a0e1114e92e3cd744c4697 100644
+--- a/components/script/dom/document/iframe_collection.rs
++++ b/components/script/dom/document/iframe_collection.rs
+@@ -6,18 +6,16 @@ use std::cell::{Cell, Ref};
+ use std::default::Default;
+ use std::iter;
+ 
+-use app_units::Au;
+ use embedder_traits::{Theme, ViewportDetails};
+-use euclid::Rect;
+ use js::context::{JSContext, NoGC};
+ use layout_api::IFrameSizes;
+ use paint_api::PinchZoomInfos;
+ use script_bindings::cell::DomRefCell;
+ use servo_base::id::{BrowsingContextId, PipelineId};
+-use servo_constellation_traits::{IFrameSizeMsg, ScriptToConstellationMessage, WindowSizeType};
+-use servo_geometry::au_rect_to_f32_rect;
++use servo_constellation_traits::{
++    IFrameSizeMsg, ScriptToConstellationMessage, VisibleFrameRect, WindowSizeType,
++};
+ use style::values::specified::color::ColorSchemeFlags;
+-use style_traits::CSSPixel;
+ 
+ use crate::dom::NodeTraits;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+@@ -44,7 +42,7 @@ pub(crate) struct IFrame {
+     /// The visible part of the frame that was last sent to a document in another `ScriptThread`,
+     /// and the pipeline of that document.
+     #[no_trace]
+-    sent_visible_rect: Cell<Option<(PipelineId, Option<Rect<Au, CSSPixel>>)>>,
++    sent_visible_rect: Cell<Option<(PipelineId, Option<VisibleFrameRect>)>>,
+ }
+ 
+ impl IFrame {
+@@ -235,10 +233,7 @@ impl IFrameCollection {
+                 .find(|iframe| *iframe.element == *element)
+                 .and_then(|iframe| iframe.sent_visible_rect.replace(Some((pipeline_id, rect))));
+             if sent != Some((pipeline_id, rect)) {
+-                messages.push((
+-                    pipeline_id,
+-                    rect.map(|rect| au_rect_to_f32_rect(rect).to_untyped()),
+-                ));
++                messages.push((pipeline_id, rect));
+             }
+         }
+         if !messages.is_empty() {
+diff --git a/components/script/dom/intersectionobserver/intersectionobserver.rs b/components/script/dom/intersectionobserver/intersectionobserver.rs
+index 69a3351105f615e6ff378e38fbb11f77dd6add72..0238fac0318d130f6a4a69d7f2794a2c7e3cd3e7 100644
+--- a/components/script/dom/intersectionobserver/intersectionobserver.rs
++++ b/components/script/dom/intersectionobserver/intersectionobserver.rs
+@@ -8,7 +8,8 @@ use std::time::Duration;
+ use app_units::Au;
+ use cssparser::{Parser, Token, match_ignore_ascii_case};
+ use dom_struct::dom_struct;
+-use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
++use euclid::default::Transform3D as UntypedTransform3D;
++use euclid::{Rect, SideOffsets2D, Size2D, Vector2D, Vector3D};
+ use js::context::{JSContext, NoGC};
+ use js::rust::{HandleObject, MutableHandleValue};
+ use script_bindings::callback::{RootedCallback, TracedCallback};
+@@ -16,7 +17,8 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::compat;
+-use servo_geometry::f32_rect_to_au_rect;
++use servo_constellation_traits::VisibleFrameRect;
++use servo_geometry::{au_rect_to_f32_rect, f32_rect_to_au_rect};
+ use style::Zero;
+ use style::parser::{Parse, ParserContext};
+ use style::stylesheets::CssRuleType;
+@@ -1084,23 +1086,105 @@ fn intersect_rectangle(
+     }
+ }
+ 
+-/// Map a rectangle to the coordinate space of a document nested in `<iframe>`s, given the
+-/// position and the zoom of that document in the coordinate space of the rectangle.
+-fn rect_to_inner_document(
++/// The intersection of a target with its ancestors, while they are visited from the inside out.
++struct MappedIntersection {
++    /// The intersection so far. It stays in the coordinate space of the document of the target,
++    /// and clips are mapped to that space, so that a target that isn't clipped keeps its exact
++    /// size. Only a frame with another transform than a translation moves it to the outer space.
+     rect: Rect<Au, CSSPixel>,
++    /// The position and the zoom of the coordinate space of `rect` in the current document.
+     offset: Vector2D<Au, CSSPixel>,
+     zoom: f32,
+-) -> Rect<Au, CSSPixel> {
+-    let rect = rect.translate(-offset);
+-    // The product of tiny zoom factors can underflow.
+-    if zoom == 1.0 || !zoom.is_normal() {
+-        return rect;
++    /// The intersection in front of each transformed frame, and the transform out of the space it
++    /// is in.
++    inner: Vec<(Rect<Au, CSSPixel>, UntypedTransform3D<f32>)>,
++}
++
++impl MappedIntersection {
++    fn new(rect: Rect<Au, CSSPixel>) -> Self {
++        Self {
++            rect,
++            offset: Vector2D::zero(),
++            zoom: 1.0,
++            inner: Vec::new(),
++        }
+     }
+-    let unzoom = |length: Au| Au::from_f32_px(length.to_f32_px() / zoom);
+-    Rect::new(
+-        rect.origin.map(unzoom),
+-        rect.size.to_vector().map(unzoom).to_size(),
+-    )
++
++    /// Map a rectangle in the current document to the coordinate space of the intersection.
++    fn to_inner(&self, rect: Rect<Au, CSSPixel>) -> Rect<Au, CSSPixel> {
++        let rect = rect.translate(-self.offset);
++        // The product of tiny zoom factors can underflow.
++        if self.zoom == 1.0 || !self.zoom.is_normal() {
++            return rect;
++        }
++        let unzoom = |length: Au| Au::from_f32_px(length.to_f32_px() / self.zoom);
++        Rect::new(
++            rect.origin.map(unzoom),
++            rect.size.to_vector().map(unzoom).to_size(),
++        )
++    }
++
++    /// Clip to a rectangle in the current document.
++    fn clip(&mut self, clip: Rect<Au, CSSPixel>) -> Option<()> {
++        self.rect = intersect_rectangle(&self.rect, &self.to_inner(clip))?;
++        Some(())
++    }
++
++    /// Go from a document to its parent, given the transform between their viewports.
++    fn enter_parent(&mut self, transform: UntypedTransform3D<f32>) -> Option<()> {
++        let zoom = transform.m11;
++        let offset = Vector2D::new(
++            Au::from_f32_px(transform.m41),
++            Au::from_f32_px(transform.m42),
++        );
++        let is_zoom_and_translation = transform ==
++            UntypedTransform3D::scale(zoom, zoom, 1.0).then_translate(Vector3D::new(
++                transform.m41,
++                transform.m42,
++                0.0,
++            ));
++        if is_zoom_and_translation && zoom > 0.0 {
++            self.offset = self.offset.map(|offset| offset.scale_by(zoom)) + offset;
++            self.zoom *= zoom;
++            return Some(());
++        }
++
++        let transform = UntypedTransform3D::scale(self.zoom, self.zoom, 1.0)
++            .then_translate(Vector3D::new(
++                self.offset.x.to_f32_px(),
++                self.offset.y.to_f32_px(),
++                0.0,
++            ))
++            .then(&transform);
++        self.inner.push((self.rect, transform));
++        self.rect = transform_rectangle(&self.rect, &transform)?;
++        self.offset = Vector2D::zero();
++        self.zoom = 1.0;
++        Some(())
++    }
++
++    /// The intersection in the coordinate space of the document of the target.
++    fn finish(self) -> Rect<Au, CSSPixel> {
++        self.inner
++            .into_iter()
++            .rev()
++            .fold(self.rect, |rect, (inner_rect, transform)| {
++                transform
++                    .inverse()
++                    .and_then(|inverse| transform_rectangle(&rect, &inverse))
++                    .and_then(|rect| intersect_rectangle(&inner_rect, &rect))
++                    .unwrap_or(inner_rect)
++            })
++    }
++}
++
++/// The bounds of a transformed rectangle, or `None` if a part of it is behind the viewer.
++fn transform_rectangle(
++    rect: &Rect<Au, CSSPixel>,
++    transform: &UntypedTransform3D<f32>,
++) -> Option<Rect<Au, CSSPixel>> {
++    let rect = transform.outer_transformed_rect(&au_rect_to_f32_rect(*rect).to_untyped())?;
++    Some(f32_rect_to_au_rect(rect).cast_unit())
+ }
+ 
+ /// Whether the implicit root of a document is in this `ScriptThread`, or the nearest ancestor in
+@@ -1124,12 +1208,11 @@ pub(crate) fn is_visible_rect_known(document: &Document) -> bool {
+     }
+ }
+ 
+-/// The part of a frame that is visible in the viewport of the top-level traversable, in the
+-/// coordinate space of the document in the frame.
++/// The part of a frame that is visible in the viewport of the top-level traversable.
+ pub(crate) fn visible_rect_of_frame(
+     cx: &mut JSContext,
+     container: &Element,
+-) -> Option<Rect<Au, CSSPixel>> {
++) -> Option<VisibleFrameRect> {
+     let content_box = container.upcast::<Node>().content_box(cx)?;
+     let root = container
+         .owner_window()
+@@ -1149,11 +1232,12 @@ pub(crate) fn visible_rect_of_frame(
+         content_box,
+         &IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero())),
+     )?;
+-    Some(rect_to_inner_document(
+-        visible_rect,
+-        content_box.origin.to_vector(),
+-        container.effective_zoom_without_reflow().value(),
+-    ))
++    Some(VisibleFrameRect {
++        rect: au_rect_to_f32_rect(visible_rect).to_untyped(),
++        transform: container
++            .owner_window()
++            .frame_transform_query(cx, container)?,
++    })
+ }
+ 
+ /// <https://drafts.csswg.org/cssom-view/#element-get-the-bounding-box>
+@@ -1174,7 +1258,7 @@ fn compute_the_intersection(
+     target: &Element,
+     root: Option<&ElementOrDocument>,
+     root_bounds: Option<Rect<Au, CSSPixel>>,
+-    mut intersection_rect: Rect<Au, CSSPixel>,
++    target_rect: Rect<Au, CSSPixel>,
+     scroll_margin: &IntersectionObserverMargin,
+ ) -> Option<Rect<Au, CSSPixel>> {
+     // > 1. Let intersectionRect be the result of getting the bounding box for target.
+@@ -1192,13 +1276,8 @@ fn compute_the_intersection(
+         None => ElementOrDocument::Document(target.owner_document()),
+     };
+ 
+-    // Total offsets and zoom gained from traversing through multiple navigables. We use this to map the coordinate
+-    // space. The clips are mapped to the target's document, rather than mapping the target, so that a target that
+-    // isn't clipped keeps its exact size.
+-    // TODO: We should store the product sum of transformation matrices instead. But this should be enough to handle
+-    // scrolling, simple translation, and offset from containing block.
+-    let mut total_inter_document_offset = Vector2D::zero();
+-    let mut total_inter_document_zoom = 1.0;
++    // The document of `container` is the current document of this intersection.
++    let mut intersection = MappedIntersection::new(target_rect);
+ 
+     // The scroll margin applies up to the first frame that is cross-origin-domain with the target.
+     let no_scroll_margin = IntersectionObserverMargin(StyleRect::all(LengthPercentage::zero()));
+@@ -1233,26 +1312,13 @@ fn compute_the_intersection(
+                         scroll_margin = &no_scroll_margin;
+                     }
+ 
+-                    intersection_rect = intersect_rectangle(
+-                        &intersection_rect,
+-                        &rect_to_inner_document(
+-                            viewport_rect,
+-                            total_inter_document_offset,
+-                            total_inter_document_zoom,
+-                        ),
++                    intersection.clip(viewport_rect)?;
++                    intersection.enter_parent(
++                        frame_container
++                            .owner_window()
++                            .frame_transform_query(cx, &frame_container)?,
+                     )?;
+ 
+-                    let current_offset = frame_container
+-                        .upcast::<Node>()
+-                        .content_box(cx)?
+-                        .origin
+-                        .to_vector();
+-                    let zoom = frame_container.effective_zoom_without_reflow();
+-                    total_inter_document_offset = total_inter_document_offset
+-                        .map(|offset| offset.scale_by(zoom.value())) +
+-                        current_offset;
+-                    total_inter_document_zoom *= zoom.value();
+-
+                     frame_container
+                 } else if containing_document.window().is_top_level() {
+                     // The target is in another top-level traversable than the observer.
+@@ -1264,14 +1330,9 @@ fn compute_the_intersection(
+                         .window()
+                         .visible_rect_from_remote_parent()
+                         .flatten()?;
+-                    return intersect_rectangle(
+-                        &intersection_rect,
+-                        &rect_to_inner_document(
+-                            visible_rect,
+-                            total_inter_document_offset,
+-                            total_inter_document_zoom,
+-                        ),
+-                    );
++                    intersection.enter_parent(visible_rect.transform)?;
++                    intersection.clip(f32_rect_to_au_rect(visible_rect.rect).cast_unit())?;
++                    return Some(intersection.finish());
+                 }
+             },
+             ElementOrDocument::Element(ref root) => root.clone(),
+@@ -1304,26 +1365,22 @@ fn compute_the_intersection(
+                     container_padding_box
+                 };
+ 
+-            let mut clip_rect = rect_to_inner_document(
+-                container_padding_box,
+-                total_inter_document_offset,
+-                total_inter_document_zoom,
+-            );
++            let mut clip_rect = intersection.to_inner(container_padding_box);
+             // `overflow: clip` can apply to one axis while the other one is `visible`.
+             if let Some(overflow) = containing_element
+                 .upcast::<Node>()
+                 .effective_overflow_without_reflow()
+             {
+                 if overflow.x == Overflow::Visible {
+-                    clip_rect.origin.x = intersection_rect.origin.x;
+-                    clip_rect.size.width = intersection_rect.size.width;
++                    clip_rect.origin.x = intersection.rect.origin.x;
++                    clip_rect.size.width = intersection.rect.size.width;
+                 }
+                 if overflow.y == Overflow::Visible {
+-                    clip_rect.origin.y = intersection_rect.origin.y;
+-                    clip_rect.size.height = intersection_rect.size.height;
++                    clip_rect.origin.y = intersection.rect.origin.y;
++                    clip_rect.size.height = intersection.rect.size.height;
+                 }
+             }
+-            intersection_rect = intersect_rectangle(&intersection_rect, &clip_rect)?;
++            intersection.rect = intersect_rectangle(&intersection.rect, &clip_rect)?;
+         }
+ 
+         // > 3.5. If container is the root element of a browsing context, update container to be the
+@@ -1355,22 +1412,14 @@ fn compute_the_intersection(
+         ),
+         _ => root_bounds?,
+     };
+-    intersection_rect = intersect_rectangle(
+-        &intersection_rect,
+-        &rect_to_inner_document(
+-            root_bounds,
+-            total_inter_document_offset,
+-            total_inter_document_zoom,
+-        ),
+-    )?;
++    intersection.clip(root_bounds)?;
+ 
+     // Step 6
+     // > Map intersectionRect to the coordinate space of the viewport of the document containing target.
+-    // The intersectionRect never left that coordinate space.
+ 
+     // Step 7
+     // > Return intersectionRect.
+-    Some(intersection_rect)
++    Some(intersection.finish())
+ }
+ 
+ /// Whether an element with `content-visibility: auto` is close to the viewport. The layout of its
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3cdec24383c10112957dca480a3bc63c7f41e663..3bf87558dd8e621d510cf994792afbc4e38e8aa8 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -30,8 +30,10 @@ use embedder_traits::{
+     PromptResponse, ScriptToEmbedderChan, SimpleDialogRequest, Theme, UntrustedNodeAddress,
+     ViewportDetails,
+ };
+-use euclid::default::{Point2D as UntypedPoint2D, Rect as UntypedRect};
+-use euclid::{Point2D, Rect, Scale, Size2D, Transform3D, UnknownUnit, Vector2D};
++use euclid::default::{
++    Point2D as UntypedPoint2D, Rect as UntypedRect, Transform3D as UntypedTransform3D,
++};
++use euclid::{Point2D, Rect, Scale, Size2D, Vector2D, Vector3D};
+ use fonts::{
+     CanvasPalette, CspViolationHandler, FontContext, FontRef, NetworkTimingHandler,
+     WebFontSetDifference,
+@@ -105,7 +107,7 @@ use servo_config::pref;
+ use servo_constellation_traits::{
+     LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
+     ScriptToConstellationSender, SourceSnapshotParams, StructuredSerializedData,
+-    UserActivationChange, WindowSizeType,
++    UserActivationChange, VisibleFrameRect, WindowSizeType,
+ };
+ use servo_geometry::DeviceIndependentIntRect;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+@@ -571,7 +573,7 @@ pub(crate) struct Window {
+     /// traversable, if the parent document is in another `ScriptThread`. The outer value is `None`
+     /// until the parent has sent it.
+     #[no_trace]
+-    visible_rect_from_remote_parent: Cell<Option<Option<Rect<Au, CSSPixel>>>>,
++    visible_rect_from_remote_parent: Cell<Option<Option<VisibleFrameRect>>>,
+ 
+     /// Whether the constellation knows that this window has had a `beforeunload` listener.
+     has_before_unload_listener: Cell<bool>,
+@@ -4091,13 +4093,27 @@ impl Window {
+         point: Point2D<f32, CSSPixel>,
+     ) -> Option<(UntypedPoint2D<f32>, UntypedRect<f32>)> {
+         let rect = self.box_area_query(cx, node, BoxAreaType::Border, true)?;
++        let point = self
++            .plane_to_viewport_transform_without_reflow(node)
++            .inverse()?
++            .transform_point2d(point.to_untyped())?;
++        let rect = UntypedRect::new(
++            Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
++            Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
++        );
++        Some((point, rect))
++    }
++
++    /// The matrix that maps the coordinates that a box has without transforms to the viewport of
++    /// the document.
++    fn plane_to_viewport_transform_without_reflow(&self, node: &Node) -> UntypedTransform3D<f32> {
+         let transform = self
+             .layout
+             .borrow()
+             .query_node_to_viewport_transform(node.to_trusted_node_address())
+             .unwrap_or_default();
+         // Only the points in the plane of the box matter, so leave out its Z axis.
+-        let plane = Transform3D::<f32, UnknownUnit, UnknownUnit>::new(
++        UntypedTransform3D::new(
+             transform.m11,
+             transform.m12,
+             0.0,
+@@ -4114,13 +4130,36 @@ impl Window {
+             transform.m42,
+             0.0,
+             transform.m44,
+-        );
+-        let point = plane.inverse()?.transform_point2d(point.to_untyped())?;
+-        let rect = UntypedRect::new(
+-            Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
+-            Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
+-        );
+-        Some((point, rect))
++        )
++    }
++
++    /// The matrix that maps the viewport of the document in a frame to the viewport of this
++    /// document, given the element that contains the frame. There is none if a transform turns the
++    /// frame so that none of it can be seen.
++    pub(crate) fn frame_transform_query(
++        &self,
++        cx: &mut JSContext,
++        container: &Element,
++    ) -> Option<UntypedTransform3D<f32>> {
++        let node = container.upcast::<Node>();
++        let content_box = self.box_area_query(cx, node, BoxAreaType::Content, true)?;
++        let zoom = container.effective_zoom_without_reflow().value();
++        // The product of tiny zoom factors can underflow.
++        let zoom = if zoom.is_normal() { zoom } else { 1.0 };
++        let plane = self.plane_to_viewport_transform_without_reflow(node);
++        // `rotateX(90deg)` leaves a tiny height, because its cosine isn't exactly zero.
++        if plane.determinant().abs() < 1e-6 {
++            return None;
++        }
++        Some(
++            UntypedTransform3D::scale(zoom, zoom, 1.0)
++                .then_translate(Vector3D::new(
++                    content_box.origin.x.to_f32_px(),
++                    content_box.origin.y.to_f32_px(),
++                    0.0,
++                ))
++                .then(&plane),
++        )
+     }
+ 
+     /// <https://drafts.csswg.org/css-view-transitions-2/#document-resolve-view-transition-rule>
+@@ -5223,11 +5262,11 @@ impl Window {
+         self.throttled.get()
+     }
+ 
+-    pub(crate) fn visible_rect_from_remote_parent(&self) -> Option<Option<Rect<Au, CSSPixel>>> {
++    pub(crate) fn visible_rect_from_remote_parent(&self) -> Option<Option<VisibleFrameRect>> {
+         self.visible_rect_from_remote_parent.get()
+     }
+ 
+-    pub(crate) fn set_visible_rect_from_remote_parent(&self, rect: Option<Rect<Au, CSSPixel>>) {
++    pub(crate) fn set_visible_rect_from_remote_parent(&self, rect: Option<VisibleFrameRect>) {
+         if self.visible_rect_from_remote_parent.replace(Some(rect)) != Some(rect) {
+             self.Document()
+                 .add_rendering_update_reason(RenderingUpdateReason::RemoteFrameChanged);
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 1b320d70a8eb8e1bf2c1367a0b5fdc18581475d0..6928ed461355319a3aecf60a118a4725fbd6e037 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -49,7 +49,6 @@ use embedder_traits::{
+     MediaSessionActionType, TraversalId, ViewportDetails, WebDriverScriptCommand,
+ };
+ use encoding_rs::Encoding;
+-use euclid::default::Rect as UntypedRect;
+ use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
+ use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
+ use http::header::REFRESH;
+@@ -116,9 +115,9 @@ use servo_constellation_traits::{
+ };
+ #[cfg(feature = "devtools")]
+ use servo_constellation_traits::{
+-    HistoryTraversalSource, ServiceWorkerClient, SessionHistoryTraversalRequest, TraversalDirection,
++    HistoryTraversalSource, ServiceWorkerClient, SessionHistoryTraversalRequest,
++    TraversalDirection, VisibleFrameRect,
+ };
+-use servo_geometry::f32_rect_to_au_rect;
+ use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
+ use sfv::Item;
+ use smallvec::SmallVec;
+@@ -3683,12 +3682,10 @@ impl ScriptThread {
+     fn handle_set_visible_rect(
+         &self,
+         pipeline_id: PipelineId,
+-        visible_rect: Option<UntypedRect<f32>>,
++        visible_rect: Option<VisibleFrameRect>,
+     ) {
+         if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+-            window.set_visible_rect_from_remote_parent(
+-                visible_rect.map(|rect| f32_rect_to_au_rect(rect).cast_unit()),
+-            );
++            window.set_visible_rect_from_remote_parent(visible_rect);
+         } else if let Some(load) = self
+             .incomplete_loads
+             .borrow_mut()
+@@ -5131,9 +5128,7 @@ impl ScriptThread {
+         }
+ 
+         if let Some(visible_rect) = incomplete.visible_rect_from_remote_parent {
+-            window.set_visible_rect_from_remote_parent(
+-                visible_rect.map(|rect| f32_rect_to_au_rect(rect).cast_unit()),
+-            );
++            window.set_visible_rect_from_remote_parent(visible_rect);
+         }
+ 
+         document
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 70afe0ba59a7cb0bfd1e2d0f5c632c1bfad86b63..6904265712aff4f4a7e35cfacdc5a3e912d42c58 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -14,7 +14,6 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use crossbeam_channel::Sender;
+ use embedder_traits::ViewportDetails;
+ use embedder_traits::user_contents::UserContentManagerId;
+-use euclid::default::Rect as UntypedRect;
+ use http::header;
+ use js::context::JSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+@@ -47,6 +46,7 @@ use servo_config::{compat, opts};
+ use servo_constellation_traits::{
+     DocumentOpenerPolicy, LoadData, LoadOrigin, MovedNavigation, NavigationHistoryBehavior,
+     ScriptToConstellationChan, ScriptToConstellationMessage, TargetSnapshotParams,
++    VisibleFrameRect,
+ };
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ 
+@@ -287,7 +287,7 @@ pub(crate) struct InProgressLoad {
+     pub(crate) throttled: bool,
+     /// The visible part of the viewport, if a parent in another event loop has sent it already.
+     #[no_trace]
+-    pub(crate) visible_rect_from_remote_parent: Option<Option<UntypedRect<f32>>>,
++    pub(crate) visible_rect_from_remote_parent: Option<Option<VisibleFrameRect>>,
+     /// Timestamp reporting the time when the browser started this load.
+     #[no_trace]
+     pub(crate) navigation_start: CrossProcessInstant,
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index f1c573ee58128d02401d7b320f7bcd1284e914c4..bdeb8c1282389fe2aae0e994c38f7fec1bbe9bcf 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -21,7 +21,9 @@ use embedder_traits::{
+     TraversalId, ViewportDetails, WakeLockType,
+ };
+ use encoding_rs::Encoding;
+-use euclid::default::{Rect as UntypedRect, Size2D as UntypedSize2D};
++use euclid::default::{
++    Rect as UntypedRect, Size2D as UntypedSize2D, Transform3D as UntypedTransform3D,
++};
+ use fonts_traits::SystemFontServiceProxySender;
+ use http::{HeaderMap, Method};
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -1264,6 +1266,15 @@ pub struct DocumentOpenerPolicy {
+     pub is_initial_about_blank: bool,
+ }
+ 
++/// The part of a frame that is visible in the viewport of the top-level traversable.
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub struct VisibleFrameRect {
++    /// The visible part, in the coordinate space of the viewport of the parent document.
++    pub rect: UntypedRect<f32>,
++    /// Maps the viewport of the document in the frame to the viewport of the parent document.
++    pub transform: UntypedTransform3D<f32>,
++}
++
+ /// Messages from the script to the constellation.
+ #[derive(Deserialize, IntoStaticStr, Serialize)]
+ pub enum ScriptToConstellationMessage {
+@@ -1588,8 +1599,8 @@ pub enum ScriptToConstellationMessage {
+     /// Notify the constellation that the size of some `<iframe>`s has changed.
+     IFrameSizes(Vec<IFrameSizeMsg>),
+     /// The part of some child frames that is visible in the viewport of the top-level traversable,
+-    /// in the coordinate space of the frame, for their documents in other event loops.
+-    FrameVisibleRects(Vec<(PipelineId, Option<UntypedRect<f32>>)>),
++    /// for their documents in other event loops.
++    FrameVisibleRects(Vec<(PipelineId, Option<VisibleFrameRect>)>),
+     /// Natural dimensions of this pipeline's SVG document, for a remote object container.
+     ObjectSVGIntrinsicSize(SVGIntrinsicSize),
+     /// Content Security Policy violations of the navigation that is loading this pipeline, for
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index a10084d5b8c48249aee1594b1bdefab1e0e48a7f..420fbd9c65da1a32651d7314eea49cc11d7d2120 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -24,7 +24,6 @@ use embedder_traits::{
+     PaintHitTestResult, ScriptToEmbedderChan, Theme, TraversalId, ViewportDetails,
+     WebDriverScriptCommand,
+ };
+-use euclid::default::Rect as UntypedRect;
+ use euclid::{Scale, Size2D};
+ use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
+ use keyboard_types::Modifiers;
+@@ -55,7 +54,7 @@ use servo_constellation_traits::{
+     KeyboardScroll, LoadData, MovedNavigation, NavigationHistoryBehavior, NavigationTraversalError,
+     PaintMetricEvent, RemoteFocusOperation, SVGIntrinsicSize, ScriptToConstellationSender,
+     ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams, TraversalCheck,
+-    UserActivationChange, Violation, VisitedLink, WindowSizeType,
++    UserActivationChange, Violation, VisibleFrameRect, VisitedLink, WindowSizeType,
+ };
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -245,7 +244,7 @@ pub enum ScriptThreadMessage {
+     SetSystemVisibility(PipelineId, bool),
+     /// Set the part of the viewport of a document that is visible in the viewport of the top-level
+     /// traversable. The parent document is in another event loop.
+-    SetVisibleRect(PipelineId, Option<UntypedRect<f32>>),
++    SetVisibleRect(PipelineId, Option<VisibleFrameRect>),
+     /// Navigate the window of this pipeline on behalf of a document in another event loop.
+     /// The constellation has checked that the document is allowed to do so.
+     NavigateFromRemoteDocument(PipelineId, LoadData, NavigationHistoryBehavior),

@@ -1,0 +1,1 @@
+**Add `-webkit-tap-highlight-color` and the `-webkit-text-emphasis` aliases.** The first has no effect, as Servo draws no highlight for a tap, but pages set it and read it back. Chrome and Safari have both. Fixes `forced-colors-mode-40.html`. Send upstream.

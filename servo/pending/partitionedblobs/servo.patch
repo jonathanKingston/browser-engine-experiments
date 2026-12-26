@@ -1,0 +1,633 @@
+Subject: [PATCH] servo: Partition blob URLs by top-level site
+
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 00aee8e2cd0a1e72027ef1da92c73d55391a6b35..cecd1fa6d2705d78095cc9f3a0c8116c14787d74 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -16,11 +16,12 @@ use http::header::{CONTENT_TYPE, HeaderValue};
+ use log::warn;
+ use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
+ use net_traits::filemanager_thread::{
+-    FileManagerResult, FileManagerThreadError, FileManagerThreadMsg, FileRegistry, FileTokenCheck,
+-    GetTokenForFileReply, ReadFileProgress, RelativePos,
++    BlobURLEnvironment, FileManagerResult, FileManagerThreadError, FileManagerThreadMsg,
++    FileRegistry, FileTokenCheck, GetTokenForFileReply, ReadFileProgress, RelativePos,
+ };
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::response::{Response, ResponseBody};
++use net_traits::storage_key::{AncestorSites, StorageKey};
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::generic_callback::GenericCallback;
+ use rustc_hash::{FxHashMap, FxHashSet};
+@@ -57,9 +58,9 @@ struct FileStoreEntry {
+     /// UUIDs of fetch instances that acquired an interest in this file,
+     /// when the url was still valid.
+     outstanding_tokens: FxHashSet<Uuid>,
+-    /// The policies of the environment that created the blob URL.
++    /// The environment that created the blob URL.
+     /// <https://w3c.github.io/FileAPI/#blob-url-entry-environment>
+-    policy_container: Option<Box<PolicyContainer>>,
++    environment: Option<Box<BlobURLEnvironment>>,
+ }
+ 
+ #[derive(Clone)]
+@@ -135,6 +136,16 @@ impl FileManager {
+         self.store.invalidate_token(token, file_id);
+     }
+ 
++    /// Whether an environment with these ancestors is in the partition of the one that created the
++    /// blob URL.
++    pub(crate) fn is_same_partition(
++        &self,
++        id: &Uuid,
++        ancestor_sites: Option<&AncestorSites>,
++    ) -> bool {
++        self.store.is_same_partition(id, ancestor_sites)
++    }
++
+     /// Read a file for the Fetch implementation.
+     /// It gets the required headers synchronously and reads the actual content
+     /// in a separate thread.
+@@ -210,15 +221,14 @@ impl FileManager {
+             FileManagerThreadMsg::DecRef(id, origin, sender) => {
+                 let _ = sender.send(self.store.dec_ref(&id, &origin));
+             },
+-            FileManagerThreadMsg::RevokeBlobURL(id, origin, sender) => {
+-                let _ = sender.send(self.store.set_blob_url_validity(false, &id, &origin));
++            FileManagerThreadMsg::RevokeBlobURL(id, storage_key, sender) => {
++                let _ = sender.send(self.store.revoke_blob_url(&id, &storage_key));
+             },
+             FileManagerThreadMsg::ActivateBlobURL(id, sender, origin) => {
+                 let _ = sender.send(self.store.set_blob_url_validity(true, &id, &origin));
+             },
+-            FileManagerThreadMsg::SetBlobURLPolicyContainer(id, origin, policy_container) => {
+-                self.store
+-                    .set_policy_container(&id, &origin, policy_container);
++            FileManagerThreadMsg::SetBlobURLEnvironment(id, environment) => {
++                self.store.set_environment(&id, environment);
+             },
+             FileManagerThreadMsg::GetTokenForFile(id, sender) => {
+                 let token = match self.get_token_for_file(&id, false) {
+@@ -450,22 +460,28 @@ impl FileManagerStore {
+     }
+ 
+     /// Copy out the file backend implementation content
+-    fn set_policy_container(
+-        &self,
+-        id: &Uuid,
+-        origin: &ImmutableOrigin,
+-        policy_container: Box<PolicyContainer>,
+-    ) {
++    fn set_environment(&self, id: &Uuid, environment: Box<BlobURLEnvironment>) {
+         if let Some(entry) = self
+             .entries
+             .write()
+             .get_mut(id)
+-            .filter(|entry| entry.origin == *origin)
++            .filter(|entry| entry.origin == *environment.storage_key.origin())
+         {
+-            entry.policy_container = Some(policy_container);
++            entry.environment = Some(environment);
+         }
+     }
+ 
++    /// <https://w3c.github.io/FileAPI/#check-for-same-partition-blob-url-usage>
++    fn is_same_partition(&self, id: &Uuid, ancestor_sites: Option<&AncestorSites>) -> bool {
++        let entries = self.entries.read();
++        let Some(environment) = entries.get(id).and_then(|entry| entry.environment.as_ref()) else {
++            return true;
++        };
++        // Note: the origins are compared where the entry is used.
++        let origin = environment.storage_key.origin().clone();
++        environment.storage_key == StorageKey::for_non_storage_purposes(origin, ancestor_sites)
++    }
++
+     fn policy_container(
+         &self,
+         id: &Uuid,
+@@ -475,8 +491,9 @@ impl FileManagerStore {
+             .read()
+             .get(id)
+             .filter(|entry| entry.origin == *origin)?
+-            .policy_container
+-            .clone()
++            .environment
++            .as_ref()
++            .map(|environment| Box::new(environment.policy_container.clone()))
+     }
+ 
+     fn get_impl(
+@@ -596,7 +613,7 @@ impl FileManagerStore {
+                         // from a BlobImpl::Sliced
+                         is_valid_url: AtomicBool::new(true),
+                         outstanding_tokens: Default::default(),
+-                        policy_container: None,
++                        environment: None,
+                     },
+                 );
+ 
+@@ -728,7 +745,7 @@ impl FileManagerStore {
+                 // Invalid here since create_entry is called by file selection
+                 is_valid_url: AtomicBool::new(false),
+                 outstanding_tokens: Default::default(),
+-                policy_container: None,
++                environment: None,
+             },
+         );
+ 
+@@ -894,11 +911,29 @@ impl FileManagerStore {
+                 refs: AtomicUsize::new(1),
+                 is_valid_url: AtomicBool::new(set_valid),
+                 outstanding_tokens: Default::default(),
+-                policy_container: None,
++                environment: None,
+             },
+         );
+     }
+ 
++    /// <https://w3c.github.io/FileAPI/#dfn-revokeObjectURL>
++    fn revoke_blob_url(
++        &self,
++        id: &Uuid,
++        storage_key: &StorageKey,
++    ) -> Result<(), BlobURLStoreError> {
++        let is_same_partition = self
++            .entries
++            .read()
++            .get(id)
++            .and_then(|entry| entry.environment.as_ref())
++            .is_none_or(|environment| environment.storage_key == *storage_key);
++        if !is_same_partition {
++            return Err(BlobURLStoreError::InvalidOrigin);
++        }
++        self.set_blob_url_validity(false, id, storage_key.origin())
++    }
++
+     fn set_blob_url_validity(
+         &self,
+         validity: bool,
+diff --git a/components/net/protocols/blob.rs b/components/net/protocols/blob.rs
+index c24dd0dcf1be062de05d129073a61dc1b99cadb3..7a7028e426e681e588fadd64bc80256865afde15 100644
+--- a/components/net/protocols/blob.rs
++++ b/components/net/protocols/blob.rs
+@@ -10,10 +10,11 @@ use log::debug;
+ use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
+ use net_traits::filemanager_thread::RelativePos;
+ use net_traits::http_status::HttpStatus;
+-use net_traits::request::Request;
++use net_traits::request::{Destination, Request};
+ use net_traits::response::{Response, ResponseBody};
+ use net_traits::{NetworkError, ResourceFetchTiming};
+ use tokio::sync::mpsc::unbounded_channel;
++use uuid::Uuid;
+ 
+ use crate::fetch::methods::{Data, DoneChannel, FetchContext, RangeRequestBounds};
+ use crate::protocols::{ProtocolHandler, partial_content};
+@@ -61,6 +62,21 @@ fn blob_error(error: BlobURLStoreError) -> Response {
+     Response::network_error(NetworkError::BlobURLStoreError(format!("{error:?}")))
+ }
+ 
++/// Whether the environment of the request is in the partition that the blob URL belongs to.
++fn is_same_partition(request: &Request, file_id: &Uuid, context: &FetchContext) -> bool {
++    let ancestor_sites = if request.reserved_client_id.is_some() {
++        request.reserved_client_ancestor_sites.as_ref()
++    } else {
++        let Some(client) = &request.client else {
++            return true;
++        };
++        client.ancestor_sites.as_ref()
++    };
++    context
++        .filemanager
++        .is_same_partition(file_id, ancestor_sites)
++}
++
+ #[derive(Default)]
+ pub struct BlobProtocolHander {}
+ 
+@@ -103,6 +119,17 @@ impl ProtocolHandler for BlobProtocolHander {
+             (id, url_and_blob_claim.url().origin())
+         };
+ 
++        // <https://w3c.github.io/FileAPI/#blob-url-obtain-object>
++        let is_top_level_self_fetch = url_and_blob_claim
++            .token()
++            .is_some_and(|token| token.is_top_level_self_fetch);
++        if request.destination != Destination::Document &&
++            !is_top_level_self_fetch &&
++            !is_same_partition(request, &file_id, context)
++        {
++            return Box::pin(ready(blob_error(BlobURLStoreError::InvalidOrigin)));
++        }
++
+         let mut response = Response::new(
+             url_and_blob_claim.url(),
+             ResourceFetchTiming::new(request.timing_type()),
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index 3c8cf12ecb177147a6833a33cb619f5bfbcc6545..9fc1d205851b53759c807a7e5d8fb609e7dfea00 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -36,7 +36,9 @@ use net::hsts::HstsEntry;
+ use net::protocols::ProtocolRegistry;
+ use net::request_interceptor::RequestInterceptor;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
+-use net_traits::filemanager_thread::{FileManagerThreadMsg, FileTokenCheck, RelativePos};
++use net_traits::filemanager_thread::{
++    BlobURLEnvironment, FileManagerThreadMsg, FileTokenCheck, RelativePos,
++};
+ use net_traits::http_status::HttpStatus;
+ use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+@@ -44,6 +46,7 @@ use net_traits::request::{
+     RequestClient, RequestMode,
+ };
+ use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
++use net_traits::storage_key::{AncestorSites, StorageKey};
+ use net_traits::{
+     FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
+ };
+@@ -301,10 +304,33 @@ fn test_fetch_blob() {
+     assert_eq!(response.headers[header::CONTENT_RANGE], "bytes 1-2/3");
+     assert!(fetch_url(&context, blob_url(parent), None, b"").is_network_error());
+ 
++    // An environment in another partition can't revoke the URL.
++    let storage_key = StorageKey::new(origin.origin()).expect("a tuple origin");
++    filemanager.handle(FileManagerThreadMsg::SetBlobURLEnvironment(
++        slice,
++        Box::new(BlobURLEnvironment {
++            policy_container: PolicyContainer::default(),
++            storage_key: storage_key.clone(),
++        }),
++    ));
++    let top_level = ServoUrl::parse("http://top-level.test/").unwrap().origin();
++    let partitioned_key = StorageKey::for_non_storage_purposes(
++        origin.origin(),
++        Some(&AncestorSites::for_child_of(&top_level, None)),
++    );
+     let (sender, receiver) = generic_channel::channel().unwrap();
+     filemanager.handle(FileManagerThreadMsg::RevokeBlobURL(
+         slice,
+-        origin.origin(),
++        partitioned_key,
++        sender,
++    ));
++    assert!(receiver.recv().unwrap().is_err());
++    assert!(token(slice).is_some());
++
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    filemanager.handle(FileManagerThreadMsg::RevokeBlobURL(
++        slice,
++        storage_key,
+         sender,
+     ));
+     receiver.recv().unwrap().unwrap();
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 19db8d9855c05684d5638855a5d46ff930468375..2922be39d67b1c7883f0966be9c5f4ec8378f5e7 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -527,6 +527,14 @@ impl GlobalScope {
+         StorageKey::with_ancestors(self.origin().immutable().clone(), self.ancestor_sites())
+     }
+ 
++    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes>
++    pub(crate) fn storage_key_for_non_storage_purposes(&self) -> StorageKey {
++        StorageKey::for_non_storage_purposes(
++            self.origin().immutable().clone(),
++            self.ancestor_sites(),
++        )
++    }
++
+     pub(crate) fn webview_id(&self) -> Option<WebViewId> {
+         if let Some(window) = self.downcast::<Window>() {
+             return Some(window.webview_id());
+@@ -1941,9 +1949,9 @@ impl GlobalScope {
+     pub(crate) fn revoke_blob_url(&self, id: Uuid) {
+         self.blob_urls.borrow_mut().remove(&id);
+ 
+-        let origin = self.origin().immutable().clone();
++        let storage_key = self.storage_key_for_non_storage_purposes();
+         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+-        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, tx));
++        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, storage_key, tx));
+         let _ = rx.recv();
+     }
+ 
+diff --git a/components/script/dom/html/form_controls/htmlformelement.rs b/components/script/dom/html/form_controls/htmlformelement.rs
+index 43e329e90208c09ce3754c0ad10ae294fd3fc414..13246db21cd48aac15256d47fce6f56f5c8fe411 100644
+--- a/components/script/dom/html/form_controls/htmlformelement.rs
++++ b/components/script/dom/html/form_controls/htmlformelement.rs
+@@ -1018,7 +1018,11 @@ impl HTMLFormElement {
+ 
+         // Step 21. Let noopener be the result of getting an element's noopener with form,
+         // parsed action, and target.
+-        let noopener = self.relations.get().get_element_noopener(target.as_ref());
++        let noopener = self.relations.get().get_element_noopener(
++            doc.window().as_global_scope(),
++            &action_components,
++            target.as_ref(),
++        );
+ 
+         // Step 22. Let targetNavigable be the first return value of applying the rules
+         // for choosing a navigable given target, form's node navigable, and noopener.
+diff --git a/components/script/dom/html/links/relations.rs b/components/script/dom/html/links/relations.rs
+index f7b05b884a4f2901cdef6da0d307284c18201cd9..2aea82bd08526e6743e64e2174d05e32070b7316 100644
+--- a/components/script/dom/html/links/relations.rs
++++ b/components/script/dom/html/links/relations.rs
+@@ -10,11 +10,13 @@ use malloc_size_of::malloc_size_of_is_0;
+ use net_traits::ReferrerPolicy;
+ use net_traits::request::Referrer;
+ use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
++use servo_url::ServoUrl;
+ use style::str::HTML_SPACE_CHARACTERS;
+ 
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::referrer_policy_for_element;
++use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlformelement::HTMLFormElement;
+ use crate::dom::html::htmllinkelement::HTMLLinkElement;
+ use crate::dom::html::links::auditing::audit_hyperlink;
+@@ -22,6 +24,7 @@ use crate::dom::node::NodeTraits;
+ use crate::dom::types::Element;
+ use crate::dom::window::windowproxy::WindowOpenType;
+ use crate::navigation::{NavigationSource, navigate_with_source};
++use crate::url::is_cross_site_blob_url;
+ 
+ bitflags::bitflags! {
+     /// Describes the different relations that can be specified on elements using the `rel`
+@@ -287,7 +290,12 @@ impl LinkRelations {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#get-an-element%27s-noopener>
+-    pub(crate) fn get_element_noopener(&self, target_attribute_value: Option<&DOMString>) -> bool {
++    pub(crate) fn get_element_noopener(
++        &self,
++        global: &GlobalScope,
++        url: &ServoUrl,
++        target_attribute_value: Option<&DOMString>,
++    ) -> bool {
+         // Step 1. If element's link types include the noopener or noreferrer keyword, then return true.
+         if self.contains(Self::NO_OPENER) || self.contains(Self::NO_REFERRER) {
+             return true;
+@@ -301,8 +309,9 @@ impl LinkRelations {
+             return true;
+         }
+ 
+-        // Step 3. Return false.
+-        false
++        // Step 3. If url's blob URL entry is not null:
++        // Step 4. Return false.
++        is_cross_site_blob_url(global, url)
+     }
+ }
+ 
+@@ -414,11 +423,27 @@ pub(crate) fn follow_hyperlink(
+     // Step 4: Let urlRecord be the result of encoding-parsing a URL given subject's href
+     //         attribute value, relative to subject's node document.
+     // Step 5: If urlRecord is failure, then return.
+-    // TODO: Implement this.
++    // Note: the URL is parsed with the suffix of step 10, which does not change its origin.
++    let Some(mut href) = subject
++        .href_attribute()
++        .map(|href| String::from(&**href.value()))
++    else {
++        return;
++    };
++    if let Some(suffix) = hyperlink_suffix {
++        href.push_str(&suffix);
++    }
++    let Ok(url) = document.encoding_parse_a_url(&href) else {
++        return;
++    };
+ 
+     // Step 6: Let noopener be the result of getting an element's noopener with subject,
+     //         urlRecord, and targetAttributeValue.
+-    let noopener = relations.get_element_noopener(target_attribute_value.as_ref());
++    let noopener = relations.get_element_noopener(
++        document.window().as_global_scope(),
++        &url,
++        target_attribute_value.as_ref(),
++    );
+ 
+     // Step 7: Let targetNavigable be the first return value of applying the rules for
+     //         choosing a navigable given targetAttributeValue, subject's node navigable, and
+@@ -458,22 +483,8 @@ pub(crate) fn follow_hyperlink(
+         .as_ref()
+         .map_or(window, |document| document.window());
+     // Step 9: Let urlString be the result of applying the URL serializer to urlRecord.
+-    // TODO: Implement this.
+-
+-    let Some(mut href) = subject
+-        .href_attribute()
+-        .map(|href| String::from(&**href.value()))
+-    else {
+-        return;
+-    };
+-
+     // Step 10: If hyperlinkSuffix is non-null, then append it to urlString.
+-    if let Some(suffix) = hyperlink_suffix {
+-        href.push_str(&suffix);
+-    }
+-    let Ok(url) = document.encoding_parse_a_url(&href) else {
+-        return;
+-    };
++    // Note: this was done above.
+ 
+     audit_hyperlink(cx, subject, &url);
+ 
+diff --git a/components/script/dom/url/url.rs b/components/script/dom/url/url.rs
+index 48fab1d468ea496df30fb417dd75910a2048d1ed..6e37cd17224fc6dbede78ea904ce025e44a24c12 100644
+--- a/components/script/dom/url/url.rs
++++ b/components/script/dom/url/url.rs
+@@ -11,7 +11,7 @@ use js::context::JSContext;
+ use js::rust::HandleObject;
+ use net_traits::CoreResourceMsg;
+ use net_traits::blob_url_store::parse_blob_url;
+-use net_traits::filemanager_thread::FileManagerThreadMsg;
++use net_traits::filemanager_thread::{BlobURLEnvironment, FileManagerThreadMsg};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::cformat;
+ use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object_with_proto};
+@@ -214,10 +214,12 @@ impl URLMethods<crate::DomTypeHolder> for URL {
+         if let Some(csp_list) = &mut policy_container.csp_list {
+             csp_list.set_self_origin(&origin.immutable().clone().into_url_origin());
+         }
+-        let message = FileManagerThreadMsg::SetBlobURLPolicyContainer(
++        let message = FileManagerThreadMsg::SetBlobURLEnvironment(
+             id,
+-            origin.immutable().clone(),
+-            Box::new(policy_container),
++            Box::new(BlobURLEnvironment {
++                policy_container,
++                storage_key: global.storage_key_for_non_storage_purposes(),
++            }),
+         );
+         let _ = global
+             .resource_threads()
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index db1726feef9a040ce1d5301a2da54557b2fe2baf..a3d9c5502d5e2c693461927ec5f98b7ef0bf86a3 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -96,6 +96,7 @@ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::event_loop::script_window_proxies::ScriptWindowProxies;
+ use crate::navigation::{claim_blob_for_navigation, navigate, top_level_opener_policy};
++use crate::url::is_cross_site_blob_url;
+ 
+ #[derive(Clone, Copy, PartialEq)]
+ pub(crate) enum WindowOpenType {
+@@ -617,7 +618,9 @@ impl WindowProxy {
+             // tokenizedFeatures, and urlRecord.
+             // Step 11. Let referrerPolicy be the empty string.
+             (
+-                parse_open_feature_boolean(&tokenized_features, "noopener"),
++                url_record.as_ref().is_some_and(|url| {
++                    is_cross_site_blob_url(source_document.window().as_global_scope(), url)
++                }) || parse_open_feature_boolean(&tokenized_features, "noopener"),
+                 ReferrerPolicy::EmptyString,
+             )
+         };
+diff --git a/components/script/url.rs b/components/script/url.rs
+index 643c08aa9686ef57062768a9a58e1984e001618d..5cf36944529256301bd54ec670a1a8de5778a611 100644
+--- a/components/script/url.rs
++++ b/components/script/url.rs
+@@ -3,9 +3,12 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use net_traits::blob_url_store::{BlobResolver, UrlWithBlobClaim};
++use net_traits::pub_domains::Site;
+ use servo_url::ServoUrl;
+ 
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::window::Window;
+ 
+ pub(crate) fn ensure_blob_referenced_by_url_is_kept_alive(
+     global: &GlobalScope,
+@@ -16,6 +19,10 @@ pub(crate) fn ensure_blob_referenced_by_url_is_kept_alive(
+         Err(url) => {
+             let token = BlobResolver {
+                 origin: global.origin().immutable().clone(),
++                top_level_creation_url: global
++                    .downcast::<Window>()
++                    .filter(|window| window.is_top_level())
++                    .map(|_| global.creation_url()),
+                 resource_threads: global.resource_threads(),
+             }
+             .acquire_blob_token_for(&url);
+@@ -24,3 +31,27 @@ pub(crate) fn ensure_blob_referenced_by_url_is_kept_alive(
+         },
+     }
+ }
++
++/// Whether the URL has a blob URL entry, whose environment's origin is not same site with the
++/// top-level origin of the global. A window that opens such a URL must not get an opener.
++///
++/// Part of <https://html.spec.whatwg.org/multipage/#get-an-element's-noopener> and
++/// <https://html.spec.whatwg.org/multipage/#get-noopener-for-window-open>
++pub(crate) fn is_cross_site_blob_url(global: &GlobalScope, url: &ServoUrl) -> bool {
++    if url.scheme() != "blob" {
++        return false;
++    }
++    let global_origin = global.origin().immutable().clone();
++    let blob_origin = Some(url.origin())
++        .filter(|origin| origin.is_tuple())
++        // Only the opaque origin that a blob URL belongs to can use it.
++        .unwrap_or_else(|| global_origin.clone());
++    let top_level_site = global.ancestor_sites().map_or_else(
++        || Site::from_origin(&global_origin),
++        |ancestors| ancestors.top_level_site().clone(),
++    );
++    Site::from_origin(&blob_origin) != top_level_site &&
++        ensure_blob_referenced_by_url_is_kept_alive(global, url.clone())
++            .token()
++            .is_some()
++}
+diff --git a/components/shared/net/blob_url_store.rs b/components/shared/net/blob_url_store.rs
+index 4ebd9a154f4067fd085179d45007aece3fd8ebdd..47bbffb688ce9b6a12a9f1187a63d4fa8dbd8a45 100644
+--- a/components/shared/net/blob_url_store.rs
++++ b/components/shared/net/blob_url_store.rs
+@@ -316,6 +316,8 @@ impl<'a> serde::Deserialize<'a> for TokenSerializationGuard {
+ #[derive(Clone, MallocSizeOf)]
+ pub struct BlobResolver<'a> {
+     pub origin: ImmutableOrigin,
++    /// The creation URL of the claiming environment, if that is a top-level document.
++    pub top_level_creation_url: Option<ServoUrl>,
+     pub resource_threads: &'a ResourceThreads,
+ }
+ 
+@@ -327,6 +329,9 @@ pub struct BlobToken {
+     pub file_id: Uuid,
+     pub disowned: bool,
+     pub origin: ImmutableOrigin,
++    /// Whether a top-level document fetches the URL that it was loaded from. The File API calls it
++    /// a "top-level-self-fetch". It can be done from any partition, like the navigation.
++    pub is_top_level_self_fetch: bool,
+     // We need a mutex here because BlobTokens are shared among threads, and accessing
+     // `GenericSender<CoreResourceMsg>` from different threads is not safe.
+     //
+@@ -370,6 +375,7 @@ impl BlobToken {
+             communicator: self.communicator.clone(),
+             disowned: false,
+             origin: self.origin.clone(),
++            is_top_level_self_fetch: self.is_top_level_self_fetch,
+         }
+     }
+ 
+@@ -404,6 +410,7 @@ impl<'a> BlobResolver<'a> {
+                 })),
+                 disowned: false,
+                 origin: self.origin.clone(),
++                is_top_level_self_fetch: self.top_level_creation_url.as_ref() == Some(url),
+             };
+ 
+             TokenSerializationGuard {
+@@ -464,6 +471,7 @@ mod tests {
+             origin: ServoUrl::parse("https://example.test")
+                 .expect("origin")
+                 .origin(),
++            is_top_level_self_fetch: false,
+             communicator: Arc::new(Mutex::new(BlobTokenCommunicator {
+                 revoke_sender: sender.clone(),
+                 refresh_token_sender: sender,
+diff --git a/components/shared/net/filemanager_thread.rs b/components/shared/net/filemanager_thread.rs
+index 6377cbbf10fed7890763db39d1bf871f151014a6..b9810a4404b7dbae46d6052d9d945b986c98f279 100644
+--- a/components/shared/net/filemanager_thread.rs
++++ b/components/shared/net/filemanager_thread.rs
+@@ -20,6 +20,17 @@ use uuid::Uuid;
+ use crate::CoreResourceMsg;
+ use crate::blob_url_store::{BlobBuf, BlobURLStoreError};
+ use crate::policy_container::PolicyContainer;
++use crate::storage_key::StorageKey;
++
++/// What a blob URL entry keeps of the environment that created it.
++///
++/// <https://w3c.github.io/FileAPI/#blob-url-entry-environment>
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub struct BlobURLEnvironment {
++    pub policy_container: PolicyContainer,
++    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key-for-non-storage-purposes>
++    pub storage_key: StorageKey,
++}
+ 
+ /// Makes files that Servo keeps on disk available to script as `File` objects.
+ ///
+@@ -184,13 +195,14 @@ pub enum FileManagerThreadMsg {
+         ImmutableOrigin,
+     ),
+ 
+-    /// Set the policies of the environment that created a Blob URL.
+-    SetBlobURLPolicyContainer(Uuid, ImmutableOrigin, Box<PolicyContainer>),
++    /// Set the environment that created a Blob URL.
++    SetBlobURLEnvironment(Uuid, Box<BlobURLEnvironment>),
+ 
+-    /// Revoke Blob URL and send back the acknowledgement
++    /// Revoke Blob URL and send back the acknowledgement. The key is that of the environment that
++    /// revokes it.
+     RevokeBlobURL(
+         Uuid,
+-        ImmutableOrigin,
++        StorageKey,
+         GenericSender<Result<(), BlobURLStoreError>>,
+     ),
+ 

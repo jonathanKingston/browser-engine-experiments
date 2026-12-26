@@ -1,0 +1,1 @@
+**Fetch worklet modules as other requests of the document.** `addModule()` left out cookies by default, and rejected with an `AbortError` whatever a module threw. It now sends cookies to the same origin, uses the request settings of the document, and rejects with a clone of the error. Fixes three pages in `webaudio/the-audio-api/the-audioworklet-interface`. Send upstream.
