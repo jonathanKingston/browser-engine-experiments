@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -201,6 +202,28 @@ class SecurityReviewTests(unittest.TestCase):
         for row in pending.get("followup_validations", []):
             for path in row["evidence"]:
                 self.assertTrue((ROOT / path).is_file(), path)
+
+    def test_current_candidate_snapshots_and_evidence_are_available(self):
+        for name in ("security-review", "pending-validation"):
+            saved = json.loads((ROOT / f"servo/results/{name}.json").read_text())
+            findings = saved.get("findings", [])
+            candidates = [row["candidate"] for row in findings if row.get("candidate")]
+            for candidate in candidates:
+                with self.subTest(report=name, candidate=candidate["path"]):
+                    path = ROOT / candidate["path"]
+                    self.assertTrue(path.resolve().is_relative_to(ROOT))
+                    self.assertTrue(path.is_file(), candidate["path"])
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), candidate["patch_sha256"])
+            # Published evidence references are local; historical pending file names
+            # and private execution paths inside the evidence are provenance only.
+            rows = [saved, *findings, *candidates, *saved.get("validation_blockers", []),
+                    *saved.get("followup_validations", [])]
+            for row in rows:
+                for reference in row.get("evidence", []):
+                    with self.subTest(report=name, evidence=reference):
+                        path = ROOT / reference
+                        self.assertTrue(path.resolve().is_relative_to(ROOT))
+                        self.assertTrue(path.is_file(), reference)
 
 
 if __name__ == "__main__":
