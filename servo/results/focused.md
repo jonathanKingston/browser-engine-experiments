@@ -1004,3 +1004,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webkitscrollbar](focused/webkitscrollbar.json.gz) on `navigationcanceling` (recorded trees) | 8,494 / 9,879 (85.98%) | 8,493 / 9,879 (85.97%) | 1 | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 1 | 0 |
 | [xmlcharacterreferences](focused/xmlcharacterreferences.json.gz) on `initialbodycolor` (recorded trees) | 1,976 / 2,107 (93.78%) | 1,976 / 2,107 (93.78%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [stylecancelorder – stacklimitrace](focused/stacklimitrace.json.gz) | 4,935 / 5,702 (86.55%) | 4,944 / 5,702 (86.71%) | 11 | 2 | 5 | 2 | 9 | 3 | 0 | 0 | 1 | 0 |
+| [fieldsetscrollbar – reopenedframeload](focused/reopenedframeload.json.gz) on `fieldsetscrollarea` (recorded trees) | 11,909 / 13,498 (88.23%) | 11,913 / 13,498 (88.26%) | 4 | 0 | 3 | 0 | 4 | 1 | 0 | 0 | 2 | 0 |
+| [closingremotewindow](focused/closingremotewindow.json.gz) on `reopenedframeload` (recorded trees) | 134 / 158 (84.81%) | 134 / 158 (84.81%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [storageclearer – quietprocessexit](focused/quietprocessexit.json.gz) on `avifsignature` (recorded trees) | 168 / 298 (56.38%) | 198 / 298 (66.44%) | 31 | 1 | 27 | 1 | 852 | 1 | 41 | 0 | 1 | 1 |

@@ -1,1 +1,0 @@
-**Start the scrollbar of a fieldset below its legend.** Scrollbars that take up space covered the whole padding box of a fieldset. Only its [anonymous content box](https://html.spec.whatwg.org/multipage/#anonymous-fieldset-content-box) scrolls, so the scrollbar now starts after the rendered legend. Drop together with `fieldsetscrollport`.
