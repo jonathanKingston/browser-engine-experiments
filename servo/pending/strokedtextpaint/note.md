@@ -1,0 +1,1 @@
+**Count transparent text with a visible stroke as painted.** Paint Timing skips transparent text only if it also has no shadow and no stroke, and the stroke was not checked. Largest Contentful Paint now reports such text. Send upstream.
