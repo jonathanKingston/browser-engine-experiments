@@ -1,15 +1,16 @@
 # Security fixes and validation
 
-The seven reviewed Servo stages are packaged for the frozen repository revision
+The eight reviewed Servo stages are packaged for the frozen repository revision
 `b637f7cb` (stage 3110, `verticaltextareascrollbar`). They are not active yet.
-Broader mode testing found one regression in nested opener lookup; a separate
-`nestedopenerlookup` correction must pass its paired checks before promotion.
-The final ASan and TSan gates are also still pending.
+Broader mode testing found one regression in nested opener lookup. Its separate
+`nestedopenerlookup` correction passes the matched 173-page check with one gain
+and no losses. Promotion is held for the corrected full mode matrix, which is
+still running. Final ASan and TSan validation also remains pending.
 
 | Finding | Fix | Current evidence and remaining work |
 |---|---|---|
 | Adopted event handlers bypass CSP | `cspadoption` checks deferred handlers in their current document | 662 → 972 passing custom assertions; candidate preference-off control also passes. The documented compatibility preference preserves the specified timing when disabled. |
-| Remote close authority and window lifecycle | `closingwindowgroups` retains pipeline group provenance; `remotecloseauth` checks sandbox permission, origin, familiarity and opener changes centrally | 24 → 26 close cases and 3 → 9 familiarity cases; 16 closure diagnostics and 20 opaque-close repetitions pass. Three live opener identities become stable and a disowned opener becomes null. Broader tests exposed the nested-opener regression described below. |
+| Remote close authority and window lifecycle | `closingwindowgroups` retains pipeline group provenance; `remotecloseauth` checks sandbox permission, origin, familiarity and opener changes centrally | 24 → 26 close cases and 3 → 9 familiarity cases; 16 closure diagnostics and 20 opaque-close repetitions pass. Three live opener identities become stable and a disowned opener becomes null. The separately measured nested-opener correction passes; its full mode matrix remains pending. |
 | Process-local shared-memory/Wasm delivery leaks | `processlocaldelivery` gives IPC deliveries ownership and releases abandoned values before engine shutdown | 71 browser behavior checks and six graceful shutdown profiles pass. Historical native/ASan cases improve 5 → 16; exact module and IPC-tree equivalence is recorded. Whole-browser sanitizer validation remains separate. |
 | Unbounded text-balancing work | `balancework` bounds work above 1,024 segments with a signed-width greedy search | 35 enabled and 63 feature-off checks pass; 16 relayout controls pass. The 42 preference-enabled WPT pages retain the same eight reference failures. The quality tradeoff and disabling preference are documented. |
 | Unbounded Blitz counter representation | `counterbytes` caps representation bytes | Original active-series measurements report 8 → 23 integration cases and unchanged 727 WPT pages. Source recovery and a new independent dependency verification are complete; the original active raw logs and binaries remain on the unavailable external volume. This evidence limitation must remain explicit in the Blitz packet. |
@@ -40,9 +41,10 @@ later upstream work; source identity checks and an independent overlap review
 found no upstream fix that could be dropped.
 
 The normal replay preparer accepts the exact stage-3110 checkouts. The normal
-landing planner accepts all seven standalone measured entries, including the
-new IPC source. The official private-index format check reports no new rustfmt
-changes across 27 Servo and five IPC Rust file changes. These are source checks,
+landing planner accepts all [eight standalone measured entries](../results/security-integration/nestedopenerlookup/eight-landing-plan.json), including the
+new IPC source and the correction’s actual current-source pair. The official private-index format check reports no new rustfmt
+changes across 27 Servo and five IPC Rust file changes in the first seven stages,
+plus one Servo file in the correction. These are source checks,
 not runtime outcomes.
 
 The restored sanitizer scripts preserve earlier snapshots when source or WPT
@@ -61,6 +63,13 @@ no lost passes or new errors in that selection. Eight matched custom suites
 have no lost cases. Setup failures before browser launch remain separate from
 engine outcomes. ASan, TSan and the full mode matrix are independent gates.
 
+The [corrected endpoint review](../results/security-integration/current3110-corrected/correctedacceptance.json)
+retains all 1,552 matched custom assertions, the 16 closure cases, 20 opaque-close
+repetitions, four identity observations, 49 select cases and 16 relayout cases.
+The same one table control still fails. Its build and Crown checks pass. The
+separate [preference-off supplement](../results/security-integration/current3110-corrected/current3110-corrected-csp-disabled-review.json)
+passes all 972 assertions, unchanged from the seven-stage candidate.
+
 ## Nested opener regression and promotion
 
 The full 404-page matrix found a persistent candidate-only failure in
@@ -68,13 +77,16 @@ The full 404-page matrix found a persistent candidate-only failure in
 embedding frame was removed. The centralized opener getter still rejected all
 non-top-level contexts. `nestedopenerlookup` removes that obsolete getter guard
 while preserving recorded-group checks; auxiliary familiarity policy is
-unchanged. Its source endpoint is `afd63dc8`. Its paired measurement and the
-corrected endpoint's final validation are required before any source stage is
-activated. The completed seven-stage mode results remain evidence of the
-regression and are not replaced with a success claim.
+unchanged. Its source endpoint is `afd63dc8`. The actual adjacent
+[173-page comparison](../results/security-integration/nestedopenerlookup/focused-173/packet.json)
+changes only the nested-opener assertion from FAIL to PASS; the other 1,768 named
+assertions are unchanged. Existing failures and timeouts remain recorded. The
+completed seven-stage mode results remain evidence of the regression and are not
+replaced with a success claim. The corrected full mode matrix is still running.
 
-After those gates, the normal landing workflow can append the eight stages in
-order, keeping the seven original comparisons and the correction's new pair.
+The normal landing workflow is prepared to append the eight stages in order,
+keeping the seven original comparisons and the correction's new pair; activation
+has not run.
 The final replay, focused-report rendering and repository checks must then run
 against the actual active pins. No security finding is closed merely because
 its patch has been copied into a pending directory.
