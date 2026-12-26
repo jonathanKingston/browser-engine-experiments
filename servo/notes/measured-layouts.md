@@ -64,3 +64,21 @@ These are the kinds that fail with 100 rows of changes for each kind, 110 checks
 None fail with `measuredlayouts` or with both entries.
 
 On the pin only the grid with baselines loses boxes, in 13 of its 15 failures. The other 11 failures there have boxes with an old position or size. On the series all but one of the 283 lose boxes. Those pages have a subgrid, apart from the baselines, "Vertical text in a grid" and "A ratio in a grid".
+
+These ran on the series through `popupopener`, with `measuredlayouts` and with both entries:
+
+| Check | Result |
+|---|---|
+| `servo_fuzz.py --relayout`, 3,600 pages | The same two fail on all three builds: `canvas-22050` and `mathml-22211`. |
+| [`in-flow-formatting-contexts.html`](../bench/in-flow-formatting-contexts.html) | 261 of 27,864 comparisons fail before and 250 with each entry. The 11 with subgrids pass. The others are the absolutely positioned boxes that `movedabsolutes` fixes. |
+| `blocks-below-floats.html`, `append-children.html` and `block-changes.html` | All pass with both. The last two also pass before. |
+| `moved-overflow.html` | The "vertical" case fails before and with both. |
+
+WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom` runs 14,356 pages. Four differ between the three builds. These are their failures in 12 more runs on each:
+
+| Page | Before | `measuredlayouts` | Both |
+|---|---:|---:|---:|
+| `caption-orthogonal-margin-in-table-block-axis.html` | 9 | 8 | 8 |
+| `scroll-marker-in-display-none-column-crash.html` | 4 | 2 | 4 |
+| `moveBefore-range-iframe-crash.html` | 1 | 5 | 3 |
+| `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 |
