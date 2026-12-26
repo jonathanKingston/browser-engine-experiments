@@ -264,9 +264,12 @@ def sanitizer_compilers(out, triple):
     A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
     """
     suffix = newest_clang()
-    # bindgen must read the headers of the libclang that it loads.
-    resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
-    found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
+    # bindgen can use a different compiler/library from the native sanitizer build. By default,
+    # its headers and libclang come from the same compiler.
+    binding_compiler = os.environ.get("CLANG_PATH", shutil.which(f"clang{suffix}"))
+    resources = subprocess.check_output([binding_compiler, "-print-resource-dir"], text=True).strip()
+    found = {"CLANG_PATH": binding_compiler,
+             "LIBCLANG_PATH": os.environ.get("LIBCLANG_PATH", str(Path(resources).parents[1]))}
     for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
         path = out / f"sanitizer-{compiler}"
         path.write_text(f"""#!/bin/bash

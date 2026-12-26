@@ -142,7 +142,7 @@ class SanitizerTest(unittest.TestCase):
                     f'#!/bin/bash\n[ "$1" = -print-resource-dir ] && echo /llvm/{compiler}/lib/clang/20 ||'
                     f' echo {compiler} "$@"\n')
                 (bin / compiler).chmod(0o755)
-            with patch.dict(os.environ, PATH=f"{bin}:/usr/bin:/bin"), \
+            with patch.dict(os.environ, PATH=f"{bin}:/usr/bin:/bin", clear=True), \
                     patch("shutil.which", lambda name: str(bin / name) if (bin / name).exists() else None):
                 compilers = sanitizer_compilers(Path(directory), "x86_64-unknown-linux-gnu")
                 shown = [subprocess.check_output([compilers["CC_x86_64_unknown_linux_gnu"], "-g", "-fsanitize=address", "a b"],
@@ -152,6 +152,34 @@ class SanitizerTest(unittest.TestCase):
                          ("clang-20", "/llvm/clang-20/lib"))
         # clang-21 has no C++ compiler beside it.
         self.assertEqual(shown, ["clang-20 -g a b\n", "clang-20 -g -fsanitize=address a b\n"])
+
+    def test_bindgen_overrides_do_not_change_the_native_sanitizer_compilers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin = Path(directory) / "bin"
+            bin.mkdir()
+            for compiler in ("clang-23", "clang++-23", "clang-bindings"):
+                resources = "/binding/lib/clang/21" if compiler == "clang-bindings" else "/native/lib/clang/23"
+                (bin / compiler).write_text(
+                    f'#!/bin/bash\n[ "$1" = -print-resource-dir ] && echo {resources} ||'
+                    f' echo {compiler} "$@"\n')
+                (bin / compiler).chmod(0o755)
+            binding = str(bin / "clang-bindings")
+            cases = [({"CLANG_PATH": binding, "LIBCLANG_PATH": "/caller/lib"}, binding, "/caller/lib"),
+                     ({"CLANG_PATH": binding}, binding, "/binding/lib"),
+                     ({"LIBCLANG_PATH": "/caller/lib"}, str(bin / "clang-23"), "/caller/lib")]
+            for overrides, expected_compiler, expected_library in cases:
+                with self.subTest(overrides=overrides), \
+                        patch.dict(os.environ, {"PATH": f"{bin}:/usr/bin:/bin", **overrides}, clear=True), \
+                        patch("shutil.which", lambda name: str(bin / name) if (bin / name).exists() else None):
+                    compilers = sanitizer_compilers(Path(directory), "aarch64-apple-darwin")
+                    self.assertEqual((compilers["CLANG_PATH"], compilers["LIBCLANG_PATH"]),
+                                     (expected_compiler, expected_library))
+                    for variable, compiler in (("CC", "clang-23"), ("CXX", "clang++-23")):
+                        shown = [subprocess.check_output(
+                            [compilers[f"{variable}_aarch64_apple_darwin"], "-g", "-fsanitize=thread", "a b"],
+                            env={**os.environ, "OUT_DIR": out}, text=True)
+                            for out in ("/t/release/build/x/out", "/t/aarch64-apple-darwin/release/build/x/out")]
+                        self.assertEqual(shown, [f"{compiler} -g a b\n", f"{compiler} -g -fsanitize=thread a b\n"])
 
     def test_the_fuzzer_waits_for_the_whole_report(self):
         with tempfile.TemporaryDirectory() as directory:
