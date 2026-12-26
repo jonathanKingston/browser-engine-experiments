@@ -1,0 +1,1 @@
+**Make room for the scrollbar of a vertical `textarea`.** The [width that `cols` asks for](https://html.spec.whatwg.org/multipage/rendering.html#textarea-effective-width) includes a scrollbar, but not yet with a vertical writing mode. There it is the horizontal scrollbar, and the height includes it. Drop when upstream Servo has scrollbars that take up space.

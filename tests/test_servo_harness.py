@@ -149,11 +149,13 @@ class FlowControlTests(unittest.TestCase):
 
 class ReleaseActionsTests(unittest.TestCase):
     def test_patch_changes_only_the_executor_and_its_tests(self):
-        pins = harness.manifest("releaseactions")
-        self.assertEqual(pins["wpt"], PINS["wpt"])
-        text = (harness.DATA / pins["patch"]).read_text()
-        self.assertEqual(sorted(re.findall(r"^diff --git a/(\S+) b/\S+$", text, re.MULTILINE)),
-                         ["tools/wptrunner/wptrunner/executors/executorwebdriver.py", pins["tests"]])
+        for name, executor in (("releaseactions", "executorwebdriver"), ("reftestactions", "executorservo")):
+            with self.subTest(name=name):
+                pins = harness.manifest(name)
+                self.assertEqual(pins["wpt"], PINS["wpt"])
+                text = (harness.DATA / pins["patch"]).read_text()
+                self.assertEqual(sorted(re.findall(r"^diff --git a/(\S+) b/\S+$", text, re.MULTILINE)),
+                                 [f"tools/wptrunner/wptrunner/executors/{executor}.py", pins["tests"]])
 
 
 class UnhandledRejectionTests(unittest.TestCase):

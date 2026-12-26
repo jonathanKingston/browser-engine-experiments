@@ -1,0 +1,1 @@
+**Run transitions and animations of `::backdrop`.** Its style is only computed in layout, so nothing started a [transition](https://drafts.csswg.org/css-transitions-1/#starting) for it. It now goes the same way as `::marker`. Drop when upstream Servo and Stylo have this.

@@ -12,9 +12,10 @@ from setup import ROOT, WPT, check_wpt, checkout, git
 DATA = ROOT / "servo/harness"
 MANIFESTS = {"servoprocess": "pins.json", "h2flow": "h2flow.json",
              "releaseactions": "releaseactions.json",
+             "reftestactions": "reftestactions.json",
              "unhandledrejections": "unhandledrejections.json"}
 TESTS = {"servoprocess": "run_lifecycle.py", "h2flow": "run_h2flow.py",
-         "releaseactions": "run_releaseactions.py"}
+         "releaseactions": "run_releaseactions.py", "reftestactions": "run_releaseactions.py"}
 
 
 def manifest(name="servoprocess"):

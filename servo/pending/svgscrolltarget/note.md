@@ -1,0 +1,1 @@
+**Scroll to the box of an SVG shape.** `scrollIntoView()` on a shape or a container inside an `svg` element did nothing, since these have no boxes of their own. It now [scrolls the boxes](https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview) around the outer `svg` element. Drop when upstream Servo does this.
