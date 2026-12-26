@@ -1,0 +1,162 @@
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 4eeb5560c952b899a1938216254d682be8c3789b..e4c983938be64faac8d0e8f123de5c2606884247 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -23,6 +23,7 @@ use style::selector_parser::{PseudoElement, RestyleDamage};
+ use style::stylesheets::Origin;
+ use style::traversal::{DomTraversal, recalc_style_at};
+ use style::values::computed::{ContentVisibility, Overflow};
++use web_atoms::local_name;
+ 
+ use crate::BoxTree;
+ use crate::context::LayoutContext;
+@@ -281,7 +282,16 @@ impl<'dom> DomTraversal<ServoDangerousStyleElement<'dom>> for RecalcStyle<'_> {
+         // also differ from the one in the serialized SVG.
+         if is_svg_element && let Some(style) = element_data.styles.get_primary() {
+             let change = old_svg_style.map_or(SVGStyleChange::all(), |old_style| {
+-                svg_style_change(&old_style, style)
++                let mut change = svg_style_change(&old_style, style);
++                // A paint in the referenced subtree can change without changing the
++                // computed fill or stroke of the `use` element itself.
++                if layout_element.local_name() == &local_name!("use") &&
++                    old_style.custom_properties().inherited !=
++                        style.custom_properties().inherited
++                {
++                    change.insert(SVGStyleChange::INHERITED);
++                }
++                change
+             });
+             if !change.is_empty() {
+                 self.context
+diff --git a/components/script/dom/svg/drawnstyle.rs b/components/script/dom/svg/drawnstyle.rs
+index 72feafb0f8955f1c61eccc6f2d43bf7e2fed788d..819d4f4952bc2418eea7751851f39d93fb2e2614 100644
+--- a/components/script/dom/svg/drawnstyle.rs
++++ b/components/script/dom/svg/drawnstyle.rs
+@@ -15,7 +15,9 @@ use smallvec::SmallVec;
+ use style::color::AbsoluteColor;
+ use style::computed_value_flags::ComputedValueFlags;
+ use style::computed_values::font_variant_caps::T as FontVariantCaps;
+-use style::properties::{CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclarationId};
++use style::properties::{
++    CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclaration, PropertyDeclarationId,
++};
+ use style::rule_tree::CascadeOrigin;
+ use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{
+@@ -147,6 +149,8 @@ const LENGTH_ATTRIBUTES: [&str; 22] = [
+ #[derive(Clone, Copy, PartialEq)]
+ enum Source {
+     Style,
++    /// A declaration whose computed value can depend on the custom properties of a `use`.
++    Variable,
+     /// The parent in the image, which can be a `use` element.
+     Parent,
+     /// The copy already has an attribute that the renderer can read.
+@@ -207,6 +211,9 @@ fn declared_properties(element: &Element, style: &ComputedValues) -> Declared {
+                 None if origin == CascadeOrigin::PresHints && has_plain_attribute(element, id) => {
+                     Source::Attribute
+                 },
++                None if matches!(declaration, PropertyDeclaration::WithVariables(_)) => {
++                    Source::Variable
++                },
+                 _ => Source::Style,
+             };
+             declared.push((id, from));
+@@ -215,6 +222,17 @@ fn declared_properties(element: &Element, style: &ComputedValues) -> Declared {
+     declared
+ }
+ 
++/// Only a winning declaration can change the paint of a copy.
++pub(super) fn has_variable_paint(element: &Element) -> bool {
++    element.style_without_reflow().is_some_and(|style| {
++        declared_properties(element, &style)
++            .iter()
++            .any(|(id, from)| {
++                *from == Source::Variable && matches!(id, LonghandId::Fill | LonghandId::Stroke)
++            })
++    })
++}
++
+ /// The renderer reads only the legacy forms of a color.
+ fn absolute_color(color: AbsoluteColor) -> String {
+     color.into_srgb_legacy().to_css_string()
+@@ -532,7 +550,7 @@ pub(super) fn drawn_declarations(
+             continue;
+         }
+         let value = match from {
+-            Source::Style => {
++            Source::Style | Source::Variable => {
+                 let name = LocalName::from(drawn_name(id));
+                 let value = drawn_value(style, id);
+                 // An inherited `currentColor` can stand for the color of the parent.
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 96f8b88ee8cfeed3183c8912686f9c294e04cfbe..9dac1f552f9833b5a6f341cb6d2a1132bf61a4e1 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -85,7 +85,9 @@ use crate::dom::nodelist::NodeList;
+ use crate::dom::svg::animation::{
+     AnimationSet, override_image_style, override_image_transform, set_image_transform,
+ };
+-use crate::dom::svg::drawnstyle::{apply_drawn_style, apply_relative_lengths, drawn_declarations};
++use crate::dom::svg::drawnstyle::{
++    apply_drawn_style, apply_relative_lengths, drawn_declarations, has_variable_paint,
++};
+ use crate::dom::svg::geometry::{Overlap, layout_view_box};
+ use crate::dom::svg::layers::Layer;
+ use crate::dom::svg::outline::Outline;
+@@ -844,7 +846,7 @@ impl SVGSVGElement {
+                             use_styles.iter().find(|(other, _)| **other == *element)
+                         {
+                             let copy =
+-                                self.copy_animated_target(cx, element, style, root_node, &clones);
++                                self.copy_styled_target(cx, element, style, root_node, &clones);
+                             clones.extend(copy);
+                         }
+                     },
+@@ -1024,11 +1026,12 @@ impl SVGSVGElement {
+         Some((DomRoot::from_ref(copy.upcast()), element))
+     }
+ 
+-    /// The target of a `use` element inherits from that element, so its animations can start from
+-    /// other values there. If they do, return a copy of the target with those values, which the
+-    /// `use` element then refers to.
++    /// The target inherits from the `use` element. Its animations can start from other values
++    /// and its paints can depend on different custom properties. Give it a separate copy only
++    /// when the resulting declarations differ.
++    /// <https://svgwg.org/svg2-draft/struct.html#UseStyleInheritance>
+     /// <https://svgwg.org/svg2-draft/struct.html#UseAnimations>
+-    fn copy_animated_target(
++    fn copy_styled_target(
+         &self,
+         cx: &mut JSContext,
+         use_element: &Element,
+@@ -1047,14 +1050,22 @@ impl SVGSVGElement {
+                 .upcast::<Node>()
+                 .traverse_preorder(ShadowIncluding::No)
+         };
++        if !target.is_svg_element() {
++            return None;
++        }
++        let different_properties = target
++            .upcast::<Node>()
++            .GetParentElement()
++            .and_then(|parent| parent.style_without_reflow())
++            .is_some_and(|parent| {
++                parent.custom_properties().inherited != use_style.custom_properties().inherited
++            });
+         let animations = document.animation_manager().sets();
+-        if !target.is_svg_element() ||
+-            !originals().any(|node| {
+-                animations.has_active_animations_or_transitions(
+-                    &AnimationSetKey::new_for_non_pseudo(node.to_opaque()),
+-                )
+-            })
+-        {
++        if !originals().any(|node| {
++            animations.has_active_animations_or_transitions(&AnimationSetKey::new_for_non_pseudo(
++                node.to_opaque(),
++            )) || different_properties && node.downcast::<Element>().is_some_and(has_variable_paint)
++        }) {
+             return None;
+         }
+ 
