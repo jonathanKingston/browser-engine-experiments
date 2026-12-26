@@ -82,3 +82,38 @@ WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css
 | `scroll-marker-in-display-none-column-crash.html` | 4 | 2 | 4 |
 | `moveBefore-range-iframe-crash.html` | 1 | 5 | 3 |
 | `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 |
+
+## Timings
+
+Medians in ms over eight paired rounds on a 4-core Linux container. The first two kinds of page have 2,000 sections in a float, which are laid out to measure them. The others have 8,000 sections. The [results](../bench/compare/measuredlayouts) have every round. The interval is for before/both.
+
+| Page | Change | Before | `measuredlayouts` | Both | Ratio (95% interval) |
+|---|---|---:|---:|---:|---|
+| Grids with baselines | Append a section | 4.92 | 4.8 | 5.06 | 0.983 (0.952–1.01) |
+| Grids with baselines | Change the first text | 3.67 | 3.67 | 3.77 | 0.963 (0.956–0.992) |
+| Grids with baselines | Change the last text | 3.65 | 3.67 | 3.75 | 0.969 (0.948–1.01) |
+| Grids with baselines | Change a padding | 3.8 | 3.83 | 3.94 | 0.954 (0.941–1.01) |
+| Grids with baselines | Change `justify-items` on the float | 4.09 | 4.12 | 4.16 | 0.996 (0.944–1.04) |
+| Vertical text | Append a section | 2.12 | 2.13 | 2.15 | 0.995 (0.949–1.02) |
+| Vertical text | Change the first text | 1.02 | 1.02 | 1.04 | 0.99 (0.917–1.06) |
+| Vertical text | Change the last text | 1.01 | 1 | 0.995 | 1.02 (0.961–1.02) |
+| Vertical text | Change a padding | 1.77 | 1.74 | 1.75 | 1 (0.94–1.02) |
+| Vertical text | Change `justify-items` on the float | 18.1 | 18.4 | 17.8 | 0.989 (0.946–1.04) |
+| Plain | Append a section | 3.21 | 3.2 | 3.2 | 1.01 (0.937–1.07) |
+| Plain | Change the first text | 2.05 | 2.05 | 2.05 | 0.998 (0.995–1.01) |
+| Plain | Change the last text | 2.05 | 2.04 | 2.04 | 1.01 (0.985–1.02) |
+| Plain | Change a padding | 3.7 | 3.61 | 3.55 | 1.03 (0.969–1.06) |
+| `flow-root` | Append a section | 11.8 | 11.6 | 12.5 | 0.95 (0.886–0.994) |
+| `flow-root` | Change the last text | 10.4 | 10.4 | 10.6 | 0.984 (0.905–1) |
+| `flow-root` | Change a padding | 10.9 | 11.2 | 11 | 0.992 (0.903–0.997) |
+| A float at the top | Append a section | 8.8 | 9 | 8.39 | 1.03 (1–1.14) |
+| A float at the top | Change the first text | 2.15 | 2.19 | 2.12 | 1.03 (0.995–1.07) |
+| A float at the top | Change the last text | 2.06 | 2.13 | 2.05 | 1.01 (0.986–1.03) |
+| A float at the top | Change a padding | 4.21 | 4.62 | 4.23 | 1.05 (0.968–1.13) |
+
+What may cost more:
+
+- With both entries, a text change in the grids with baselines takes 3.77 ms instead of 3.67, and an append of a `flow-root` section 12.5 ms instead of 11.8. With only `measuredlayouts` neither differs clearly.
+- Peak memory is 1 to 2% higher on all pages, which is the program file. A copy of the program from before both entries also has 106 MB of its file in memory instead of 102 on an empty page. Other memory is the same.
+
+Building all boxes of 2,000 sections again shows no clear difference. Speedometer 3 over five rounds has a geometric mean of 1.003 for before/`measuredlayouts` and 0.997 for `measuredlayouts`/both. No suite takes clearly longer by more than 1% from before to both.
