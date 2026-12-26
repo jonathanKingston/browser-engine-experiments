@@ -1,0 +1,364 @@
+Subject: [PATCH] net: resend requests that an HTTP/2 server did not process
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 37c70fbd546becc353f510d9175f74e8afb6a450..45c92c80dfc8caaf62943ec1cd07e6bd751d67d0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10035,6 +10035,7 @@ dependencies = [
+  "futures",
+  "futures-core",
+  "futures-util",
++ "h2",
+  "h3",
+  "headers",
+  "http",
+diff --git a/Cargo.toml b/Cargo.toml
+index 99c3bd3f9b7bea20dc11567e7a0d6b9ed652e07a..f528d53890f26573e7fd0abf38b97218d8bd12e3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -119,6 +119,7 @@ gstreamer-sdp = "0.25"
+ gstreamer-sys = "0.25"
+ gstreamer-video = { version = "0.25", features = ["v1_18"] }
+ gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
++h2 = "0.4"
+ half = "2"
+ h3 = { version = "=0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+ hashlink = "0.11"
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index 53ae89f597472385322cbf359e835afb6b82c2c2..73c4c55b4c1c8bef4d0416a873a561b8adde3e68 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -43,6 +43,7 @@ fonts = { workspace = true }
+ futures = { workspace = true, features = ["std"] }
+ futures-core = { workspace = true }
+ futures-util = { workspace = true }
++h2 = { workspace = true }
+ h3 = { workspace = true, optional = true }
+ headers = { workspace = true }
+ http = { workspace = true }
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 8fa6787702cf7d7b1b0129f1a7b3de4e8efbf268..7ff407f8c71edb74b4a0fef507cdc1c18fe46da1 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashSet;
++use std::error::Error;
+ use std::iter::FromIterator;
+ use std::pin::Pin;
+ use std::str::FromStr;
+@@ -35,9 +36,10 @@ use http::{HeaderMap, Method, Request as HyperRequest, StatusCode, Version};
+ use http_body_util::combinators::BoxBody;
+ use http_body_util::{BodyExt, Full};
+ use hyper::Response as HyperResponse;
+-use hyper::body::{Bytes, Frame};
++use hyper::body::{Bytes, Frame, Incoming};
+ use hyper::ext::{HeaderCaseMap, LowStatusCode, ReasonPhrase, on_informational};
+ use hyper::header::{CONNECTION, HeaderName, TRANSFER_ENCODING};
++use hyper_util::client::legacy::Error as HyperError;
+ use ipc_channel::IpcError;
+ use ipc_channel::ipc::{self, IpcSender};
+ use ipc_channel::router::ROUTER;
+@@ -92,7 +94,7 @@ use uuid::Uuid;
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::connector::{
+-    CertificateErrorOverrideManager, ResponseStartTime, ServoClient, TlsHandshakeInfo,
++    BoxedBody, CertificateErrorOverrideManager, ResponseStartTime, ServoClient, TlsHandshakeInfo,
+     create_tls_config,
+ };
+ use crate::cookie::ServoCookie;
+@@ -593,6 +595,70 @@ fn combine_values(headers: &HeaderMap) -> HeaderMap {
+ 
+ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
+ 
++/// The number of times to send a request again after the server closed its connection.
++const MAX_CLOSED_CONNECTION_RETRIES: usize = 3;
++
++/// Whether an HTTP/2 server closed the connection or refused the stream without processing the
++/// request. Servers close connections after a number of requests or some idle time, and expect
++/// clients to send these requests again on a new connection. If the server may have processed the
++/// request, `h2` reports an I/O error instead.
++///
++/// <https://httpwg.org/specs/rfc9113.html#Reliability>
++fn is_retryable_http2_error(error: &HyperError) -> bool {
++    let mut source = error.source();
++    while let Some(error) = source {
++        // Hyper reports requests that it never sent this way.
++        if error
++            .downcast_ref::<hyper::Error>()
++            .is_some_and(hyper::Error::is_canceled)
++        {
++            return true;
++        }
++        if let Some(error) = error.downcast_ref::<h2::Error>() {
++            return error.is_remote() &&
++                ((error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR)) ||
++                    (error.is_reset() &&
++                        error.reason() == Some(h2::Reason::REFUSED_STREAM)));
++        }
++        source = error.source();
++    }
++    false
++}
++
++/// Send a request. If `can_retry` is set, the request has no body, and is sent again when an
++/// HTTP/2 server closes the connection without processing it.
++async fn send_request(
++    client: &ServoClient,
++    request: HyperRequest<BoxedBody>,
++    can_retry: bool,
++) -> Result<HyperResponse<Incoming>, HyperError> {
++    if !can_retry {
++        return client.request(request).await;
++    }
++    let (parts, body) = request.into_parts();
++    let mut body = Some(body);
++    let mut retries = 0;
++    loop {
++        let body = body.take().unwrap_or_else(|| {
++            http_body_util::Empty::new()
++                .map_err(|_| unreachable!())
++                .boxed()
++        });
++        match client
++            .request(HyperRequest::from_parts(parts.clone(), body))
++            .await
++        {
++            Err(error)
++                if retries < MAX_CLOSED_CONNECTION_RETRIES && is_retryable_http2_error(&error) =>
++            {
++                debug!("Sending the request again after {error:?}");
++                retries += 1;
++            },
++            result => return result,
++        }
++    }
++}
++
+ #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
+ /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
+ async fn obtain_response(
+@@ -637,6 +703,7 @@ async fn obtain_response(
+     // https://url.spec.whatwg.org/#percent-encoded-bytes
+     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
+ 
++    let has_body = body_sender.is_some();
+     let request = if let Some(chunk_requester) = body_sender {
+         let (sink, stream) = if source_is_null {
+             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+@@ -782,8 +849,9 @@ async fn obtain_response(
+         .timing_info
+         .set_attribute(ResourceAttribute::RequestStart);
+ 
+-    let client_future = client
+-        .request(request)
++    // The body can only be sent once.
++    let can_retry = !has_body;
++    let client_future = send_request(client, request, can_retry)
+         .and_then(move |res| {
+             // TODO(#21271) response_start: immediately after receiving first byte of response
+             #[cfg(feature = "devtools")]
+diff --git a/components/net/tests/http2_connection.rs b/components/net/tests/http2_connection.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d15aa41cdea4ac07e851b0be065539ef68712a57
+--- /dev/null
++++ b/components/net/tests/http2_connection.rs
+@@ -0,0 +1,184 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use h2::Reason;
++use http::{Method, Response as HttpResponse};
++use net::async_runtime::{spawn_blocking_task, spawn_task};
++use net::test_util::{create_generic_embedder_proxy, make_ssl_acceptor};
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{Referrer, RequestBuilder, create_request_body_with_content};
++use net_traits::response::Response;
++use servo_base::id::TEST_WEBVIEW_ID;
++use servo_url::ServoUrl;
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use tokio::net::TcpListener;
++
++use crate::{fetch_with_context, new_fetch_context};
++
++const PREFACE_LENGTH: usize = 24;
++const FRAME_HEADER_LENGTH: usize = 9;
++const HEADERS_FRAME: u8 = 1;
++
++/// How the server treats a request that it does not answer.
++#[derive(Clone, Copy)]
++enum Failure {
++    /// Close the connection, and say which was the last stream that the server processed.
++    CloseConnection {
++        last_stream: u32,
++        reason: Reason,
++    },
++    ResetStream(Reason),
++}
++
++/// Wait for a request, and close the connection. The server in `h2` can't be used for this, as
++/// it always says that it processed the request.
++async fn close_after_request<S>(mut stream: S, last_stream: u32, reason: Reason)
++where
++    S: AsyncRead + AsyncWrite + Unpin,
++{
++    let mut buffer = vec![0; PREFACE_LENGTH];
++    stream.read_exact(&mut buffer).await.unwrap();
++    loop {
++        let mut header = [0; FRAME_HEADER_LENGTH];
++        stream.read_exact(&mut header).await.unwrap();
++        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
++        buffer.resize(length as usize, 0);
++        stream.read_exact(&mut buffer).await.unwrap();
++        if header[3] == HEADERS_FRAME {
++            break;
++        }
++    }
++    // An empty SETTINGS frame, and the header of a GOAWAY frame.
++    let mut frames = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
++    frames.extend([0, 0, 8, 7, 0, 0, 0, 0, 0]);
++    frames.extend(last_stream.to_be_bytes());
++    frames.extend(u32::from(reason).to_be_bytes());
++    stream.write_all(&frames).await.unwrap();
++    let _ = stream.shutdown().await;
++}
++
++/// Fetch from an HTTP/2 server that does not answer the first `failures` requests. Returns the
++/// response, and the number of requests that the server received.
++fn fetch_with_failures(method: Method, failure: Failure, failures: usize) -> (Response, usize) {
++    // This starts the async runtime.
++    let _ = create_generic_embedder_proxy::<()>();
++    let (acceptor, certificates) = make_ssl_acceptor(vec![b"h2".to_vec()]);
++    let listener = spawn_blocking_task(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
++    let url = format!(
++        "https://localhost:{}/",
++        listener.local_addr().unwrap().port()
++    );
++    let url = ServoUrl::parse(&url).unwrap();
++    let requests = Arc::new(AtomicUsize::new(0));
++    let received = requests.clone();
++
++    spawn_task(async move {
++        loop {
++            let (stream, _) = listener.accept().await.unwrap();
++            let stream = acceptor.accept(stream).await.unwrap();
++            if let Failure::CloseConnection {
++                last_stream,
++                reason,
++            } = failure &&
++                received.load(Ordering::SeqCst) < failures
++            {
++                close_after_request(stream, last_stream, reason).await;
++                received.fetch_add(1, Ordering::SeqCst);
++                continue;
++            }
++            let mut connection = h2::server::handshake(stream).await.unwrap();
++            let received = received.clone();
++            spawn_task(async move {
++                while let Some(Ok((_request, mut respond))) = connection.accept().await {
++                    let count = received.fetch_add(1, Ordering::SeqCst);
++                    match failure {
++                        Failure::ResetStream(reason) if count < failures => {
++                            respond.send_reset(reason);
++                        },
++                        _ => {
++                            let _ = respond.send_response(HttpResponse::new(()), true);
++                        },
++                    }
++                }
++            });
++        }
++    });
++
++    let mut context = new_fetch_context(None, None, None);
++    for certificate in &certificates {
++        context.state.override_manager.add_override(certificate);
++    }
++    let body =
++        (method == Method::POST).then(|| create_request_body_with_content("body".to_owned()));
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::new(url.clone(), None),
++        Referrer::NoReferrer,
++    )
++    .method(method)
++    .body(body)
++    .origin(url.origin())
++    .policy_container(Default::default())
++    .build();
++    let response = fetch_with_context(request, &mut context);
++    (response, requests.load(Ordering::SeqCst))
++}
++
++/// The server closes the connection before it processes the request, which is in stream 1.
++const UNPROCESSED: Failure = Failure::CloseConnection {
++    last_stream: 0,
++    reason: Reason::NO_ERROR,
++};
++
++#[test]
++fn test_request_is_sent_again_after_http2_connection_closes() {
++    let (response, requests) = fetch_with_failures(Method::GET, UNPROCESSED, 1);
++    assert!(!response.is_network_error());
++    assert_eq!(requests, 2);
++}
++
++#[test]
++fn test_request_is_sent_again_after_http2_stream_is_refused() {
++    let failure = Failure::ResetStream(Reason::REFUSED_STREAM);
++    let (response, requests) = fetch_with_failures(Method::GET, failure, 1);
++    assert!(!response.is_network_error());
++    assert_eq!(requests, 2);
++}
++
++#[test]
++fn test_request_is_not_sent_again_without_end() {
++    let (response, requests) = fetch_with_failures(Method::GET, UNPROCESSED, usize::MAX);
++    assert!(response.is_network_error());
++    assert_eq!(requests, 4);
++}
++
++#[test]
++fn test_request_is_not_sent_again_after_other_http2_failures() {
++    for failure in [
++        // The server may have processed this request.
++        Failure::CloseConnection {
++            last_stream: 1,
++            reason: Reason::NO_ERROR,
++        },
++        Failure::CloseConnection {
++            last_stream: 0,
++            reason: Reason::ENHANCE_YOUR_CALM,
++        },
++        Failure::ResetStream(Reason::INTERNAL_ERROR),
++    ] {
++        let (response, requests) = fetch_with_failures(Method::GET, failure, 1);
++        assert!(response.is_network_error());
++        assert_eq!(requests, 1);
++    }
++}
++
++#[test]
++fn test_request_with_body_is_not_sent_again_after_http2_connection_closes() {
++    let (response, requests) = fetch_with_failures(Method::POST, UNPROCESSED, 1);
++    assert!(response.is_network_error());
++    assert_eq!(requests, 1);
++}
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index 506f40e6942974fe968f3a0f5790b97eba2acede..339b5d9786454a04c7a478f4ba765ddfdd4f5ef1 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -19,6 +19,7 @@ fn fetch(request: Request, dc: Option<Sender<DevtoolsControlMsg>>) -> Response {
+ mod file_loader;
+ mod filemanager_thread;
+ mod hsts;
++mod http2_connection;
+ mod http_cache;
+ mod http_loader;
+ mod image_cache;
