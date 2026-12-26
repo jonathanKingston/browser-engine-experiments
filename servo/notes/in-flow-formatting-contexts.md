@@ -58,6 +58,19 @@ Medians in ms over eight paired rounds, for 8,000 sections with `display: flow-r
 
 No change on the pages with other sections is clearly slower or faster, but the intervals are wide: several reach 0.65, and changing the last text with a float beside all sections reaches 1.78. Building all boxes again takes about the same time, with and without formatting contexts.
 
-Loading the page for that, which only has an empty element until the timings start, took longer in those rounds. Over 30 more rounds the load event comes at 65.3 ms instead of 62 (0.961, 0.888–1) with formatting contexts and at 64.3 instead of 62.9 (0.983, 0.958–1.01) without. The first frame is slower beyond its interval on both: 69.4 instead of 64.5 (0.932, 0.89–0.99) and 69.7 instead of 65.5 (0.982, 0.913–0.998). The two pages are the same until then and have almost nothing to keep, so the cause isn't known. Building the boxes takes the same time in these rounds too.
+Loading the page for that, which only has an empty element until the timings start, took longer in those rounds. Over 30 more rounds the load event comes at 65.3 ms instead of 62 (0.961, 0.888–1) with formatting contexts and at 64.3 instead of 62.9 (0.983, 0.958–1.01) without. The first frame is slower beyond its interval on both: 69.4 instead of 64.5 (0.932, 0.89–0.99) and 69.7 instead of 65.5 (0.982, 0.913–0.998). That comes from the setup, not from this entry. In 30 more rounds, each build also ran against an exact copy of itself, and before against after for both copies:
+
+| Compared | Load event, ratio (95% interval) | First frame, ratio (95% interval) |
+|---|---|---|
+| Before and its copy, without formatting contexts | 1.04 (1.01–1.07) | 1.04 (0.982–1.14) |
+| After and its copy, without | 1.04 (1.01–1.17) | 1.03 (0.996–1.11) |
+| Before and after, without | 1.03 (0.988–1.04) | 1.03 (0.977–1.09) |
+| The two copies, without | 1.02 (0.98–1.06) | 1.03 (0.978–1.1) |
+| Before and its copy, with | 1.01 (0.98–1.06) | 1.04 (0.975–1.1) |
+| After and its copy, with | 1.02 (0.974–1.06) | 1.04 (0.98–1.13) |
+| Before and after, with | 0.994 (0.955–1.03) | 0.988 (0.95–1.06) |
+| The two copies, with | 1.01 (0.951–1.04) | 0.985 (0.95–1.02) |
+
+The same program differs from its copy by up to 4%, beyond the interval for the load event without formatting contexts, and before and after don't differ clearly. Building the boxes takes the same time in these rounds too.
 
 Speedometer 3 over five rounds has a geometric mean of 1.005 for before/after across 32 suites, which range from 0.91 to 1.115. No suite is slower beyond its interval.
