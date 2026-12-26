@@ -1036,3 +1036,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [closingwindowgroups](focused/closingwindowgroups.json.gz) on `processlocaldelivery` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [remotecloseauth](focused/remotecloseauth.json.gz) on `closingwindowgroups` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [selecttextrestore](focused/selecttextrestore.json.gz) on `remotecloseauth` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [popupopener](focused/popupopener.json.gz) | 792 / 1,134 (69.84%) | 798 / 1,134 (70.37%) | 6 | 0 | 2 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |

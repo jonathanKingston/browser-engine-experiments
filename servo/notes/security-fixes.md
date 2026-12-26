@@ -7,6 +7,11 @@ from that first endpoint, where the stages were 3178 to 3184. The final stage is
 Servo tree `823fa512`, with 28 pinned sources. The Blitz `counterbytes` fix is
 also included in its normal default replay series after `panics`.
 
+Stage 3192, `popupopener`, was added after five sixths of a full WPT run of the seven. Reusing a named window could
+make a popup its own opener, and reading `opener` from a document that was already gone gave null.
+Three pages failed, and pass again. The window closing and familiarity checks still pass, 26 of 26
+and 9 of 9.
+
 The fresh Servo pair passes all 1,552 candidate custom assertions: 330 gains from
 1,222 baseline passes, with no lost pass or missing outcome. Both builds and Crown
 checks pass. Native sanitizer validation remains a separate gate; no complete
