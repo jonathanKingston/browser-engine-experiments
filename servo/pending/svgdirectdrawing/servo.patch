@@ -461,12 +461,88 @@ index 9ecb6b039..15e35be3f 100644
                              showing_broken_image_icon: false,
                              url: None,
                              load_time: None,
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index dd8d51adf..7e776d262 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -8,6 +8,7 @@ use std::cell::OnceCell;
+ use std::cmp::Ordering;
+ use std::rc::Rc;
+ 
++use bitflags::bitflags;
+ use html5ever::{LocalName, local_name, ns};
+ use indexmap::IndexMap;
+ use js::context::{JSContext, NoGC};
+@@ -975,6 +976,20 @@ impl AnimationSet {
+     }
+ }
+ 
++bitflags! {
++    /// What animations change about an element.
++    #[derive(Clone, Copy, PartialEq)]
++    pub(super) struct AnimatedParts: u8 {
++        /// The computed style has these.
++        const STYLE = 1;
++        const TRANSFORM = 1 << 1;
++        /// Attributes with one length.
++        const LENGTHS = 1 << 2;
++        const OTHER = 1 << 3;
++        const MOTION = 1 << 4;
++    }
++}
++
+ /// Resolve the animated lengths of a target to user units.
+ fn animated_lengths(
+     attributes: &AnimatedAttributes,
+@@ -1000,7 +1015,7 @@ impl SVGSVGElement {
+     /// Script can query computed style before the next frame. Refresh the
+     /// shared sample after a seek or instance change, including while paused.
+     /// Event dispatch remains the responsibility of the clock transition.
+-    pub(super) fn refresh_animation_sample(&self, no_gc: &NoGC) {
++    pub(crate) fn refresh_animation_sample(&self, no_gc: &NoGC) {
+         if let Some(set) = self.animations().borrow_mut().as_mut() {
+             set.sample(self, no_gc, self.animation_time(), None);
+         }
+@@ -1203,6 +1218,33 @@ impl SVGSVGElement {
+                 .is_some_and(|values| values.iter().any(|value| &*value.name == id.name()))
+     }
+ 
++    /// What animations change about an element in the current sample.
++    pub(super) fn animated_parts(&self, no_gc: &NoGC, target: &SVGElement) -> AnimatedParts {
++        let mut slot = self.animations().borrow_mut();
++        let Some(set) = slot.as_mut() else {
++            return AnimatedParts::empty();
++        };
++        set.sample(self, no_gc, self.animation_time(), None);
++        let target = Dom::from_ref(target);
++        let mut parts = AnimatedParts::empty();
++        if set.styles.contains_key(&target) {
++            parts |= AnimatedParts::STYLE;
++        }
++        if set.motions.contains_key(&target) {
++            parts |= AnimatedParts::MOTION;
++        }
++        for value in set.attributes.get(&target).into_iter().flatten() {
++            parts |= match (&value.value, &*value.name) {
++                // These are in the style too.
++                (AttributeValue::TransformList(_), "transform") => AnimatedParts::TRANSFORM,
++                (AttributeValue::Text(_), "class") => AnimatedParts::STYLE,
++                (AttributeValue::Length(_), _) => AnimatedParts::LENGTHS,
++                _ => AnimatedParts::OTHER,
++            };
++        }
++        parts
++    }
++
+     /// Copy only the target's animated coordinates before a geometry
+     /// query, which may in turn need to resolve a percentage against layout.
+     pub(super) fn geometry_lengths(
 diff --git a/components/script/dom/svg/direct.rs b/components/script/dom/svg/direct.rs
 new file mode 100644
-index 000000000..509338565
+index 000000000..2df826b9b
 --- /dev/null
 +++ b/components/script/dom/svg/direct.rs
-@@ -0,0 +1,1580 @@
+@@ -0,0 +1,2378 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -476,9 +552,11 @@ index 000000000..509338565
 +//! This is behind `layout_svg_direct_drawing_enabled`. Each element that draws something becomes a
 +//! [`Paint`], which stays until the element changes. Shapes with plain colors are paths. The SVG
 +//! renderer still draws text, images, gradients and patterns, each from a document of its own.
++//! It also draws whole elements with effects like filters and masks. Their documents are parts of
++//! the copy that the serialized image would be made from.
 +//!
-+//! WebRender has no paths, so the elements are drawn into images. An element that has changed
-+//! before gets an image of its own, and what is between two of those shares one. A change then
++//! WebRender has no paths, so the elements are drawn into images. An element that changes
++//! more than once gets an image of its own, and what is between two of those shares one. A change then
 +//! only draws the changed element again, or nothing if only its opacity is new.
 +//!
 +//! Script makes a list of what to draw after layout, once the styles and sizes are known. The
@@ -486,17 +564,19 @@ index 000000000..509338565
 +//!
 +//! An SVG that uses anything else falls back to the serialized image.
 +
++use std::borrow::Cow;
 +use std::collections::hash_map::DefaultHasher;
 +use std::fmt::Write as _;
 +use std::hash::{Hash, Hasher};
 +use std::sync::Arc;
 +
-+use html5ever::{local_name, ns};
-+use js::context::JSContext;
++use html5ever::{QualName, local_name, ns};
++use js::context::{JSContext, NoGC};
 +use kurbo::{Affine, Rect};
 +use layout_api::{SVGDirectDrawing, SVGDirectImage};
 +use paint_api::{CrossProcessPaintApi, SerializableImageData};
 +use parking_lot::Mutex;
++use percent_encoding::percent_decode_str;
 +use resvg::{tiny_skia, usvg};
 +use rustc_hash::{FxHashMap, FxHashSet};
 +use servo_arc::Arc as ServoArc;
@@ -513,7 +593,9 @@ index 000000000..509338565
 +use style::values::computed::{Image, Overflow, SVGPaint, ShapeRendering, VectorEffect};
 +use style::values::generics::basic_shape::FillRule;
 +use style::values::generics::svg::{SVGOpacity, SVGPaintKind};
++use style::values::generics::url::UrlOrNone;
 +use style_traits::ToCss;
++use stylo_atoms::Atom;
 +use webrender_api::units::DeviceIntSize;
 +use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
 +
@@ -521,12 +603,14 @@ index 000000000..509338565
 +use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 +use crate::dom::bindings::inheritance::Castable;
 +use crate::dom::bindings::root::DomRoot;
-+use crate::dom::element::Element;
++use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 +use crate::dom::iterators::ShadowIncluding;
 +use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeTraits};
-+use crate::dom::svg::animation::{override_image_style, override_image_transform};
++use crate::dom::svg::animation::{AnimatedParts, override_image_style, override_image_transform};
 +use crate::dom::svg::drawnstyle::{apply_drawn_style, fragment_reference};
++use crate::dom::svg::layers::is_isolated;
 +use crate::dom::svg::outline::Outline;
++use crate::dom::svg::resourcedocument::references;
 +use crate::dom::svg::svgaelement::SVGAElement;
 +use crate::dom::svg::svgelement::{SVGElement, transform_attribute};
 +use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
@@ -534,15 +618,22 @@ index 000000000..509338565
 +use crate::dom::svg::svggeometryelement::SVGGeometryElement;
 +use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 +use crate::dom::svg::svgimageelement::SVGImageElement;
++use crate::dom::svg::svgstyleelement::SVGStyleElement;
 +use crate::dom::svg::svgsvgelement::{
 +    RESOLVED_GEOMETRY_ATTRIBUTE, SVGSVGElement, has_svg_transform, svg_transform,
 +};
++use crate::dom::svg::svgswitchelement::SVGSwitchElement;
 +use crate::dom::svg::svgtextelement::SVGTextElement;
++use crate::dom::svg::svguseelement::SVGUseElement;
 +use crate::dom::text::Text;
 +use crate::dom::xmlserialization::serialize_node;
 +
 +/// The most elements with an image of their own. More of them share images again.
 +const MAX_CHANGING: usize = 64;
++
++/// How often an element has to change to get an image of its own. The first change can be the only
++/// one, and every image takes memory.
++const MIN_CHANGES: u8 = 2;
 +
 +/// How far the drawing can reach beyond the viewport on one side, in CSS pixels.
 +const MAX_OUTSET: f64 = 2000.;
@@ -573,6 +664,8 @@ index 000000000..509338565
 +        fill: Option<(tiny_skia::Color, tiny_skia::FillRule)>,
 +        stroke: Option<Stroke>,
 +        anti_alias: bool,
++        /// The zoom of the page, if the width of the stroke ignores all other transforms.
++        fixed_stroke: Option<f64>,
 +    },
 +    Document(Box<usvg::Tree>),
 +}
@@ -582,6 +675,38 @@ index 000000000..509338565
 +    id: u64,
 +    kind: PaintKind,
 +    bounds: Rect,
++    /// How far this reaches beyond the bounds, whatever the transform is.
++    margin: f64,
++}
++
++/// What a drawing depends on, apart from the element itself and its attributes.
++enum Dependencies {
++    None,
++    /// The other elements in the drawing.
++    Nodes {
++        ids: Vec<String>,
++        nodes: Vec<DependencyNode>,
++    },
++    /// It has to be made again to find out.
++    Unknown,
++}
++
++struct DependencyNode {
++    node: usize,
++    version: u64,
++    style: Option<ServoArc<ComputedValues>>,
++}
++
++impl PartialEq for DependencyNode {
++    fn eq(&self, other: &Self) -> bool {
++        self.node == other.node &&
++            self.version == other.version &&
++            match (&self.style, &other.style) {
++                (Some(a), Some(b)) => ServoArc::ptr_eq(a, b),
++                (None, None) => true,
++                _ => false,
++            }
++    }
 +}
 +
 +struct CachedElement {
@@ -590,13 +715,43 @@ index 000000000..509338565
 +    viewport: (f32, f32),
 +    source: Source,
 +    paint: Option<Arc<Paint>>,
-+    /// Whether the drawing can change without a change to this element.
-+    has_references: bool,
-+    /// What else changes the drawing.
++    dependencies: Dependencies,
++    /// Whether the renderer draws the element with everything in it.
++    is_whole: bool,
++    placement: Placement,
++    /// How often it has changed.
++    changes: u8,
++    last_change: u64,
++    drawing: u64,
++}
++
++/// What changes how an element looks without a new paint.
++#[derive(Clone, Copy, PartialEq)]
++struct Placement {
 +    transform: Affine,
 +    opacity: f32,
-+    changed: bool,
-+    drawing: u64,
++    /// A hash of the clip path.
++    clip: u64,
++}
++
++impl CachedElement {
++    fn note_change(&mut self, drawing: u64) {
++        // Everything that is new in one drawing is one change.
++        if self.last_change != drawing {
++            self.last_change = drawing;
++            self.changes = self.changes.saturating_add(1);
++        }
++    }
++
++    /// Note where the element is drawn now. Returns whether it changes often.
++    fn place(&mut self, placement: Placement, drawing: u64) -> bool {
++        if self.placement != placement {
++            self.note_change(drawing);
++        }
++        self.placement = placement;
++        self.drawing = drawing;
++        self.changes >= MIN_CHANGES
++    }
 +}
 +
 +/// What a [`Paint`] was made from.
@@ -605,6 +760,32 @@ index 000000000..509338565
 +    None,
 +    Shape(String),
 +    Document(String),
++}
++
++/// The content of an element, before the renderer reads any markup.
++struct Content {
++    source: Source,
++    shape: Option<Paint>,
++    /// The IDs of the elements that the markup has copies of.
++    ids: Option<Vec<String>>,
++}
++
++impl Content {
++    fn none() -> Self {
++        Self {
++            source: Source::None,
++            shape: None,
++            ids: None,
++        }
++    }
++
++    fn document((markup, ids): (String, Vec<String>)) -> Self {
++        Self {
++            source: Source::Document(markup),
++            shape: None,
++            ids: Some(ids),
++        }
++    }
 +}
 +
 +enum Item {
@@ -619,11 +800,18 @@ index 000000000..509338565
 +    },
 +}
 +
-+/// The viewports of the nested `svg` elements around an element.
++/// A clip path, or the viewport of a nested `svg` element.
 +struct Clip {
-+    rect: Rect,
-+    transform: Affine,
++    /// What is inside of any of these is visible.
++    shapes: Vec<ClipShape>,
 +    parent: Option<Arc<Clip>>,
++}
++
++struct ClipShape {
++    path: tiny_skia::Path,
++    rule: tiny_skia::FillRule,
++    transform: Affine,
++    anti_alias: bool,
 +}
 +
 +/// Something with an opacity that applies to it as a whole.
@@ -694,8 +882,26 @@ index 000000000..509338565
 +/// One walk over the elements.
 +struct Walk<'a> {
 +    root: &'a SVGSVGElement,
++    /// The same element, if it has animations.
++    animated_root: Option<&'a SVGSVGElement>,
++    viewport: (f32, f32),
++    zoom: f64,
++    copy: Option<StyledCopy>,
 +    state: &'a mut DirectState,
 +    segments: Vec<Segment>,
++}
++
++/// The ID that a reference in a URL stands for.
++fn decoded(reference: &str) -> Cow<'_, str> {
++    percent_decode_str(reference).decode_utf8_lossy()
++}
++
++/// The copy of the whole SVG that the serialized image would be made from.
++struct StyledCopy {
++    root: DomRoot<Node>,
++    /// The copies by the address of the original.
++    nodes: FxHashMap<usize, DomRoot<Node>>,
++    ids: FxHashMap<String, DomRoot<Element>>,
 +}
 +
 +fn sk_transform(transform: Affine) -> tiny_skia::Transform {
@@ -737,39 +943,103 @@ index 000000000..509338565
 +    Ok((color.alpha() > 0.).then_some(color))
 +}
 +
-+/// Refuse what neither this nor a document with only this element can draw.
-+fn check_style(style: &ComputedValues) -> Result<(), Unsupported> {
-+    let (svg, effects) = (style.get_svg(), style.get_effects());
-+    if !effects.filter.0.is_empty() {
-+        return Err("filter");
-+    }
++/// Whether the renderer has to draw an element with everything in it. Refuse what can't be drawn
++/// without what is below it.
++fn needs_whole(style: &ComputedValues) -> Result<bool, Unsupported> {
++    let effects = style.get_effects();
 +    if effects.mix_blend_mode != MixBlendMode::Normal {
 +        return Err("blend mode");
 +    }
-+    if !matches!(svg.clip_path, ClipPath::None) {
-+        return Err("clip-path");
++    Ok(!effects.filter.0.is_empty() ||
++        style
++            .get_svg()
++            .mask_image
++            .0
++            .iter()
++            .any(|image| !matches!(image, Image::None)))
++}
++
++fn has_clip_path(style: &ComputedValues) -> bool {
++    !matches!(style.get_svg().clip_path, ClipPath::None)
++}
++
++fn sk_rule(rule: FillRule) -> tiny_skia::FillRule {
++    match rule {
++        FillRule::Nonzero => tiny_skia::FillRule::Winding,
++        FillRule::Evenodd => tiny_skia::FillRule::EvenOdd,
 +    }
-+    if svg
-+        .mask_image
-+        .0
-+        .iter()
-+        .any(|image| !matches!(image, Image::None))
-+    {
-+        return Err("mask");
++}
++
++fn sk_rect_path(rect: Rect) -> Option<tiny_skia::Path> {
++    let rect = tiny_skia::Rect::from_ltrb(
++        rect.x0 as f32,
++        rect.y0 as f32,
++        rect.x1 as f32,
++        rect.y1 as f32,
++    )?;
++    Some(tiny_skia::PathBuilder::from_rect(rect))
++}
++
++/// The pixels of an image that something covers, if there are any.
++fn pixel_bounds(bounds: Option<Rect>, view: Affine, pixmap: &tiny_skia::Pixmap) -> Option<Rect> {
++    let area = Rect::new(0., 0., pixmap.width().into(), pixmap.height().into());
++    let bounds = view
++        .transform_rect_bbox(bounds?)
++        .inflate(1., 1.)
++        .expand()
++        .intersect(area);
++    (!bounds.is_zero_area()).then_some(bounds)
++}
++
++fn union_bounds<'a>(items: impl Iterator<Item = &'a Item>) -> Option<Rect> {
++    items
++        .filter_map(Item::bounds)
++        .reduce(|bounds, item| bounds.union(item))
++}
++
++/// Draw items into an image. What is next to each other and has the same clip is clipped
++/// together, so that nothing shows through at the edges.
++fn draw_items<'a>(
++    items: impl Iterator<Item = &'a Item>,
++    pixmap: &mut tiny_skia::Pixmap,
++    view: Affine,
++) {
++    let mut items = items.peekable();
++    while let Some(item) = items.next() {
++        let Some(clip) = item.clip() else {
++            item.draw(pixmap, view);
++            continue;
++        };
++        let mut run = vec![item];
++        while let Some(next) =
++            items.next_if(|next| next.clip().is_some_and(|other| Arc::ptr_eq(other, clip)))
++        {
++            run.push(next);
++        }
++        let Some(bounds) = pixel_bounds(union_bounds(run.iter().copied()), view, pixmap) else {
++            continue;
++        };
++        let (width, height) = (bounds.width() as u32, bounds.height() as u32);
++        let view = Affine::translate(-bounds.origin().to_vec2()) * view;
++        let Some(mut layer) = tiny_skia::Pixmap::new(width, height) else {
++            continue;
++        };
++        let Some(mask) = clip.mask(width, height, view) else {
++            continue;
++        };
++        for item in run {
++            item.draw(&mut layer, view);
++        }
++        layer.apply_mask(&mask);
++        pixmap.draw_pixmap(
++            bounds.x0 as i32,
++            bounds.y0 as i32,
++            layer.as_ref(),
++            &tiny_skia::PixmapPaint::default(),
++            tiny_skia::Transform::identity(),
++            None,
++        );
 +    }
-+    if svg.vector_effect != VectorEffect::none() {
-+        return Err("vector-effect");
-+    }
-+    if Outline::new(style).is_some() {
-+        return Err("outline");
-+    }
-+    if style
-+        .flags
-+        .contains(ComputedValueFlags::IS_RELEVANT_LINK_VISITED)
-+    {
-+        return Err("visited link");
-+    }
-+    Ok(())
 +}
 +
 +impl Item {
@@ -784,8 +1054,8 @@ index 000000000..509338565
 +                hash_affine(transform, hasher);
 +                let mut clip = clip.as_ref();
 +                while let Some(current) = clip {
-+                    hash_affine(&current.transform, hasher);
-+                    hash_rect(current.rect, hasher);
++                    current.shapes.len().hash(hasher);
++                    current.shapes.iter().for_each(|shape| shape.hash(hasher));
 +                    clip = current.parent.as_ref();
 +                }
 +            },
@@ -797,37 +1067,20 @@ index 000000000..509338565
 +        }
 +    }
 +
-+    /// Draw this into an image. `view` maps to its pixels.
++    fn clip(&self) -> Option<&Arc<Clip>> {
++        match self {
++            Item::Paint { clip, .. } => clip.as_ref(),
++            Item::Group { .. } => None,
++        }
++    }
++
++    /// Draw this into an image, without its clip. `view` maps to the pixels.
 +    fn draw(&self, pixmap: &mut tiny_skia::Pixmap, view: Affine) {
 +        match self {
 +            Item::Paint {
-+                paint,
-+                transform,
-+                clip,
-+            } => {
-+                let to_pixels = sk_transform(view * *transform);
-+                if let Some(clip) = clip {
-+                    let Some(mut layer) = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height())
-+                    else {
-+                        return;
-+                    };
-+                    paint.draw(&mut layer.as_mut(), to_pixels);
-+                    let mask = clip.mask(pixmap.width(), pixmap.height(), view);
-+                    pixmap.draw_pixmap(
-+                        0,
-+                        0,
-+                        layer.as_ref(),
-+                        &tiny_skia::PixmapPaint::default(),
-+                        tiny_skia::Transform::identity(),
-+                        mask.as_ref(),
-+                    );
-+                } else {
-+                    paint.draw(&mut pixmap.as_mut(), to_pixels);
-+                }
-+            },
-+            Item::Group { opacity, items } => {
-+                draw_group(items, *opacity, pixmap, view);
-+            },
++                paint, transform, ..
++            } => paint.draw(&mut pixmap.as_mut(), *transform, view),
++            Item::Group { opacity, items } => draw_group(items, *opacity, pixmap, view),
 +        }
 +    }
 +
@@ -838,7 +1091,7 @@ index 000000000..509338565
 +                transform,
 +                clip,
 +            } => {
-+                let bounds = transform.transform_rect_bbox(paint.bounds);
++                let bounds = paint.bounds_in(*transform);
 +                match clip {
 +                    Some(clip) => {
 +                        let bounds = bounds.intersect(clip.bounds());
@@ -847,32 +1100,17 @@ index 000000000..509338565
 +                    None => Some(bounds),
 +                }
 +            },
-+            Item::Group { items, .. } => items
-+                .iter()
-+                .filter_map(Item::bounds)
-+                .reduce(|bounds, item| bounds.union(item)),
++            Item::Group { items, .. } => union_bounds(items.iter()),
 +        }
 +    }
 +}
 +
 +fn draw_group(items: &[Item], opacity: f32, pixmap: &mut tiny_skia::Pixmap, view: Affine) {
 +    if opacity >= 1. {
-+        items.iter().for_each(|item| item.draw(pixmap, view));
++        draw_items(items.iter(), pixmap, view);
 +        return;
 +    }
-+    let area = Rect::new(0., 0., pixmap.width().into(), pixmap.height().into());
-+    let Some(bounds) = items
-+        .iter()
-+        .filter_map(Item::bounds)
-+        .reduce(|bounds, item| bounds.union(item))
-+        .map(|bounds| {
-+            view.transform_rect_bbox(bounds)
-+                .inflate(1., 1.)
-+                .expand()
-+                .intersect(area)
-+        })
-+        .filter(|bounds| !bounds.is_zero_area())
-+    else {
++    let Some(bounds) = pixel_bounds(union_bounds(items.iter()), view, pixmap) else {
 +        return;
 +    };
 +    let Some(mut layer) = tiny_skia::Pixmap::new(bounds.width() as u32, bounds.height() as u32)
@@ -880,9 +1118,7 @@ index 000000000..509338565
 +        return;
 +    };
 +    let layer_view = Affine::translate(-bounds.origin().to_vec2()) * view;
-+    items
-+        .iter()
-+        .for_each(|item| item.draw(&mut layer, layer_view));
++    draw_items(items.iter(), &mut layer, layer_view);
 +    pixmap.draw_pixmap(
 +        bounds.x0 as i32,
 +        bounds.y0 as i32,
@@ -908,21 +1144,74 @@ index 000000000..509338565
 +    }
 +}
 +
-+impl Clip {
++impl ClipShape {
++    fn hash(&self, hasher: &mut DefaultHasher) {
++        hash_affine(&self.transform, hasher);
++        (self.rule == tiny_skia::FillRule::EvenOdd, self.anti_alias).hash(hasher);
++        for verb in self.path.verbs() {
++            (*verb as u8).hash(hasher);
++        }
++        for point in self.path.points() {
++            (point.x.to_bits(), point.y.to_bits()).hash(hasher);
++        }
++    }
++
 +    fn bounds(&self) -> Rect {
-+        let bounds = self.transform.transform_rect_bbox(self.rect);
++        self.transform
++            .transform_rect_bbox(sk_bounds(self.path.bounds()))
++    }
++
++    /// Whether this is a rectangle with horizontal and vertical sides.
++    fn is_rect(&self) -> bool {
++        let [_, b, c, _, _, _] = self.transform.as_coeffs();
++        let points = self.path.points();
++        // Four points and five verbs are only possible if it is closed.
++        b == 0. &&
++            c == 0. &&
++            points.len() == 4 &&
++            self.path.verbs().len() == 5 &&
++            (0..4).all(|index| {
++                let (from, to) = (points[index], points[(index + 1) % 4]);
++                (from.x == to.x) != (from.y == to.y)
++            }) &&
++            points[0].x != points[2].x &&
++            points[0].y != points[2].y
++    }
++}
++
++impl Clip {
++    /// The viewport of a nested `svg` element.
++    fn viewport(rect: Rect, transform: Affine, parent: Option<Arc<Clip>>) -> Self {
++        let shape = sk_rect_path(rect).map(|path| ClipShape {
++            path,
++            rule: tiny_skia::FillRule::Winding,
++            transform,
++            anti_alias: true,
++        });
++        Self {
++            shapes: shape.into_iter().collect(),
++            parent,
++        }
++    }
++
++    fn bounds(&self) -> Rect {
++        let bounds = self
++            .shapes
++            .iter()
++            .map(ClipShape::bounds)
++            .reduce(|bounds, shape| bounds.union(shape))
++            .unwrap_or_default();
 +        match &self.parent {
 +            Some(parent) => bounds.intersect(parent.bounds()),
 +            None => bounds,
 +        }
 +    }
 +
++    /// Whether this surely leaves all of a rectangle visible.
 +    fn contains(&self, rect: Rect) -> bool {
-+        let [_, b, c, _, _, _] = self.transform.as_coeffs();
-+        let bounds = self.transform.transform_rect_bbox(self.rect);
-+        b == 0. &&
-+            c == 0. &&
-+            bounds.contains_rect(rect) &&
++        self.shapes
++            .iter()
++            .any(|shape| shape.is_rect() && shape.bounds().contains_rect(rect)) &&
 +            self.parent
 +                .as_ref()
 +                .is_none_or(|parent| parent.contains(rect))
@@ -930,41 +1219,37 @@ index 000000000..509338565
 +
 +    fn mask(&self, width: u32, height: u32, view: Affine) -> Option<tiny_skia::Mask> {
 +        let mut mask = tiny_skia::Mask::new(width, height)?;
-+        let mut clip = Some(self);
-+        let mut first = true;
-+        while let Some(current) = clip {
-+            let rect = tiny_skia::Rect::from_ltrb(
-+                current.rect.x0 as f32,
-+                current.rect.y0 as f32,
-+                current.rect.x1 as f32,
-+                current.rect.y1 as f32,
-+            );
-+            if let Some(rect) = rect {
-+                let path = tiny_skia::PathBuilder::from_rect(rect);
-+                let transform = sk_transform(view * current.transform);
-+                let rule = tiny_skia::FillRule::Winding;
-+                if first {
-+                    mask.fill_path(&path, rule, true, transform);
-+                } else {
-+                    mask.intersect_path(&path, rule, true, transform);
-+                }
-+                first = false;
++        for shape in &self.shapes {
++            let transform = sk_transform(view * shape.transform);
++            mask.fill_path(&shape.path, shape.rule, shape.anti_alias, transform);
++        }
++        if let Some(parent) = &self.parent {
++            let parent = parent.mask(width, height, view)?;
++            for (value, other) in mask.data_mut().iter_mut().zip(parent.data()) {
++                *value = ((u16::from(*value) * u16::from(*other) + 127) / 255) as u8;
 +            }
-+            clip = current.parent.as_deref();
 +        }
 +        Some(mask)
 +    }
 +}
 +
 +impl Paint {
++    fn bounds_in(&self, transform: Affine) -> Rect {
++        transform
++            .transform_rect_bbox(self.bounds)
++            .inflate(self.margin, self.margin)
++    }
++
 +    /// Like the SVG renderer draws it.
-+    fn draw(&self, pixmap: &mut tiny_skia::PixmapMut, transform: tiny_skia::Transform) {
++    fn draw(&self, pixmap: &mut tiny_skia::PixmapMut, to_page: Affine, view: Affine) {
++        let transform = sk_transform(view * to_page);
 +        match &self.kind {
 +            PaintKind::Shape {
 +                path,
 +                fill,
 +                stroke,
 +                anti_alias,
++                fixed_stroke,
 +            } => {
 +                let paint_with = |color| {
 +                    let mut paint = tiny_skia::Paint::default();
@@ -981,6 +1266,14 @@ index 000000000..509338565
 +                }
 +                if let Some(stroke) = stroke {
 +                    let paint = paint_with(stroke.color);
++                    if let Some(zoom) = fixed_stroke {
++                        let to_host = sk_transform(Affine::scale(1. / zoom) * to_page);
++                        if let Some(path) = path.clone().transform(to_host) {
++                            let transform = sk_transform(view * Affine::scale(*zoom));
++                            pixmap.stroke_path(&path, &paint, &stroke.stroke, transform, None);
++                        }
++                        return;
++                    }
 +                    pixmap.stroke_path(path, &paint, &stroke.stroke, transform, None);
 +                }
 +            },
@@ -1013,6 +1306,23 @@ index 000000000..509338565
 +        self.state.last_paint
 +    }
 +
++    fn animated_parts(&self, no_gc: &NoGC, element: &Element) -> AnimatedParts {
++        self.animated_root
++            .zip(element.downcast::<SVGElement>())
++            .map_or(AnimatedParts::empty(), |(root, element)| {
++                root.animated_parts(no_gc, element)
++            })
++    }
++
++    /// Whether some of a text is selected and looks different because of that.
++    fn is_selected(&self, text: &Text) -> bool {
++        self.root
++            .owner_document()
++            .selection()
++            .is_some_and(|selection| selection.visible_range_in_text(text).is_some()) &&
++            SVGSVGElement::has_selection_style(text)
++    }
++
 +    /// Add what the children of an element draw. In a `group`, everything goes into one unit.
 +    fn children(
 +        &mut self,
@@ -1021,122 +1331,291 @@ index 000000000..509338565
 +        space: &Space,
 +        mut group: Option<&mut Vec<Item>>,
 +    ) -> Result<(), Unsupported> {
++        if parent.is::<SVGSwitchElement>() {
++            let child = parent
++                .downcast::<SVGElement>()
++                .and_then(SVGElement::switch_child);
++            return match child {
++                Some(child) => self.child(cx, child.upcast(), space, group),
++                None => Ok(()),
++            };
++        }
 +        for node in parent.children() {
-+            let Some(element) = node.downcast::<SVGGraphicsElement>() else {
-+                continue;
-+            };
-+            let svg = element.upcast::<SVGElement>();
-+            let Some(style) = element.upcast::<Element>().style_without_reflow() else {
-+                continue;
-+            };
-+            if svg.is_never_rendered() ||
-+                !svg.passes_own_conditions() ||
-+                style.get_box().display.is_none()
-+            {
-+                continue;
-+            }
-+            check_style(&style)?;
-+            let is_contents = style.get_box().display.is_contents();
-+            let transform = element.local_transform(cx.no_gc(), Some(&style), None);
-+            if !transform.is_finite() {
-+                continue;
-+            }
-+            let mut inner = Space {
-+                transform: space.transform * transform,
-+                clip: space.clip.clone(),
-+            };
-+            let opacity = if is_contents {
-+                1.
-+            } else {
-+                style.get_effects().opacity
-+            };
++            self.child(cx, &node, space, group.as_deref_mut())?;
++        }
++        Ok(())
++    }
 +
-+            if let Some(foreign_object) = node.downcast::<SVGForeignObjectElement>() {
-+                if group.is_some() {
-+                    return Err("foreignObject in a group with opacity");
-+                }
-+                let bounds = element
-+                    .outlined_bounds(cx.no_gc(), &style)
-+                    .map(|bounds| inner.transform.transform_rect_bbox(bounds));
-+                self.segments.push(Segment {
-+                    after: Some(foreign_object.upcast::<Node>().to_opaque()),
-+                    bounds: bounds.map(|bounds| {
-+                        // Its content can overflow.
-+                        if style.get_box().overflow_x == Overflow::Visible {
-+                            Rect::new(-1e9, -1e9, 1e9, 1e9)
-+                        } else {
-+                            bounds
-+                        }
-+                    }),
-+                    units: Vec::new(),
-+                });
-+                continue;
-+            }
++    fn child(
++        &mut self,
++        cx: &mut JSContext,
++        node: &Node,
++        space: &Space,
++        mut group: Option<&mut Vec<Item>>,
++    ) -> Result<(), Unsupported> {
++        let Some(element) = node.downcast::<SVGGraphicsElement>() else {
++            return Ok(());
++        };
++        let svg = element.upcast::<SVGElement>();
++        let Some(style) = element.upcast::<Element>().style_without_reflow() else {
++            return Ok(());
++        };
++        if svg.is_never_rendered() ||
++            !svg.passes_own_conditions() ||
++            style.get_box().display.is_none()
++        {
++            return Ok(());
++        }
++        let transform = element.local_transform(cx.no_gc(), Some(&style), self.animated_root);
++        if !transform.is_finite() {
++            return Ok(());
++        }
++        let inner = Space {
++            transform: space.transform * transform,
++            clip: space.clip.clone(),
++        };
++        self.element(
++            cx,
++            element,
++            &style,
++            transform,
++            inner.clone(),
++            group.as_deref_mut(),
++        )?;
++        self.outline(cx, element, &style, inner, group)
++    }
 +
-+            let is_viewport = node.is::<SVGSVGElement>();
-+            if is_viewport || node.is::<SVGGElement>() || node.is::<SVGAElement>() {
-+                if is_viewport && !is_contents {
-+                    let basis = svg.animation_viewport_size(cx.no_gc());
-+                    let viewport =
-+                        element.nested_viewport(cx.no_gc(), Some(&style), None, None, basis);
-+                    if viewport.is_zero_area() || has_empty_view_box(element) {
-+                        continue;
++    fn element(
++        &mut self,
++        cx: &mut JSContext,
++        element: &SVGGraphicsElement,
++        style: &ServoArc<ComputedValues>,
++        transform: Affine,
++        mut inner: Space,
++        mut group: Option<&mut Vec<Item>>,
++    ) -> Result<(), Unsupported> {
++        let node = element.upcast::<Node>();
++        let svg = element.upcast::<SVGElement>();
++        if let Some(foreign_object) = node.downcast::<SVGForeignObjectElement>() {
++            if group.is_some() {
++                return Err("foreignObject in a group with opacity");
++            }
++            let bounds = element
++                .outlined_bounds(cx.no_gc(), style)
++                .map(|bounds| inner.transform.transform_rect_bbox(bounds));
++            self.segments.push(Segment {
++                after: Some(foreign_object.upcast::<Node>().to_opaque()),
++                bounds: bounds.map(|bounds| {
++                    // Its content can overflow.
++                    if style.get_box().overflow_x == Overflow::Visible {
++                        Rect::new(-1e9, -1e9, 1e9, 1e9)
++                    } else {
++                        bounds
 +                    }
-+                    if style.get_box().overflow_x != Overflow::Visible {
++                }),
++                units: Vec::new(),
++            });
++            return Ok(());
++        }
++
++        // Effects don't apply to an element without a box of its own.
++        let is_contents = style.get_box().display.is_contents();
++        let opacity = if is_contents {
++            1.
++        } else {
++            style.get_effects().opacity
++        };
++        let is_viewport = node.is::<SVGSVGElement>();
++        let is_container = is_viewport ||
++            node.is::<SVGGElement>() ||
++            node.is::<SVGAElement>() ||
++            node.is::<SVGSwitchElement>();
++        let is_drawn = node.is::<SVGGeometryElement>() ||
++            node.is::<SVGTextElement>() ||
++            node.is::<SVGImageElement>() ||
++            node.is::<SVGUseElement>();
++        if !is_container && (!is_drawn || is_contents) {
++            return Err(if is_contents {
++                "contents"
++            } else {
++                "other element"
++            });
++        }
++
++        let mut placement = Placement {
++            transform,
++            opacity,
++            clip: 0,
++        };
++        let mut is_whole = node.is::<SVGUseElement>();
++        if !is_contents {
++            is_whole |= needs_whole(style)?;
++            if !is_whole && has_clip_path(style) {
++                match element.drawn_clip(cx.no_gc(), style, self.animated_root) {
++                    // The user space of a nested viewport is not the one that its clip is in.
++                    Ok(_) if is_viewport => is_whole = true,
++                    Ok(None) => {},
++                    Ok(Some(shapes)) => {
++                        let mut hasher = DefaultHasher::new();
++                        let shapes: Vec<_> = shapes
++                            .into_iter()
++                            .map(|shape| ClipShape {
++                                path: shape.path,
++                                rule: sk_rule(shape.rule),
++                                transform: shape.transform,
++                                anti_alias: shape.anti_alias,
++                            })
++                            .map(|mut shape| {
++                                shape.hash(&mut hasher);
++                                shape.transform = inner.transform * shape.transform;
++                                shape
++                            })
++                            .collect();
++                        placement.clip = hasher.finish();
 +                        inner.clip = Some(Arc::new(Clip {
-+                            rect: viewport,
-+                            transform: inner.transform,
++                            shapes,
 +                            parent: inner.clip,
 +                        }));
-+                    }
-+                    inner.transform *= element.viewport_transform(viewport);
++                    },
++                    Err(()) => is_whole = true,
 +                }
-+                // Changes of a group are only visible in what is inside of it.
-+                let changes = self.group_changes(&node, &style, transform, opacity);
-+                if opacity >= 1. {
-+                    let first = self
-+                        .segments
-+                        .last()
-+                        .map_or(0, |segment| segment.units.len());
-+                    let segment = self.segments.len();
-+                    self.children(cx, &node, &inner, group.as_deref_mut())?;
++            }
++            is_whole |= is_viewport &&
++                self.animated_parts(cx.no_gc(), element.upcast())
++                    .contains(AnimatedParts::OTHER);
++        }
++
++        if is_container && !is_whole {
++            let mut contents = inner.clone();
++            if is_viewport && !is_contents {
++                let basis = svg.animation_viewport_size(cx.no_gc());
++                let viewport = element.nested_viewport(
++                    cx.no_gc(),
++                    Some(style),
++                    None,
++                    self.animated_root,
++                    basis,
++                );
++                if viewport.is_zero_area() || has_empty_view_box(element) {
++                    return Ok(());
++                }
++                if style.get_box().overflow_x != Overflow::Visible {
++                    contents.clip = Some(Arc::new(Clip::viewport(
++                        viewport,
++                        contents.transform,
++                        contents.clip,
++                    )));
++                }
++                contents.transform *= element.viewport_transform(viewport);
++            }
++            let has_opacity = opacity < 1.;
++            // Changes of a group are only visible in what is inside of it.
++            let changes = self.group_changes(node, style, placement);
++            let segment = self.segments.len();
++            let first = self
++                .segments
++                .last()
++                .map_or(0, |segment| segment.units.len());
++            let group_length = group.as_ref().map_or(0, |group| group.len());
++            let unit_counts: Vec<_> = self
++                .segments
++                .iter()
++                .map(|segment| segment.units.len())
++                .collect();
++            let mut items = Vec::new();
++            let result = if has_opacity {
++                self.children(cx, node, &contents, Some(&mut items))
++            } else {
++                self.children(cx, node, &contents, group.as_deref_mut())
++            };
++            match result {
++                Ok(()) if has_opacity => {
++                    self.add(items, opacity, changes, group);
++                    return Ok(());
++                },
++                Ok(()) => {
 +                    if changes && segment == self.segments.len() {
-+                        let units = &mut self.segments[segment - 1].units;
-+                        units
++                        self.segments[segment - 1]
++                            .units
 +                            .iter_mut()
 +                            .skip(first)
 +                            .for_each(|unit| unit.changes = true);
 +                    }
-+                    continue;
-+                }
-+                let mut items = Vec::new();
-+                self.children(cx, &node, &inner, Some(&mut items))?;
-+                self.add(items, opacity, changes, group.as_deref_mut());
-+                continue;
++                    return Ok(());
++                },
++                // Nothing below this element blends with what is in it.
++                Err("blend mode") if !is_contents && is_isolated(style) => {
++                    self.segments.truncate(unit_counts.len());
++                    for (segment, count) in self.segments.iter_mut().zip(unit_counts) {
++                        segment.units.truncate(count);
++                    }
++                    if let Some(group) = group.as_deref_mut() {
++                        group.truncate(group_length);
++                    }
++                    self.state.elements.remove(&node.to_opaque().0);
++                },
++                Err(reason) => return Err(reason),
 +            }
++            is_whole = true;
++        }
 +
-+            let is_drawn = node.is::<SVGGeometryElement>() ||
-+                node.is::<SVGTextElement>() ||
-+                node.is::<SVGImageElement>();
-+            if !is_drawn || is_contents {
-+                return Err(if is_contents {
-+                    "contents"
-+                } else {
-+                    "other element"
-+                });
-+            }
-+            let (paint, changes) = self.element_paint(cx, element, &style, transform, opacity)?;
-+            let Some(paint) = paint else {
-+                continue;
-+            };
-+            let bounds = inner.transform.transform_rect_bbox(paint.bounds);
-+            let clip = inner.clip.filter(|clip| !clip.contains(bounds));
++        let (paint, changes) = self.element_paint(cx, element, style, placement, is_whole)?;
++        let Some(paint) = paint else {
++            return Ok(());
++        };
++        let bounds = paint.bounds_in(inner.transform);
++        let clip = inner.clip.filter(|clip| !clip.contains(bounds));
++        let item = Item::Paint {
++            paint,
++            transform: inner.transform,
++            clip,
++        };
++        self.add(vec![item], opacity, changes, group);
++        Ok(())
++    }
++
++    /// Add the outline of an element, which its effects don't apply to.
++    fn outline(
++        &mut self,
++        cx: &mut JSContext,
++        element: &SVGGraphicsElement,
++        style: &ServoArc<ComputedValues>,
++        space: Space,
++        group: Option<&mut Vec<Item>>,
++    ) -> Result<(), Unsupported> {
++        let Some(outline) = Outline::new(style) else {
++            return Ok(());
++        };
++        let node = element.upcast::<Node>();
++        if node.is::<SVGForeignObjectElement>() {
++            return Err("outline of a foreignObject");
++        }
++        let Some(bounds) = element.outlined_bounds(cx.no_gc(), style) else {
++            return Ok(());
++        };
++        let mut markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" \
++                          height=\"100\" style=\"overflow: visible\"><rect"
++            .to_owned();
++        for (name, value) in outline.attributes(bounds) {
++            let _ = write!(markup, " {name}=\"{}\"", value.replace('"', "&quot;"));
++        }
++        markup.push_str("/></svg>");
++        // No node has an odd address.
++        let key = node.to_opaque().0 | 1;
++        let content = Content::document((markup, Vec::new()));
++        let placement = Placement {
++            transform: Affine::IDENTITY,
++            opacity: 1.,
++            clip: 0,
++        };
++        let (paint, changes) = self.update(key, style, content, false, placement);
++        if let Some(paint) = paint {
 +            let item = Item::Paint {
 +                paint,
-+                transform: inner.transform,
-+                clip,
++                transform: space.transform,
++                clip: space.clip,
 +            };
-+            self.add(vec![item], opacity, changes, group.as_deref_mut());
++            self.add(vec![item], 1., changes, group);
 +        }
 +        Ok(())
 +    }
@@ -1187,8 +1666,7 @@ index 000000000..509338565
 +        &mut self,
 +        node: &Node,
 +        style: &ServoArc<ComputedValues>,
-+        transform: Affine,
-+        opacity: f32,
++        placement: Placement,
 +    ) -> bool {
 +        let drawing = self.state.count;
 +        let key = node.to_opaque().0;
@@ -1202,17 +1680,61 @@ index 000000000..509338565
 +                viewport: (0., 0.),
 +                source: Source::None,
 +                paint: None,
-+                has_references: false,
-+                transform,
-+                opacity,
-+                changed: false,
++                dependencies: Dependencies::None,
++                is_whole: false,
++                placement,
++                changes: 0,
++                last_change: 0,
 +                drawing,
 +            });
-+        entry.changed |= entry.transform != transform || entry.opacity != opacity;
-+        entry.transform = transform;
-+        entry.opacity = opacity;
-+        entry.drawing = drawing;
-+        entry.changed
++        entry.place(placement, drawing)
++    }
++
++    /// The nodes in the drawing of an element, and in the elements with these IDs.
++    fn dependencies(
++        &self,
++        no_gc: &NoGC,
++        element: &SVGGraphicsElement,
++        ids: Vec<String>,
++    ) -> Dependencies {
++        let mut nodes = Vec::new();
++        let mut add = |target: &Node| {
++            for node in target.traverse_preorder(ShadowIncluding::No) {
++                if let Some(text) = node.downcast::<Text>() {
++                    if self.is_selected(text) {
++                        return false;
++                    }
++                    continue;
++                }
++                let Some(element) = node.downcast::<Element>() else {
++                    continue;
++                };
++                if !self.animated_parts(no_gc, element).is_empty() {
++                    return false;
++                }
++                // An image can finish loading without a change to the element.
++                let version = node.inclusive_descendants_version() +
++                    node.downcast::<SVGImageElement>()
++                        .map_or(0, SVGImageElement::image_generation);
++                nodes.push(DependencyNode {
++                    node: node.to_opaque().0,
++                    version,
++                    style: element.style_without_reflow(),
++                });
++            }
++            true
++        };
++        let is_known = add(element.upcast()) &&
++            ids.iter().all(|id| {
++                self.root
++                    .fragment_element_by_id(no_gc, &Atom::from(decoded(id)))
++                    .is_some_and(|target| add(target.upcast()))
++            });
++        if is_known {
++            Dependencies::Nodes { ids, nodes }
++        } else {
++            Dependencies::Unknown
++        }
 +    }
 +
 +    /// The paint of an element, and whether the element has changed before.
@@ -1221,97 +1743,152 @@ index 000000000..509338565
 +        cx: &mut JSContext,
 +        element: &SVGGraphicsElement,
 +        style: &ServoArc<ComputedValues>,
-+        transform: Affine,
-+        opacity: f32,
++        placement: Placement,
++        is_whole: bool,
 +    ) -> Result<(Option<Arc<Paint>>, bool), Unsupported> {
 +        let node = element.upcast::<Node>();
 +        let key = node.to_opaque().0;
 +        let drawing = self.state.count;
-+        let image = element.downcast::<SVGImageElement>();
-+        // An image can finish loading without a change to the element.
-+        let version = node.inclusive_descendants_version() +
-+            image.map_or(0, |image| image.image_generation());
++        let version = node.inclusive_descendants_version();
 +        let viewport = element
 +            .upcast::<SVGElement>()
 +            .animation_viewport_size(cx.no_gc());
-+        // The style of a descendant can change without the one of a text element.
-+        let is_plain = !element.is::<SVGTextElement>() || node.child_elements().next().is_none();
-+        if let Some(cached) = self.state.elements.get_mut(&key) {
-+            cached.changed |= cached.transform != transform || cached.opacity != opacity;
-+            cached.transform = transform;
-+            cached.opacity = opacity;
-+            cached.drawing = drawing;
-+            if is_plain &&
-+                !cached.has_references &&
-+                cached.version == version &&
-+                cached.viewport == viewport &&
-+                ServoArc::ptr_eq(&cached.style, style)
-+            {
-+                return Ok((cached.paint.clone(), cached.changed));
++        let transform_parts =
++            AnimatedParts::STYLE | AnimatedParts::TRANSFORM | AnimatedParts::MOTION;
++        let is_animated = !self
++            .animated_parts(cx.no_gc(), element.upcast())
++            .difference(transform_parts)
++            .is_empty();
++        if let Some(cached) = self.state.elements.get(&key) &&
++            !is_animated &&
++            cached.is_whole == is_whole &&
++            cached.version == version &&
++            cached.viewport == viewport &&
++            ServoArc::ptr_eq(&cached.style, style)
++        {
++            let is_same = match &cached.dependencies {
++                Dependencies::None => true,
++                Dependencies::Nodes { ids, nodes } => matches!(
++                    self.dependencies(cx.no_gc(), element, ids.clone()),
++                    Dependencies::Nodes { nodes: new, .. } if new == *nodes
++                ),
++                Dependencies::Unknown => false,
++            };
++            if is_same && let Some(cached) = self.state.elements.get_mut(&key) {
++                let changes = cached.place(placement, drawing);
++                return Ok((cached.paint.clone(), changes));
 +            }
 +        }
 +
-+        let (source, mut kind) = self.source(cx, element, style)?;
++        let content = if is_whole {
++            None
++        } else {
++            self.content(cx, element, style).ok()
++        };
++        let mut content = match content {
++            Some(content) => content,
++            None => Content::document(self.whole_markup(cx, element, style)?),
++        };
++        let dependencies = match content.ids.take() {
++            Some(ids) => self.dependencies(cx.no_gc(), element, ids),
++            None => Dependencies::None,
++        };
++        let result = self.update(key, style, content, is_whole, placement);
 +        if let Some(cached) = self.state.elements.get_mut(&key) {
 +            cached.version = version;
 +            cached.viewport = viewport;
++            cached.dependencies = dependencies;
++        }
++        Ok(result)
++    }
++
++    /// Note the content of an element, and make a new paint if it changed.
++    fn update(
++        &mut self,
++        key: usize,
++        style: &ServoArc<ComputedValues>,
++        content: Content,
++        is_whole: bool,
++        placement: Placement,
++    ) -> (Option<Arc<Paint>>, bool) {
++        let drawing = self.state.count;
++        if let Some(cached) = self.state.elements.get_mut(&key) {
++            let changes = cached.place(placement, drawing);
 +            cached.style = style.clone();
-+            if cached.source == source {
-+                return Ok((cached.paint.clone(), cached.changed));
++            cached.is_whole = is_whole;
++            if cached.source == content.source {
++                return (cached.paint.clone(), changes);
 +            }
 +        }
-+        if let Source::Document(markup) = &source {
-+            kind = self.parse(markup).and_then(|tree| {
++        let mut paint = content.shape;
++        if let Source::Document(markup) = &content.source {
++            paint = self.parse(markup).and_then(|tree| {
 +                let bounds = sk_bounds(tree.root().abs_layer_bounding_box()?.to_rect());
-+                Some((PaintKind::Document(Box::new(tree)), bounds))
++                Some(Paint {
++                    id: 0,
++                    kind: PaintKind::Document(Box::new(tree)),
++                    bounds,
++                    margin: 0.,
++                })
 +            });
 +        }
-+        let svg = style.get_inherited_svg();
-+        let has_references = [&svg.fill, &svg.stroke]
-+            .iter()
-+            .any(|paint| matches!(paint.kind, SVGPaintKind::PaintServer(_)));
 +        let id = self.next_id();
-+        let paint = kind
-+            .filter(|(_, bounds)| bounds.is_finite())
-+            .map(|(kind, bounds)| Arc::new(Paint { id, kind, bounds }));
-+        let changed = self.state.elements.contains_key(&key);
++        let paint = paint
++            .filter(|paint| paint.bounds.is_finite())
++            .map(|paint| Arc::new(Paint { id, ..paint }));
++        let mut last_change = drawing;
++        let mut changes = 0;
++        if let Some(cached) = self.state.elements.get_mut(&key) {
++            cached.note_change(drawing);
++            (last_change, changes) = (cached.last_change, cached.changes);
++        }
 +        self.state.elements.insert(
 +            key,
 +            CachedElement {
-+                version,
++                version: 0,
 +                style: style.clone(),
-+                viewport,
-+                source,
++                viewport: (0., 0.),
++                source: content.source,
 +                paint: paint.clone(),
-+                has_references,
-+                transform,
-+                opacity,
-+                changed,
++                dependencies: Dependencies::None,
++                is_whole,
++                placement,
++                changes,
++                last_change,
 +                drawing,
 +            },
 +        );
-+        Ok((paint, changed))
++        (paint, changes >= MIN_CHANGES)
 +    }
 +
-+    #[expect(clippy::type_complexity)]
-+    fn source(
++    /// What to draw for an element that has no effects that need more than a path or a document
++    /// with only this element.
++    fn content(
 +        &mut self,
 +        cx: &mut JSContext,
 +        element: &SVGGraphicsElement,
 +        style: &ComputedValues,
-+    ) -> Result<(Source, Option<(PaintKind, Rect)>), Unsupported> {
++    ) -> Result<Content, Unsupported> {
++        let is_text = element.is::<SVGTextElement>();
++        if !is_text && style.get_inherited_box().visibility != Visibility::Visible {
++            return Ok(Content::none());
++        }
++        if style
++            .flags
++            .contains(ComputedValueFlags::IS_RELEVANT_LINK_VISITED)
++        {
++            return Err("visited link");
++        }
++        if is_text && !style.get_inherited_text().text_shadow.0.is_empty() {
++            return Err("text-shadow");
++        }
 +        let svg = style.get_inherited_svg();
-+        if element.is::<SVGTextElement>() {
-+            if !style.get_inherited_text().text_shadow.0.is_empty() {
-+                return Err("text-shadow");
++        let vector_effect = style.get_svg().vector_effect;
++        if is_text || element.is::<SVGImageElement>() {
++            if vector_effect != VectorEffect::none() {
++                return Err("vector-effect");
 +            }
-+            return Ok((Source::Document(self.markup(cx, element)?), None));
-+        }
-+        if style.get_inherited_box().visibility != Visibility::Visible {
-+            return Ok((Source::None, None));
-+        }
-+        if element.is::<SVGImageElement>() {
-+            return Ok((Source::Document(self.markup(cx, element)?), None));
++            return Ok(Content::document(self.markup(cx, element)?));
 +        }
 +        let has_marker = [&svg.marker_start, &svg.marker_mid, &svg.marker_end]
 +            .iter()
@@ -1320,6 +1897,12 @@ index 000000000..509338565
 +            return Err("marker");
 +        }
 +        let no_gc = cx.no_gc();
++        if self
++            .animated_parts(no_gc, element.upcast())
++            .contains(AnimatedParts::OTHER)
++        {
++            return Err("animation");
++        }
 +        let fill = paint_color(style, &svg.fill, &svg.fill_opacity);
 +        let stroke = paint_color(style, &svg.stroke, &svg.stroke_opacity);
 +        let stroke_style = match stroke {
@@ -1333,20 +1916,29 @@ index 000000000..509338565
 +            stroke == Err("paint server") ||
 +            svg.paint_order.0 != 0 ||
 +            has_dashes && element.author_path_length().is_some();
++        let fixed_stroke = if vector_effect == VectorEffect::none() || stroke_style.is_none() {
++            None
++        } else if vector_effect == VectorEffect::NON_SCALING_STROKE && !needs_document {
++            Some(self.zoom)
++        } else {
++            return Err("vector-effect");
++        };
 +        if needs_document {
-+            return Ok((Source::Document(self.markup(cx, element)?), None));
++            return Ok(Content::document(self.markup(cx, element)?));
 +        }
 +        let (fill, stroke) = (fill?, stroke?);
-+        let Some(path) = element.drawn_path(no_gc, style) else {
-+            return Ok((Source::None, None));
-+        };
-+        let rule = match svg.fill_rule {
-+            FillRule::Nonzero => tiny_skia::FillRule::Winding,
-+            FillRule::Evenodd => tiny_skia::FillRule::EvenOdd,
++        let Some(path) = element.drawn_path(no_gc, style, self.animated_root) else {
++            return Ok(Content::none());
 +        };
 +        let mut bounds = sk_bounds(path.bounds());
++        let mut margin = 0.;
 +        let stroke = stroke.zip(stroke_style).map(|(color, stroke)| {
-+            bounds = element.with_stroke(no_gc, bounds, style);
++            let with_stroke = element.with_stroke(no_gc, bounds, style);
++            if let Some(zoom) = fixed_stroke {
++                margin = (bounds.x0 - with_stroke.x0) * zoom;
++            } else {
++                bounds = with_stroke;
++            }
 +            let dashes: Vec<f32> = stroke
 +                .dash_pattern
 +                .iter()
@@ -1371,25 +1963,34 @@ index 000000000..509338565
 +                },
 +            }
 +        });
-+        let fill = fill.map(|color| (color, rule));
++        let fill = fill.map(|color| (color, sk_rule(svg.fill_rule)));
 +        if fill.is_none() && stroke.is_none() {
-+            return Ok((Source::None, None));
++            return Ok(Content::none());
 +        }
 +        let anti_alias = !matches!(
 +            svg.shape_rendering,
 +            ShapeRendering::Optimizespeed | ShapeRendering::Crispedges
 +        );
 +        let source = Source::Shape(format!(
-+            "{fill:?} {:?} {anti_alias} {path:?}",
++            "{fill:?} {:?} {anti_alias} {fixed_stroke:?} {path:?}",
 +            stroke.as_ref().map(|stroke| (stroke.color, &stroke.stroke))
 +        ));
-+        let kind = PaintKind::Shape {
-+            path,
-+            fill,
-+            stroke,
-+            anti_alias,
-+        };
-+        Ok((source, Some((kind, bounds))))
++        Ok(Content {
++            source,
++            shape: Some(Paint {
++                id: 0,
++                kind: PaintKind::Shape {
++                    path,
++                    fill,
++                    stroke,
++                    anti_alias,
++                    fixed_stroke,
++                },
++                bounds,
++                margin,
++            }),
++            ids: None,
++        })
 +    }
 +
 +    /// A document that draws one element in its own user space.
@@ -1397,23 +1998,41 @@ index 000000000..509338565
 +        &mut self,
 +        cx: &mut JSContext,
 +        element: &SVGGraphicsElement,
-+    ) -> Result<String, Unsupported> {
++    ) -> Result<(String, Vec<String>), Unsupported> {
 +        let node = element.upcast::<Node>();
 +        let mut references = Vec::new();
-+        for node in node.traverse_preorder(ShadowIncluding::No) {
-+            let Some(element) = node.downcast::<Element>() else {
++        for descendant in node.traverse_preorder(ShadowIncluding::No) {
++            if let Some(text) = descendant.downcast::<Text>() &&
++                self.is_selected(text)
++            {
++                return Err("selection");
++            }
++            let Some(element) = descendant.downcast::<Element>() else {
 +                continue;
 +            };
++            let animated = self.animated_parts(cx.no_gc(), element);
++            let is_drawn = *descendant == *node;
++            // The caller applies the transform, and the computed style is up to date.
++            let is_plain = if is_drawn {
++                !animated.intersects(AnimatedParts::LENGTHS | AnimatedParts::OTHER)
++            } else {
++                animated.is_empty()
++            };
++            if !is_plain {
++                return Err("animation");
++            }
 +            if *element.local_name() == local_name!("textPath") {
 +                return Err("textPath");
 +            }
-+            if !node.is::<SVGGraphicsElement>() {
++            if !descendant.is::<SVGGraphicsElement>() {
 +                continue;
 +            }
 +            let Some(style) = element.style_without_reflow() else {
 +                continue;
 +            };
-+            check_style(&style)?;
++            if !is_drawn && (needs_whole(&style)? || has_clip_path(&style)) {
++                return Err("effect");
++            }
 +            let svg = style.get_inherited_svg();
 +            for paint in [&svg.fill, &svg.stroke] {
 +                match &paint.kind {
@@ -1469,6 +2088,9 @@ index 000000000..509338565
 +                let Some(element) = node.downcast::<Element>() else {
 +                    continue;
 +                };
++                if !self.animated_parts(cx.no_gc(), element).is_empty() {
++                    return Err("animation");
++                }
 +                if matches!(
 +                    *element.local_name(),
 +                    local_name!("use") | local_name!("image") | local_name!("foreignObject")
@@ -1482,7 +2104,9 @@ index 000000000..509338565
 +                    let is_plain = |paint: &SVGPaint| {
 +                        matches!(paint.kind, SVGPaintKind::None | SVGPaintKind::Color(_))
 +                    };
-+                    check_style(&style)?;
++                    if needs_whole(&style)? || has_clip_path(&style) {
++                        return Err("effect");
++                    }
 +                    if !is_plain(&svg.fill) || !is_plain(&svg.stroke) {
 +                        return Err("pattern with other elements");
 +                    }
@@ -1499,25 +2123,255 @@ index 000000000..509338565
 +            definitions.push_str(&self.copy(cx, target.upcast(), false)?);
 +        }
 +
-+        let (width, height) = element
-+            .upcast::<SVGElement>()
-+            .animation_viewport_size(cx.no_gc());
-+        let (width, height) = (width.max(1.), height.max(1.));
 +        let keeps_space = element
 +            .upcast::<Element>()
 +            .style_without_reflow()
 +            .is_some_and(|style| *style.get_white_space_collapse() == WhiteSpaceCollapse::Preserve);
++        let drawn = self.copy(cx, node, true)?;
++        let markup = self.document(cx, element, keeps_space, &definitions, &drawn);
++        Ok((markup, seen.into_iter().collect()))
++    }
++
++    fn document(
++        &self,
++        cx: &mut JSContext,
++        element: &SVGGraphicsElement,
++        keeps_space: bool,
++        definitions: &str,
++        drawn: &str,
++    ) -> String {
++        let (width, height) = element
++            .upcast::<SVGElement>()
++            .animation_viewport_size(cx.no_gc());
++        let (width, height) = (width.max(1.), height.max(1.));
 +        let space = if keeps_space { "preserve" } else { "default" };
-+        let mut markup = String::new();
-+        let _ = write!(
-+            markup,
++        format!(
 +            "<svg xmlns=\"http://www.w3.org/2000/svg\" \
 +             xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{width}\" height=\"{height}\" \
 +             viewBox=\"0 0 {width} {height}\" xml:space=\"{space}\" style=\"overflow: visible\" \
-+             {RESOLVED_GEOMETRY_ATTRIBUTE}=\"\"><defs>{definitions}</defs>{}</svg>",
-+            self.copy(cx, node, true)?,
++             {RESOLVED_GEOMETRY_ATTRIBUTE}=\"\"><defs>{definitions}</defs>{drawn}</svg>"
++        )
++    }
++
++    /// The copy of the whole SVG, which is only made if something needs it.
++    fn styled_copy(&mut self, cx: &mut JSContext) -> Result<&StyledCopy, Unsupported> {
++        if self.copy.is_none() {
++            let mut nodes = FxHashMap::default();
++            let root = self.root;
++            let viewport = root.view_box_size().is_none().then_some(self.viewport);
++            let (copy, _) = root
++                .styled_copy(cx, viewport, |copy| {
++                    let originals = root
++                        .upcast::<Node>()
++                        .traverse_preorder(ShadowIncluding::No)
++                        .map(|node| node.to_opaque().0);
++                    nodes.extend(originals.zip(copy.traverse_preorder(ShadowIncluding::No)));
++                })
++                .ok_or("copy")?;
++            let mut ids = FxHashMap::default();
++            for element in copy
++                .traverse_preorder(ShadowIncluding::No)
++                .filter_map(DomRoot::downcast::<Element>)
++            {
++                let id = element.get_string_attribute(&local_name!("id"));
++                if !id.is_empty() {
++                    ids.entry(String::from(id)).or_insert(element);
++                }
++            }
++            self.copy = Some(StyledCopy {
++                root: copy,
++                nodes,
++                ids,
++            });
++        }
++        self.copy.as_ref().ok_or("copy")
++    }
++
++    /// A group with the attributes of an element that descendants can inherit.
++    fn inert_group(
++        &self,
++        cx: &mut JSContext,
++        element: &Node,
++    ) -> Result<DomRoot<Node>, Unsupported> {
++        let element = element.downcast::<Element>().ok_or("no copy")?;
++        let group = Element::create(
++            cx,
++            QualName::new(None, ns!(svg), local_name!("g")),
++            None,
++            &element.owner_document(),
++            ElementCreator::ScriptCreated,
++            CustomElementCreationMode::Asynchronous,
++            None,
 +        );
-+        Ok(markup)
++        let attributes: Vec<_> = element
++            .attrs()
++            .borrow()
++            .iter()
++            .filter(|attribute| {
++                *attribute.namespace() == ns!() &&
++                    !matches!(
++                        *attribute.local_name(),
++                        local_name!("id") | local_name!("transform") | local_name!("viewBox")
++                    )
++            })
++            .map(|attribute| (attribute.local_name().clone(), attribute.value().clone()))
++            .collect();
++        for (name, value) in attributes {
++            group.set_attribute(cx, &name, value);
++        }
++        override_image_style(
++            cx,
++            &group,
++            "opacity: 1 !important; transform: none !important; filter: none !important; \
++             mask: none !important; clip-path: none !important; mix-blend-mode: normal !important; \
++             isolation: auto !important; display: inline !important;",
++        );
++        Ok(DomRoot::upcast(group))
++    }
++
++    /// A document that draws an element with everything in it and all its effects, apart from its
++    /// opacity and transform. This also returns the IDs of the elements that it refers to.
++    fn whole_markup(
++        &mut self,
++        cx: &mut JSContext,
++        element: &SVGGraphicsElement,
++        style: &ComputedValues,
++    ) -> Result<(String, Vec<String>), Unsupported> {
++        let node = element.upcast::<Node>();
++        if !is_isolated(style) &&
++            element.drawn_blend_mode(cx.no_gc(), style, 0) != MixBlendMode::Normal
++        {
++            return Err("blend mode");
++        }
++        for descendant in node.traverse_preorder(ShadowIncluding::No) {
++            if descendant.is::<SVGForeignObjectElement>() {
++                return Err("foreignObject in an effect");
++            }
++            // This needs the scale of everything around it.
++            if descendant.is::<SVGGraphicsElement>() &&
++                descendant
++                    .downcast::<Element>()
++                    .and_then(Element::style_without_reflow)
++                    .is_some_and(|style| style.get_svg().vector_effect != VectorEffect::none())
++            {
++                return Err("vector-effect");
++            }
++        }
++
++        let copy = self.styled_copy(cx)?;
++        let root = copy.root.clone();
++        let original = copy
++            .nodes
++            .get(&node.to_opaque().0)
++            .cloned()
++            .ok_or("no copy")?;
++        // Other elements can refer to the first copy.
++        let drawn = Node::clone(cx, &original, None, CloneChildrenFlag::CloneChildren, None);
++        let drawn_element = drawn.downcast::<Element>().ok_or("no copy")?;
++        // The caller applies these.
++        drawn_element.remove_attribute(cx, &ns!(), &local_name!("transform"));
++        let mut declarations = "opacity: 1 !important; transform: none !important;".to_owned();
++        // A stylesheet can set these on an ancestor, by its ID for example.
++        let svg = style.get_inherited_svg();
++        for (name, marker) in [
++            ("start", &svg.marker_start),
++            ("mid", &svg.marker_mid),
++            ("end", &svg.marker_end),
++        ] {
++            if let UrlOrNone::Url(url) = marker &&
++                url.is_fragment() &&
++                let Some(reference) = fragment_reference(url)
++            {
++                let _ = write!(declarations, " marker-{name}: {reference} !important;");
++            }
++        }
++        override_image_style(cx, drawn_element, &declarations);
++
++        let ids_in = |node: &Node| -> Vec<String> {
++            node.traverse_preorder(ShadowIncluding::No)
++                .filter_map(DomRoot::downcast::<Element>)
++                .flat_map(|element| references(&element))
++                .collect()
++        };
++        // Its stylesheets can set properties that the copies don't have as attributes.
++        let stylesheets: Vec<_> = root
++            .traverse_preorder(ShadowIncluding::No)
++            .filter(|node| node.is::<SVGStyleElement>())
++            .collect();
++        let mut pending = ids_in(&drawn);
++        pending.extend(stylesheets.iter().flat_map(|node| ids_in(node)));
++        // Only markers are inherited, and not in the style that the element has now.
++        for ancestor in original
++            .ancestors()
++            .filter_map(DomRoot::downcast::<Element>)
++        {
++            pending.extend(references(&ancestor));
++        }
++        let mut seen = FxHashSet::default();
++        let mut targets: Vec<DomRoot<Node>> = Vec::new();
++        while let Some(id) = pending.pop() {
++            if !seen.insert(id.clone()) {
++                continue;
++            }
++            let ids = &self.styled_copy(cx)?.ids;
++            // The names that copies from other files have are encoded already.
++            let target = ids.get(&id).or_else(|| ids.get(&*decoded(&id)));
++            let Some(target) = target.cloned() else {
++                continue;
++            };
++            let target = DomRoot::upcast::<Node>(target);
++            let is_there = target
++                .inclusive_ancestors(ShadowIncluding::No)
++                .any(|ancestor| *ancestor == *original || targets.contains(&ancestor));
++            if is_there || *target == *root {
++                continue;
++            }
++            pending.extend(ids_in(&target));
++            targets.push(target);
++        }
++
++        let mut definitions = String::new();
++        for node in stylesheets {
++            let markup = serialize_node(cx, &node, false).map_err(|_| "serialization")?;
++            definitions.push_str(&String::from(markup));
++        }
++        for target in targets {
++            // It can inherit from its ancestors.
++            let mut chain = Node::clone(cx, &target, None, CloneChildrenFlag::CloneChildren, None);
++            for ancestor in target.ancestors() {
++                if !ancestor.is::<SVGElement>() {
++                    break;
++                }
++                let copy = Node::clone(
++                    cx,
++                    &ancestor,
++                    None,
++                    CloneChildrenFlag::DoNotCloneChildren,
++                    None,
++                );
++                if let Some(copy) = copy.downcast::<Element>() {
++                    copy.remove_attribute(cx, &ns!(), &local_name!("id"));
++                }
++                let _ = copy.AppendChild(cx, &chain);
++                chain = copy;
++            }
++            let markup = serialize_node(cx, &chain, false).map_err(|_| "serialization")?;
++            definitions.push_str(&String::from(markup));
++        }
++        // The effects of the ancestors apply to the result, but it still inherits from them.
++        let mut drawn = drawn;
++        for ancestor in original.ancestors() {
++            if !ancestor.is::<SVGElement>() {
++                break;
++            }
++            let group = self.inert_group(cx, &ancestor)?;
++            let _ = group.AppendChild(cx, &drawn);
++            drawn = group;
++        }
++        let drawn = serialize_node(cx, &drawn, false).map_err(|_| "serialization")?;
++        let keeps_space = *style.get_white_space_collapse() == WhiteSpaceCollapse::Preserve;
++        let markup = self.document(cx, element, keeps_space, &definitions, &String::from(drawn));
++        Ok((markup, seen.into_iter().collect()))
 +    }
 +
 +    /// Serialize a subtree with the styles that it has in the page.
@@ -1723,9 +2577,21 @@ index 000000000..509338565
 +        } else {
 +            let mut pixmap = tiny_skia::Pixmap::new(bounds.width() as u32, bounds.height() as u32)?;
 +            let view = Affine::translate(-bounds.origin().to_vec2()) * to_pixels;
-+            for unit in units {
-+                let opacity = if units.len() > 1 { unit.opacity } else { 1. };
-+                draw_group(&unit.items, opacity, &mut pixmap, view);
++            let mut units_left = units;
++            while let Some(unit) = units_left.first() {
++                if units.len() > 1 && unit.opacity < 1. {
++                    draw_group(&unit.items, unit.opacity, &mut pixmap, view);
++                    units_left = &units_left[1..];
++                    continue;
++                }
++                let count = units_left
++                    .iter()
++                    .take_while(|unit| unit.opacity >= 1.)
++                    .count()
++                    .max(1);
++                let (run, rest) = units_left.split_at(count);
++                draw_items(run.iter().flat_map(|unit| &unit.items), &mut pixmap, view);
++                units_left = rest;
 +            }
 +            let key = self.upload(rasters, pixmap)?;
 +            rasters.images.insert(hash, Raster { key, display_list });
@@ -1937,8 +2803,12 @@ index 000000000..509338565
 +        if !pref!(layout_css_svg_properties_enabled) {
 +            return Err("preference");
 +        }
-+        if self.animations().borrow().is_some() {
-+            return Err("animation");
++        let animated_root = self.animations().borrow().is_some().then_some(self);
++        if self
++            .animated_parts(cx.no_gc(), self.upcast())
++            .contains(AnimatedParts::OTHER)
++        {
++            return Err("animated view");
 +        }
 +        if self.pan_and_zoom() != Affine::IDENTITY {
 +            return Err("pan");
@@ -1958,6 +2828,10 @@ index 000000000..509338565
 +        let mut area = Rect::new(0., 0., size.0, size.1);
 +        let mut walk = Walk {
 +            root: self,
++            animated_root,
++            viewport,
++            zoom,
++            copy: None,
 +            state,
 +            segments: vec![Segment {
 +                after: None,
@@ -2003,7 +2877,7 @@ index 000000000..509338565
 +        if !splits {
 +            // Start again with the ones that change from now on.
 +            for element in state.elements.values_mut() {
-+                element.changed = false;
++                element.changes = 0;
 +            }
 +        }
 +        let count = state.count;
@@ -2048,7 +2922,7 @@ index 000000000..509338565
 +    }
 +}
 diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
-index 740fcf654..6d5a63ffa 100644
+index 740fcf654..27cfd6854 100644
 --- a/components/script/dom/svg/geometry.rs
 +++ b/components/script/dom/svg/geometry.rs
 @@ -15,6 +15,7 @@ use kurbo::{
@@ -2098,7 +2972,7 @@ index 740fcf654..6d5a63ffa 100644
  
      fn path(self, elements: impl Iterator<Item = PathEl>) -> Self::Output;
      /// An arc command has several elements, which most queries don't need to know.
-@@ -312,6 +327,100 @@ impl GeometryQuery for PathData {
+@@ -312,6 +327,109 @@ impl GeometryQuery for PathData {
      }
  }
  
@@ -2172,6 +3046,15 @@ index 740fcf654..6d5a63ffa 100644
 +    }
 +}
 +
++/// The path for the renderer from one in user units.
++fn renderer_path(path: &BezPath) -> Option<tiny_skia::Path> {
++    RendererPath.path(path.iter())
++}
++
++fn renderer_ellipse(center: Point, rx: f64, ry: f64) -> Option<tiny_skia::Path> {
++    RendererPath.ellipse(center, rx, ry)
++}
++
 +/// Continue clockwise, with the same curves as the renderer. Other curves would only look the
 +/// same almost everywhere.
 +fn quarter_ellipse(path: &mut tiny_skia::PathBuilder, radii: (f32, f32), end: (f32, f32)) {
@@ -2199,7 +3082,7 @@ index 740fcf654..6d5a63ffa 100644
  impl Element {
      /// Whether the `style` attribute sets a property that a `clipPath` clip can't include yet.
      pub(crate) fn style_attribute_transforms_or_clips(&self) -> bool {
-@@ -386,6 +495,22 @@ impl SVGGraphicsElement {
+@@ -386,6 +504,24 @@ impl SVGGraphicsElement {
          (object_bounding_box || !used_viewport.get()).then_some(data)
      }
  
@@ -2208,12 +3091,14 @@ index 740fcf654..6d5a63ffa 100644
 +        &self,
 +        no_gc: &NoGC,
 +        style: &ComputedValues,
++        animated_root: Option<&SVGSVGElement>,
 +    ) -> Option<tiny_skia::Path> {
 +        let is_line = *self.upcast::<Element>().local_name() == local_name!("line");
++        let animated = animated_root.map(|root| root.geometry_lengths(no_gc, self.upcast()));
 +        self.query_geometry(
 +            // Line endpoints are attributes, not presentation properties.
 +            (!is_line).then_some(style),
-+            &[],
++            animated.as_deref().unwrap_or_default(),
 +            || self.upcast::<SVGElement>().animation_viewport_size(no_gc),
 +            RendererPath,
 +        )
@@ -2222,7 +3107,7 @@ index 740fcf654..6d5a63ffa 100644
      fn query_geometry<Q: GeometryQuery>(
          &self,
          style: Option<&ComputedValues>,
-@@ -415,7 +540,7 @@ impl SVGGraphicsElement {
+@@ -415,7 +551,7 @@ impl SVGGraphicsElement {
                          .normalize(true)
                  },
              };
@@ -2231,7 +3116,7 @@ index 740fcf654..6d5a63ffa 100644
          }
  
          let viewport = LazyCell::new(viewport);
-@@ -519,6 +644,11 @@ fn resolve_coordinate(
+@@ -519,6 +655,11 @@ fn resolve_coordinate(
  
  /// Resolve a zoomed length against an unzoomed basis, and remove the zoom from the result.
  fn resolve_unzoomed(length: &LengthPercentage, basis: f32, zoom: Zoom) -> f32 {
@@ -2243,7 +3128,7 @@ index 740fcf654..6d5a63ffa 100644
      zoom.unzoom(length.resolve(Length::new(zoom.zoom(basis))).px())
  }
  
-@@ -584,7 +714,10 @@ fn rounded_rect(rect: kurbo::Rect, rx: f64, ry: f64) -> BezPath {
+@@ -584,7 +725,10 @@ fn rounded_rect(rect: kurbo::Rect, rx: f64, ry: f64) -> BezPath {
  /// Stylo's normalize(true) expands relative, shorthand and quadratic
  /// commands into absolute M/L/C/A/Z. Stream the cubic approximations of
  /// elliptical arcs so they never accumulate in a second path buffer.
@@ -2255,7 +3140,7 @@ index 740fcf654..6d5a63ffa 100644
      use CommandEndPoint::ToPosition;
      use ControlPoint::Absolute;
  
-@@ -635,8 +768,10 @@ fn path_commands(data: &SVGPathData) -> impl Iterator<Item = impl Iterator<Item
+@@ -635,8 +779,10 @@ fn path_commands(data: &SVGPathData) -> impl Iterator<Item = impl Iterator<Item
                      large_arc: *arc_size == ArcSize::Large,
                      sweep: *arc_sweep == ArcSweep::Cw,
                  };
@@ -2344,10 +3229,74 @@ index b9343294c..4e1c73907 100644
                  }
                  let (width, height) = self.upcast::<SVGElement>().animation_viewport_size(no_gc);
 diff --git a/components/script/dom/svg/geometry/clip_shape.rs b/components/script/dom/svg/geometry/clip_shape.rs
-index ac475a96f..b53e3e7f8 100644
+index ac475a96f..3a8c64928 100644
 --- a/components/script/dom/svg/geometry/clip_shape.rs
 +++ b/components/script/dom/svg/geometry/clip_shape.rs
-@@ -94,7 +94,7 @@ pub(super) fn clip_shape(
+@@ -14,13 +14,12 @@ use style::values::generics::position::GenericPositionOrAuto;
+ 
+ use super::{ellipse, path_commands, resolve_unzoomed, tolerance};
+ 
+-/// The outline of a shape in `clip-path`, in user units, and which side of it is inside.
+-/// Returns nothing if the renderer doesn't clip to this shape.
+-pub(super) fn clip_shape(
++/// The center and the radii of a shape in `clip-path` that is a circle or an ellipse.
++pub(super) fn clip_ellipse(
+     shape: &BasicShape,
+     reference: Rect,
+     zoom: Zoom,
+-) -> Option<(BezPath, FillRule)> {
++) -> Option<(Point, f64, f64)> {
+     let resolve = |length: &LengthPercentage, basis: f64| {
+         f64::from(resolve_unzoomed(length, basis as f32, zoom))
+     };
+@@ -38,7 +37,7 @@ pub(super) fn clip_shape(
+             [center.y - reference.y0, reference.y1 - center.y].map(f64::abs),
+         ]
+     };
+-    let path = match shape {
++    Some(match shape {
+         BasicShape::Circle(circle) => {
+             let center = center(&circle.position);
+             let [[left, right], [top, bottom]] = distances(center);
+@@ -54,7 +53,7 @@ pub(super) fn clip_shape(
+                     resolve(&length.0, basis)
+                 },
+             };
+-            ellipse(center, radius, radius).collect()
++            (center, radius, radius)
+         },
+         BasicShape::Ellipse(shape) => {
+             let center = center(&shape.position);
+@@ -72,8 +71,27 @@ pub(super) fn clip_shape(
+             };
+             let rx = radius(&shape.semiaxis_x, horizontal, reference.width());
+             let ry = radius(&shape.semiaxis_y, vertical, reference.height());
+-            ellipse(center, rx, ry).collect()
++            (center, rx, ry)
+         },
++        _ => return None,
++    })
++}
++
++/// The outline of a shape in `clip-path`, in user units, and which side of it is inside.
++/// Returns nothing if the renderer doesn't clip to this shape.
++pub(super) fn clip_shape(
++    shape: &BasicShape,
++    reference: Rect,
++    zoom: Zoom,
++) -> Option<(BezPath, FillRule)> {
++    let resolve = |length: &LengthPercentage, basis: f64| {
++        f64::from(resolve_unzoomed(length, basis as f32, zoom))
++    };
++    if let Some((center, rx, ry)) = clip_ellipse(shape, reference, zoom) {
++        return Some((ellipse(center, rx, ry).collect(), FillRule::Nonzero));
++    }
++    let path = match shape {
++        BasicShape::Circle(_) | BasicShape::Ellipse(_) => return None,
+         BasicShape::Rect(rect) => inset(rect, reference, resolve),
+         BasicShape::Polygon(polygon) => {
+             let mut path = BezPath::new();
+@@ -94,7 +112,7 @@ pub(super) fn clip_shape(
              return Some((path, polygon.fill));
          },
          BasicShape::PathOrShape(PathOrShapeFunction::Path(shape)) => {
@@ -2357,10 +3306,290 @@ index ac475a96f..b53e3e7f8 100644
                  .collect();
              let path = Affine::translate(reference.origin().to_vec2()) * path;
 diff --git a/components/script/dom/svg/geometry/hit_test.rs b/components/script/dom/svg/geometry/hit_test.rs
-index e976f9acc..d1754cad4 100644
+index e976f9acc..a72cb3f31 100644
 --- a/components/script/dom/svg/geometry/hit_test.rs
 +++ b/components/script/dom/svg/geometry/hit_test.rs
-@@ -643,7 +643,7 @@ impl SVGGraphicsElement {
+@@ -11,30 +11,35 @@ use js::context::{JSContext, NoGC};
+ use kurbo::{
+     Affine, BezPath, Cap, Join, ParamCurveNearest, PathEl, Point, Rect, Shape, Stroke, StrokeOpts,
+ };
++use resvg::tiny_skia;
+ use style::computed_values::visibility::T as Visibility;
+ use style::properties::ComputedValues;
+ use style::values::computed::url::ComputedUrl;
+ use style::values::computed::{
+-    Inert, Interactivity, LengthPercentage, Overflow, PointerEvents, StrokeLinecap, StrokeLinejoin,
+-    VectorEffect,
++    Inert, Interactivity, LengthPercentage, Overflow, PointerEvents, ShapeRendering, StrokeLinecap,
++    StrokeLinejoin, VectorEffect,
+ };
+ use style::values::generics::basic_shape::{ClipPath, FillRule, ShapeBox, ShapeGeometryBox};
+ use style::values::generics::svg::{SVGLength, SVGPaintKind, SVGStrokeDashArray};
+ 
+ use super::bounds::BoundsType;
+-use super::clip_shape::clip_shape;
+-use super::{Axis, GeometryQuery, ellipse, resolve_unzoomed, rounded_rect, tolerance};
++use super::clip_shape::{clip_ellipse, clip_shape};
++use super::{
++    Axis, GeometryQuery, ellipse, renderer_ellipse, renderer_path, resolve_unzoomed, rounded_rect,
++    tolerance,
++};
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::element::Element;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::{Node, NodeTraits};
++use crate::dom::svg::animation::AnimatedParts;
+ use crate::dom::svg::svgclippathelement::SVGClipPathElement;
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svggeometryelement::SVGGeometryElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+-use crate::dom::svg::svgsvgelement::SVGSVGElement;
++use crate::dom::svg::svgsvgelement::{SVGSVGElement, has_svg_transform, svg_transform};
+ 
+ /// References can form cycles and grow exponentially, so limit the elements visited
+ /// through each `use` chain and through all of them together.
+@@ -304,7 +309,33 @@ fn clips_overflow(style: &ComputedValues) -> bool {
+     style.get_box().overflow_x != Overflow::Visible
+ }
+ 
++/// A `clip-path` without a reference to an element.
++enum BasicClip {
++    None,
++    Box(Rect),
++    Ellipse(Point, f64, f64),
++    Path(BezPath, FillRule),
++}
++
++/// A shape in a clip path, in the user space of the element that it clips.
++pub(in crate::dom::svg) struct DrawnClip {
++    pub(in crate::dom::svg) path: tiny_skia::Path,
++    pub(in crate::dom::svg) rule: FillRule,
++    pub(in crate::dom::svg) transform: Affine,
++    pub(in crate::dom::svg) anti_alias: bool,
++}
++
+ impl SVGElement {
++    /// The transform in the attribute of a `clipPath` element.
++    fn clip_attribute_transform(&self) -> Affine {
++        self.upcast::<Element>()
++            .get_attribute_string_ref(&local_name!("transform"))
++            .and_then(|attribute| resvg::usvg::parse_transform(&attribute.value()))
++            .map_or(Affine::IDENTITY, |m| {
++                Affine::new([m.sx, m.ky, m.kx, m.sy, m.tx, m.ty].map(f64::from))
++            })
++    }
++
+     /// Maps the space of the children of this `clipPath` element to the user space of the
+     /// element that it clips, which has the object bounding box `bounds`.
+     pub(super) fn clip_space(&self, bounds: Rect) -> Affine {
+@@ -313,11 +344,7 @@ impl SVGElement {
+                 .get_attribute_string_ref(&name)
+                 .map(|attr| attr.value().to_string())
+         };
+-        let transform = attribute(local_name!("transform"))
+-            .and_then(|value| resvg::usvg::parse_transform(&value))
+-            .map_or(Affine::IDENTITY, |m| {
+-                Affine::new([m.sx, m.ky, m.kx, m.sy, m.tx, m.ty].map(f64::from))
+-            });
++        let transform = self.clip_attribute_transform();
+         let units = attribute(local_name!("clipPathUnits"));
+         if units.as_deref() == Some("objectBoundingBox") {
+             Affine::translate(bounds.origin().to_vec2()) *
+@@ -373,13 +400,30 @@ impl SVGElement {
+         animated_root: Option<&SVGSVGElement>,
+         depth: usize,
+     ) -> bool {
+-        let (shape, reference) = match &style.get_svg().clip_path {
+-            ClipPath::Url(url) => {
+-                return self.is_inside_clip_path(no_gc, url, point, bounds, animated_root, depth);
++        if let ClipPath::Url(url) = &style.get_svg().clip_path {
++            return self.is_inside_clip_path(no_gc, url, point, bounds, animated_root, depth);
++        }
++        match self.basic_clip(no_gc, style, bounds) {
++            BasicClip::None => true,
++            BasicClip::Box(reference) => contains_or_touches(reference, point),
++            BasicClip::Ellipse(center, rx, ry) => {
++                path_contains(&ellipse(center, rx, ry).collect(), point, FillRule::Nonzero)
+             },
++            BasicClip::Path(path, rule) => path_contains(&path, point, rule),
++        }
++    }
++
++    /// The shape or the box in the `clip-path` of this element, in its user space.
++    fn basic_clip(
++        &self,
++        no_gc: &NoGC,
++        style: &ComputedValues,
++        bounds: impl Fn(BoundsType) -> Rect,
++    ) -> BasicClip {
++        let (shape, reference) = match &style.get_svg().clip_path {
+             ClipPath::Shape(shape, reference) => (Some(&**shape), *reference),
+             ClipPath::Box(reference) => (None, *reference),
+-            ClipPath::None => return true,
++            ClipPath::Url(_) | ClipPath::None => return BasicClip::None,
+         };
+         // <https://drafts.fxtf.org/css-masking-1/#typedef-geometry-box>
+         let reference = match reference {
+@@ -396,10 +440,13 @@ impl SVGElement {
+             ShapeGeometryBox::ShapeBox(_) => bounds(BoundsType::Stroke),
+         };
+         let Some(shape) = shape else {
+-            return contains_or_touches(reference, point);
++            return BasicClip::Box(reference);
+         };
++        if let Some((center, rx, ry)) = clip_ellipse(shape, reference, style.effective_zoom) {
++            return BasicClip::Ellipse(center, rx, ry);
++        }
+         clip_shape(shape, reference, style.effective_zoom)
+-            .is_none_or(|(path, rule)| path_contains(&path, point, rule))
++            .map_or(BasicClip::None, |(path, rule)| BasicClip::Path(path, rule))
+     }
+ 
+     fn is_inside_clip_path(
+@@ -447,6 +494,140 @@ impl SVGElement {
+ }
+ 
+ impl SVGGraphicsElement {
++    /// The shapes that the `clip-path` of this element leaves visible, or nothing if it doesn't
++    /// clip. Returns an error if there is more to it than shapes.
++    pub(in crate::dom::svg) fn drawn_clip(
++        &self,
++        no_gc: &NoGC,
++        style: &ComputedValues,
++        animated_root: Option<&SVGSVGElement>,
++    ) -> Result<Option<Vec<DrawnClip>>, ()> {
++        let bounds = |bounds| self.object_bounds_with_style(no_gc, Some(style), bounds);
++        let shape = |path: Option<tiny_skia::Path>, rule| {
++            path.map(|path| DrawnClip {
++                path,
++                rule,
++                transform: Affine::IDENTITY,
++                anti_alias: true,
++            })
++            .into_iter()
++            .collect::<Vec<_>>()
++        };
++        let url = match &style.get_svg().clip_path {
++            ClipPath::Url(url) => url,
++            _ => {
++                let clip = self
++                    .upcast::<SVGElement>()
++                    .basic_clip(no_gc, style, |bounds_type| {
++                        bounds(bounds_type).unwrap_or_default()
++                    });
++                return Ok(match clip {
++                    BasicClip::None => None,
++                    BasicClip::Box(reference) => Some(shape(
++                        renderer_path(&reference.to_path(0.1)),
++                        FillRule::Nonzero,
++                    )),
++                    BasicClip::Ellipse(center, rx, ry) => {
++                        // Use the curves of the renderer.
++                        Some(shape(renderer_ellipse(center, rx, ry), FillRule::Nonzero))
++                    },
++                    BasicClip::Path(path, rule) => Some(shape(renderer_path(&path), rule)),
++                });
++            },
++        };
++        let clip = url
++            .is_fragment()
++            .then(|| url.url()?.fragment())
++            .flatten()
++            .and_then(|fragment| {
++                self.upcast::<SVGElement>()
++                    .element_by_fragment(no_gc, fragment)
++            })
++            .and_then(DomRoot::downcast::<SVGClipPathElement>)
++            .ok_or(())?;
++        let clip = clip.upcast::<SVGElement>();
++        // Changes in another fragment don't draw this one again.
++        if clip.outermost_svg() != self.upcast::<SVGElement>().outermost_svg() {
++            return Err(());
++        }
++        let is_unclipped = |style: &ComputedValues| style.get_svg().clip_path == ClipPath::None;
++        let clip_style = clip.upcast::<Element>().style_without_reflow().ok_or(())?;
++        if !is_unclipped(&clip_style) ||
++            animated_root.is_some_and(|root| !root.animated_parts(no_gc, clip).is_empty())
++        {
++            return Err(());
++        }
++        // The space of its children only has the transform in the attribute.
++        let clip_box = clip_style.get_box();
++        let has_other_transform = match svg_transform(clip_box, None, None) {
++            Some(matrix) => {
++                let zoom = clip_style.effective_zoom;
++                let used = [
++                    matrix.m11,
++                    matrix.m12,
++                    matrix.m21,
++                    matrix.m22,
++                    zoom.unzoom(matrix.m41),
++                    zoom.unzoom(matrix.m42),
++                ];
++                let attribute = clip.clip_attribute_transform().as_coeffs();
++                used.iter()
++                    .zip(attribute)
++                    .any(|(used, attribute)| (f64::from(*used) - attribute).abs() > 1e-3)
++            },
++            None => {
++                has_svg_transform(clip_box) || clip.clip_attribute_transform() != Affine::IDENTITY
++            },
++        };
++        if has_other_transform {
++            return Err(());
++        }
++        let bounds = bounds(BoundsType::Fill)
++            .filter(|bounds| !bounds.is_zero_area())
++            .ok_or(())?;
++        let space = clip.clip_space(bounds);
++        if !space.determinant().is_normal() {
++            return Err(());
++        }
++        let mut shapes = Vec::new();
++        for child in clip.upcast::<Node>().child_elements() {
++            let Some(child) = child.downcast::<SVGGraphicsElement>() else {
++                continue;
++            };
++            let svg = child.upcast::<SVGElement>();
++            let style = child.upcast::<Element>().style_without_reflow().ok_or(())?;
++            if style.get_box().display.is_none() || !svg.passes_own_conditions() {
++                continue;
++            }
++            let can_draw = child.is::<SVGGeometryElement>() &&
++                is_unclipped(&style) &&
++                !animated_root.is_some_and(|root| {
++                    root.animated_parts(no_gc, svg)
++                        .contains(AnimatedParts::OTHER)
++                });
++            if !can_draw {
++                return Err(());
++            }
++            if style.get_inherited_box().visibility != Visibility::Visible {
++                continue;
++            }
++            let transform = space * child.local_transform(no_gc, Some(&style), animated_root);
++            let Some(path) = child.drawn_path(no_gc, &style, animated_root) else {
++                continue;
++            };
++            shapes.push(DrawnClip {
++                path,
++                rule: child.clip_rule(&style),
++                transform,
++                anti_alias: !matches!(
++                    style.get_inherited_svg().shape_rendering,
++                    ShapeRendering::Optimizespeed | ShapeRendering::Crispedges
++                ),
++            });
++        }
++        Ok(Some(shapes))
++    }
++
+     /// Whether this child of a `clipPath` element leaves a point visible.
+     fn clips_to(
+         &self,
+@@ -643,7 +824,7 @@ impl SVGGraphicsElement {
      }
  
      /// <https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute>
@@ -2369,7 +3598,7 @@ index e976f9acc..d1754cad4 100644
          self.upcast::<Element>()
              .with_attribute(&ns!(), &local_name!("pathLength"), |attr| {
                  attr.value().trim().parse().ok()
-@@ -652,7 +652,11 @@ impl SVGGraphicsElement {
+@@ -652,7 +833,11 @@ impl SVGGraphicsElement {
      }
  
      /// The stroke, unless it has no width.
@@ -2446,6 +3675,33 @@ index d26fc7663..d19cc4b54 100644
      }
  
      pub(super) fn new(
+diff --git a/components/script/dom/svg/layers.rs b/components/script/dom/svg/layers.rs
+index 182b2d905..a07723b6d 100644
+--- a/components/script/dom/svg/layers.rs
++++ b/components/script/dom/svg/layers.rs
+@@ -200,7 +200,7 @@ struct Group {
+ }
+ 
+ /// <https://drafts.fxtf.org/compositing/#csscompositingrules_SVG>
+-fn is_isolated(style: &ComputedValues) -> bool {
++pub(super) fn is_isolated(style: &ComputedValues) -> bool {
+     let effects = style.get_effects();
+     let will_change = style.get_box().will_change.bits;
+     effects.opacity != 1. ||
+@@ -230,7 +230,12 @@ fn blends_as_a_whole(node: &Node, style: &ComputedValues) -> bool {
+ impl SVGGraphicsElement {
+     /// How everything that this element draws blends with what is below it. An element with
+     /// several blend modes inside it only blends with itself.
+-    fn drawn_blend_mode(&self, no_gc: &NoGC, style: &ComputedValues, depth: usize) -> MixBlendMode {
++    pub(super) fn drawn_blend_mode(
++        &self,
++        no_gc: &NoGC,
++        style: &ComputedValues,
++        depth: usize,
++    ) -> MixBlendMode {
+         let blend_mode = blend_mode(style);
+         if blend_mode != MixBlendMode::Normal || depth > MAX_USE_DEPTH {
+             return blend_mode;
 diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
 index a51f3f0ab..78fbaeacc 100644
 --- a/components/script/dom/svg/mod.rs
@@ -2458,6 +3714,45 @@ index a51f3f0ab..78fbaeacc 100644
  mod displaylistsvg;
  mod drawnstyle;
  mod filter;
+diff --git a/components/script/dom/svg/resourcedocument.rs b/components/script/dom/svg/resourcedocument.rs
+index 427f97882..e27b7fd76 100644
+--- a/components/script/dom/svg/resourcedocument.rs
++++ b/components/script/dom/svg/resourcedocument.rs
+@@ -236,6 +236,34 @@ fn target_element(no_gc: &NoGC, document: &Document, fragment: &str) -> Option<D
+     target.filter(|target| target.is_svg_element())
+ }
+ 
++/// The IDs of the elements in the same tree that an element in the image refers to, as they are
++/// written, and the URLs of the ones elsewhere.
++pub(super) fn references(element: &Element) -> Vec<String> {
++    let mut references = Vec::new();
++    let mut add = |reference: &str| -> Option<String> {
++        references.push(reference.strip_prefix('#').unwrap_or(reference).to_owned());
++        None
++    };
++    // These don't refer to something to draw, or have it already.
++    let has_plain_href = matches!(
++        *element.local_name(),
++        local_name!("a") | local_name!("image")
++    );
++    if !has_plain_href && let Some(href) = href_value(element) {
++        add(&href);
++    }
++    for (_, value) in attributes_with_urls(element) {
++        replace_urls(&value, &mut add);
++    }
++    if *element.local_name() == local_name!("style") {
++        replace_urls(
++            &element.upcast::<Node>().child_text_content().str(),
++            &mut add,
++        );
++    }
++    references
++}
++
+ /// The value of the `href` or `xlink:href` attribute that applies.
+ fn href_value(element: &Element) -> Option<String> {
+     element
 diff --git a/components/script/dom/svg/svgimageelement.rs b/components/script/dom/svg/svgimageelement.rs
 index 895e5fe00..9d25e8131 100644
 --- a/components/script/dom/svg/svgimageelement.rs
@@ -2507,7 +3802,7 @@ index 895e5fe00..9d25e8131 100644
      /// this element the loaded image.
      pub(super) fn embed_image(&self, cx: &mut JSContext, copy: &Element, root: &SVGSVGElement) {
 diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
-index c78182996..e371393fd 100644
+index c78182996..7e691465e 100644
 --- a/components/script/dom/svg/svgsvgelement.rs
 +++ b/components/script/dom/svg/svgsvgelement.rs
 @@ -188,6 +188,10 @@ pub(crate) struct SVGSVGElement {
@@ -2557,7 +3852,60 @@ index c78182996..e371393fd 100644
          // Use the final content box, not an intermediate grid or flex measurement.
          // A viewBox already defines the user coordinate system for the decoder.
          let viewport = if self.view_box_size().is_none() {
-@@ -496,13 +515,7 @@ impl SVGSVGElement {
+@@ -427,6 +446,39 @@ impl SVGSVGElement {
+         let old_layers = std::mem::take(&mut *self.layers.borrow_mut());
+         self.serialized_viewport.set(viewport);
+         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
++        let Some((cloned_node, layers)) = self.styled_copy(cx, viewport, |_| {}) else {
++            error!("Unable to clone SVG tree");
++            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
++            return;
++        };
++        self.update_painted_images(cx.no_gc());
++
++        for layer in layers.iter().skip(1) {
++            layer.hide(cx);
++        }
++        let image = self.serialize_image(cx, &cloned_node);
++        let is_drawn = image.is_ok();
++        *self.cached_serialized_data_url.borrow_mut() = Some(image);
++        let mut old_ids = old_layers.iter().map(|layer| layer.svg_id);
++        if let Some((bottom, layers)) = layers.split_first().filter(|_| is_drawn) {
++            bottom.hide(cx);
++            self.serialize_layers(cx, &cloned_node, layers, &mut old_ids);
++        }
++        let image_cache = self.owner_window().image_cache();
++        for svg_id in old_ids {
++            image_cache.evict_rasterized_image(&svg_id, false);
++        }
++    }
++
++    /// A copy of this element for the renderer, where everything has the style that it has in the
++    /// page, and the layers of it. `on_clone` gets the copy while it has the same nodes as the
++    /// original.
++    pub(super) fn styled_copy(
++        &self,
++        cx: &mut JSContext,
++        viewport: Option<(f32, f32)>,
++        on_clone: impl FnOnce(&Node),
++    ) -> Option<(DomRoot<Node>, Vec<Layer>)> {
+         // The copy is only markup for the decoder. An inert document keeps it from
+         // loading resources and from running the page's event handlers.
+         let inert_document = self
+@@ -445,10 +497,9 @@ impl SVGSVGElement {
+             .AppendChild(cx, &cloned_node)
+             .is_err()
+         {
+-            error!("Unable to clone SVG tree");
+-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+-            return;
++            return None;
+         }
++        on_clone(&cloned_node);
+ 
+         // Apply used sizes to the detached copy only. The live attributes still
+         // provide the natural size for subsequent CSS sizing calculations.
+@@ -496,29 +547,7 @@ impl SVGSVGElement {
              element.set_attribute(cx, &local_name!("height"), height.to_string().into());
          }
          let layers = self.prepare_serialized_subtree(cx, &cloned_node);
@@ -2568,11 +3916,27 @@ index c78182996..e371393fd 100644
 -            .filter_map(|image| image.painted_image(cx.no_gc(), self))
 -            .collect();
 -        *self.serialized_images.borrow_mut() = Arc::new(images);
-+        self.update_painted_images(cx.no_gc());
+-
+-        for layer in layers.iter().skip(1) {
+-            layer.hide(cx);
+-        }
+-        let image = self.serialize_image(cx, &cloned_node);
+-        let is_drawn = image.is_ok();
+-        *self.cached_serialized_data_url.borrow_mut() = Some(image);
+-        let mut old_ids = old_layers.iter().map(|layer| layer.svg_id);
+-        if let Some((bottom, layers)) = layers.split_first().filter(|_| is_drawn) {
+-            bottom.hide(cx);
+-            self.serialize_layers(cx, &cloned_node, layers, &mut old_ids);
+-        }
+-        let image_cache = self.owner_window().image_cache();
+-        for svg_id in old_ids {
+-            image_cache.evict_rasterized_image(&svg_id, false);
+-        }
++        Some((cloned_node, layers))
+     }
  
-         for layer in layers.iter().skip(1) {
-             layer.hide(cx);
-@@ -584,7 +597,7 @@ impl SVGSVGElement {
+     fn serialize_layers(
+@@ -584,7 +613,7 @@ impl SVGSVGElement {
      }
  
      /// The renderer does not know `text-transform`.
@@ -2581,7 +3945,7 @@ index c78182996..e371393fd 100644
          let Some(style) = original
              .GetParentElement()
              .and_then(|parent| parent.style_without_reflow())
-@@ -996,7 +1009,12 @@ impl SVGSVGElement {
+@@ -996,7 +1025,12 @@ impl SVGSVGElement {
          }
      }
  
@@ -2595,7 +3959,7 @@ index c78182996..e371393fd 100644
          let window = self.owner_window();
          if apply_relative_lengths(cx, copy, &window, style) &&
              self.serialized_length_basis.get().is_none()
-@@ -1300,9 +1318,27 @@ impl SVGSVGElement {
+@@ -1300,9 +1334,27 @@ impl SVGSVGElement {
          Some(cloned_node)
      }
  
@@ -2623,7 +3987,7 @@ index c78182996..e371393fd 100644
          if self.serialized_length_basis.get().is_some() {
              self.invalidate_animated_image(no_gc);
          } else if self.serialized_subtree_has_text.get() &&
-@@ -1351,7 +1387,8 @@ impl SVGSVGElement {
+@@ -1351,7 +1403,8 @@ impl SVGSVGElement {
  
      /// Draw the image again after the inherited style of an element in it changed.
      pub(crate) fn inherited_style_changed(&self, no_gc: &NoGC, change: SVGStyleChange) {
@@ -2633,7 +3997,7 @@ index c78182996..e371393fd 100644
              change.contains(SVGStyleChange::COLOR) && self.serialized_subtree_uses_color.get() ||
              change.contains(SVGStyleChange::FONT) && self.serialized_subtree_uses_font.get()
          {
-@@ -1360,6 +1397,12 @@ impl SVGSVGElement {
+@@ -1360,6 +1413,12 @@ impl SVGSVGElement {
      }
  
      pub(crate) fn invalidate_animated_image(&self, no_gc: &NoGC) {
@@ -2646,7 +4010,7 @@ index c78182996..e371393fd 100644
          // Coalesce mutations until the next serialization. This also skips
          // detached clones, nested viewports and initial tree construction.
          if self.cached_serialized_data_url.borrow().is_none() {
-@@ -1678,6 +1721,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+@@ -1678,6 +1737,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
              layout_view_box(view_box, aspect.unwrap_or_default())
          });
          SVGElementData {
@@ -2654,7 +4018,7 @@ index c78182996..e371393fd 100644
              source: self
                  .unsafe_get()
                  .cached_serialized_data_url
-@@ -2011,6 +2055,7 @@ impl VirtualMethods for SVGSVGElement {
+@@ -2011,6 +2071,7 @@ impl VirtualMethods for SVGSVGElement {
          self.stop_awaiting_drawing(cx.no_gc());
          self.invalidate_serialized_subtree(cx.no_gc());
          self.evict_decoded_image(false);
@@ -2663,7 +4027,7 @@ index c78182996..e371393fd 100644
          if context.parent.is::<Document>() && self.upcast::<Node>().GetParentNode().is_none() {
              self.owner_document().update_object_svg_size(cx.no_gc());
 diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
-index f265d5e93..41e7f3e88 100644
+index f265d5e93..b7846f2f5 100644
 --- a/components/script/dom/window/window.rs
 +++ b/components/script/dom/window/window.rs
 @@ -526,6 +526,8 @@ pub(crate) struct Window {
@@ -2675,7 +4039,7 @@ index f265d5e93..41e7f3e88 100644
      /// The SVG elements with lengths that can depend on the viewport or on the root element.
      svg_elements_with_relative_lengths: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
  
-@@ -5690,7 +5692,8 @@ impl Window {
+@@ -5690,9 +5692,18 @@ impl Window {
      /// Serialize the SVG elements that layout queries have found since the last rendering
      /// update, so that the layout of this one can use their images.
      pub(crate) fn serialize_svg_elements(&self, cx: &mut JSContext) {
@@ -2684,8 +4048,18 @@ index f265d5e93..41e7f3e88 100644
 +        if !self.has_svg_elements_to_serialize() && !self.draws_svg_elements_early.get() {
              return;
          }
++        // The styles depend on the animations.
++        if self.draws_svg_elements_early.get() {
++            for svg in self.svg_elements_to_serialize.borrow().iter() {
++                if let Some(svg) = svg.root() {
++                    svg.refresh_animation_sample(cx.no_gc());
++                }
++            }
++        }
          // Serialization reads the current styles and sizes.
-@@ -5705,6 +5708,18 @@ impl Window {
+         self.reflow_for_non_flushing_update_the_rendering_queries(cx);
+         let svg_elements =
+@@ -5705,6 +5716,18 @@ impl Window {
          }
      }
  
@@ -2704,7 +4078,7 @@ index f265d5e93..41e7f3e88 100644
      fn serialize_svg_element(&self, cx: &mut JSContext, svg: &SVGSVGElement) {
          svg.serialize_and_cache_subtree(cx);
          if svg.await_drawing() {
-@@ -6022,6 +6037,7 @@ impl Window {
+@@ -6022,6 +6045,7 @@ impl Window {
              pending_images_for_rasterization: Default::default(),
              svg_elements_to_serialize: Default::default(),
              svg_elements_awaiting_drawing: Default::default(),
