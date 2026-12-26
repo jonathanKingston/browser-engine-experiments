@@ -1,0 +1,1 @@
+**Find the opener of a window in another process.** `opener` of a cross-origin window whose document runs in another process asks the constellation, which also learns when a page disowns or sets the opener.
