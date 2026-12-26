@@ -1,0 +1,1 @@
+**Use the serialized MIME type for the blob of a body.** This removes `bodytypespaces` and its preference `compat_body_type_spaces_enabled`. It kept the space after a semicolon as Chrome and Safari do, but WPT now expects the form in the specification, and no page passed because of it.

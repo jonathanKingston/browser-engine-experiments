@@ -1,0 +1,1 @@
+**Make a worker a service worker client before its script loads.** The `fetch` event for the script of a worker already has the id of its client. `clients.get()` with that id now waits until the worker runs, instead of finding nothing.
