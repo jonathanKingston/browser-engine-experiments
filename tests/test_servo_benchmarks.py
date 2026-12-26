@@ -93,7 +93,7 @@ class Benchmarks(unittest.TestCase):
     def test_saved_histories_have_the_browsers_they_need(self):
         for run in [run for path in HISTORIES.values() if path.exists() for run in json.loads(path.read_text())["runs"]]:
             self.assertLessEqual({"series", "base"}, set(run["results"]))
-            self.assertLessEqual(set(run["results"]), {"series", "base", "safari", "chrome", "firefox"})
+            self.assertLessEqual(set(run["results"]), {"series", "profiled", "base", "safari", "chrome", "firefox"})
             for result in run["results"].values():
                 self.assertTrue(any(result["scores"]))
                 self.assertEqual({len(times) for times in result["ms"].values()}, {len(result["scores"])})
