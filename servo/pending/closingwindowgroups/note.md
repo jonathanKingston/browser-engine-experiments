@@ -1,1 +1,0 @@
-**Keep closing pipelines in their original window group.** Preserve weak group provenance for retired pipelines, filter message targets and ancestry through that group, and register stable opener proxies. See [validation](notes/security-fixes.md).

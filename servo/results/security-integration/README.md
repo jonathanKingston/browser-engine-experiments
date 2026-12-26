@@ -15,18 +15,19 @@ This directory preserves distinct measurement scopes:
   later nested-opener correction.
 * `current3110-corrected/` and `nestedopenerlookup/`: corrected endpoint custom,
   lifecycle, select/table, relayout, build/Crown results and the actual eighth
-  173-page adjacent comparison. The corrected full mode matrix and sanitizer
-  results remain separate gates.
+  173-page adjacent comparison. The accepted corrected full mode matrix is preserved under
+  `nestedopenerlookup/modes-corrected/`; sanitizer results remain a separate gate.
 * `recovery/` and `historical-author-packets/`: exact source reconstruction,
   normal landing preflight, provenance and original standalone author packets.
   Historical prose and measurements remain historical; see the current
   [status and limitations](../../notes/security-fixes.md).
 
-Each pending stage's `recorded_sources` explicitly identifies its original
+Each original measured stage's `recorded_sources` explicitly identifies its original
 measurement. A clean replay on a newer source does not transform that old
 measurement into a new per-stage runtime result.
 
 The final mode matrix exposed a nested-opener regression in the seven-stage
-endpoint. The separate correction passes its adjacent 173-page comparison. Promotion is
-held while the corrected full mode matrix runs; final sanitizer checks remain
+endpoint. The separate correction passes its adjacent 173-page comparison. The corrected full mode matrix passes, and normal landing activates all eight
+stages through 3118. `activation/replay.json` preserves the exact source and
+measurement checks. Final sanitizer checks and newer-main reconciliation remain
 separate. No entry in this directory alone closes a security finding.

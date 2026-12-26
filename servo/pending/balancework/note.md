@@ -1,1 +1,0 @@
-**Bound text-balancing work.** Keep the exact optimizer for small paragraphs and use a fixed number of signed-width greedy passes above 1,024 segments, retaining line count and accepting only reduced variance. The existing text-wrap feature preference disables this quality tradeoff; see [validation](notes/security-fixes.md).

@@ -1,1 +1,0 @@
-**CSP for adopted event handlers.** Complete a deferred CSP check in the current document before compiling inert handlers, retain raw handlers across inert getter reads, and check the source element for window-forwarded attributes. See [validation](notes/csp-adoption.md).

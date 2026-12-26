@@ -1,6 +1,6 @@
 # CSP for adopted event handlers
 
-`cspadoption` is a pending security fix that closes the deferred-handler, getter and forwarding gaps. This page preserves the original standalone design and measurements on `unchangedtransitions`; the current integration and its remaining gates are recorded in [security-fixes.md](security-fixes.md). The active finding stays open until the integrated source and matching validation are complete.
+`cspadoption` is active stage 3111, a security fix that closes the deferred-handler, getter and forwarding gaps. This page preserves the original standalone design and measurements on `unchangedtransitions`; the current integration and its remaining gates are recorded in [security-fixes.md](security-fixes.md). The current integrated source has its own replay and runtime evidence.
 
 An inert document has no applicable global CSP at attribute assignment. `cspdetails` correctly stopped borrowing its creator's policy, but left those handlers unchecked when adoption later made them executable. This patch records that skipped check on the raw handler. Immediately before compilation, it applies the current document's policy using the existing `ScriptAttribute` matcher and violation reporter. A denied handler becomes null; an allowed or report-only handler becomes a cached callback. Repeated reads and activations therefore do not repeat the same check or report.
 
@@ -20,7 +20,7 @@ The [original-pin probe](../results/cspadoption/unpatched-probe.json) distinguis
 
 ## Validation
 
-The before Servo tree is `56ea2576f83b542ecae75f4b8aab4e14d5bffbc4`; the candidate is `ae21b4a85a16ddf7d2ebf8e5c18814efd07d5185`. The other 25 source trees are identical. [Historical standalone metadata](../results/security-integration/historical-author-packets/cspadoption/stage.json) records every tree, and [validation.json](../results/cspadoption/validation.json) ties the pending patch and binary hashes to the results.
+The before Servo tree is `56ea2576f83b542ecae75f4b8aab4e14d5bffbc4`; the candidate is `ae21b4a85a16ddf7d2ebf8e5c18814efd07d5185`. The other 25 source trees are identical. [Historical standalone metadata](../results/security-integration/historical-author-packets/cspadoption/stage.json) records every tree, and [validation.json](../results/cspadoption/validation.json) ties the historical standalone patch and binary hashes to the results.
 
 | Check | Before | Candidate |
 |---|---:|---:|
@@ -38,11 +38,6 @@ Both builds use Rust 1.99.1, dummy media, RTC and the same release profile. The 
 
 The repository's [borrow scan](../results/cspadoption/borrow-scan.json) reports the same 12 guards before and after, with none introduced by this patch. The new restoration assignment calls no GC-capable operation while holding its mutable borrow; crown passes without adding a lint exception.
 
-Reproduce the custom pair and preference control with the commands in the [fixture README](../bench/cspadoption/README.md). The frozen [50 WPT URLs](../bench/cspadoption/wpt-urls.txt) use the pinned `h2flow` harness, two workers, single-process Servo, the exact tree's WPT preferences and empty expectation metadata. Use the normal [park/land workflow](../README.md#park-and-land-stages) in an isolated checkout to build both stage names. Application and formatting can be checked without landing:
+Reproduce the custom pair and preference control with the commands in the [fixture README](../bench/cspadoption/README.md). The frozen [50 WPT URLs](../bench/cspadoption/wpt-urls.txt) use the pinned `h2flow` harness, two workers, single-process Servo, the exact tree's WPT preferences and empty expectation metadata. The active source can be reproduced with `python3 scripts/replay_servo.py --out .runs/servo --through cspadoption`; the current endpoint is `nestedopenerlookup`. The historical standalone commands and source maps remain in the archived author packet.
 
-```sh
-RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/land_servo.py --check --out .runs/servo cspadoption
-python3 scripts/land_servo.py --lint --out .runs/servo cspadoption
-```
-
-These are bounded security regression and focused conformance checks. They make no full-browser security, full-WPT or performance claim. The active finding `review-20261226-1` remains open because the validated fix is still pending.
+These are bounded security regression and focused conformance checks. They make no full-browser security, full-WPT or performance claim. The current validation and remaining integration gates are recorded in [security-fixes.md](security-fixes.md).

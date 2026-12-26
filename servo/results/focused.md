@@ -1012,3 +1012,11 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [featureissuenumbers – screenshotimagestall](focused/screenshotimagestall.json.gz) on `avifsignature` (recorded trees) | 7,105 / 7,841 (90.61%) | 7,105 / 7,841 (90.61%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [subtreefilter – treewalkerroot](focused/treewalkerroot.json.gz) on `attributenames` (recorded trees) | 5,840 / 6,724 (86.85%) | 5,843 / 6,724 (86.90%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
 | [swashsupports – verticaltextareascrollbar](focused/verticaltextareascrollbar.json.gz) on `unchangedtransitions` (recorded trees) | 34,995 / 39,257 (89.14%) | 35,082 / 39,257 (89.36%) | 91 | 4 | 61 | 2 | 74 | 0 | 0 | 0 | 0 | 0 |
+| [cspadoption](focused/cspadoption.json.gz) on `quietprocessexit` (recorded trees) | 139 / 172 (80.81%) | 139 / 172 (80.81%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [csphandlerpositions](focused/csphandlerpositions.json.gz) on `cspadoption` (recorded trees) | 139 / 172 (80.81%) | 141 / 172 (81.98%) | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [balancework](focused/balancework.json.gz) on `csphandlerpositions` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [processlocaldelivery](focused/processlocaldelivery.json.gz) on `balancework` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [closingwindowgroups](focused/closingwindowgroups.json.gz) on `processlocaldelivery` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [remotecloseauth](focused/remotecloseauth.json.gz) on `closingwindowgroups` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [selecttextrestore](focused/selecttextrestore.json.gz) on `remotecloseauth` (recorded trees) | 141 / 172 (81.98%) | 141 / 172 (81.98%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [nestedopenerlookup](focused/nestedopenerlookup.json.gz) | 141 / 173 (81.50%) | 142 / 173 (82.08%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
