@@ -53,34 +53,24 @@ class NightlyTests(unittest.TestCase):
         self.resolve = self.enterContext(patch.object(nightly, "resolve_all",
                                                        return_value=(self.drift, ["a.html"])))
         self.validate = self.enterContext(patch.object(nightly, "validate", return_value=self.out / "report"))
-        self.checks = [{"context": "ci-ok", "integration_id": 15368}]
         self.pr = None
-        self.merges = []
+        self.created = []
         self.github = self.enterContext(patch.object(nightly, "gh", side_effect=self.gh))
 
     def gh(self, *args):
-        if args[0] == "api":
-            return json.dumps([{"type": "required_status_checks",
-                                "parameters": {"required_status_checks": self.checks}}])
         if args[:2] == ("pr", "list"):
             return json.dumps([self.pr] if self.pr else [])
-        if args[:2] == ("pr", "create"):
-            self.assertIsNone(self.pr)
-            head = git(self.remote, "rev-parse", args[args.index("--head") + 1])
-            self.pr = {"url": "pr/1", "state": "OPEN", "baseRefName": "main", "headRefOid": head,
-                       "autoMergeRequest": None, "isCrossRepository": False, "isDraft": False,
-                       "mergeable": "MERGEABLE", "statusCheckRollup": []}
-            return self.pr["url"]
-        self.assertEqual(args[:3], ("pr", "merge", "pr/1"))
-        self.assertNotIn("--admin", args)
-        self.assertIn("--auto", args)
-        self.assertIn("--merge", args)
-        self.assertEqual(args[args.index("--match-head-commit") + 1], self.pr["headRefOid"])
-        self.merges.append(self.pr["headRefOid"])
-        self.pr["autoMergeRequest"] = {"enabled": True}
-        return ""
+        # Anything else, such as a merge, is a mistake.
+        self.assertEqual(args[:2], ("pr", "create"))
+        self.assertIsNone(self.pr)
+        head = git(self.remote, "rev-parse", args[args.index("--head") + 1])
+        self.created.append(head)
+        self.pr = {"url": "pr/1", "state": "OPEN", "baseRefName": "main", "headRefOid": head,
+                   "isCrossRepository": False, "isDraft": False,
+                   "mergeable": "MERGEABLE", "statusCheckRollup": []}
+        return self.pr["url"]
 
-    def test_one_validated_pr_scheduled_once_even_on_retry(self):
+    def test_one_validated_pr_opened_once_and_never_merged(self):
         main = git(self.repo, "rev-parse", "HEAD")
         nightly.run(self.out, False)
         self.github.assert_not_called()
@@ -90,8 +80,8 @@ class NightlyTests(unittest.TestCase):
                                               ["a.html"], ["fix"])
         nightly.run(self.out, True)
         nightly.run(self.out, True)
-        self.assertEqual(self.merges, [self.pr["headRefOid"]])
-        self.assertEqual(git(self.remote, "show", self.merges[0] + ":servo/pins.json"), "validated")
+        self.assertEqual(self.created, [self.pr["headRefOid"]])
+        self.assertEqual(git(self.remote, "show", self.created[0] + ":servo/pins.json"), "validated")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), main)
         self.assertEqual(git(self.remote, "rev-parse", "main"), main)
@@ -107,7 +97,7 @@ class NightlyTests(unittest.TestCase):
         self.validate.side_effect = None
         nightly.run(self.out, True)
         self.assertEqual(self.resolve.call_args.args[1]["servo"], self.new)
-        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(len(self.created), 1)
 
     def test_no_work_for_current_or_manual_rebase(self):
         self.upstream.return_value = self.old
@@ -119,20 +109,20 @@ class NightlyTests(unittest.TestCase):
         self.resolve.assert_not_called()
         self.github.assert_not_called()
 
-    def test_never_merge_an_unexpected_pr_or_reopen_a_closed_one(self):
+    def test_refuse_an_unexpected_pr_and_never_reopen_a_closed_one(self):
         nightly.run(self.out, True)
         original = self.pr.copy()
         for change in ({"headRefOid": "5" * 40}, {"baseRefName": "fork"},
                        {"isDraft": True}, {"isCrossRepository": True}):
-            self.pr = {**original, **change, "autoMergeRequest": None}
+            self.pr = {**original, **change}
             with self.assertRaisesRegex(ValueError, "Unexpected pull request"):
                 nightly.run(self.out, True)
-        self.pr = {**original, "state": "CLOSED", "autoMergeRequest": None}
+        self.pr = {**original, "state": "CLOSED"}
         nightly.run(self.out, True)
         nightly.run(self.out, True)
-        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(len(self.created), 1)
 
-    def test_report_ci_failures_and_respect_disabling_auto_merge(self):
+    def test_report_ci_failures_and_conflicts(self):
         nightly.run(self.out, True)
         self.pr["statusCheckRollup"] = [{"name": "ci-ok", "status": "COMPLETED", "conclusion": "FAILURE"}]
         with self.assertRaisesRegex(ValueError, "ci-ok ended with FAILURE"):
@@ -141,20 +131,18 @@ class NightlyTests(unittest.TestCase):
         self.pr["mergeable"] = "CONFLICTING"
         with self.assertRaisesRegex(ValueError, "conflicts with main"):
             nightly.run(self.out, True)
-        self.pr.update(mergeable="MERGEABLE", autoMergeRequest=None)
-        with self.assertRaisesRegex(ValueError, "Leaving it disabled"):
-            nightly.run(self.out, True)
-        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(len(self.created), 1)
 
-    def test_missing_required_rule_prevents_push_and_retry_recovers(self):
-        self.checks[0]["integration_id"] = 123
-        with self.assertRaisesRegex(ValueError, "ci-ok"):
+    def test_failed_push_keeps_the_validated_commit_for_a_retry(self):
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaises(subprocess.CalledProcessError):
             nightly.run(self.out, True)
         self.assertIsNone(self.pr)
-        self.assertEqual(git(self.remote, "branch", "--list", "rebase/*"), "")
-        self.checks[0]["integration_id"] = 15368
+        hook.unlink()
         nightly.run(self.out, True)
-        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(len(self.created), 1)
         self.assertEqual(self.validate.call_count, 1)
 
     def test_changed_pins_during_validation_stop_publication(self):
