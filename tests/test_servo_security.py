@@ -225,6 +225,20 @@ class SecurityReviewTests(unittest.TestCase):
                         self.assertTrue(path.resolve().is_relative_to(ROOT))
                         self.assertTrue(path.is_file(), reference)
 
+    def test_imported_counter_evidence_preserves_source_artifacts(self):
+        mapping = json.loads((ROOT / "blitz/results/parity/followups/counterbytes/snapshot-paths.json").read_text())
+        source = (ROOT / mapping["source_manifest"]).read_bytes()
+        self.assertEqual(hashlib.sha256(source).hexdigest(), mapping["source_manifest_sha256"])
+        manifest = json.loads(source)
+        self.assertLessEqual(mapping["path_map"].keys(), manifest.keys())
+        for name, expected in manifest.items():
+            with self.subTest(artifact=name):
+                path = ROOT / mapping["path_map"].get(name, name)
+                self.assertTrue(path.resolve().is_relative_to(ROOT))
+                data = path.read_bytes()
+                self.assertEqual(len(data), expected["bytes"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), expected["sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,3 +120,5 @@ and run using `cargo run --offline --locked --release -p blitz-tests --example
 counter_attribution`. Use the original pin's locked dependencies when checking
 that pin. Its missing authored-counter support must not be described as a
 successful byte-limit implementation.
+
+The [source manifest](source-artifacts.json) is preserved unchanged. [Snapshot path mappings](snapshot-paths.json) locate its 29 byte-identical artifacts in this reporting branch, including the original documentation as `README.source.txt`. This README adapts only links and reproduction instructions; raw measurements are unchanged.
