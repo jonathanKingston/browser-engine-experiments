@@ -1,0 +1,295 @@
+Subject: [PATCH] servo: Render the contents of content-visibility: auto further ahead of a scroll
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index a84d381ad79ffff51d9da7488ad69bbd85cb9dc6..d14f56e425cd562e1c63c36087e432c0226ccfee 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -738,6 +738,10 @@ pub struct Preferences {
+     // feature: Largest Contentful Paint | #42000 | Web/API/LargestContentfulPaint
+     pub largest_contentful_paint_enabled: bool,
+     pub layout_animations_test_enabled: bool,
++    /// How far beyond each edge of the viewport the contents of `content-visibility: auto` are
++    /// rendered, as a percentage of the size of the viewport. A scroll does not wait for
++    /// script, so it shows blank boxes if it goes further than this before the next update.
++    pub layout_content_visibility_auto_margin: i64,
+     // feature: CSS Anchor Positioning | #50272 | Web/CSS/Guides/Anchor_positioning
+     pub layout_css_anchor_positioning_enabled: bool,
+     /// Enable the animation attachment range properties.
+@@ -1139,6 +1143,7 @@ impl Preferences {
+             container_timing_enabled: false,
+             largest_contentful_paint_enabled: false,
+             layout_animations_test_enabled: false,
++            layout_content_visibility_auto_margin: 150,
+             layout_css_anchor_positioning_enabled: false,
+             layout_css_animation_range_enabled: false,
+             layout_css_aspect_ratio_enabled: false,
+diff --git a/components/script/dom/intersectionobserver/intersectionobserver.rs b/components/script/dom/intersectionobserver/intersectionobserver.rs
+index 7f152f75142b9ff58c690a1ca8c7c4aded31f272..d5f5d8c7f77c25c99912462c7dea6e5a8cb2d250 100644
+--- a/components/script/dom/intersectionobserver/intersectionobserver.rs
++++ b/components/script/dom/intersectionobserver/intersectionobserver.rs
+@@ -17,7 +17,7 @@ use script_bindings::callback::{RootedCallback, TracedCallback};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+-use servo_config::compat;
++use servo_config::{compat, pref};
+ use servo_geometry::{au_rect_to_f32_rect, f32_rect_to_au_rect};
+ use style::Zero;
+ use style::parser::{Parse, ParserContext};
+@@ -1534,7 +1534,13 @@ pub(crate) fn is_close_to_the_viewport(cx: &mut JSContext, element: &Element) ->
+     let viewport = f32_rect_to_au_rect(Rect::from_size(root.window().viewport_details().size));
+     // > Note: This margin is meant to allow the user agent to begin preparing for an element to be
+     // > in the viewport soon. A margin of 50% is suggested as a reasonable default.
+-    let viewport_with_margin = viewport.inflate(viewport.size.width / 2, viewport.size.height / 2);
++    //
++    // Chromium uses 150%, which leaves more time to render the contents during a fast scroll.
++    let margin = pref!(layout_content_visibility_auto_margin).max(0) as f32 / 100.0;
++    let viewport_with_margin = viewport.inflate(
++        viewport.size.width.scale_by(margin),
++        viewport.size.height.scale_by(margin),
++    );
+ 
+     let Some(target_rect) = target_bounding_box(cx, element) else {
+         return false;
+diff --git a/components/servo/tests/checkerboarding.rs b/components/servo/tests/checkerboarding.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3e8bb8fc34eb81cd68d5abf714b0078cbee276d
+--- /dev/null
++++ b/components/servo/tests/checkerboarding.rs
+@@ -0,0 +1,236 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Checkerboarding: parts of the page that are still blank when a scroll shows them.
++//!
++//! A screenshot waits until the page is up to date, so it can never show this. These tests
++//! read the pixels of every frame that is painted while wheel events arrive. The background
++//! of each page is magenta and its contents cover all of it, so magenta means blank.
++mod common;
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++use std::time::{Duration, Instant};
++
++use keyboard_types::Modifiers;
++use paint_api::rendering_context::RenderingContext;
++use servo::{
++    InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus, Preferences, WebView,
++    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
++};
++use url::Url;
++use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePoint};
++
++use crate::common::{ServoTest, evaluate_javascript};
++
++const VIEWPORT: i32 = 500;
++const EVENT_INTERVAL: Duration = Duration::from_micros(1_000_000 / 120);
++
++struct Frame {
++    time: Instant,
++    /// How much of the viewport is blank, from 0 to 1.
++    blank: f64,
++}
++
++struct FrameRecorder {
++    context: Rc<dyn RenderingContext>,
++    recording: Cell<bool>,
++    frames: RefCell<Vec<Frame>>,
++    events_handled: Cell<usize>,
++}
++
++impl WebViewDelegate for FrameRecorder {
++    fn notify_new_frame_ready(&self, webview: WebView) {
++        webview.paint();
++        if !self.recording.get() {
++            return;
++        }
++        let viewport = DeviceIntRect::from_origin_and_size(
++            DeviceIntPoint::zero(),
++            DeviceIntSize::new(VIEWPORT, VIEWPORT),
++        );
++        let image = self.context.read_to_image(viewport).expect("No frame");
++        let blank = image
++            .pixels()
++            .filter(|pixel| pixel.0[..3] == [255, 0, 255])
++            .count();
++        self.frames.borrow_mut().push(Frame {
++            time: Instant::now(),
++            blank: blank as f64 / (VIEWPORT * VIEWPORT) as f64,
++        });
++    }
++
++    fn notify_input_event_handled(&self, _: WebView, _: InputEventId, _: InputEventResult) {
++        self.events_handled.set(self.events_handled.get() + 1);
++    }
++}
++
++/// What Firefox reports for a checkerboard event, with areas as shares of the viewport.
++#[derive(Debug)]
++struct Checkerboarding {
++    frames: usize,
++    blank_frames: usize,
++    /// The most that was blank in one frame.
++    peak: f64,
++    /// How long any part was blank.
++    milliseconds: f64,
++    /// The blank share summed over time, in milliseconds of a wholly blank viewport.
++    severity: f64,
++    scrolled: f64,
++}
++
++/// A page whose contents cover a magenta background.
++fn page(style: &str, script: &str) -> Url {
++    let sections = "<section><div></div></section>".repeat(400);
++    let page = format!(
++        "<!DOCTYPE html><style>html {{ background: rgb(255, 0, 255); }} body {{ margin: 0; }} \
++         section {{ height: 100px; {style} }} \
++         div {{ height: 100px; background: rgb(0, 128, 0); }}</style>\
++         <body>{sections}</body><script>{script}</script>"
++    );
++    let page = page.replace('%', "%25").replace('#', "%23");
++    Url::parse(&format!("data:text/html,{page}")).unwrap()
++}
++
++/// Sends `events` wheel events of `delta` pixels each at 120 Hz, and measures the frames
++/// painted until the page has settled. `margin` is the margin of `content-visibility: auto`,
++/// if it is not the default.
++fn scroll(url: Url, events: usize, delta: f64, margin: Option<i64>) -> Checkerboarding {
++    let servo_test = ServoTest::new_with_builder(|builder| {
++        let mut preferences = Preferences::default();
++        preferences.network_http_proxy_uri = String::new();
++        preferences.network_https_proxy_uri = String::new();
++        preferences.layout_css_contain_enabled = true;
++        preferences.dom_intersection_observer_enabled = true;
++        if let Some(margin) = margin {
++            preferences.layout_content_visibility_auto_margin = margin;
++        }
++        builder.preferences(preferences)
++    });
++    let recorder = Rc::new(FrameRecorder {
++        context: servo_test.rendering_context.clone(),
++        recording: Cell::new(false),
++        frames: Default::default(),
++        events_handled: Cell::new(0),
++    });
++    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(recorder.clone())
++        .url(url)
++        .build();
++    servo_test.spin(|| webview.load_status() != LoadStatus::Complete);
++    let spin_for = |duration| {
++        let end = Instant::now() + duration;
++        servo_test.spin(|| Instant::now() < end);
++    };
++    spin_for(Duration::from_millis(500));
++
++    recorder.recording.set(true);
++    let start = Instant::now();
++    for event in 0..events {
++        webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
++            WheelDelta {
++                x: 0.0,
++                y: -delta,
++                z: 0.0,
++                mode: WheelMode::DeltaPixel,
++            },
++            WebViewPoint::Device(DevicePoint::new(250.0, 250.0)),
++            Modifiers::empty(),
++        )));
++        let next = start + EVENT_INTERVAL * (event as u32 + 1);
++        servo_test.spin(|| Instant::now() < next);
++    }
++    servo_test.spin(|| recorder.events_handled.get() < events);
++    spin_for(Duration::from_secs(1));
++    recorder.recording.set(false);
++    let end = Instant::now();
++
++    let scrolled = match evaluate_javascript(&servo_test, webview.clone(), "scrollY") {
++        Ok(JSValue::Number(scrolled)) => scrolled,
++        result => panic!("Expected a scroll position, got {result:?}"),
++    };
++    let frames = recorder.frames.borrow();
++    let mut result = Checkerboarding {
++        frames: frames.len(),
++        blank_frames: 0,
++        peak: 0.0,
++        milliseconds: 0.0,
++        severity: 0.0,
++        scrolled,
++    };
++    for (index, frame) in frames.iter().enumerate() {
++        if frame.blank == 0.0 {
++            continue;
++        }
++        let until = frames.get(index + 1).map_or(end, |next| next.time);
++        let shown = (until - frame.time).as_secs_f64() * 1000.0;
++        result.blank_frames += 1;
++        result.peak = result.peak.max(frame.blank);
++        result.milliseconds += shown;
++        result.severity += shown * frame.blank;
++    }
++    result
++}
++
++/// Script that takes `milliseconds` of every frame.
++fn busy(milliseconds: u32) -> String {
++    format!(
++        "(function frame() {{ const end = performance.now() + {milliseconds}; \
++         while (performance.now() < end); document.body.dataset.frame = performance.now(); \
++         requestAnimationFrame(frame); }})();"
++    )
++}
++
++/// Script that keeps the page from updating for a while after it is first told of a scroll.
++const BLOCK_ON_SCROLL: &str = "addEventListener('scroll', () => { \
++    const end = performance.now() + 400; while (performance.now() < end); }, { once: true });";
++
++/// WebRender has the whole page, so a scroll never waits for script.
++#[test]
++fn test_no_checkerboarding_in_a_busy_page() {
++    let result = scroll(page("", BLOCK_ON_SCROLL), 1, 5000.0, None);
++    assert_eq!(result.scrolled, 5000.0);
++    assert_eq!(result.blank_frames, 0, "{result:?}");
++}
++
++/// Skipped contents are blank until script has updated the rendering. A scroll by one
++/// viewport should show contents that were made ready before it.
++#[test]
++fn test_no_checkerboarding_within_the_margin_of_skipped_contents() {
++    let page = page("content-visibility: auto;", BLOCK_ON_SCROLL);
++    let result = scroll(page, 1, VIEWPORT as f64, None);
++    assert_eq!(result.scrolled, VIEWPORT as f64);
++    assert_eq!(result.blank_frames, 0, "{result:?}");
++}
++
++/// Checks that this file can see checkerboarding at all.
++#[test]
++fn test_checkerboarding_without_a_margin() {
++    let page = page("content-visibility: auto;", BLOCK_ON_SCROLL);
++    let result = scroll(page, 1, VIEWPORT as f64, Some(0));
++    assert!(result.peak > 0.5, "{result:?}");
++    assert!(result.milliseconds > 200.0, "{result:?}");
++}
++
++/// Measures 120 events. `CHECKERBOARD="auto 50 40 50"` is for `content-visibility: auto` with
++/// 50 ms of script in every frame, 40 pixels an event and a margin of 50% of the viewport.
++/// The first word can also be a URL.
++#[test]
++#[ignore = "Prints measurements"]
++fn measure() {
++    let options = std::env::var("CHECKERBOARD").expect("Set CHECKERBOARD");
++    let options: Vec<_> = options.split(' ').collect();
++    let script = match options[1].parse().unwrap() {
++        0 => String::new(),
++        milliseconds => busy(milliseconds),
++    };
++    let url = match options[0] {
++        "auto" => page("content-visibility: auto;", &script),
++        "plain" => page("", &script),
++        url => Url::parse(url).unwrap(),
++    };
++    let margin = Some(options[3].parse().unwrap());
++    let result = scroll(url, 120, options[2].parse().unwrap(), margin);
++    println!("{options:?} {result:?}");
++}
