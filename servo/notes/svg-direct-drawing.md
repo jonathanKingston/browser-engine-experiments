@@ -1,6 +1,6 @@
 # Drawing inline SVG directly
 
-Servo draws an inline `svg` element as an image: it writes the element out as markup, reads that again and draws it on another thread. [Two patches](svg-last-drawing.md) stop it from vanishing or lagging far behind on a change, but every change still draws all of it again.
+Servo draws an inline `svg` element as an image: it writes the element out as markup, reads that again and draws it on another thread. [Earlier patches](svg-last-drawing.md) stop it from vanishing or lagging far behind on a change, but every change still draws all of it again.
 
 `svgdirectdrawing` draws the elements from the DOM instead, and only the ones that changed. It is off by default.
 
@@ -35,7 +35,16 @@ The first move takes over half a second either way. In stage one, drawing the SV
 
 The slowest case we know is many elements that each need a document. The first list for an SVG with 1,000 `use` elements takes 208 ms. After that, changing a shape next to them takes about 2 ms. If the element that all of them refer to changes, they are all made again.
 
-In one run on the smaller chart with the first version, Servo used 267 MB with it on and 258 MB with it off. We did not measure memory again.
+## Memory
+
+Each change to an SVG that becomes one image can leave an image behind, which `svgabandonedimages` fixes. Drawing the elements directly doesn't have that problem. This is the memory of the process that holds the page, on Linux:
+
+| Page | Off, without that fix | On |
+|---|---:|---:|
+| A script replaces the SVG on every frame | 369 to 948 MB in 2 minutes | between 195 and 265 MB for 8 minutes |
+| A script resizes the SVG on every frame | 356 to 919 MB in 2 minutes | between 142 and 236 MB for 8 minutes |
+
+An SVG that still becomes one image grew from 356 to 1,603 MB in 4 minutes without the fix, also with the preference on. With the fix it stayed between 220 and 248 MB.
 
 ## Tests
 
@@ -66,4 +75,4 @@ These are rare on real pages, and still draw as they did before, so we left them
 
 - A full Mac run before turning it on.
 - The first image of a page waits for a key from the painting thread, once for 237 ms while the page loaded.
-- We did not run it on macOS, or as an optimized build. It has no unit tests of its own.
+- On macOS we ran only the SVG pages so far: 2,771 pass with it off and 2,773 with it on. We did not measure an optimized build. It has no unit tests of its own.
