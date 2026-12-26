@@ -1,1 +1,0 @@
-**Clip the overflow of text inputs without a scroll container.** The style sheet had `overflow: hidden` for inputs, where HTML asks for [`overflow: clip`](https://html.spec.whatwg.org/multipage/rendering.html#form-controls). Scripts now see that value, while the text can still scroll inside. Drop when upstream Servo does this.

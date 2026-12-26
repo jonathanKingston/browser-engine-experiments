@@ -78,22 +78,20 @@ class Benchmarks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 add_run(other, "tryorder", path)
 
-    def test_jetstream_history_has_times_and_the_tests_left_out(self):
-        records = [{**sample("series", 0, {"A": 50, "B": 100}, score=70), "report": "x"},
-                   {**sample("base", 0, {"A": 25}, score=25), "skipped": ["B"], "report": "x"}]
+    def test_jetstream_history_has_times_from_scores(self):
+        records = [{**sample("series", 0, {"A": 50, "B": 100}, score=70), "report": "x"}]
         setup = {"suite": "jetstream", "source": SOURCES["jetstream"], "date": "2026-12-25", "machine": {},
-                 "browsers": {"series": "Servo", "base": "Servo"}}
+                 "browsers": {"series": "Servo"}}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "jetstream.json"
             add_run({"setup": setup, "records": records}, "builtin", path)
             results = json.loads(path.read_text())["runs"][0]["results"]
         self.assertEqual(results["series"], {"scores": [70], "ms": {"A": [100], "B": [50]}})
-        self.assertEqual(results["base"], {"scores": [25], "ms": {"A": [200]}, "skipped": ["B"]})
 
     def test_saved_histories_have_the_browsers_they_need(self):
         for run in [run for path in HISTORIES.values() if path.exists() for run in json.loads(path.read_text())["runs"]]:
-            self.assertLessEqual({"series", "base"}, set(run["results"]))
-            self.assertLessEqual(set(run["results"]), {"series", "base", "safari", "chrome", "firefox"})
+            self.assertLessEqual({"series", "safari"}, set(run["results"]))
+            self.assertLessEqual(set(run["results"]), {"series", "profiled", "base", "safari", "chrome", "firefox"})
             for result in run["results"].values():
                 self.assertTrue(any(result["scores"]))
                 self.assertEqual({len(times) for times in result["ms"].values()}, {len(result["scores"])})

@@ -1,0 +1,355 @@
+Subject: [PATCH] servo: Wait for the WebDriver session’s page load strategy
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index df3405d2fbc76344716f9c23e650552841204741..51a17237b1e8e30346fa52955824ca9034db5715 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -118,7 +118,7 @@ use embedder_traits::{
+     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
+     MediaCaptureState, MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState,
+     MouseButtonAction, MouseButtonEvent, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId,
+-    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverCommandMsg,
++    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverCommandMsg, WebDriverLoadStatus,
+     WebDriverLoadStatusMessage, WebDriverScriptCommand,
+ };
+ use euclid::default::Size2D as UntypedSize2D;
+@@ -636,7 +636,7 @@ pub struct Constellation<STF, SWF> {
+ 
+     /// The top-level browsing contexts with a navigation in progress, as last reported to
+     /// WebDriver.
+-    webdriver_navigating_webviews: FxHashSet<WebViewId>,
++    webdriver_navigating_webviews: FxHashMap<WebViewId, WebDriverLoadStatus>,
+ 
+     /// Are we shutting down?
+     shutting_down: bool,
+@@ -2496,6 +2496,21 @@ where
+                     self.set_webview_load_status(webview_id, LoadStatus::HeadParsed);
+                 }
+             },
++            ScriptToConstellationMessage::TopLevelDocumentInteractive => {
++                // The previous document can finish parsing while its replacement is pending.
++                // Ignore its own unfinished resources, but not a pending navigation or traversal.
++                if self.is_top_level_pipeline_in_webview(webview_id, source_pipeline_id) &&
++                    !self
++                        .pending_approval_navigations
++                        .contains_key(&source_pipeline_id) &&
++                    self.webviews
++                        .get(&webview_id)
++                        .is_some_and(|view| !view.is_navigating(None)) &&
++                    self.webdriver_navigating_webviews.contains_key(&webview_id)
++                {
++                    self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::Interactive);
++                }
++            },
+             ScriptToConstellationMessage::UpdateWorkerClient(client, state) => {
+                 self.update_worker_client(source_pipeline_id, client, state);
+             },
+@@ -5530,7 +5545,7 @@ where
+     fn handle_close_top_level_browsing_context(&mut self, webview_id: WebViewId) {
+         debug!("{webview_id}: Closing");
+ 
+-        self.send_webdriver_load_status(webview_id, LoadStatus::Stopped);
++        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::Finished);
+         self.webdriver_load_status_senders.remove(&webview_id);
+ 
+         // The release of a button that was pressed in this `WebView` may never arrive.
+@@ -6747,7 +6762,7 @@ where
+             });
+         // Report the traversal as a navigation before applying it: it may have to wait for a
+         // previous traversal to finish, and nothing else reports its start.
+-        self.send_webdriver_load_status(webview_id, LoadStatus::Started);
++        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::Started);
+         self.apply_queued_session_history_traversal_requests(webview_id);
+     }
+ 
+@@ -8532,15 +8547,15 @@ where
+     }
+ 
+     /// Report a navigation status to the WebDriver server for `webview_id`, if registered.
+-    fn send_webdriver_load_status(&mut self, webview_id: WebViewId, status: LoadStatus) {
++    fn send_webdriver_load_status(&mut self, webview_id: WebViewId, status: WebDriverLoadStatus) {
+         match status {
+-            LoadStatus::Started => {
+-                self.webdriver_navigating_webviews.insert(webview_id);
++            WebDriverLoadStatus::Started | WebDriverLoadStatus::Interactive => {
++                self.webdriver_navigating_webviews
++                    .insert(webview_id, status);
+             },
+-            LoadStatus::Stopped | LoadStatus::Complete => {
++            WebDriverLoadStatus::Finished => {
+                 self.webdriver_navigating_webviews.remove(&webview_id);
+             },
+-            LoadStatus::HeadParsed => return,
+         }
+ 
+         let Some(sender) = self.webdriver_load_status_senders.get(&webview_id) else {
+@@ -8624,9 +8639,13 @@ where
+             WebDriverCommandMsg::RemoveLoadStatusSender(webview_id) => {
+                 self.webdriver_load_status_senders.remove(&webview_id);
+             },
+-            WebDriverCommandMsg::IsNavigationInProgress(webview_id, response_sender) => {
+-                let in_progress = self.webdriver_navigating_webviews.contains(&webview_id);
+-                let _ = response_sender.send(in_progress);
++            WebDriverCommandMsg::GetNavigationStatus(webview_id, response_sender) => {
++                let status = self
++                    .webdriver_navigating_webviews
++                    .get(&webview_id)
++                    .copied()
++                    .unwrap_or(WebDriverLoadStatus::Finished);
++                let _ = response_sender.send(WebDriverLoadStatusMessage { webview_id, status });
+             },
+             // TODO: This should use the ScriptThreadMessage::EvaluateJavaScript command
+             WebDriverCommandMsg::ScriptCommand(browsing_context_id, cmd) => {
+@@ -9141,7 +9160,15 @@ where
+     }
+ 
+     fn set_webview_load_status(&mut self, webview_id: WebViewId, load_status: LoadStatus) {
+-        self.send_webdriver_load_status(webview_id, load_status);
++        match load_status {
++            LoadStatus::Started => {
++                self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::Started)
++            },
++            LoadStatus::Stopped | LoadStatus::Complete => {
++                self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::Finished)
++            },
++            LoadStatus::HeadParsed => {},
++        }
+ 
+         let Some(webview) = self.webviews.get_mut(&webview_id) else {
+             return;
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 343c8a116043fcedfaae00db193ec2d7e94f3a92..c7a8c7d11000c5b67c76860414da3c1a535117f7 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -216,6 +216,7 @@ mod from_script {
+                 Self::RevokeMediaCapture(..) => target!("RevokeMediaCapture"),
+                 Self::ActivateDocument { .. } => target!("ActivateDocument"),
+                 Self::TopLevelHeadParsed => target!("TopLevelHeadParsed"),
++                Self::TopLevelDocumentInteractive => target!("TopLevelDocumentInteractive"),
+                 Self::NavigatedServiceWorkerClient(..) => target!("NavigatedServiceWorkerClient"),
+                 Self::UpdateWorkerClient(..) => target!("UpdateWorkerClient"),
+                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6cb67fb4433d3b233199a2c3438f0eca1dd94a9c..bbe446eb34a0fc9d15482bc0b050b9420181e4e9 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2808,7 +2808,15 @@ impl Document {
+                 // info's DOM interactive time is 0, then set document's load timing info's DOM
+                 // interactive time to now.
+                 // Note: "check for zero" is handled by `.update_with_current_instant`.
+-                update_with_current_instant(&self.navigation_timing.dom_interactive)
++                update_with_current_instant(&self.navigation_timing.dom_interactive);
++                if self.has_browsing_context() &&
++                    self.window.is_top_level() &&
++                    ScriptThread::webdriver_active()
++                {
++                    self.window.send_to_constellation(
++                        ScriptToConstellationMessage::TopLevelDocumentInteractive,
++                    );
++                }
+             },
+         };
+ 
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index aa233bc202a6aacddbd0a029d37ef53ef01f1d56..845c75802f3be0967e5901d966446ba95ff03f0e 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1543,6 +1543,8 @@ pub enum ScriptToConstellationMessage {
+     },
+     /// Mark a document as having parsed its `<head>` if it's a top-level.
+     TopLevelHeadParsed,
++    /// The top-level document reached the interactive readiness state during automation.
++    TopLevelDocumentInteractive,
+     /// The answer to `ScriptThreadMessage::NavigateServiceWorkerClient`: whether the document
+     /// could be navigated. If that loads a new document, `LoadUrl` was sent before.
+     NavigatedServiceWorkerClient(bool),
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 01bf7eac77832570552dab57499d689d208c16f2..53676d733c5347d98ce3d619ad71d1ffc7fcee67 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -23,7 +23,7 @@ use webdriver::command::SetPermissionState;
+ use webdriver::error::ErrorStatus;
+ 
+ use crate::virtual_authenticator::{VirtualAuthenticatorCommand, VirtualAuthenticatorResult};
+-use crate::{InputEvent, JSValue, JavaScriptEvaluationError, LoadStatus, ScreenshotCaptureError};
++use crate::{InputEvent, JSValue, JavaScriptEvaluationError, ScreenshotCaptureError};
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+ pub enum WebDriverUserPrompt {
+@@ -171,9 +171,8 @@ pub enum WebDriverCommandMsg {
+         Vec<(PipelineId, Epoch)>,
+         GenericOneshotSender<bool>,
+     ),
+-    /// Check whether the given webview has a navigation attempt in progress. This is
+-    /// ordered with navigation commands, so it also synchronizes the WebDriver server.
+-    IsNavigationInProgress(WebViewId, GenericOneshotSender<bool>),
++    /// Get the latest navigation state, ordered with navigation commands.
++    GetNavigationStatus(WebViewId, GenericOneshotSender<WebDriverLoadStatusMessage>),
+     CurrentUserPrompt(WebViewId, GenericOneshotSender<Option<WebDriverUserPrompt>>),
+     HandleUserPrompt(
+         WebViewId,
+@@ -328,10 +327,19 @@ pub enum WebDriverFrameId {
+     Element(String),
+ }
+ 
++/// Milestones used by WebDriver waits. Parsing the head is too early for eager.
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++pub enum WebDriverLoadStatus {
++    Started,
++    Interactive,
++    /// Complete, stopped or interrupted by a prompt.
++    Finished,
++}
++
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub struct WebDriverLoadStatusMessage {
+     pub webview_id: WebViewId,
+-    pub status: LoadStatus,
++    pub status: WebDriverLoadStatus,
+ }
+ 
+ /// A collection of [`GenericSender`]s that are used to asynchronously communicate
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index 8bb7805041eb23e66eec789d0520dc22bb06d557..cc5554b27714809b4ff6cdbfc61f44a664971073 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -31,8 +31,8 @@ use embedder_traits::virtual_authenticator::{
+ };
+ use embedder_traits::{
+     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
+-    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, LoadStatus,
+-    NewWindowTypeHint, WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult,
++    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, NewWindowTypeHint,
++    WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult, WebDriverLoadStatus,
+     WebDriverLoadStatusMessage, WebDriverScriptCommand,
+ };
+ use euclid::{Point2D, Rect, Size2D};
+@@ -189,7 +189,7 @@ struct Handler {
+     /// Whether an earlier session can have left windows and cookies behind.
+     has_state_from_previous_session: bool,
+ 
+-    /// WebView with an in-flight navigation, per the constellation.
++    /// WebViews whose navigation has not reached the session's readiness target.
+     navigating_webviews: FxHashSet<WebViewId>,
+ 
+     /// A [`Sender`] that sends messages to the embedder that this `WebDriver instance controls.
+@@ -568,6 +568,10 @@ impl Handler {
+     }
+ 
+     fn add_load_status_sender(&self, webview_id: WebViewId) -> WebDriverResult<()> {
++        // A session that never waits would never drain its load status queue.
++        if self.session()?.page_loading_strategy() == PageLoadStrategy::None {
++            return Ok(());
++        }
+         self.send_message_to_embedder(WebDriverCommandMsg::AddLoadStatusSender(
+             webview_id,
+             self.load_status_sender.clone(),
+@@ -852,14 +856,18 @@ impl Handler {
+ 
+     /// Manages [`Self::navigating_webviews`] based on [`WebDriverLoadStatusMessage`].
+     fn handle_load_status(&mut self, message: WebDriverLoadStatusMessage) {
+-        match message.status {
+-            LoadStatus::Started => {
+-                self.navigating_webviews.insert(message.webview_id);
+-            },
+-            LoadStatus::Stopped | LoadStatus::Complete => {
+-                self.navigating_webviews.remove(&message.webview_id);
+-            },
+-            LoadStatus::HeadParsed => {},
++        let waiting = match message.status {
++            WebDriverLoadStatus::Started => true,
++            WebDriverLoadStatus::Interactive => self
++                .session
++                .as_ref()
++                .is_some_and(|session| session.page_loading_strategy() == PageLoadStrategy::Normal),
++            WebDriverLoadStatus::Finished => false,
++        };
++        if waiting {
++            self.navigating_webviews.insert(message.webview_id);
++        } else {
++            self.navigating_webviews.remove(&message.webview_id);
+         }
+     }
+ 
+@@ -894,16 +902,13 @@ impl Handler {
+         }
+     }
+ 
+-    /// Ask the Constellation whether a navigation is in progress for `webview_id`, and
+-    /// record the answer locally.
++    /// A subsequent command must also see that an eager navigation is already interactive.
+     fn synchronize_navigation_state(&mut self, webview_id: WebViewId) -> WebDriverResult<()> {
+         let (sender, receiver) = generic_channel::oneshot().unwrap();
+-        self.send_message_to_embedder(WebDriverCommandMsg::IsNavigationInProgress(
++        self.send_message_to_embedder(WebDriverCommandMsg::GetNavigationStatus(
+             webview_id, sender,
+         ))?;
+-        if wait_for_oneshot_response(receiver)? {
+-            self.navigating_webviews.insert(webview_id);
+-        }
++        self.handle_load_status(wait_for_oneshot_response(receiver)?);
+         Ok(())
+     }
+ 
+@@ -949,7 +954,6 @@ impl Handler {
+ 
+         // Steps 4-5. Wait for the navigation to mature and then for the document to reach
+         // the readiness target.
+-        // TODO: Implement document readiness.
+         let deadline = timeout.map(|timeout| Instant::now() + Duration::from_millis(timeout));
+         loop {
+             let message = self.receive_load_status(deadline)?;
+diff --git a/components/webdriver_server/session.rs b/components/webdriver_server/session.rs
+index d9a10cd8aa76c989af277568d78e756b8293eb29..3014fc9e770b21ba59287261af4e8b58da1cd322 100644
+--- a/components/webdriver_server/session.rs
++++ b/components/webdriver_server/session.rs
+@@ -218,9 +218,9 @@ impl Handler {
+         // TODO: flag is http by default for now
+         // Step 9. If flags contains "http"
+         // Step 9.1. Let strategy be the result of getting property "pageLoadStrategy" from capabilities.
+-        match capabilities.get("pageLoadStrategy") {
++        match capabilities.get("pageLoadStrategy").and_then(Value::as_str) {
+             // If strategy is a string, set the session's page loading strategy to strategy.
+-            Some(strategy) => match strategy.to_string().as_str() {
++            Some(strategy) => match strategy {
+                 "none" => session.page_loading_strategy = PageLoadStrategy::None,
+                 "eager" => session.page_loading_strategy = PageLoadStrategy::Eager,
+                 _ => session.page_loading_strategy = PageLoadStrategy::Normal,
+diff --git a/ports/servoshell/running_app_state.rs b/ports/servoshell/running_app_state.rs
+index 128a55a09fa922e2d5215771a2da66ce5c027568..a730fb5600d448d98f98bb3112d9351e74927a49 100644
+--- a/ports/servoshell/running_app_state.rs
++++ b/ports/servoshell/running_app_state.rs
+@@ -33,8 +33,9 @@ use servo::{
+     DownloadRequest, EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent,
+     InputEventId, InputEventResult, JSValue, LoadStatus, MediaCaptureState, PermissionRequest,
+     PrefValue, Preferences, ScreenshotCaptureError, Servo, ServoDelegate, ServoError, ShareRequest,
+-    UserContentManager, WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage,
+-    WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate, WebViewId,
++    UserContentManager, WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus,
++    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSenders, WebView, WebViewDelegate,
++    WebViewId,
+ };
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ use servo::{PictureInPictureFrame, PictureInPictureId, PictureInPictureRequest};
+@@ -965,7 +966,7 @@ impl WebViewDelegate for RunningAppState {
+                 {
+                     let _ = sender.send(WebDriverLoadStatusMessage {
+                         webview_id: webview.id(),
+-                        status: LoadStatus::Stopped,
++                        status: WebDriverLoadStatus::Finished,
+                     });
+                 };
+             }
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index b93ac1fe5a577d4c6eb45ddec29460802fc8cd7c..e7625b7e75ccb22d220aab56cd6d4e41ac725159 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -152,7 +152,7 @@ impl RunningAppState {
+                 WebDriverCommandMsg::MapPointToWebView(..) |
+                 WebDriverCommandMsg::GetDisplayListEpochs(..) |
+                 WebDriverCommandMsg::AreEpochsRendered(..) |
+-                WebDriverCommandMsg::IsNavigationInProgress(..) => {
++                WebDriverCommandMsg::GetNavigationStatus(..) => {
+                     self.servo().execute_webdriver_command(msg);
+                 },
+                 WebDriverCommandMsg::AddLoadStatusSender(webview_id, ref sender) => {

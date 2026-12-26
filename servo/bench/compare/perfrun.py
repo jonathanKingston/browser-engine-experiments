@@ -72,7 +72,9 @@ def command(name, url, tmp, extra):
                 f"--window-size={W},{H}", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-component-update",
                 "--disable-sync", "--disable-features=Translate,OptimizationHints,MediaRouter",
-                "--metrics-recording-only", "--mute-audio", *extra, url]
+                "--metrics-recording-only", "--mute-audio",
+                # Without these, Chrome asks for the user's keychain on macOS and waits for an answer.
+                "--use-mock-keychain", "--password-store=basic", *extra, url]
     if name == "firefox":
         # The prefs turn off telemetry, updates and timer coarsening.
         shutil.copy(FIREFOX_PREFS, Path(tmp) / "user.js")

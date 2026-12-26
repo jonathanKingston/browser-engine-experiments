@@ -1,1 +1,0 @@
-**Only add floats to the width of the line that they are on.** Lines after a forced break counted as if they were next to the floats before it, so that shrink-to-fit boxes were wider than in Chrome. `compat_float_sizes_per_line_enabled` turns this off. Drop when upstream Servo does this.
