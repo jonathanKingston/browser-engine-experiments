@@ -301,6 +301,35 @@ class ServoResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GStreamer"), local_gstreamer(self.directory, Path("/copy")):
             pass
 
+    def test_replay_refuses_markers_that_a_later_stage_removes(self):
+        sources = self.directory / "sources"
+        pins, base = {}, {}
+        for name in ("servo", "stylo"):
+            source = sources / name
+            source.mkdir(parents=True)
+            git(source, "init", "-q")
+            (source / "file").write_text("base\n")
+            git(source, "add", "file")
+            git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "pin")
+            pins[name] = git(source, "rev-parse", "HEAD")
+            base[name] = git(source, "write-tree")
+        source = sources / "servo"
+        stages = []
+        for name, text in (("marked", "<<<<<<< ours\nbase\n=======\nother\n>>>>>>> theirs\n"),
+                           ("resolved", "other\n")):
+            (source / "file").write_text(text)
+            diff = self.directory / (name + ".patch")
+            diff.write_text(git(source, "diff", "--") + "\n")
+            git(source, "add", "file")
+            trees = {**base, "servo": git(source, "write-tree")}
+            stages.append(dict(name=name, trees=trees, files={"servo": diff}))
+        out = self.directory / "out"
+        out.mkdir()
+        with patch.dict(PINS, patches=stages, **pins), \
+                self.assertRaisesRegex(ValueError, "file:1: leftover conflict marker"):
+            prepare(out, sources)
+
     def test_resume_with_new_dependency(self):
         repo = self.directory / "sources"
         out = self.directory / "out"
