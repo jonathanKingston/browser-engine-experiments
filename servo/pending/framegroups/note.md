@@ -1,1 +1,0 @@
-**Play over a codec change in Media Source.** Where one stream replaces part of another, their decode times can overlap. The player then mixed frames of both, and the second decoder got frames without the key frame before them. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

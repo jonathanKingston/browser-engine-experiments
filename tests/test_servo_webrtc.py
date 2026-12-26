@@ -1,9 +1,11 @@
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_webrtc import ancestors, stacks
+from servo_webrtc import ancestors, load_parents, stacks
 
 
 class StacksTest(unittest.TestCase):
@@ -19,6 +21,10 @@ class StacksTest(unittest.TestCase):
         self.assertEqual(stacks(self.parents, self.touching, {"d"}), ["d"])
         self.assertEqual(stacks(self.parents, self.touching, {"b"}), ["c", "d"])
         self.assertEqual(stacks(self.parents, self.touching, set()), [])
+
+    def test_nothing_is_pending(self):
+        with tempfile.TemporaryDirectory() as data, mock.patch("servo_webrtc.DATA", Path(data)):
+            self.assertEqual(load_parents(), {})
 
 
 if __name__ == "__main__":
