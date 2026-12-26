@@ -43,6 +43,20 @@ If the time against unpatched Servo rises, look at the suites that the dashboard
 * **The time against unpatched Servo** is the geometric mean over the suites, for each pair of rounds. It leaves out `Editor-CodeMirror`, because [unpatched Servo fails in it](speedometer-baseline.md#editor-codemirror-cant-be-compared) and skips most of the work. The scores include that suite, which flatters unpatched Servo by about 2%.
 * **Suites that moved.** The dashboard lists a suite when its median time changed by at least 5% since the run before and none of the rounds overlap.
 
+## With Chrome and Firefox
+
+Medians of five rounds on 2026-12-26, on the same Mac, with Chrome 159, Firefox 162.0.2 and Safari 27.0.1:
+
+| Benchmark | Stage | Series | Unpatched | Firefox | Safari | Chrome |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Speedometer | 2978, `avifsignature` | 24.3 | 27.2 | 52.9 | 56.1 | 65.3 |
+| Speedometer | 2994, `unchangedtransitions` | 28.1 | 27.0 | 53.4 | 57.9 | 66.2 |
+| JetStream | 2994, `unchangedtransitions` | 282 | can't load it | 331 | 487 | 517 |
+
+* **The run at 2978 was disturbed.** Other programs slowed its last two rounds, and Chrome's fifth never started. Repeat it.
+* **Slower since stage 2030:** `Charts-observable-plot` and `Perf-Dashboard` before 2978. `Charts-chartjs` varies too much to say. [Issue 805](https://github.com/jonathanKingston/browser-engine-experiments/issues/805) follows them.
+* **Not timed yet:** [issue 818](https://github.com/jonathanKingston/browser-engine-experiments/issues/818) has the list.
+
 ## The first Speedometer runs
 
 Eight stages, five rounds each, on a Mac17,14 (M5 Max, macOS 27.0.1) on 2026-12-25. No round failed. All series builds use the current Servo pin and are compared with the same unpatched build, so the older points are not what those stages scored on the day they landed.
