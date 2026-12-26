@@ -81,7 +81,7 @@ The batch that ends at `serializedbodytypes` covers pages that still failed at s
 
 The saved comparison has 5,848 related pages, run with a process for each site on top of stage 3,054, `quietprocessexit`. 5,048 passed before and 5,062 pass after.
 
-No page is lost. Pages that got worse in that run come and go on both builds when repeated. Two pages that failed before lose one test each:
+Six pages got worse in that run. When repeated, five pass or come and go on both builds. `navigation-timing/test-timing-attributes-dependent-on-document-load.html` failed in 4 of 14 runs with the batch and in none of 14 without. The unload time of a frame is missing then, and the cause is not known. Two pages that failed before lose one test each:
 
 * `html/browsers/windows/clear-window-name.https.html`: when a page sets `opener` to null just after `window.open()`, a document in another process can still get the opener back. `remoteopener` causes this.
 * `fetch/api/response/response-consume.html` expects the form of the MIME type from before `serializedbodytypes`.
