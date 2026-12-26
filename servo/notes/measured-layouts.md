@@ -24,7 +24,7 @@ The layout context now counts how often a formatting context is laid out. When t
 
 An earlier version marked each place that lays something out for a measurement. It missed one in flex containers.
 
-The pin has this bug too, without subgrids: a grid with `align-items: baseline` loses boxes when `justify-items` changes on the block around it.
+The pin has this bug too: a grid with `align-items: baseline` loses boxes when `justify-items` changes on the block around it.
 
 ## Widths from an old height: `orthogonalheight`
 
@@ -32,3 +32,35 @@ A box at a right angle to its parent uses the height of its containing block as 
 
 The pin has another width for these boxes, which doesn't depend on the height. This is a bug of the series, with experimental web platform features on.
 
+## Checks
+
+[`subgrid-measured-items.html`](../bench/subgrid-measured-items.html) changes 31 kinds of page and compares each layout with one from scratch. It makes each of ten changes alone, and then a number of them in a row before it compares, since a comparison builds all boxes again. `?rounds=` and `?seed=` change those rows, and `?only=` picks some kinds of page.
+
+These are the kinds that fail with 100 rows of changes for each kind, 110 checks in all. The pin has no subgrids, so it lays those out as ordinary grids.
+
+| Kind of page | Pin | Series before both entries |
+|---|---:|---:|
+| Twice | 1 | 35 |
+| Blocks on baselines in a grid | 15 | 14 |
+| A table with vertical cells in a flow root | 6 | 0 |
+| Blocks in a flex column | 2 | 0 |
+| In a column flex container | 0 | 35 |
+| With a percentage height | 0 | 32 |
+| In a flow root | 0 | 27 |
+| In a grid in a flow root | 0 | 26 |
+| In a block in a flow root | 0 | 21 |
+| In a flow root that inherits | 0 | 20 |
+| Subgrid in a subgrid | 0 | 18 |
+| Vertical text in a grid | 0 | 14 |
+| Subgrid | 0 | 13 |
+| In a grid | 0 | 12 |
+| In a block | 0 | 8 |
+| A ratio in a grid | 0 | 3 |
+| Subgrid on one line | 0 | 2 |
+| In a flex container | 0 | 2 |
+| In a positioned box | 0 | 1 |
+| All 31 kinds, of 3,410 | 24 | 283 |
+
+None fail with `measuredlayouts` or with both entries.
+
+On the pin only the grid with baselines loses boxes, in 13 of its 15 failures. The other 11 failures there have boxes with an old position or size. On the series all but one of the 283 lose boxes. Those pages have a subgrid, apart from the baselines, "Vertical text in a grid" and "A ratio in a grid".
