@@ -1042,3 +1042,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [svgdrawinprogress](focused/svgdrawinprogress.json.gz) on `svglastdrawing` (recorded trees) | 2,769 / 3,171 (87.32%) | 2,769 / 3,171 (87.32%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [pinchzoomcenter – framecanvas](focused/framecanvas.json.gz) | 3,646 / 4,466 (81.64%) | 3,647 / 4,466 (81.66%) | 1 | 0 | 1 | 0 | 1 | 1 | 0 | 0 | 0 | 0 |
 | [inflowcontexts](focused/inflowcontexts.json.gz) on `blockswithfloats` (recorded trees) | 13,414 / 14,356 (93.44%) | 13,410 / 14,356 (93.41%) | 0 | 4 | 0 | 3 | 0 | 1 | 0 | 0 | 1 | 0 |
+| [movedabsolutes](focused/movedabsolutes.json.gz) on `svgusecustompaint` (recorded trees) | 13,410 / 14,356 (93.41%) | 13,412 / 14,356 (93.42%) | 3 | 1 | 2 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [svgabandonedimages](focused/svgabandonedimages.json.gz) on `svgdrawinprogress` (recorded trees) | 2,769 / 3,171 (87.32%) | 2,767 / 3,171 (87.26%) | 0 | 2 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 0 |
+| [svgdirectdrawing – blankframecanvas](focused/blankframecanvas.json.gz) | 2,947 / 3,269 (90.15%) | 2,946 / 3,269 (90.12%) | 1 | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 0 | 0 |
