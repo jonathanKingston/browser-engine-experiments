@@ -27,7 +27,7 @@ Neither of these covered an absolutely positioned box whose container changes. I
 
 It depends on two things. Every caller that moves such a fragment has to go through the new function, and there are two. The boxes around it have to be up to date as well. A new layout of the containing block makes new fragments for them, and `absoluteoverflow` clears them if only the box is laid out.
 
-[`moved-absolute-overflow.html`](../bench/moved-absolute-overflow.html) changes the container or the box in 144 ways and compares the scroll size of all boxes with a fresh layout. The series through `svgusecustompaint` fails 11, for a box in a float at the end, in a flex item at the end, below text that needs fewer lines, and at the bottom of such a container. With this entry all pass. An earlier version with 72 of the changes fails the same 11 with and without `movedoverflow` and `absoluteoverflow`.
+[`moved-absolute-overflow.html`](../bench/moved-absolute-overflow.html) changes the container or the box in 144 ways and compares the scroll size of all boxes with a fresh layout. The series through `svgusecustompaint` fails 11, for a box in a float at the end, in a flex item at the end, below text that needs fewer lines, and at the bottom of such a container. With this entry all pass. The results are the same on the series through `popupopener`, stage 3192. An earlier version with 72 of the changes fails the same 11 with and without `movedoverflow` and `absoluteoverflow`.
 
 The bug is upstream's: the unpatched pin fails 61 of the 144. Thirteen are changes of the container, among them the same 11. The other 48 move the box itself, which `absoluteoverflow` fixed in the series.
 
@@ -40,7 +40,7 @@ The bug is upstream's: the unpatched pin fails 61 of the 144. Thirteen are chang
 
 Of 14,356 WPT pages for layout and the DOM, four differ. Two more subtests of `cssom-view/scrollIntoView-fixed.html` pass, in each of 12 more runs. `flexbox-align-self-horiz-001-block.xhtml`, `flexbox-align-self-horiz-001-table.xhtml` and `scroll-marker-focus-scroll-crash.html` each failed once on one of the builds, and pass on both in each of 12 more runs.
 
-Changing one of 8,000 ordinary sections takes the same time as before. The [results](../bench/compare/movedabsolutes) have every round. With `flow-root` sections the changes measured 9 to 12% faster, but nothing in this entry explains that. Speedometer 3 over five rounds has a geometric mean of 1.001 for before/after across 32 suites. `TodoMVC-JavaScript-ES6-Webpack` (0.983, 0.826–0.997) and `Editor-TipTap` (0.972, 0.918–0.995) were slower beyond their intervals and are being measured again.
+Changing one of 8,000 ordinary sections takes the same time as before. The [results](../bench/compare/movedabsolutes) have every round. With `flow-root` sections the changes measured 9 to 12% faster, but nothing in this entry explains that. Speedometer 3 over five rounds has a geometric mean of 1.001 for before/after across 32 suites. `TodoMVC-JavaScript-ES6-Webpack` (0.983, 0.826–0.997) and `Editor-TipTap` (0.972, 0.918–0.995) were slower beyond their intervals. Over 24 pairs they are not: 1.01 (0.949–1.04) and 0.982 (0.941–1.06).
 
 ## Anchor positioning
 
