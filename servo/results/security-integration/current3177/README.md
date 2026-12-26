@@ -45,3 +45,10 @@ every member to its original path and SHA-256. The original absolute paths insid
 records are retained for provenance. Staged binaries/resources and the duplicate
 WPT manifest are omitted; their recorded identities remain. Each archive member
 and its source file was rehashed after packaging. No active pin changed.
+
+The [normal activation](activation/replay.json) appends the seven reviewed stages
+as 3178–3184 and verifies the exact 28-source endpoint. The [final repository
+suite](activation/repository-tests.json) has 511 passes and two skips, with no
+failures. The [saved mode batch](../../multiprocess/batch-selecttextrestore.json)
+is imported through the normal dashboard workflow. Native sanitizer scope
+remains separate.

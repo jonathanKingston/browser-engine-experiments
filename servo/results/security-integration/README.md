@@ -1,8 +1,8 @@
 # Security integration evidence
 
 This directory preserves distinct measurement scopes. The frozen3110 activation
-remains historical while `reconciliation-main3177/` prepares the newer-source
-composition and its separate validation:
+remains historical while `reconciliation-main3177/` records the newer-source
+composition and `current3177/` its completed runtime validation and activation:
 
 * `adjacent-3054/`: seven actual adjacent patch measurements on the original
   stage-3054 source. Raw logs, focused conversions and custom results retain
@@ -21,7 +21,8 @@ composition and its separate validation:
   `nestedopenerlookup/modes-corrected/`; sanitizer results remain a separate gate.
 * `current3177/`: fresh exact newer-main baseline/candidate core checks and
   supplements, both builds, baseline Crown, and the preserved startup-collision
-  diagnosis. Remaining gates are explicit; earlier evidence is unchanged.
+  diagnosis. The normal3184 activation and saved mode batch are linked; native sanitizer
+  scope remains separate and earlier evidence is unchanged.
 * `recovery/` and `historical-author-packets/`: exact source reconstruction,
   normal landing preflight, provenance and original standalone author packets.
   Historical prose and measurements remain historical; see the current
