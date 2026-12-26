@@ -1,1 +1,0 @@
-**Upgrade insecure requests in worklets.** A worklet global scope takes the insecure requests policy of the document that added the module, so `upgrade-insecure-requests` applies to the modules it imports.

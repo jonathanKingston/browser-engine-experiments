@@ -1,1 +1,0 @@
-**Time interim responses by their first byte.** `firstInterimResponseStart`, or `finalResponseHeadersStart` without an interim response, is the same time as `responseStart`, instead of when the headers were parsed.

@@ -1,1 +1,0 @@
-**Fire `scrollend` once for each touch drag.** It fired after every move of the finger. It now waits until the finger is up and the page rests. Fixes `scrollend-event-for-user-scroll.html`. Send upstream.

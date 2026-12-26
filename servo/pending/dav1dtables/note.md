@@ -1,1 +1,0 @@
-**Link Linux builds with libwebrtc again.** The AV1 decoder in it and the one for AVIF images export the same nine tables, so the linker refused both. The tables are identical, and it now takes the first. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).
