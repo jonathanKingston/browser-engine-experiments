@@ -1,1 +1,0 @@
-**Limit the safe alignment of a static position by the padding box of the containing block.** An absolutely positioned grid child with `safe` alignment moved to the start as soon as it was larger than its grid area. It can overflow that area as long as it stays in the grid container. Drop when upstream Servo implements the overflow limit rectangle for static positions.

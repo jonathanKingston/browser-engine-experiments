@@ -1,1 +1,0 @@
-**Share baselines between an orthogonal subgrid and its parent.** The columns of such a [subgrid](https://drafts.csswg.org/css-grid-2/#subgrids) are the rows of its parent, but their items only aligned among themselves. They now align with the items in the same track of the parent. Taffy reports the baselines for either axis. Drop when upstream Servo and Taffy have this.

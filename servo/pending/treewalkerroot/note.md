@@ -1,1 +1,0 @@
-**Keep a `TreeWalker` inside its root.** When the root had no children, `nextNode()` went on to the next sibling of the root. It now returns null. Found by the check page of `subtreefilter`. Send upstream.

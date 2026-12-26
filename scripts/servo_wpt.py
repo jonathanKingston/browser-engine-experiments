@@ -18,7 +18,7 @@ WPT_PREFS = "resources/wpt-prefs.json"
 PANIC = re.compile(r".*\(thread .*, at .*:\d+\)$")
 
 
-def stage_prefs(out, stage, source):
+def stage_prefs(out, stage, source, *, required=False):
     """Write the WPT preferences from this stage's own tree.
 
     Servo panics on a preference it does not know, so an earlier build can't
@@ -30,6 +30,8 @@ def stage_prefs(out, stage, source):
     shown = subprocess.run(["git", "show", f"{source}:{WPT_PREFS}"], cwd=out / "servo",
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if shown.returncode:
+        if required:
+            raise ValueError(f"Missing WPT preferences for {stage} at {source}")
         # An archived pin replays different trees, so use its checkout.
         return out / "servo" / WPT_PREFS
     prefs = out / f"wpt-prefs-{stage}.json"
@@ -141,6 +143,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="replay_servo.py directory")
     parser.add_argument("--wpt", type=Path, required=True, help="full clean WPT checkout")
+    parser.add_argument("--series", type=Path, help="directory of the refreshed pins used for this build")
     parser.add_argument("--harness", choices=["servoprocess", "h2flow", "releaseactions", "reftestactions",
                                               "unhandledrejections"],
                         help="opt in to a separately pinned WPT runner or server patch")
@@ -181,9 +184,12 @@ def main():
 
     out = args.out.resolve()
     engine = out / "servo"
+    pins = json.loads((args.series / "pins.json").read_bytes()) if args.series else PINS
+    if pins["wpt"] != PINS["wpt"] or args.stage not in source_pins(pins):
+        parser.error("Wrong WPT pin or missing stage in the refreshed series")
     binary = engine / "target/release" / binary_name(
-        args.stage, args.webrtc, sanitizer=args.sanitizer, media_stack=args.media_stack)
-    webrtc = args.webrtc or default_webrtc(args.stage, sanitizer=args.sanitizer)
+        args.stage, args.webrtc, pins, sanitizer=args.sanitizer, media_stack=args.media_stack)
+    webrtc = args.webrtc or default_webrtc(args.stage, pins, sanitizer=args.sanitizer)
     if args.sanitizer and not args.raw_log:
         parser.error("--sanitizer needs --raw-log")
     if not binary.is_file():
@@ -220,7 +226,7 @@ def main():
             parser.error(f"Report already exists at {path}")
     if args.raw_log and (args.raw_log.exists() or args.raw_log.resolve() in (report, output)):
         parser.error(f"Raw log needs its own unused path at {args.raw_log}")
-    prefs = stage_prefs(out, args.stage, source_pins()[args.stage]["servo"])
+    prefs = stage_prefs(out, args.stage, source_pins(pins)[args.stage]["servo"], required=bool(args.series))
     meta = out / "meta"
     meta.mkdir(exist_ok=True)
     certs = wpt / "tools/certs"
