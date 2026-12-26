@@ -286,7 +286,7 @@ def prepare(args):
             "process_checks": checks, "runs": runs, "tabs_cases": sorted(tabs.CASES),
             "tabs_expected": {name: expected for name, (_, expected) in tabs.CASES.items()},
             "tabs_known": {}, "tabs_command": [str(args.python), str(ROOT / "servo/bench/webdriver-tabs.py"),
-                str(named), "--mode", "single", "--mode", "multi", "--jobs", "2", "--out", str(out / "tabs.json")],
+                str(named), "--mode", "single", "--mode", "multi", "--jobs", "1", "--out", str(out / "tabs.json")],
             "lock": str(LOCK), "python": str(args.python), "wrapper_argv": sys.argv}
     write_json(out / "prepared.json", plan)
     return plan

@@ -236,9 +236,10 @@ class Browser:
         return value[0]
 
     def shortcut(self, key):
+        modifier = "\ue03d" if sys.platform == "darwin" else "\ue009"
         self.run("POST", "/actions", {"actions": [{"type": "key", "id": "keys", "actions": [
-            {"type": "keyDown", "value": "\ue009"}, {"type": "keyDown", "value": key},
-            {"type": "keyUp", "value": key}, {"type": "keyUp", "value": "\ue009"}]}]})
+            {"type": "keyDown", "value": modifier}, {"type": "keyDown", "value": key},
+            {"type": "keyUp", "value": key}, {"type": "keyUp", "value": modifier}]}]})
 
     def close_tab(self, handle):
         self.switch(handle)
@@ -487,10 +488,29 @@ def clipboard(browser):
         document.querySelector("div").focus();
         getSelection().selectAllChildren(document.querySelector("b"));""")
     browser.shortcut("c")
+    # HTML paste parses and serializes a document. Accept its bare document wrapper
+    # and UTF-8 metadata, while still checking the exact body markup and plain text.
+    # https://www.w3.org/TR/clipboard-apis/#process-an-html-paste-event
     browser.js(second, """
         document.body.innerHTML = "<div contenteditable>x</div>";
-        addEventListener("paste", ({clipboardData}) => seen.push(
-          [clipboardData.getData("text/html"), clipboardData.getData("text/plain")]));
+        addEventListener("paste", ({clipboardData}) => {
+          const raw = clipboardData.getData("text/html");
+          const parsed = new DOMParser().parseFromString(raw, "text/html");
+          const {documentElement: root, head, body} = parsed;
+          const whitespace = node => node.nodeType === Node.TEXT_NODE && !node.textContent.trim();
+          const encoding = node => node.nodeType === Node.ELEMENT_NODE && node.localName === "meta" && (
+            (node.attributes.length === 1 && node.getAttribute("charset")?.toLowerCase() === "utf-8") ||
+            (node.attributes.length === 2 && node.getAttribute("http-equiv")?.toLowerCase() === "content-type" &&
+             /^text\\/html;\\s*charset=utf-8$/i.test(node.getAttribute("content"))));
+          const wrapper = [root, head, body].every(node => node.attributes.length === 0) &&
+            [...parsed.childNodes].every(node => node === root ||
+              (node.nodeType === Node.DOCUMENT_TYPE_NODE && node.name === "html" &&
+               !node.publicId && !node.systemId)) &&
+            [...root.childNodes].every(node => node === head || node === body || whitespace(node)) &&
+            head.children.length <= 1 && [...head.childNodes].every(node => whitespace(node) || encoding(node));
+          seen.push([wrapper ? body.innerHTML : {raw, parsed: root.outerHTML},
+                     clipboardData.getData("text/plain")]);
+        });
         document.querySelector("div").focus();""")
     browser.shortcut("v")
     result["pasted"] = browser.js(second, "return wait(() => seen[0])")
