@@ -336,7 +336,7 @@ def publish(names, revisions, body):
         git(ROOT, "switch", "-")
 
 
-def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed=False):
+def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed=False, targets=None):
     """Resolve up to the requested stops and return the last accepted survey."""
     stages = PINS["patches"]
     checkout, series = out / "checkout", out / "drift/series"
@@ -347,14 +347,14 @@ def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed
 
     def replay_candidate(drift, target, patches):
         nonlocal candidate_result
-        candidate_result = survey(drift, target, patches)
+        candidate_result = survey(drift, target, patches, targets)
         return candidate_result
 
     done = []
     failures = []
     for _ in range(args.stops):
         if current is None:
-            current = survey(out / "drift", dict(revisions), accepted)
+            current = survey(out / "drift", dict(revisions), accepted, targets)
         report, _ = current
         found = stopped(report, stages)
         if not found:
@@ -416,7 +416,8 @@ def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed
     return done, failures, current
 
 
-def resolve_all(out, revisions, rebase, *, chat, model, attempts=2, minutes=60, ensure_server=None):
+def resolve_all(out, revisions, rebase, *, chat, model, attempts=2, minutes=60, ensure_server=None,
+                targets=None):
     """Resume the checked resolutions in rebase. Return a complete survey or raise.
 
     The caller owns the directories and the lock. Never push a branch or skip a check.
@@ -429,7 +430,7 @@ def resolve_all(out, revisions, rebase, *, chat, model, attempts=2, minutes=60, 
                               minutes=minutes, check=True, pull_request=False, stops=len(stages) + 1)
     try:
         _, failures, current = resolve_stages(out, revisions, rebase, args, ensure_server,
-                                               drop_landed=True)
+                                              drop_landed=True, targets=targets)
     except SystemExit as error:
         raise ValueError(str(error)) from error
     found = stopped(current[0], stages)

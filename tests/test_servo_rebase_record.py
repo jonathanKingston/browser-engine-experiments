@@ -86,6 +86,24 @@ class RebaseRecordTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recorder.check_series(pins)
 
+    def test_crate_updates_preserve_unrelated_locks_and_require_both_pins(self):
+        kept = {"usvg": {"version": "0.51.0", "checksum": "1" * 64}}
+        self.old.update(mozjs="a" * 40, hyper="b" * 40, crates=kept)
+        for pins in (self.old, self.new):
+            pins["patches"][0]["files"].update(mozjs="patches/example-mozjs.patch",
+                                               hyper="patches/example-hyper.patch")
+        moved = {"mozjs": {"version": "153.9.0-1", "checksum": "2" * 64},
+                 "hyper": {"version": "1.13.1", "checksum": "3" * 64}}
+        self.new.update(mozjs="c" * 40, hyper="d" * 40, crates={**kept, **moved})
+        recorder.check_series(self.new)
+        for change in ({"mozjs": "a" * 40}, {"hyper": "bad"}, {"crates": moved},
+                       {"crates": kept}, {"crates": {**kept, **moved, "extra": {}}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                recorder.check_series({**self.new, **change})
+        for change in ({"checksum": "bad"}, {"version": "bad"}, {"repo": "other"}):
+            with self.subTest(change=change), patch.dict(moved["mozjs"], change), self.assertRaises(ValueError):
+                recorder.check_series(self.new)
+
     def test_wrong_report_and_changed_checkout_stop_before_archiving(self):
         self.report["sources"].reverse()
         with self.assertRaisesRegex(ValueError, "wrong sources"):

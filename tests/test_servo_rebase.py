@@ -46,7 +46,9 @@ class NightlyTests(unittest.TestCase):
         self.enterContext(patch.multiple(nightly, ROOT=self.repo, HISTORY=str(self.remote),
                                          REBASE=self.repo / "servo/rebase", PINS=pins, REBASES=[]))
         self.upstream = self.enterContext(patch.object(nightly, "upstream", return_value=self.new))
-        self.drift = {"series": {"stages": 1}, "upstream": {"servo": self.new},
+        self.targets = {"hyper": {"revision": "9" * 40}}
+        self.enterContext(patch.object(nightly, "crate_targets", return_value=self.targets))
+        self.drift = {"crates": {}, "series": {"stages": 1}, "upstream": {"servo": self.new},
                       "stages": [{"result": "resolved", "name": "fix"}]}
         self.resolve = self.enterContext(patch.object(nightly, "resolve_all",
                                                        return_value=(self.drift, ["a.html"])))
@@ -83,6 +85,7 @@ class NightlyTests(unittest.TestCase):
         nightly.run(self.out, False)
         self.github.assert_not_called()
         self.assertEqual(self.resolve.call_args.args[1], {"servo": self.new, "wpt": self.wpt})
+        self.assertEqual(self.resolve.call_args.kwargs["targets"], self.targets)
         self.validate.assert_called_once_with(self.out / "validation", self.out / "drift/series",
                                               ["a.html"], ["fix"])
         nightly.run(self.out, True)

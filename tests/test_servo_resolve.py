@@ -159,7 +159,7 @@ class ResolveTests(Fixture):
             (self.directory / file).parent.mkdir(exist_ok=True)
             (self.directory / file).write_bytes(raw)
 
-        def survey(out, revisions, resolved):
+        def survey(out, revisions, resolved, targets):
             report, _ = self.survey(out, revisions, resolved)
             return {**report, "upstream": self.head}, [f"/{report['series']['stages']}.html"]
 
@@ -179,15 +179,17 @@ class ResolveTests(Fixture):
                 mock.patch.object(servo_resolve, "type_check", return_value="") as check:
             yield replay, model, check
 
-    def complete(self, start):
+    def complete(self, start, targets=None):
         return resolve_all(self.directory, self.head, self.accepted.parent, chat="http://local",
-                           model="server", ensure_server=start)
+                           model="server", ensure_server=start, targets=targets)
 
     def test_nightly_carries_successive_stops_and_returns_the_final_survey(self):
         del self.pins["patches"][5:]
         start = mock.Mock()
         with self.nightly(iter(["other", "ours again"])) as (replay, model, check):
-            report, urls = self.complete(start)
+            targets = {"hyper": {"version": "1.13.1"}}
+            report, urls = self.complete(start, targets)
+            self.assertTrue(all(call.args[3] == targets for call in replay.call_args_list))
             self.assertEqual((report["series"]["stages"], urls), (5, ["/5.html"]))
             self.assertEqual((replay.call_count, model.call_count, check.call_count), (3, 2, 4))
             self.assertEqual((self.accepted.parent / "notes.md").read_text(),

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 
+from replay_servo import CRATES, locked_crate
 from servo_score import DATA, PINS, REBASES, full_revision, source_pins
 from setup import ROOT, git
 
@@ -22,9 +23,25 @@ def check_series(pins):
     if (not re.fullmatch("[0-9a-f]{40}", pins["servo"]) or
             pins["servo"] in {PINS["servo"], *(item["from"] for item in REBASES)}):
         raise ValueError("Expected a new Servo revision")
-    if (len(pins["patches"]) != len(PINS["patches"]) or
-            pins != {**PINS, "servo": pins["servo"], "stylo": pins["stylo"], "patches": pins["patches"]}):
-        raise ValueError("Incomplete series or changed pins outside Servo and Stylo")
+    expected = {**PINS, "servo": pins["servo"], "stylo": pins["stylo"], "patches": pins["patches"]}
+    # Each moved crate needs both a new source revision and the lock entry checked by
+    # the survey. Keep all other overrides, including ones from earlier rebases.
+    patched = {name for stage in PINS["patches"] for name in stage["files"]}
+    for name in patched & CRATES.keys():
+        if pins.get(name) == PINS.get(name):
+            continue
+        crate = pins.get("crates", {}).get(name, {})
+        old = locked_crate(name, PINS)
+        if (name not in PINS or not re.fullmatch("[0-9a-f]{40}", pins.get(name, "")) or
+                crate.keys() != {"version", "checksum"} or
+                not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?", crate["version"]) or
+                not re.fullmatch("[0-9a-f]{64}", crate["checksum"]) or
+                crate["version"] == old.version or crate["checksum"] == old.checksum):
+            raise ValueError(f"Invalid crate update for {name}")
+        expected[name] = pins[name]
+        expected["crates"] = {**expected.get("crates", {}), name: crate}
+    if len(pins["patches"]) != len(PINS["patches"]) or pins != expected:
+        raise ValueError("Incomplete series or unrelated pin changes")
     for before, after in zip(PINS["patches"], pins["patches"]):
         if (after != {**before, "trees": after["trees"], "files": after["files"]} or
                 after["files"].items() - before["files"].items()):

@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from replay_servo import HISTORY, SOURCES
-from servo_drift import BRANCHES, REBASE, upstream
+from servo_drift import BRANCHES, REBASE, crate_targets, upstream
 from servo_rebase_validate import validate
 from servo_resolve import resolve_all
 from servo_score import PINS, REBASES
@@ -192,10 +192,11 @@ def run(out, publish_changes):
     if "commit" not in state:
         revisions = {name: state[name] for name in BRANCHES}
         print(f"Moving Servo {PINS['servo'][:10]} to {state['servo'][:10]}.", flush=True)
+        targets = crate_targets(out / "drift", state["servo"])
         with model_server(out, int(os.environ.get("MUSE_PORT", 8765))) as (url, start):
             drift, urls = resolve_all(out, revisions, out / "rebase", chat=url, ensure_server=start,
-                                      model=os.environ.get("MUSE_MODEL", "glimmer_1_5"))
-        if (drift["series"]["stages"] != len(PINS["patches"]) or
+                                      model=os.environ.get("MUSE_MODEL", "glimmer_1_5"), targets=targets)
+        if (drift["series"]["stages"] != len(PINS["patches"]) or drift["crates"] or
                 drift["upstream"]["servo"] != state["servo"]):
             raise ValueError("The series is incomplete or on the wrong revision")
         save(out / "drift/drift.json", drift)
