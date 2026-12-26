@@ -1,0 +1,484 @@
+Subject: [PATCH] servo: Partition blob URLs
+
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 00aee8e2cd0a1e72027ef1da92c73d55391a6b35..1d913b1c352067f502307b184c156b366fb0878b 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -21,6 +21,7 @@ use net_traits::filemanager_thread::{
+ };
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::response::{Response, ResponseBody};
++use net_traits::storage_key::StorageKey;
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::generic_callback::GenericCallback;
+ use rustc_hash::{FxHashMap, FxHashSet};
+@@ -60,6 +61,20 @@ struct FileStoreEntry {
+     /// The policies of the environment that created the blob URL.
+     /// <https://w3c.github.io/FileAPI/#blob-url-entry-environment>
+     policy_container: Option<Box<PolicyContainer>>,
++    /// The storage key of that environment, unless its origin is opaque.
++    storage_key: Option<StorageKey>,
++}
++
++impl FileStoreEntry {
++    /// <https://w3c.github.io/FileAPI/#check-for-same-partition-blob-url-usage>
++    ///
++    /// The caller compares the origins, which is all that matters for an opaque origin.
++    fn is_same_partition(&self, storage_key: Option<&StorageKey>) -> bool {
++        match (&self.storage_key, storage_key) {
++            (Some(own_key), Some(key)) => own_key == key,
++            _ => true,
++        }
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -135,6 +150,15 @@ impl FileManager {
+         self.store.invalidate_token(token, file_id);
+     }
+ 
++    /// Whether an environment with this storage key may use the blob URL with this id.
++    pub(crate) fn is_same_partition(&self, id: &Uuid, storage_key: Option<&StorageKey>) -> bool {
++        self.store
++            .entries
++            .read()
++            .get(id)
++            .is_none_or(|entry| entry.is_same_partition(storage_key))
++    }
++
+     /// Read a file for the Fetch implementation.
+     /// It gets the required headers synchronously and reads the actual content
+     /// in a separate thread.
+@@ -210,15 +234,25 @@ impl FileManager {
+             FileManagerThreadMsg::DecRef(id, origin, sender) => {
+                 let _ = sender.send(self.store.dec_ref(&id, &origin));
+             },
+-            FileManagerThreadMsg::RevokeBlobURL(id, origin, sender) => {
+-                let _ = sender.send(self.store.set_blob_url_validity(false, &id, &origin));
++            FileManagerThreadMsg::RevokeBlobURL(id, origin, storage_key, sender) => {
++                let result = if self.is_same_partition(&id, storage_key.as_ref()) {
++                    self.store.set_blob_url_validity(false, &id, &origin)
++                } else {
++                    Err(BlobURLStoreError::InvalidOrigin)
++                };
++                let _ = sender.send(result);
+             },
+             FileManagerThreadMsg::ActivateBlobURL(id, sender, origin) => {
+                 let _ = sender.send(self.store.set_blob_url_validity(true, &id, &origin));
+             },
+-            FileManagerThreadMsg::SetBlobURLPolicyContainer(id, origin, policy_container) => {
++            FileManagerThreadMsg::SetBlobURLEnvironment(
++                id,
++                origin,
++                policy_container,
++                storage_key,
++            ) => {
+                 self.store
+-                    .set_policy_container(&id, &origin, policy_container);
++                    .set_environment(&id, &origin, policy_container, storage_key);
+             },
+             FileManagerThreadMsg::GetTokenForFile(id, sender) => {
+                 let token = match self.get_token_for_file(&id, false) {
+@@ -450,11 +484,12 @@ impl FileManagerStore {
+     }
+ 
+     /// Copy out the file backend implementation content
+-    fn set_policy_container(
++    fn set_environment(
+         &self,
+         id: &Uuid,
+         origin: &ImmutableOrigin,
+         policy_container: Box<PolicyContainer>,
++        storage_key: Option<StorageKey>,
+     ) {
+         if let Some(entry) = self
+             .entries
+@@ -463,6 +498,7 @@ impl FileManagerStore {
+             .filter(|entry| entry.origin == *origin)
+         {
+             entry.policy_container = Some(policy_container);
++            entry.storage_key = storage_key;
+         }
+     }
+ 
+@@ -597,6 +633,7 @@ impl FileManagerStore {
+                         is_valid_url: AtomicBool::new(true),
+                         outstanding_tokens: Default::default(),
+                         policy_container: None,
++                        storage_key: None,
+                     },
+                 );
+ 
+@@ -729,6 +766,7 @@ impl FileManagerStore {
+                 is_valid_url: AtomicBool::new(false),
+                 outstanding_tokens: Default::default(),
+                 policy_container: None,
++                storage_key: None,
+             },
+         );
+ 
+@@ -895,6 +933,7 @@ impl FileManagerStore {
+                 is_valid_url: AtomicBool::new(set_valid),
+                 outstanding_tokens: Default::default(),
+                 policy_container: None,
++                storage_key: None,
+             },
+         );
+     }
+diff --git a/components/net/protocols/blob.rs b/components/net/protocols/blob.rs
+index c24dd0dcf1be062de05d129073a61dc1b99cadb3..5cfd8ae040816ce96b2cab4d246351f0e2dc159c 100644
+--- a/components/net/protocols/blob.rs
++++ b/components/net/protocols/blob.rs
+@@ -12,8 +12,11 @@ use net_traits::filemanager_thread::RelativePos;
+ use net_traits::http_status::HttpStatus;
+ use net_traits::request::Request;
+ use net_traits::response::{Response, ResponseBody};
++use net_traits::storage_key::StorageKey;
+ use net_traits::{NetworkError, ResourceFetchTiming};
++use servo_url::ImmutableOrigin;
+ use tokio::sync::mpsc::unbounded_channel;
++use uuid::Uuid;
+ 
+ use crate::fetch::methods::{Data, DoneChannel, FetchContext, RangeRequestBounds};
+ use crate::protocols::{ProtocolHandler, partial_content};
+@@ -57,6 +60,37 @@ fn parse_blob_range(value: &str) -> Option<RangeRequestBounds> {
+     )))
+ }
+ 
++/// Whether the environment of `request` may use the blob URL with this id.
++///
++/// <https://fetch.spec.whatwg.org/#scheme-fetch>
++fn is_same_partition(
++    request: &Request,
++    id: &Uuid,
++    origin: &ImmutableOrigin,
++    context: &FetchContext,
++) -> bool {
++    let storage_key = if request.is_navigation_request() {
++        // The reserved client is the environment of the navigation of a frame.
++        let Some(ancestor_sites) = &request.reserved_client_ancestor_sites else {
++            // This is a top-level navigation.
++            return true;
++        };
++        StorageKey::with_ancestors(origin.clone(), Some(ancestor_sites))
++    } else {
++        let Some(client) = &request.client else {
++            return true;
++        };
++        // A document at the top level can always fetch the URL that it was created from.
++        if client.top_level_blob_url_id == Some(*id) {
++            return true;
++        }
++        client.storage_key()
++    };
++    context
++        .filemanager
++        .is_same_partition(id, storage_key.as_ref())
++}
++
+ fn blob_error(error: BlobURLStoreError) -> Response {
+     Response::network_error(NetworkError::BlobURLStoreError(format!("{error:?}")))
+ }
+@@ -103,6 +137,15 @@ impl ProtocolHandler for BlobProtocolHander {
+             (id, url_and_blob_claim.url().origin())
+         };
+ 
++        // <https://w3c.github.io/FileAPI/#blob-url-obtain-object>
++        // Step 1. Let isAuthorized be true.
++        // Step 2. If environment is an environment, then set isAuthorized to the result of
++        // checking for same-partition blob URL usage with blobUrlEntry and environment.
++        // Step 3. If isAuthorized is false, then return failure.
++        if !is_same_partition(request, &file_id, &origin, context) {
++            return Box::pin(ready(blob_error(BlobURLStoreError::InvalidOrigin)));
++        }
++
+         let mut response = Response::new(
+             url_and_blob_claim.url(),
+             ResourceFetchTiming::new(request.timing_type()),
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index 3c8cf12ecb177147a6833a33cb619f5bfbcc6545..ae2c7ead7bdb182323d0aa1e0626a44acc892a45 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -305,6 +305,7 @@ fn test_fetch_blob() {
+     filemanager.handle(FileManagerThreadMsg::RevokeBlobURL(
+         slice,
+         origin.origin(),
++        None,
+         sender,
+     ));
+     receiver.recv().unwrap().unwrap();
+@@ -1452,6 +1453,7 @@ fn frame_navigation_is_allowed(
+         network_partition_key: None,
+         ancestor_sites: None,
+         has_storage_access: false,
++        top_level_blob_url_id: None,
+         service_worker_client_id: None,
+         service_worker_registration_id: None,
+         policy_violation_reporter: None,
+@@ -1511,6 +1513,7 @@ fn test_mixed_content_of_frame_navigation_depends_on_ancestors() {
+             network_partition_key: None,
+             ancestor_sites: None,
+             has_storage_access: false,
++            top_level_blob_url_id: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+             policy_violation_reporter: None,
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 8735fcae079600ecf89eff27d48477c8c2be366c..e842f706759d8eae1f56c3de4f9370cca32d778b 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -162,6 +162,7 @@ fn controlled_client(
+         network_partition_key: None,
+         ancestor_sites: None,
+         has_storage_access: false,
++        top_level_blob_url_id: None,
+         service_worker_client_id: None,
+         service_worker_registration_id: Some(registration_id),
+         policy_violation_reporter: None,
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index d3d031e516cf7bc4dffa4e63884b0478f84b75a7..e4992cc5bae12392deb73be81bd07a5ba35ea131 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -54,7 +54,7 @@ use net_traits::request::{
+     UpgradeInsecureNavigations,
+ };
+ use net_traits::service_workers::ServiceWorkerController;
+-use net_traits::storage_key::AncestorSites;
++use net_traits::storage_key::{AncestorSites, StorageKey};
+ use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
+ use profile_traits::{
+     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
+@@ -520,6 +520,13 @@ impl GlobalScope {
+         Some(key)
+     }
+ 
++    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
++    ///
++    /// Unlike [`Self::obtain_storage_key`], this is partitioned by the top-level site.
++    pub(crate) fn storage_key(&self) -> Option<StorageKey> {
++        StorageKey::with_ancestors(self.origin().immutable().clone(), self.ancestor_sites())
++    }
++
+     pub(crate) fn webview_id(&self) -> Option<WebViewId> {
+         if let Some(window) = self.downcast::<Window>() {
+             return Some(window.webview_id());
+@@ -1904,7 +1911,12 @@ impl GlobalScope {
+ 
+         let origin = self.origin().immutable().clone();
+         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+-        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, tx));
++        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(
++            id,
++            origin,
++            self.storage_key(),
++            tx,
++        ));
+         let _ = rx.recv();
+     }
+ 
+@@ -2960,6 +2972,7 @@ impl GlobalScope {
+             network_partition_key: None,
+             ancestor_sites: self.ancestor_sites().cloned(),
+             has_storage_access: false,
++            top_level_blob_url_id: None,
+             service_worker_client_id: self
+                 .downcast::<WorkerGlobalScope>()
+                 .and_then(|worker| worker.service_worker_client_id()),
+diff --git a/components/script/dom/url/url.rs b/components/script/dom/url/url.rs
+index 48fab1d468ea496df30fb417dd75910a2048d1ed..bb706a2076a6dc476bf06cb83005335dd2774da9 100644
+--- a/components/script/dom/url/url.rs
++++ b/components/script/dom/url/url.rs
+@@ -214,10 +214,11 @@ impl URLMethods<crate::DomTypeHolder> for URL {
+         if let Some(csp_list) = &mut policy_container.csp_list {
+             csp_list.set_self_origin(&origin.immutable().clone().into_url_origin());
+         }
+-        let message = FileManagerThreadMsg::SetBlobURLPolicyContainer(
++        let message = FileManagerThreadMsg::SetBlobURLEnvironment(
+             id,
+             origin.immutable().clone(),
+             Box::new(policy_container),
++            global.storage_key(),
+         );
+         let _ = global
+             .resource_threads()
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 44f4bdbc250bf745183a632601838bc92aa6d749..c8a2a5630c7c85e917b518cc224c701721afabaf 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -63,6 +63,7 @@ use layout_api::{
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
++use net_traits::blob_url_store::parse_blob_url;
+ use net_traits::image_cache::{
+     ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
+     ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
+@@ -125,6 +126,7 @@ use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+ use timers::TimerEventRequest;
++use uuid::Uuid;
+ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{
+     DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D,
+@@ -1351,6 +1353,17 @@ impl Window {
+         self.script_thread().perform_a_microtask_checkpoint(cx);
+     }
+ 
++    /// The id of the blob URL that this window was created from, if it is at the top level.
++    fn top_level_blob_url_id(&self) -> Option<Uuid> {
++        if !self.is_top_level() {
++            return None;
++        }
++        let url = self.get_url();
++        (url.scheme() == "blob")
++            .then(|| parse_blob_url(&url).ok())
++            .flatten()
++    }
++
+     /// Part of <https://fetch.spec.whatwg.org/#populate-request-from-client>
+     pub(crate) fn request_client(&self, no_gc: Option<&NoGC>) -> RequestClient {
+         // Step 1.2.2. If global is a Window object and global’s navigable is not null,
+@@ -1400,6 +1413,7 @@ impl Window {
+             network_partition_key,
+             ancestor_sites: self.as_global_scope().ancestor_sites().cloned(),
+             has_storage_access: self.has_storage_access(),
++            top_level_blob_url_id: self.top_level_blob_url_id(),
+             service_worker_client_id: self.service_worker_client_id(),
+             service_worker_registration_id: self.as_global_scope().service_worker_registration_id(),
+             policy_violation_reporter,
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 5b5051c23d28083c837103877a230f61edd2b9b7..6297166d13f79223f274d706cefe05ddb770d7fa 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -531,6 +531,7 @@ impl DedicatedWorkerGlobalScope {
+                     network_partition_key: None,
+                     ancestor_sites: init.ancestor_sites.clone(),
+                     has_storage_access,
++                    top_level_blob_url_id: None,
+                     service_worker_client_id,
+                     service_worker_registration_id: None,
+                     policy_violation_reporter,
+diff --git a/components/script/dom/workers/sharedworkerglobalscope.rs b/components/script/dom/workers/sharedworkerglobalscope.rs
+index fe90d6f612e24b401dcb0666fdd5d7406ba2c4de..f4719580329261d48a8b0823a11b0a596ad0ac3e 100644
+--- a/components/script/dom/workers/sharedworkerglobalscope.rs
++++ b/components/script/dom/workers/sharedworkerglobalscope.rs
+@@ -296,6 +296,7 @@ impl SharedWorkerGlobalScope {
+             network_partition_key: creation.top_level_site,
+             ancestor_sites: init.ancestor_sites.clone(),
+             has_storage_access: false,
++            top_level_blob_url_id: None,
+             service_worker_client_id: creation.service_worker_client_id,
+             service_worker_registration_id: None,
+             policy_violation_reporter: None,
+diff --git a/components/script/dom/worklet/worklet.rs b/components/script/dom/worklet/worklet.rs
+index 882d4518855c659488b4b633c84f8a23d4a22d5e..c884521d468f86410a337ed88002f1d8d6d56380 100644
+--- a/components/script/dom/worklet/worklet.rs
++++ b/components/script/dom/worklet/worklet.rs
+@@ -937,6 +937,7 @@ impl WorkletThread {
+             network_partition_key: None,
+             ancestor_sites: global.ancestor_sites().cloned(),
+             has_storage_access: false,
++            top_level_blob_url_id: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+             policy_violation_reporter: None,
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 2880b598270d019d9bb0b94cf9f7420a8329ec99..e26e71a4367d378cd9dce0d497bc2f477c03f88d 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -540,6 +540,7 @@ impl InProgressLoad {
+             // Only the reserved client matters for a navigation.
+             ancestor_sites: None,
+             has_storage_access: false,
++            top_level_blob_url_id: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+             policy_violation_reporter: None,
+diff --git a/components/shared/net/filemanager_thread.rs b/components/shared/net/filemanager_thread.rs
+index 6377cbbf10fed7890763db39d1bf871f151014a6..0dab029173f0141374c0b0cf410c0bb94854eeb1 100644
+--- a/components/shared/net/filemanager_thread.rs
++++ b/components/shared/net/filemanager_thread.rs
+@@ -20,6 +20,7 @@ use uuid::Uuid;
+ use crate::CoreResourceMsg;
+ use crate::blob_url_store::{BlobBuf, BlobURLStoreError};
+ use crate::policy_container::PolicyContainer;
++use crate::storage_key::StorageKey;
+ 
+ /// Makes files that Servo keeps on disk available to script as `File` objects.
+ ///
+@@ -184,13 +185,20 @@ pub enum FileManagerThreadMsg {
+         ImmutableOrigin,
+     ),
+ 
+-    /// Set the policies of the environment that created a Blob URL.
+-    SetBlobURLPolicyContainer(Uuid, ImmutableOrigin, Box<PolicyContainer>),
++    /// Set the policies and the storage key of the environment that created a Blob URL.
++    SetBlobURLEnvironment(
++        Uuid,
++        ImmutableOrigin,
++        Box<PolicyContainer>,
++        Option<StorageKey>,
++    ),
+ 
+     /// Revoke Blob URL and send back the acknowledgement
+     RevokeBlobURL(
+         Uuid,
+         ImmutableOrigin,
++        /// The storage key of the environment that revokes the URL
++        Option<StorageKey>,
+         GenericSender<Result<(), BlobURLStoreError>>,
+     ),
+ 
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index e5c05576bc13be63bf952cb5e67db64f02b394d6..fac93dcfabe6285b25b02513ee368611f223aafa 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -33,7 +33,7 @@ use crate::policy_container::{
+ use crate::pub_domains::{Site, is_same_site};
+ use crate::resource_fetch_timing::ResourceTimingType;
+ use crate::response::{RedirectTaint, Response};
+-use crate::storage_key::AncestorSites;
++use crate::storage_key::{AncestorSites, StorageKey};
+ 
+ /// A [network partition key](https://fetch.spec.whatwg.org/#network-partition-keys).
+ /// Currently consists of a top-level site, or null if unpartitioned.
+@@ -357,6 +357,9 @@ pub struct RequestClient {
+     pub ancestor_sites: Option<AncestorSites>,
+     /// <https://privacycg.github.io/storage-access/#environment-has-storage-access>
+     pub has_storage_access: bool,
++    /// The id of the blob URL that this client was created from, if it is a window at the top
++    /// level.
++    pub top_level_blob_url_id: Option<Uuid>,
+     /// The id of this client, if it is controlled by a service worker.
+     pub service_worker_client_id: Option<ServiceWorkerClientId>,
+     /// The registration that contains the active service worker of this client:
+@@ -424,6 +427,16 @@ impl RequestClient {
+         false
+     }
+ 
++    /// The storage key of this client, or `None` if its origin is opaque.
++    ///
++    /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
++    pub fn storage_key(&self) -> Option<StorageKey> {
++        let Origin::Origin(ref origin) = self.origin else {
++            unreachable!("Settings' origin is never a \"client\"");
++        };
++        StorageKey::with_ancestors(origin.clone(), self.ancestor_sites.as_ref())
++    }
++
+     /// The context for the cookies of a request of this client that has been to these URLs.
+     pub fn cookie_context(&self, url_list: &[ServoUrl]) -> CookieContext {
+         let Origin::Origin(ref origin) = self.origin else {
+diff --git a/components/shared/net/tests/cookie_context.rs b/components/shared/net/tests/cookie_context.rs
+index bcc18ba1569c0b7a85d4ec6d3de89ca13750123a..6adfb1b89bc59e3f339c3eaa16b6e8e89d30cd37 100644
+--- a/components/shared/net/tests/cookie_context.rs
++++ b/components/shared/net/tests/cookie_context.rs
+@@ -54,6 +54,7 @@ fn client(origin: ImmutableOrigin, ancestor_sites: Option<AncestorSites>) -> Req
+         network_partition_key: None,
+         ancestor_sites,
+         has_storage_access: false,
++        top_level_blob_url_id: None,
+         service_worker_client_id: None,
+         service_worker_registration_id: None,
+         policy_violation_reporter: None,

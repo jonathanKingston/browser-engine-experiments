@@ -1,0 +1,1 @@
+**Give a service worker its updates in order.** A service worker that is a client of its own registrations gets state changes over the same channel as the answers to `register()`, so they no longer overtake each other.

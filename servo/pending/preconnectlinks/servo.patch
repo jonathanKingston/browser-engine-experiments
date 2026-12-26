@@ -1,0 +1,357 @@
+Subject: [PATCH] servo: Support rel=preconnect
+
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 4ebf5902679698ad69ebcf71cab6424a57c30230..2cbe8b5bab1357be58629204308aa9f3f3edfa21 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::RefCell;
+-use std::collections::hash_map::HashMap;
++use std::collections::hash_map::{Entry, HashMap};
+ use std::convert::TryFrom;
+ use std::error::Error;
+ use std::sync::{Arc, LazyLock};
+@@ -34,8 +34,9 @@ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
+ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::pref;
++use servo_url::ServoUrl;
+ use tokio::net::TcpStream;
+-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+ use tower::Service;
+ 
+ use crate::async_runtime::spawn_task;
+@@ -930,9 +931,91 @@ impl Service<Destination> for ProxyConnector {
+     }
+ }
+ 
++type ClientConnector = InstrumentedConnector<ProxyConnector>;
++type ConnectionResult = Result<<ClientConnector as Service<Destination>>::Response, BoxError>;
++
++/// How long a connection that was opened ahead of time waits for a request.
++const PRECONNECTION_LIFETIME: Duration = Duration::from_secs(10);
++
++/// Uses the connections that were opened ahead of time, one for each origin.
++///
++/// <https://html.spec.whatwg.org/multipage/#preconnect>
++#[derive(Clone)]
++struct PreconnectingConnector {
++    inner: ClientConnector,
++    preconnections: Arc<Mutex<HashMap<Destination, oneshot::Receiver<ConnectionResult>>>>,
++}
++
++impl PreconnectingConnector {
++    fn new(inner: ClientConnector) -> Self {
++        Self {
++            inner,
++            preconnections: Default::default(),
++        }
++    }
++
++    fn preconnect(&self, origin: Destination) {
++        let (mut sender, receiver) = oneshot::channel();
++        match self.preconnections.lock().entry(origin.clone()) {
++            // The last one can be waiting for a request, or not be open yet.
++            Entry::Occupied(_) => return,
++            Entry::Vacant(entry) => entry.insert(receiver),
++        };
++        let connection = self.inner.clone().call(origin.clone());
++        let preconnections = self.preconnections.clone();
++        spawn_task(async move {
++            let result = tokio::select! {
++                result = connection => result,
++                // A request has taken the receiver, and is gone.
++                _ = sender.closed() => return,
++            };
++            let has_failed = result.is_err();
++            let _ = sender.send(result);
++            if !has_failed {
++                tokio::time::sleep(PRECONNECTION_LIFETIME).await;
++            }
++            // Note: this can be a later connection, which only means that it goes unused.
++            preconnections.lock().remove(&origin);
++        });
++    }
++}
++
++impl Service<Destination> for PreconnectingConnector {
++    type Response = <ClientConnector as Service<Destination>>::Response;
++    type Error = BoxError;
++    type Future = std::pin::Pin<Box<dyn Future<Output = ConnectionResult> + Send>>;
++
++    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        self.inner.poll_ready(cx)
++    }
++
++    fn call(&mut self, origin: Destination) -> Self::Future {
++        let Some(preconnection) = self.preconnections.lock().remove(&origin) else {
++            return self.inner.call(origin);
++        };
++        let mut inner = self.inner.clone();
++        Box::pin(async move {
++            match preconnection.await {
++                Ok(Ok(stream)) => Ok(stream),
++                _ => inner.call(origin).await,
++            }
++        })
++    }
++}
++
++/// The origin of a URL, in the form that hyper passes to the connector.
++fn origin_of_url(url: &Destination) -> Option<Destination> {
++    Destination::builder()
++        .scheme(url.scheme()?.clone())
++        .authority(url.authority()?.clone())
++        .path_and_query("/")
++        .build()
++        .ok()
++}
++
+ pub struct ServoClient {
+-    client: Client<InstrumentedConnector<ProxyConnector>, BoxedBody>,
+-    websocket_origins: WebSocketOrigins,
++    client: Client<PreconnectingConnector, BoxedBody>,
++    connector: PreconnectingConnector,
+ }
+ 
+ impl ServoClient {
+@@ -943,16 +1026,20 @@ impl ServoClient {
+     /// Whether there is an open HTTP/2 connection to the origin of `url` whose server
+     /// accepts WebSockets.
+     pub fn accepts_websockets(&self, url: &Destination) -> bool {
+-        let (Some(scheme), Some(authority)) = (url.scheme(), url.authority()) else {
+-            return false;
+-        };
+-        // Hyper passes this form of the origin to the connector.
+-        let origin = Destination::builder()
+-            .scheme(scheme.clone())
+-            .authority(authority.clone())
+-            .path_and_query("/")
+-            .build();
+-        origin.is_ok_and(|origin| self.websocket_origins.0.lock().contains_key(&origin))
++        let websocket_origins = &self.connector.inner.websocket_origins;
++        origin_of_url(url).is_some_and(|origin| websocket_origins.0.lock().contains_key(&origin))
++    }
++
++    /// Open a connection to the origin of `url` for a later request.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#preconnect>
++    pub(crate) fn preconnect(&self, url: &ServoUrl) {
++        if matches!(url.scheme(), "http" | "https") &&
++            let Ok(url) = Destination::try_from(url.as_str()) &&
++            let Some(origin) = origin_of_url(&url)
++        {
++            self.connector.preconnect(origin);
++        }
+     }
+ }
+ 
+@@ -964,8 +1051,7 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .enable_http2()
+         .wrap_connector(ProxyConnector::new());
+ 
+-    let connector = InstrumentedConnector::from(connector);
+-    let websocket_origins = connector.websocket_origins.clone();
++    let connector = PreconnectingConnector::new(InstrumentedConnector::from(connector));
+     let client = Client::builder(TokioExecutor {})
+         .http1_title_case_headers(true)
+         // Other browsers limit the size of the headers, not their number.
+@@ -981,9 +1067,6 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .pool_timer(TokioTimer::new())
+         // `ConnectionLimit` bounds the total, so every open connection can be kept for reuse.
+         .pool_max_idle_per_host(MAX_CONNECTIONS_PER_ORIGIN)
+-        .build(connector);
+-    ServoClient {
+-        client,
+-        websocket_origins,
+-    }
++        .build(connector.clone());
++    ServoClient { client, connector }
+ }
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 5566f6742d3ce32453a8dca6435ea1395cc9e4f1..cc50f97e5ea7856e6f384ca51b9196a532e1688e 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -166,6 +166,21 @@ pub struct HttpState {
+ }
+ 
+ impl HttpState {
++    /// <https://html.spec.whatwg.org/multipage/#preconnect>
++    ///
++    /// The connection pool is not partitioned, and does not depend on credentials.
++    pub(crate) fn preconnect(&self, mut url: ServoUrl) {
++        // The request that uses the connection is going to be upgraded too.
++        if self
++            .hsts_list
++            .read()
++            .is_host_secure(url.host_str().unwrap_or_default())
++        {
++            let _ = url.as_mut_url().set_scheme("https");
++        }
++        self.client.preconnect(&url);
++    }
++
+     pub(crate) fn memory_reports(&self, suffix: &str, ops: &mut MallocSizeOfOps) -> Vec<Report> {
+         vec![
+             Report {
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 9400963b5e86db628c77136376eceaa92bc3b16b..f4933c7092c846b2c2dda68fb43880a9dd706ff5 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -680,6 +680,7 @@ impl ResourceChannelManager {
+                     protocols,
+                 )
+             },
++            CoreResourceMsg::Preconnect(url) => http_state.preconnect(url),
+             CoreResourceMsg::StartNavigationalPrefetch(prefetch) => {
+                 spawn_task(start_navigational_prefetch(
+                     *prefetch,
+diff --git a/components/script/dom/html/document_metadata/htmllinkelement.rs b/components/script/dom/html/document_metadata/htmllinkelement.rs
+index c96d9abfbbeea9e27e8d4a7d943b94a063495ca6..39aa925c8b383dac9b01eb3383398c918994346d 100644
+--- a/components/script/dom/html/document_metadata/htmllinkelement.rs
++++ b/components/script/dom/html/document_metadata/htmllinkelement.rs
+@@ -356,6 +356,11 @@ impl VirtualMethods for HTMLLinkElement {
+                     self.fetch_and_process_modulepreload(cx);
+                 }
+ 
++                // https://html.spec.whatwg.org/multipage/#link-type-preconnect
++                if self.relations.get().contains(LinkRelations::PRECONNECT) {
++                    self.preconnect(cx.no_gc());
++                }
++
+                 if self.relations.get().contains(LinkRelations::ICON) {
+                     self.owner_document().set_ever_had_favicon_link(true);
+                 }
+@@ -387,6 +392,11 @@ impl VirtualMethods for HTMLLinkElement {
+                     self.fetch_and_process_prefetch_link(cx.no_gc(), &attr.value());
+                 }
+ 
++                // https://html.spec.whatwg.org/multipage/#link-type-preconnect
++                if self.relations.get().contains(LinkRelations::PRECONNECT) {
++                    self.preconnect(cx.no_gc());
++                }
++
+                 // https://html.spec.whatwg.org/multipage/#link-type-preload
+                 // When the href attribute of the link element of an external resource link
+                 // that is already browsing-context connected is changed.
+@@ -418,6 +428,11 @@ impl VirtualMethods for HTMLLinkElement {
+                 self.handle_favicon_url(cx.no_gc(), &attr.value());
+             },
+             local_name!("crossorigin") => {
++                // https://html.spec.whatwg.org/multipage/#link-type-preconnect
++                if self.relations.get().contains(LinkRelations::PRECONNECT) {
++                    self.preconnect(cx.no_gc());
++                }
++
+                 // https://html.spec.whatwg.org/multipage/#link-type-prefetch
+                 // When the crossorigin attribute of the link element of an external resource link
+                 // that is already browsing-context connected is set, changed, or removed.
+@@ -557,6 +572,10 @@ impl VirtualMethods for HTMLLinkElement {
+                 }
+             }
+ 
++            if relations.contains(LinkRelations::PRECONNECT) {
++                self.preconnect(cx.no_gc());
++            }
++
+             if relations.contains(LinkRelations::PRELOAD) {
+                 self.handle_preload_url(cx.no_gc());
+             }
+@@ -1026,6 +1045,16 @@ impl HTMLLinkElement {
+         });
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#link-type-preconnect:fetch-and-process-the-linked-resource-2>
++    fn preconnect(&self, no_gc: &NoGC) {
++        if self
++            .upcast::<Node>()
++            .is_connected_with_browsing_context(no_gc)
++        {
++            self.processing_options().preconnect(&self.owner_document());
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#link-type-preload:fetch-and-process-the-linked-resource-2>
+     /// and type matching destination steps of <https://html.spec.whatwg.org/multipage/#preload>
+     fn handle_preload_url(&self, no_gc: &NoGC) {
+diff --git a/components/script/dom/html/document_metadata/processingoptions.rs b/components/script/dom/html/document_metadata/processingoptions.rs
+index 31526fd97547f50f60341ea7311a4871b6909fdc..dd05f68a62ef62a592c96a9d1882b2e384e8dec6 100644
+--- a/components/script/dom/html/document_metadata/processingoptions.rs
++++ b/components/script/dom/html/document_metadata/processingoptions.rs
+@@ -18,7 +18,9 @@ use net_traits::request::{
+     CorsSettings, CredentialsMode, Destination, Initiator, ParserMetadata, PreloadId, PreloadKey,
+     Referrer, RequestBuilder, RequestClient, RequestId,
+ };
+-use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
++use net_traits::{
++    CoreResourceMsg, FetchMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
++};
+ pub use nom_rfc8288::complete::LinkDataOwned as LinkHeader;
+ use nom_rfc8288::complete::link_lenient as parse_link_header;
+ use servo_base::id::WebViewId;
+@@ -179,6 +181,11 @@ impl LinkProcessingOptions {
+                 return;
+             }
+             self.preload(document.window().webview_id(), None, document);
++        } else if rel == "preconnect" {
++            // https://html.spec.whatwg.org/multipage/#link-type-preconnect:process-a-link-header
++            // The process a link header step for this type of link given a link processing options options
++            // is to preconnect given options.
++            self.preconnect(document);
+         } else if rel == "prefetch" && compat!(compat_link_header_prefetch_enabled) {
+             // https://html.spec.whatwg.org/multipage/#link-type-prefetch:process-a-link-header
+             // The specification does nothing here, but Chrome and Firefox prefetch the resource.
+@@ -394,6 +401,36 @@ impl LinkProcessingOptions {
+         false
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#preconnect>
++    pub(crate) fn preconnect(&self, document: &Document) {
++        // Step 1. If options's href is an empty string, return.
++        if self.href.is_empty() {
++            return;
++        }
++
++        // Step 2. Let url be the result of encoding-parsing a URL given options's href, relative
++        // to options's base URL.
++        // Step 3. If url is failure, then return.
++        // Step 4. If url's scheme is not an HTTP(S) scheme, then return.
++        let Ok(url) = document.encoding_parse_a_url(&self.href) else {
++            return;
++        };
++        if !matches!(url.scheme(), "http" | "https") {
++            return;
++        }
++
++        // Step 5. Let partitionKey be the result of determining the network partition key.
++        // Step 6. Let useCredentials be true.
++        // Step 7. If options's crossorigin is Anonymous and options's origin does not have the same
++        // origin as url's origin, then set useCredentials to false.
++        // Step 8. The user agent should obtain a connection given partitionKey, url's origin, and
++        // useCredentials.
++        let _ = document
++            .owner_global()
++            .core_resource_thread()
++            .send(CoreResourceMsg::Preconnect(url));
++    }
++
+     /// Steps 3 to 8 of <https://html.spec.whatwg.org/multipage/#link-type-prefetch:fetch-and-process-the-linked-resource-2>
+     pub(crate) fn prefetch(
+         mut self,
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index c7c0d10d53828f16cfe8d7628d418ffb856ad48a..a82b28cfe46dede00ade9d86ae1c6855b990dfbd 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -922,6 +922,9 @@ pub enum CoreResourceMsg {
+         ResponseInit,
+         GenericCallback<FetchResponseMsg>,
+     ),
++    /// Open a connection to the origin of this URL, because a request is expected to need it soon.
++    /// <https://html.spec.whatwg.org/multipage/#preconnect>
++    Preconnect(ServoUrl),
+     /// Fetch a document that a navigation is expected to need soon.
+     StartNavigationalPrefetch(Box<NavigationalPrefetch>),
+     /// Create or use a public key credential.

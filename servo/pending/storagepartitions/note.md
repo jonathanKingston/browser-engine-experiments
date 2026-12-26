@@ -1,0 +1,1 @@
+**Partition `localStorage` and `sessionStorage`.** Both use the storage key, with the top-level site and whether there is a cross-site ancestor, instead of the origin. This also applies to `storage` events. Clearing the data of an origin or a site clears all of its partitions.

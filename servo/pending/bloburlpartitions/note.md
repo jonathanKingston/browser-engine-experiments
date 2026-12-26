@@ -1,0 +1,1 @@
+**Partition blob URLs.** Fetching or revoking a blob URL needs the storage key of the environment that created it. Top-level navigations are exempt, as the File API specification says. The network code learns the storage key with the URL.

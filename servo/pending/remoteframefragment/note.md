@@ -1,0 +1,1 @@
+**Navigate frames of other origins to a fragment.** Setting `src` of an `iframe` to the URL of its document with another fragment scrolls that document instead of loading it again, also if it is in another process.

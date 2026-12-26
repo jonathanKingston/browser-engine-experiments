@@ -1,0 +1,1 @@
+**Cancel the upload stream once a service worker has answered.** The request body of the page is canceled when neither the worker nor the network reads it anymore, so the `cancel()` callback of its stream runs.
