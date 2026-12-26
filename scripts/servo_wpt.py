@@ -267,6 +267,8 @@ def main():
     if soft < 8192:
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard if hard > 0 else 8192), hard))
     os.environ["RAYON_NUM_THREADS"] = "3"
+    # The runs of the other browsers use this time zone, and three test262 pages only pass in some.
+    os.environ["TZ"] = "UTC"
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_CONTEXT", "CARGO_REGISTRY_TOKEN"):
         os.environ.pop(key, None)
     sys.path.insert(0, str(wpt / "tools"))

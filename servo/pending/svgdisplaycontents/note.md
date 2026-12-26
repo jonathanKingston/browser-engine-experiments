@@ -1,0 +1,1 @@
+**Leave out the effects of SVG elements with `display: contents`.** The [`svg`, `g`, `use` and text elements](https://drafts.csswg.org/css-display-3/#unbox-svg) without a box still moved, faded and masked their contents. Only the properties that inherit now have an effect. Drop when Servo draws SVG elements itself.
