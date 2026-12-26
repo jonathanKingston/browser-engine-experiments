@@ -1,0 +1,1 @@
+**Clear the storage of a site on a thread of its own.** For a [`Clear-Site-Data`](https://w3c.github.io/webappsec-clear-site-data/) header, a callback waited for the client storage thread. In multiprocess mode it ran on the router thread, which that thread gets its messages from, so the browser hung. The response now also waits until the storage is cleared.

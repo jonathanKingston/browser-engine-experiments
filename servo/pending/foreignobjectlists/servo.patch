@@ -1,0 +1,160 @@
+diff --git a/components/script/dom/svg/foreignobjectimage.rs b/components/script/dom/svg/foreignobjectimage.rs
+index 8376ca16f..860c7efbb 100644
+--- a/components/script/dom/svg/foreignobjectimage.rs
++++ b/components/script/dom/svg/foreignobjectimage.rs
+@@ -32,18 +32,14 @@ use net_traits::request::RequestId;
+ use net_traits::{
+     FetchMetadata, FetchResponseMsg, Metadata, ResourceFetchTiming, ResourceTimingType,
+ };
+-use paint_api::display_list::PaintDisplayListInfo;
+-use paint_api::{CrossProcessPaintApi, PaintMessage, SerializableDisplayListPayload};
++use paint_api::{CrossProcessPaintApi, PaintMessage};
+ use pixels::EncodedImageType;
+ use rustc_hash::FxHashMap;
+ use script_traits::DocumentActivity;
+-use servo_base::generic_channel::GenericReceiver;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use style::properties::LonghandId;
+ use style::values::computed::Overflow;
+-use webrender_api::{
+-    BuiltDisplayList, BuiltDisplayListDescriptor, DisplayListPayload, IdNamespace, ImageKey,
+-};
++use webrender_api::{BuiltDisplayList, DisplayListPayload, IdNamespace, ImageKey};
+ 
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+@@ -103,20 +99,15 @@ fn may_have_foreign_objects(source: &[u8]) -> bool {
+     contains("foreignObject") && !contains(RESOLVED_GEOMETRY_ATTRIBUTE)
+ }
+ 
+-type DisplayListMessage = (
+-    BuiltDisplayListDescriptor,
+-    // Layout sends the rest only if this still exists.
+-    GenericReceiver<PaintDisplayListInfo>,
+-    GenericReceiver<SerializableDisplayListPayload>,
+-);
+-
+ /// The document of an image, with a layout of its own that nothing else can see.
+ struct ImageDocument {
+     document: DomRoot<Document>,
+     layout: Box<dyn Layout>,
+     image_cache: Arc<dyn ImageCache>,
+     font_context: Arc<FontContext>,
+-    display_lists: Receiver<DisplayListMessage>,
++    paint_api: CrossProcessPaintApi,
++    /// What layout sent to `paint_api`, with `None` for a request for a frame.
++    display_lists: Receiver<Option<BuiltDisplayList>>,
+     /// Images that are ready, by the key in the display list. An inline SVG is drawn from its
+     /// element, which keeps it sharp.
+     images: FxHashMap<ImageKey, String>,
+@@ -170,22 +161,7 @@ fn draw_foreign_objects(cx: &mut JSContext, page: &Document, source: &[u8]) -> O
+ 
+ impl ImageDocument {
+     fn new(cx: &mut JSContext, page: &Document, source: &[u8]) -> Option<Self> {
+-        let (sender, display_lists) = channel();
+-        let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |message| {
+-            if let PaintMessage::SendDisplayList {
+-                display_list_descriptor,
+-                display_list_info_receiver,
+-                display_list_data_receiver,
+-                ..
+-            } = message
+-            {
+-                let _ = sender.send((
+-                    display_list_descriptor,
+-                    display_list_info_receiver,
+-                    display_list_data_receiver,
+-                ));
+-            }
+-        })));
++        let (paint_api, display_lists) = display_list_receiver()?;
+         let pipeline_id = page.pipeline_id();
+         let url = ServoUrl::parse("about:blank").ok()?;
+         let (document, layout, image_cache, font_context) = with_script_thread(|script_thread| {
+@@ -193,7 +169,7 @@ impl ImageDocument {
+                 page.window(),
+                 url.clone(),
+                 viewport_details(DEFAULT_SIZE.0, DEFAULT_SIZE.1),
+-                paint_api,
++                paint_api.clone(),
+             );
+             let image_cache = config.image_cache.clone();
+             let font_context = config.font_context.clone();
+@@ -237,6 +213,7 @@ impl ImageDocument {
+             layout,
+             image_cache,
+             font_context,
++            paint_api,
+             display_lists,
+             images: Default::default(),
+             inline_svgs: Default::default(),
+@@ -501,15 +478,9 @@ impl ImageDocument {
+     }
+ 
+     fn take_display_list(&self) -> Option<BuiltDisplayList> {
+-        let (descriptor, _info, receiver) = self.display_lists.try_iter().last()?;
+-        let payload = receiver.recv().ok()?;
+-        Some(BuiltDisplayList::from_data(
+-            DisplayListPayload {
+-                items_data: payload.items_data,
+-                spatial_tree: payload.spatial_tree,
+-            },
+-            descriptor,
+-        ))
++        // In multiprocess mode the lists arrive later than layout returns, but in order.
++        self.paint_api.generate_frame(Vec::new());
++        self.display_lists.iter().map_while(|list| list).last()
+     }
+ 
+     fn resources(&self) -> Resources<'_> {
+@@ -543,6 +514,50 @@ impl ImageDocument {
+     }
+ }
+ 
++/// Something that layout can send display lists to, and what gets them. Another thread takes the
++/// parts of a list, because sending a large one to a channel can block until they are read.
++fn display_list_receiver() -> Option<(CrossProcessPaintApi, Receiver<Option<BuiltDisplayList>>)> {
++    let (message_sender, messages) = channel();
++    let (sender, display_lists) = channel();
++    thread::Builder::new()
++        .name("ForeignObjectPaint".to_owned())
++        .spawn(move || {
++            for message in messages {
++                let list = match message {
++                    PaintMessage::SendDisplayList {
++                        display_list_descriptor,
++                        display_list_info_receiver,
++                        display_list_data_receiver,
++                        ..
++                    } => {
++                        // Layout sends the rest only after this.
++                        let _ = display_list_info_receiver.recv();
++                        let Ok(payload) = display_list_data_receiver.recv() else {
++                            continue;
++                        };
++                        Some(BuiltDisplayList::from_data(
++                            DisplayListPayload {
++                                items_data: payload.items_data,
++                                spatial_tree: payload.spatial_tree,
++                            },
++                            display_list_descriptor,
++                        ))
++                    },
++                    PaintMessage::GenerateFrame(..) => None,
++                    _ => continue,
++                };
++                if sender.send(list).is_err() {
++                    return;
++                }
++            }
++        })
++        .ok()?;
++    let paint_api = CrossProcessPaintApi::dummy_with_callback(Some(Box::new(move |message| {
++        let _ = message_sender.send(message);
++    })));
++    Some((paint_api, display_lists))
++}
++
+ fn image_viewport(root: &SVGSVGElement) -> ViewportDetails {
+     let size = root.intrinsic_size();
+     let (mut width, mut height) = (size.width, size.height);

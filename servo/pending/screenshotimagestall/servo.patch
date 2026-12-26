@@ -1,0 +1,168 @@
+Subject: [PATCH] servo: Count a screenshot's wait for images from their last progress
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 65b4bb27ce273e6b487b88f3a0d517170201379a..19168162e919007013a72e961996450440b1eff3 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -561,6 +561,10 @@ pub struct Preferences {
+     pub dom_sanitizer_enabled: bool,
+     /// Enable the Prioritized Task Scheduling API.
+     pub dom_scheduler_enabled: bool,
++    /// How long a screenshot waits for the images that layout has requested while no part of
++    /// them arrives, once nothing else holds it back. With zero it waits until they have
++    /// loaded.
++    pub dom_screenshot_image_timeout_ms: u64,
+     pub dom_script_asynch: bool,
+     // feature: Storage API | #43976 | Web/API/Storage_API
+     /// Third-party cookies are never blocked, so documents that pass the checks always have access.
+@@ -997,6 +1001,7 @@ impl Preferences {
+             dom_request_idle_callback_enabled: false,
+             dom_sanitizer_enabled: false,
+             dom_scheduler_enabled: false,
++            dom_screenshot_image_timeout_ms: 3000,
+             dom_script_asynch: false,
+             dom_storage_access_enabled: true,
+             dom_storage_manager_api_enabled: false,
+diff --git a/components/script/dom/window/layout_image.rs b/components/script/dom/window/layout_image.rs
+index 97b39d38027a93e0c0c56d0e36d41523c2f96502..2b42daa3c840af17bc9d044c516d38fcbcaa9fce 100644
+--- a/components/script/dom/window/layout_image.rs
++++ b/components/script/dom/window/layout_image.rs
+@@ -45,6 +45,7 @@ impl FetchResponseListener for LayoutImageContext {
+         request_id: RequestId,
+         metadata: Result<FetchMetadata, NetworkError>,
+     ) {
++        self.doc.root().window().layout_image_made_progress();
+         self.cache.notify_pending_response(
+             self.id,
+             FetchResponseMsg::ProcessResponse(request_id, metadata),
+@@ -58,6 +59,7 @@ impl FetchResponseListener for LayoutImageContext {
+         request_id: RequestId,
+         payload: Bytes,
+     ) {
++        self.doc.root().window().layout_image_made_progress();
+         self.cache.notify_pending_response(
+             self.id,
+             FetchResponseMsg::ProcessResponseChunk(request_id, payload),
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index dfd588f75e9c31291bf6ce0bf9a1e580d2eec9ce..f8349bcea34af313d88f3534152ebdb27ce0b921 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -287,9 +287,6 @@ enum WindowState {
+ /// assuming that `<body>` take this long to parse.
+ const INITIAL_REFLOW_DELAY: Duration = Duration::from_millis(200);
+ 
+-/// How long a screenshot waits for images that layout has requested.
+-const SCREENSHOT_IMAGE_WAIT: Duration = Duration::from_secs(3);
+-
+ /// During loading and parsing, layouts are suppressed to avoid flashing incomplete page
+ /// contents.
+ ///
+@@ -604,9 +601,12 @@ pub(crate) struct Window {
+     /// Whether or not this [`Window`] has a pending screenshot readiness request.
+     has_pending_screenshot_readiness_request: Cell<bool>,
+ 
+-    /// When the pending screenshot readiness request started to wait for nothing but
+-    /// images to load.
+-    screenshot_image_wait_start: Cell<Option<Instant>>,
++    /// While the pending screenshot readiness request waits for nothing but images to load,
++    /// when that began or one of them last made progress.
++    screenshot_image_progress: Cell<Option<Instant>>,
++
++    /// When the event loop next wakes to see whether those images have stalled.
++    screenshot_image_wake: Cell<Option<Instant>>,
+ 
+     /// Visual viewport interface that is associated to this [`Window`].
+     /// <https://drafts.csswg.org/cssom-view/#dom-window-visualviewport>
+@@ -1062,6 +1062,7 @@ impl Window {
+             Entry::Occupied(nodes) => nodes,
+             Entry::Vacant(_) => return,
+         };
++        self.layout_image_made_progress();
+         if matches!(
+             response.response,
+             ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode
+@@ -3718,22 +3719,9 @@ impl Window {
+         // Give images time to load, but take the screenshot without them if the server
+         // stalls. The page itself doesn't wait for them either.
+         if self.pending_layout_images.borrow().is_empty() {
+-            self.screenshot_image_wait_start.set(None);
+-        } else {
+-            let Some(start) = self.screenshot_image_wait_start.get() else {
+-                self.screenshot_image_wait_start.set(Some(Instant::now()));
+-                with_script_thread(|script_thread| {
+-                    // Waking the event loop is enough, since it checks readiness again.
+-                    script_thread.schedule_timer(TimerEventRequest {
+-                        callback: Box::new(|| {}),
+-                        duration: SCREENSHOT_IMAGE_WAIT,
+-                    });
+-                });
+-                return;
+-            };
+-            if start.elapsed() < SCREENSHOT_IMAGE_WAIT {
+-                return;
+-            }
++            self.screenshot_image_progress.set(None);
++        } else if !self.layout_images_have_stalled() {
++            return;
+         }
+ 
+         let document = self.Document();
+@@ -3753,7 +3741,47 @@ impl Window {
+             ),
+         );
+         self.has_pending_screenshot_readiness_request.set(false);
+-        self.screenshot_image_wait_start.set(None);
++        self.screenshot_image_progress.set(None);
++    }
++
++    /// Whether the images that layout waits for have made no progress for as long as a
++    /// screenshot allows. Until then, this makes sure that the event loop wakes to ask again.
++    fn layout_images_have_stalled(&self) -> bool {
++        let timeout = Duration::from_millis(pref!(dom_screenshot_image_timeout_ms));
++        if timeout.is_zero() {
++            return false;
++        }
++
++        let now = Instant::now();
++        let progress = self.screenshot_image_progress.get().unwrap_or(now);
++        self.screenshot_image_progress.set(Some(progress));
++        let deadline = progress + timeout;
++        if deadline <= now {
++            return true;
++        }
++
++        if self
++            .screenshot_image_wake
++            .get()
++            .is_none_or(|wake| wake <= now)
++        {
++            self.screenshot_image_wake.set(Some(deadline));
++            with_script_thread(|script_thread| {
++                // Waking the event loop is enough, since it checks readiness again.
++                script_thread.schedule_timer(TimerEventRequest {
++                    callback: Box::new(|| {}),
++                    duration: deadline - now,
++                });
++            });
++        }
++        false
++    }
++
++    /// Note that a part of the response has arrived for an image that layout requested.
++    pub(crate) fn layout_image_made_progress(&self) {
++        if self.screenshot_image_progress.get().is_some() {
++            self.screenshot_image_progress.set(Some(Instant::now()));
++        }
+     }
+ 
+     /// If parsing has taken a long time and reflows are still waiting for the `load` event,
+@@ -5820,7 +5848,8 @@ impl Window {
+             endpoints_list: Default::default(),
+             script_window_proxies: ScriptThread::window_proxies(),
+             has_pending_screenshot_readiness_request: Default::default(),
+-            screenshot_image_wait_start: Default::default(),
++            screenshot_image_progress: Default::default(),
++            screenshot_image_wake: Default::default(),
+             visual_viewport: Default::default(),
+             weak_script_thread,
+             has_changed_visual_viewport_dimension: Default::default(),
