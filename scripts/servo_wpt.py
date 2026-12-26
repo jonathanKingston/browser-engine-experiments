@@ -76,11 +76,22 @@ async def connect_over_ipv4(host, port):
         transport.close()
 
 
-def content_processes(binary):
-    """Count the running content processes of a build."""
-    shown = subprocess.check_output(["ps", "-axww", "-o", "command="], text=True, errors="replace")
-    return sum(line.startswith(f"{binary} ") and " --content-process " in line + " "
-               for line in shown.splitlines())
+def browser_processes(binary):
+    """Find the mode flags of this runner's WebDrivers and count only their content processes."""
+    shown = subprocess.check_output(["ps", "-axww", "-o", "pid=,ppid=,command="], text=True, errors="replace")
+    browsers = {}
+    children = []
+    for line in shown.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3 or not fields[2].startswith(f"{binary} "):
+            continue
+        pid, parent, command = fields
+        args = command[len(str(binary)):].split()
+        if parent == str(os.getpid()) and any(arg.startswith("--webdriver=") for arg in args):
+            browsers[pid] = tuple(arg for arg in args if arg in ("--single-process", "--multiprocess", "-M"))
+        elif "--content-process" in args:
+            children.append(parent)
+    return set(browsers.values()), sum(parent in browsers for parent in children)
 
 
 class Watch(threading.Thread):
@@ -90,11 +101,18 @@ class Watch(threading.Thread):
         super().__init__(daemon=True)
         self.binary = binary
         self.most = 0
+        self.flags = set()
+        self.error = None
         self.done = threading.Event()
 
     def run(self):
-        while not self.done.wait(1):
-            self.most = max(self.most, content_processes(self.binary))
+        try:
+            while not self.done.wait(1 if self.flags else 0.2):
+                flags, count = browser_processes(self.binary)
+                self.flags.update(flags)
+                self.most = max(self.most, count)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.error = error
 
 
 def panics(log):
@@ -116,6 +134,7 @@ def main():
     # wptrunner workers put a different setup.py on sys.path.
     import servo_sanitizer
     from replay_servo import MEDIA, WEBRTC, binary_name, built_media, built_webrtc, default_webrtc, process_flags
+    from servo_results import PROCESS_MODES, process_flag
     from servo_score import PINS, source_pins
     from setup import check_wpt
 
@@ -127,7 +146,7 @@ def main():
                         help="opt in to a separately pinned WPT runner or server patch")
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--report", type=Path)
     parser.add_argument("--raw-log", type=Path,
                         help="also keep wptrunner's raw log, which holds the screenshots of "
                              "each reftest with an unexpected result")
@@ -136,8 +155,11 @@ def main():
                         help="lengthen WPT's timeouts, by 4 for --sanitizer unless this says otherwise")
     parser.add_argument("--sanitizer", choices=["asan", "tsan"],
                         help="run STAGE-asan or STAGE-tsan, which needs --raw-log to keep the sanitizer's reports")
-    parser.add_argument("--multiprocess", action="store_true",
-                        help="run pages in content processes, and keep the browser's output beside the report")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--multiprocess", action="store_true",
+                      help="run pages in content processes, and keep the browser's output beside the report")
+    mode.add_argument("--process-mode", choices=PROCESS_MODES, help="require and verify a specific Servo process mode")
+    parser.add_argument("--isolate", action="store_true", help="restart the browser for every focused URL")
     parser.add_argument("--webrtc", choices=WEBRTC,
                         help="WebRTC backend of the build to run, if it is not the default of replay_servo.py")
     parser.add_argument("--media-stack", choices=MEDIA, default="dummy",
@@ -145,14 +167,19 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--urls", type=Path)
     group.add_argument("--shard", type=int, choices=range(1, 7))
+    group.add_argument("--check-process-mode", action="store_true", help="check the build's options without running WPT")
     args = parser.parse_args()
+    if args.check_process_mode:
+        if not args.process_mode or args.report or args.raw_log:
+            parser.error("--check-process-mode needs --process-mode and takes no reports")
+    elif not args.report:
+        parser.error("Pass --report for a WPT run")
+    if args.isolate and not args.urls:
+        parser.error("--isolate needs --urls")
+    if args.process_mode:
+        args.multiprocess = args.process_mode == "process-per-site"
 
     out = args.out.resolve()
-    if args.harness:
-        from replay_servo_harness import check_harness
-        wpt = check_harness(args.wpt.resolve(), PINS["wpt"], args.harness)
-    else:
-        wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
     binary = engine / "target/release" / binary_name(
         args.stage, args.webrtc, sanitizer=args.sanitizer, media_stack=args.media_stack)
@@ -167,12 +194,32 @@ def main():
     # Builds with GStreamer had the plain name of their stage before.
     if (built := built_media(binary)) != args.media_stack:
         parser.error(f"{binary.name} has {built} media, not {args.media_stack}. Build it again")
-    log = args.report.resolve().with_suffix(".log")
-    for path in [args.report, *([log] if args.multiprocess else [])]:
+    flags = process_flags(binary, args.multiprocess)
+    usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if args.process_mode:
+        flag = process_flag(args.stage, args.process_mode)
+        supported = re.findall(rb"(?m)^[ \t]*(?:-\w,[ \t]*)?(--[\w-]+)(?=\s|$)", usage.stdout)
+        if usage.returncode or flags != ([flag] if flag else []) or (flag and flag.encode() not in supported):
+            parser.error(f"{binary.name} does not support {args.process_mode} as expected ({flag or 'legacy default'})")
+        print(f"{args.stage}: {args.process_mode} ({flag or 'legacy default'})", file=sys.stderr)
+        if args.check_process_mode:
+            return
+    if args.harness:
+        from replay_servo_harness import check_harness
+        wpt = check_harness(args.wpt.resolve(), PINS["wpt"], args.harness)
+    else:
+        wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
+    report = args.report.resolve()
+    # A failed observation must not leave a report the comparison accepts.
+    output = report.with_name(report.name + ".partial") if args.process_mode else report
+    log = report.with_suffix(".log")
+    if args.process_mode and args.raw_log:
+        log = args.raw_log.resolve()
+    for path in [report, output, *([log] if args.multiprocess else [])]:
         if path.exists():
             parser.error(f"Report already exists at {path}")
-    if args.raw_log and args.raw_log.exists():
-        parser.error(f"Raw log already exists at {args.raw_log}")
+    if args.raw_log and (args.raw_log.exists() or args.raw_log.resolve() in (report, output)):
+        parser.error(f"Raw log needs its own unused path at {args.raw_log}")
     prefs = stage_prefs(out, args.stage, source_pins()[args.stage]["servo"])
     meta = out / "meta"
     meta.mkdir(exist_ok=True)
@@ -186,12 +233,12 @@ def main():
         "--host-cert-path", str(certs / "web-platform.test.pem"),
         "--binary", str(binary), "--webdriver-binary", str(binary),
         "--binary-arg=--pref=network_http_proxy_uri=", "--binary-arg=--pref=network_https_proxy_uri=",
-        "--browser-version", args.stage, "--log-wptreport", str(args.report.resolve()),
+        "--browser-version", args.stage, "--log-wptreport", str(output),
         "--log-mach=-", "--log-mach-level=warning",
         "--enable-webtransport-h3",
         "--processes", str(args.processes or (12 if args.shard else 6)),
     ]
-    options += [f"--binary-arg={flag}" for flag in process_flags(binary, args.multiprocess)]
+    options += [f"--binary-arg={flag}" for flag in flags]
     if args.multiprocess:
         options += ["--log-raw", str(log)]
     if args.sanitizer:
@@ -200,8 +247,11 @@ def main():
     multiplier = args.timeout_multiplier or (4 if args.sanitizer else None)
     if multiplier:
         options += ["--timeout-multiplier", str(multiplier)]
-    if args.raw_log:
+    if args.raw_log and not (args.process_mode and args.multiprocess):
         options += ["--log-raw", str(args.raw_log.resolve())]
+    if args.isolate:
+        # WPT puts each URL in its own group and restarts the browser between groups.
+        options += ["--fully-parallel"]
     if args.urls:
         if not args.urls.read_text().strip():
             parser.error("Empty URL list")
@@ -234,6 +284,11 @@ def main():
             info["harness"] = args.harness
         if args.multiprocess:
             info["multiprocess"] = True
+        if args.process_mode:
+            info["process_mode"] = args.process_mode
+            info["process_flag"] = flag
+        if args.isolate:
+            info["isolated"] = True
         if args.sanitizer:
             info["sanitizer"] = args.sanitizer
         if webrtc != "rtc":
@@ -249,22 +304,32 @@ def main():
         webtransport_h3_server._connect_to_server = connect_over_ipv4
     with tempfile.TemporaryDirectory() as downloads:
         # Builds with this option save the downloads of tests, by default in the user's folder.
-        usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if b"--download-dir" in usage.stdout:
             options.insert(-1, f"--binary-arg=--download-dir={downloads}")
         sys.argv[1:] = options
-        if not args.multiprocess:
+        if not (args.multiprocess or args.process_mode):
             return wptrunner.main()
         watch = Watch(binary)
         watch.start()
-        status = wptrunner.main()
-        watch.done.set()
-        watch.join()
-    for panic, times in panics(log).most_common():
-        print(f"Panicked {times} times: {panic}", file=sys.stderr)
-    if not watch.most:
+        try:
+            status = wptrunner.main()
+        finally:
+            watch.done.set()
+            watch.join()
+    if watch.error:
+        raise watch.error
+    if args.multiprocess:
+        for panic, times in panics(log).most_common():
+            print(f"Panicked {times} times: {panic}", file=sys.stderr)
+    if watch.flags != {tuple(flags)}:
+        sys.exit(f"Expected Servo process flags {flags}, observed {watch.flags}")
+    if args.multiprocess and not watch.most:
         sys.exit("No content process ran, so this was not a multiprocess run")
+    if not args.multiprocess and watch.most:
+        sys.exit("Content processes ran in single-process mode")
     print(f"Up to {watch.most} content processes ran at once", file=sys.stderr)
+    if args.process_mode and not status:
+        output.rename(report)
     return status
 
 

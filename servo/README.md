@@ -3511,6 +3511,8 @@ The [full WPT workflow](../.github/workflows/servo-full.yml) runs all six shards
 * Add the `servo-full` label to a pull request that lands many stages. It compares the last stage on the target branch with the last one on the pull request. Pending entries are not built, so land them on the branch first. Remove the label and add it again to repeat the run after a push.
 * Every Sunday it compares the last stage of eight days ago with the newest on `main`. To start from another stage, or from `base`, start it by hand.
 
+Weekly and labeled runs use `process-per-site`. A manual run can also choose `single-process` for the historical control. Both stages use the chosen mode throughout. The runner checks each build's options first, then observes the browser's flags and content processes. Each report names the mode and flag (`null` for the old single-process default). Pass `--process-mode` with that name to both `--lost` and `--compare` to check the reports, as CI does. The repeats start a fresh browser for each URL so a stuck browser can't carry over to the next page.
+
 Both versions use the current Servo pin and the same runner. Every page with a loss then runs once more on both. The run summary lists the losses that repeated apart from those that did not, and neither fails the run. The reports are kept for 30 days. Compare them only with each other: the saved full runs come from macOS and the unmodified WPT server, so `servo_full.py --save` rejects these. To compare two builds made elsewhere, name the reports `STAGE-N.json` and pass their folder:
 
 ```sh
@@ -3527,7 +3529,23 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
 
 Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
-Runs use one process, also with builds that give each site its own by default, so that they compare with earlier ones. Add `--multiprocess` to run pages in content processes. The report records it, and `scripts/servo_modes.py` compares runs of the two modes. See the [multiprocess notes](notes/multiprocess.md) for known differences and a short page list.
+Without a mode, `servo_wpt.py` keeps the historical single-process control. The existing `--multiprocess` option still runs pages in content processes. See the [multiprocess notes](notes/multiprocess.md) for known differences.
+
+For a small check on Linux, the [ten-page sample](bench/process-mode-urls.txt) covers six pages lost in the [stage 2978 comparison](#stage-2978-in-one-process-and-in-several) and four that passed both ways. The saved reports don't identify which individual losses repeated. Use the same `rtc` build and `h2flow` checkout throughout. This runs each page in a fresh browser twice per mode, reversing the order for the second pair. It leaves the scores alone.
+
+```sh
+dir=$(mktemp -d)
+for pass in 1 2; do
+  modes="single-process process-per-site"
+  if [ "$pass" = 2 ]; then modes="process-per-site single-process"; fi
+  for mode in $modes; do
+    timeout -k 10s 170s "$out/servo/.venv/bin/python" scripts/servo_wpt.py --out "$out" --wpt "$wpt" --harness h2flow \
+      --stage "$stage" --webrtc rtc --process-mode "$mode" --processes 1 --isolate \
+      --urls servo/bench/process-mode-urls.txt --raw-log "$dir/$mode-$pass.raw" --report "$dir/$mode-$pass.json" || exit 1
+  done
+done
+python3 scripts/servo_modes.py --single "$dir"/single-process-*.json --multi "$dir"/process-per-site-*.json
+```
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 

@@ -10,10 +10,12 @@ import sys
 from parity import changes, same_urls, score
 from replay_interop import status_digest
 from servo_score import (
-    PINS, PREVIOUS, REBASES, RESULTS, focused_stages, measured_base, reference, source_pins, url_status,
+    MULTIPROCESS_STAGE, PINS, PREVIOUS, REBASES, RESULTS, focused_stages, measured_base, reference,
+    source_pins, url_status,
 )
 
 FOCUS = RESULTS / "focused"
+PROCESS_MODES = ("process-per-site", "single-process")
 HEADER = (
     "| Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | "
     "Subtests + | Subtests − | Left CRASH | New CRASH | New TIMEOUT | New ERROR |",
@@ -21,7 +23,15 @@ HEADER = (
 )
 
 
-def read(paths, stage):
+def process_flag(stage, mode):
+    """Before the default changed, one process was implicit and --single-process was unknown."""
+    if mode == "process-per-site":
+        return "--multiprocess"
+    names = ["base", *(patch["name"] for patch in PINS["patches"])]
+    return "--single-process" if MULTIPROCESS_STAGE in names[:names.index(stage) + 1] else None
+
+
+def read(paths, stage, process_mode=None, *, isolated=False):
     rows = {}
     platform = None
     for path in paths:
@@ -30,6 +40,13 @@ def read(paths, stage):
         if (info["product"], info["browser_version"], info["revision"]) != (
                 "servo", stage, PINS["wpt"]):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
+        if process_mode:
+            multiprocess = process_mode == "process-per-site"
+            if (info.get("process_mode") != process_mode or info.get("multiprocess", False) is not multiprocess or
+                    "process_flag" not in info or info["process_flag"] != process_flag(stage, process_mode)):
+                raise ValueError(f"Expected {process_mode} and its Servo flag in {path}")
+        if isolated and info.get("isolated") is not True:
+            raise ValueError(f"Expected a fresh browser per URL in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
         # So can running pages in content processes, in a sanitizer build or with another WebRTC or media backend.

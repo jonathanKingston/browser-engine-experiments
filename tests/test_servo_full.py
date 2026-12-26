@@ -198,6 +198,43 @@ class FullRunTests(unittest.TestCase):
         same = self.write("same", "gridaxes", {"a": ("OK", "PASS"), "b": ("OK", "FAIL"), "c": ("OK", "FAIL")})
         self.assertEqual(lost(before, same), "")
 
+    def test_require_the_requested_mode_even_if_both_builds_agree(self):
+        stages = ["base", "multiprocessdefault"]
+        single = dict(process_mode="single-process", process_flag=None)
+        for stage, flag in zip(stages, (None, "--single-process")):
+            setup = dict(single, process_flag=flag)
+            for page in range(6):
+                status = "FAIL" if page == 1 and stage != "base" else "PASS"
+                self.write(f"{stage}-{page + 1}", stage, {page: ("OK", status)}, **setup)
+            self.write(stage + "-2-again", stage, {1: ("OK", "PASS")}, isolated=True, **setup)
+        compare(stages, self.folder, "single-process")
+        with self.assertRaisesRegex(ValueError, "process-per-site"):
+            compare(stages, self.folder, "process-per-site")
+        self.write("base-2-again", "base", {1: ("OK", "PASS")}, **single)
+        with self.assertRaisesRegex(ValueError, "fresh browser"):
+            compare(stages, self.folder, "single-process")
+        for wrong in ({}, dict(single, multiprocess=True), dict(single, process_flag="--multiprocess")):
+            self.write("base-2-again", "base", {1: ("OK", "PASS")}, **wrong)
+            with self.assertRaisesRegex(ValueError, "single-process"):
+                compare(stages, self.folder, "single-process")
+
+    def test_lost_rejects_a_silent_single_process_fallback(self):
+        script = Path(__file__).parents[1] / "scripts/servo_full.py"
+        reports = [self.write(stage, stage, {"a": ("OK", "PASS")}) for stage in ("base", "selectors")]
+        done = subprocess.run([sys.executable, script, "--process-mode", "process-per-site",
+                               "--lost", "base", "selectors", *reports], text=True, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("Expected process-per-site", done.stderr)
+
+    def test_workflow_uses_one_mode_for_both_passes_and_comparisons(self):
+        workflow = (Path(__file__).parents[1] / ".github/workflows/servo-full.yml").read_text()
+        commands = workflow.replace("\\\n", " ").splitlines()
+        for option in ("--check-process-mode", "--shard", "--urls", "--lost", "--compare"):
+            command, = [line for line in commands if f" {option}" in line]
+            self.assertIn('--process-mode "$PROCESS_MODE"', command)
+            if option == "--urls":
+                self.assertIn("--isolate", command)
+
     def test_since_skips_stages_that_the_series_dropped(self):
         def pins(*names):
             return {"patches": [{"name": name} for name in names]}
