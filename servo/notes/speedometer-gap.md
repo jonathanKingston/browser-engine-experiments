@@ -88,6 +88,8 @@ The five later ones:
 
 **Elements were searched for attributes they lack.** `attributenames`, parked after those eleven, keeps a bit for each name that an element has had. In three rounds of six iterations the ES6 suite takes 0.96 of the time with it, jQuery 0.97 and Backbone 0.98. WebComponents took 1.02 and Nuxt 1.01, which is within the noise.
 
+**`querySelector` looked at every element of the page.** The ES6 suite asks for `[data-id="…"]` in every step, 23% of its time. `subtreefilter`, parked after `attributenames`, gives each element a small filter with the names of the elements, classes and attributes in its subtree. The query skips a subtree whose filter lacks the name, as in Firefox. The ES6 suite takes 0.60 of the time with it, and all 20 suites together 0.98. The others are about level: over eight rounds of eight iterations ES5, Backbone and Lit take 0.98 to 0.99 of the time, Nuxt 1.03 and observable-plot 1.04. Those two are at the edge of the noise.
+
 `unfetchedparses` leaves out a log message for each `DOMParser` call, 2% of ES5. `asciiscripts` finds the script of ASCII characters at once, 3% of TipTap. Both shares are from the profile.
 
 ## Checks
@@ -96,6 +98,8 @@ The five later ones:
 * [`simple-markup.html`](../bench/simple-markup.html) parses random markup with and without the short cut, through `innerHTML` on connected and disconnected elements and shadow roots, `outerHTML`, `insertAdjacentHTML` and `DOMParser`. It compares the nodes, their attributes and the state of inputs. 140,000 results have no difference.
 * For the five later entries, 17,450 WPT pages were compared with the first six: the same directories, and also transitions, animations, scrolling, overflow, anchors, containment, backgrounds, masks, variables and values. Four pages differ. `at-font-face-font-matching.html`, `hide-before-reveal.html` and `select-appearance-button-after-option.html` are the ones from above. `select-appearance-button-after-text.html` failed once, and passes five times of five when repeated on both builds.
 * For `attributenames`, 6,724 WPT pages about selectors, HTML, the DOM, custom elements, shadow trees, editing and security policies. Four differ, and none passed before and fails now.
+* For `subtreefilter` and `treewalkerroot`, the same 6,724 pages. Four differ, and none passed before and fails now.
+* [`subtree-filter.html`](../bench/subtree-filter.html) changes a tree at random, with moves, clones, markup, SVG elements and names in upper case. It compares `querySelectorAll` with a walk over all elements that asks `matches()`. 48,000 queries have no difference. At first it had some without the filter too: `nextNode()` of a `TreeWalker` left a root without children. `treewalkerroot` fixes that.
 * A build that checks `keptcontexts` against the full walk found [no difference](stacking-context-reuse.md#boxes-that-are-not-plain).
 * 700 random pages of nested boxes with `visibility`, `z-index`, transforms, filters, opacity and scrolling have the same picture on both builds. In half of them a script changes `visibility` after the first frames. On two pages WebRender smooths some letters in another way.
 
@@ -126,7 +130,7 @@ Smaller ones that were found but not changed:
 * SpiderMonkey makes compiled code writable and executable in turn, which takes 2.4% on Linux. Firefox turns that off in its content processes with `javascript.options.content_process_write_protect_code`. It is a defence against exploits, and Macs with Apple's processors don't pay for it.
 * The drop-downs of Perf-Dashboard get a layout before their width is known, and another one after. The first is 3% of that suite.
 * Moving nodes out of a fragment runs the removal steps for each of them, about 6% of the jQuery suite.
-* The selector `[data-id="…"]` looks at every element of the page, 23% of the ES6 suite. `attributenames` makes each look cheaper.
+* The page's thread waits for other threads and processes in 3.6% of the scored time, and loses its core to them in another 0.9%. The largest single wait is for a message from another process, 1.1%.
 * Inline SVG is serialized and parsed again after each change, 13% of observable-plot.
 
 Only the time inside the `-sync` and `-async` measures counts for the score. A profile of the whole run mostly shows the preparation of each suite. Use release settings with one codegen unit and without incremental compilation, or calls between units that are normally inlined take over the profile.
