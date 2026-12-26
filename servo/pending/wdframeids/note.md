@@ -1,0 +1,1 @@
+**Switch to the frame WebDriver requested.** Match `window[index]` when a script prepends an iframe or adds one in a shadow tree. Accept both `<frame>` and `<iframe>` references. Drop when upstream handles both forms of [Switch To Frame](https://w3c.github.io/webdriver/#switch-to-frame). See `servo/notes/webdriver-parity.md` for the checks.

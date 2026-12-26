@@ -1,1 +1,0 @@
-**Show GIF frames without a color table as transparent.** Some placeholder images leave out the color table, which 24h.com.vn and merriam-webster.com use. The `gif` crate refused them, so Servo showed them as broken images. Chrome and Safari show nothing, and keep the size. Drop when upstream `image-gif` does this.

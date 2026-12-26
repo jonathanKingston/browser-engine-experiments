@@ -1,1 +1,0 @@
-**Wait for a document that script wrote into a frame.** After [`document.close()`](https://html.spec.whatwg.org/multipage/#dom-document-close), the parser of a frame can still wait for a script. The load event of the parent page didn't wait for it, so it came first now and then. It now waits until the document in the frame has loaded, or stops loading. Drop when upstream does.

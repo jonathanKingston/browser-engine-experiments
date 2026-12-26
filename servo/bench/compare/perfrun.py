@@ -116,7 +116,7 @@ def group_cpu_seconds(pgid):
 
 def browser_env():
     """Only what a browser needs: no proxies (pages are local) and no credentials."""
-    keep = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
+    keep = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LLVM_PROFILE_FILE") if k in os.environ}
     return dict(keep, LANG="C.UTF-8", LIBGL_ALWAYS_SOFTWARE="1", **EXTRA_ENV)
 
 
