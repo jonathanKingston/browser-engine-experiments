@@ -39,6 +39,18 @@ class LibraryTests(unittest.TestCase):
         path = self.entry("a", "one", "two")
         self.assertEqual(patches(pins, self.data), ("pinned", [landed, (path, "two")]))
 
+    def test_only_pending_chains_from_an_archived_revision_are_left_out(self):
+        pins = {"mozjs": "new", "patches": [
+            {"files": {"mozjs": "patches/fix.patch"}, "trees": {"mozjs": "current"}}]}
+        old = {"mozjs": "old", "patches": [{"trees": {"mozjs": "previous"}}]}
+        self.entry("a", "previous", "second")
+        self.entry("b", "second", "third")
+        with patch("mozjs_library.REBASES", [{}]), patch("mozjs_library.archived_pins", return_value=old):
+            self.assertEqual(patches(pins, self.data), ("new", [(self.data / "patches/fix.patch", "current")]))
+            self.entry("unknown", "unrelated", "other")
+            with self.assertRaisesRegex(ValueError, "Not based.*unknown"):
+                patches(pins, self.data)
+
     def test_patches_must_form_one_series(self):
         with self.assertRaisesRegex(ValueError, "No patch"):
             patches({"patches": []}, self.data)
