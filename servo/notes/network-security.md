@@ -79,6 +79,8 @@ The batch that ends at `serializedbodytypes` covers pages that still failed at s
 * `preconnectlinks` opens one connection for each origin at a time, and closes it after 10 seconds without a request. The connection pool is not partitioned, and does not depend on credentials.
 * `preconnecthints` only reads `rel=preconnect` of the first early hints response. Preloads in it wait for the final response.
 
+The saved comparison has 5,848 related pages, run with a process for each site on top of stage 3,054, `quietprocessexit`. 5,048 passed before and 5,062 pass after.
+
 These pages still fail, and no patch is planned:
 
 * `content-security-policy/frame-ancestors/frame-ancestors-from-serviceworker-cross-site.https.sub.html` wants a service worker for a frame that has a cross-site ancestor. Its storage is partitioned, as in Chrome, so no service worker controls it.
