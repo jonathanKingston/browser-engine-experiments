@@ -149,6 +149,11 @@ Two full runs on a Mac Studio, with GStreamer and libwebrtc, still had 46 media 
 * `svggroupclips`: a `clip-path` on a `g` element clips the `foreignObject` elements in it. `clip-path-scaled-video` depends on that. It passed before round seven because `foreignObject` showed nothing. With `clipPathUnits="objectBoundingBox"`, the box is that of the `foreignObject` alone, and not of the whole group.
 * `balancedties`: `text-wrap: balance` had two equally good ways to break some captions, and took the one with the longer last line. The wrapped caption pages, which Safari passes, expect the one with the shorter last line.
 
+Two more entries after `balancedties`:
+
+* `framegroups`: the player read the frames of a Media Source track in the order of their decode times. Streams with B-frames are decoded ahead of time, so where such a stream follows another, their decode times overlap. The player then went back and forth between the two, and the decoder of the second one got frames without the key frame before them. VideoToolbox outputs nothing for those. All frames after a key frame now stay together.
+* `videotoolboxencoder` encodes H.264 with VideoToolbox on macOS, if x264 is not installed. It is not used for more than one layer or for fixed quantizers. No encoder has to be shipped for it. The `vtenc_h264` of GStreamer 1.22 only sets the caps of its output when it gets a frame after it finished another, and fails at the end of the stream if it never did. A flush therefore repeats the last frame until the caps are there, and drops the output of those copies.
+
 ## Known problems
 
 `STYLE` blocks in WebVTT are not supported. Six pages of `webvtt/rendering/…/embedded_style_*` passed before only because no cue was drawn, and now fail. Safari fails them too. Four of them, `media_queries`, `media_queries_resized`, `selectors` and `urls`, look like wrong tests: their files have no blank line after `WEBVTT`, so that [the specification](https://w3c.github.io/webvtt/#collect-a-webvtt-block) treats the `STYLE` block as part of the header.

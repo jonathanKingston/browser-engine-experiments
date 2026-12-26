@@ -1,6 +1,6 @@
 # Which WPTs does Servo miss that other engines pass?
 
-On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `avifsignature-multiprocess` misses **1,573** of them. All three browsers pass **315** of those misses.
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `serializedbodytypes` misses **1,311** of them. All three browsers pass **179** of those misses.
 
 The [complete local runs](../full) use macOS arm64, and experimental features. The [score table](../progress.md#local-runs) names the media and WebRTC backends. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
@@ -32,6 +32,7 @@ The [complete local runs](../full) use macOS arm64, and experimental features. T
 | Local [hyphensproperty-gstreamer](../full/hyphensproperty-gstreamer.json.xz) | 109,489 / 128,648 (85.11%) | 104,731 / 109,684 (95.48%) | 90,470 / 92,701 (97.59%) |
 | Local [avifsignature](../full/avifsignature.json.xz) | 114,683 / 128,648 (89.14%) | 108,134 / 109,684 (98.59%) | 92,409 / 92,701 (99.69%) |
 | Local [avifsignature-multiprocess](../full/avifsignature-multiprocess.json.xz) | 114,672 / 128,648 (89.14%) | 108,111 / 109,684 (98.57%) | 92,386 / 92,701 (99.66%) |
+| Local [serializedbodytypes](../full/serializedbodytypes.json.xz) | 115,025 / 128,648 (89.41%) | 108,373 / 109,684 (98.80%) | 92,522 / 92,701 (99.81%) |
 
 ## Firefox and Safari
 
@@ -62,6 +63,7 @@ The first set contains URLs that both Firefox and Safari pass, regardless of Chr
 | Local [hyphensproperty-gstreamer](../full/hyphensproperty-gstreamer.json.xz) | 91,616 / 94,029 (97.43%) | 106,544 / 112,894 (94.38%) | 2,413 | 6,350 |
 | Local [avifsignature](../full/avifsignature.json.xz) | 93,686 / 94,029 (99.64%) | 110,547 / 112,894 (97.92%) | 343 | 2,347 |
 | Local [avifsignature-multiprocess](../full/avifsignature-multiprocess.json.xz) | 93,666 / 94,029 (99.61%) | 110,529 / 112,894 (97.91%) | 363 | 2,365 |
+| Local [serializedbodytypes](../full/serializedbodytypes.json.xz) | 93,813 / 94,029 (99.77%) | 110,820 / 112,894 (98.16%) | 216 | 2,074 |
 
 To replay the latest local gaps, use `python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. Use `--missing either` for the larger set, with the common gaps first. Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).
 
@@ -71,35 +73,35 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 
 | Only these peers pass | URLs | Local Servo passes | Local Servo misses |
 |---|---:|---:|---:|
-| Chrome, Firefox, Safari | 92,701 | 92,386 | 315 |
-| Chrome, Firefox | 13,172 | 12,080 | 1,092 |
-| Chrome, Safari | 2,483 | 2,365 | 118 |
-| Firefox, Safari | 1,328 | 1,280 | 48 |
+| Chrome, Firefox, Safari | 92,701 | 92,522 | 179 |
+| Chrome, Firefox | 13,172 | 12,149 | 1,023 |
+| Chrome, Safari | 2,483 | 2,411 | 72 |
+| Firefox, Safari | 1,328 | 1,291 | 37 |
 
 ## Largest gaps by test directory
 
 | Area | At least two pass | Servo misses | Of those, all three pass |
 |---|---:|---:|---:|
-| `webdriver/tests` | 469 | 306 | 0 |
+| `webdriver/tests` | 469 | 299 | 0 |
 | `webcodecs` | 232 | 77 | 26 |
 | `css/css-text-decor` | 303 | 65 | 2 |
-| `html/semantics` | 2,466 | 46 | 18 |
 | `css/css-fonts` | 490 | 31 | 21 |
-| `html/canvas` | 3,277 | 31 | 1 |
-| `css/css-overflow` | 494 | 29 | 3 |
-| `css/filter-effects` | 411 | 29 | 1 |
-| `client-hints/accept-ch-stickiness` | 26 | 25 | 25 |
+| `html/canvas` | 3,277 | 28 | 0 |
+| `css/css-overflow` | 494 | 25 | 1 |
 | `css/css-text` | 1,629 | 25 | 5 |
-| `css/css-break` | 897 | 23 | 6 |
-| `loading/early-hints` | 44 | 22 | 1 |
+| `css/filter-effects` | 411 | 25 | 1 |
+| `html/semantics` | 2,466 | 22 | 5 |
+| `IndexedDB` | 814 | 21 | 21 |
 | `css/CSS2` | 6,263 | 21 | 1 |
-| `IndexedDB` | 814 | 20 | 19 |
-| `css/css-masking` | 560 | 20 | 4 |
+| `loading/early-hints` | 44 | 21 | 0 |
 | `document-picture-in-picture` | 20 | 19 | 0 |
 | `fetch/compression-dictionary` | 20 | 17 | 0 |
-| `html/browsers` | 680 | 17 | 2 |
-| `scheduler/tentative` | 17 | 17 | 0 |
-| `css/css-multicol` | 643 | 16 | 8 |
+| `html/browsers` | 680 | 17 | 3 |
+| `editing/other` | 388 | 16 | 2 |
+| `referrer-policy/css-integration` | 28 | 14 | 0 |
+| `css/css-break` | 897 | 13 | 0 |
+| `css/css-masking` | 560 | 13 | 4 |
+| `css/css-transforms` | 926 | 13 | 8 |
 
 See [every area with a URL that two peers pass](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
 
