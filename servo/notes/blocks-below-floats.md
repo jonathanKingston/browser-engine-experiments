@@ -192,7 +192,8 @@ What costs more:
 
 - Building all boxes of 2,000 sections again takes 2 to 4% longer with floats: 73.9 ms instead of 72.4 with one at the top (0.974, 0.958–0.991), 80 instead of 79.1 beside all sections (0.966, 0.946–0.99) and 110 instead of 107 with one in each (0.965, 0.94–0.998). Without floats there is no clear difference.
 - Peak memory was 1 to 2% higher on all pages. That is more of the program file being resident, which an empty page shows too. The memory that a page of 8,000 sections without floats allocates doesn't change clearly.
-- Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.869 to 1.12. `React-Stockcharts-SVG` is slower beyond its interval (0.935, 0.86–0.98).
+- Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.869 to 1.12. In those, `React-Stockcharts-SVG` was slower beyond its interval (0.935, 0.86–0.98) and `TodoMVC-WebComponents-Complex-DOM` had the lowest ratio.
+- Both ran again in 24 pairs, with this entry on top of the series through `svgusecustompaint`. `React-Stockcharts-SVG` takes 288 ms instead of 286 (0.981, 0.952–1.01), which is no clear difference. Its first paint may be later: 164 ms instead of 143 (0.877, 0.795–1). `TodoMVC-WebComponents-Complex-DOM` takes 106 ms on both (1.03, 1.01–1.06).
 
 ## What is left
 
