@@ -31,6 +31,7 @@ Before is the series through `svgusecustompaint` with `blockswithfloats`.
 | Check page in a build that also lays out each kept box and compares the two, two seeds with 30 rounds | 46,449 kept boxes compared. None differ. |
 | Screenshots of the check page after changes | 1,000 pages look the same as when only the last state is painted, on both builds. |
 | `servo_fuzz.py --relayout`, 3,600 pages | The same six fail before and after: `layout-18041`, `typed-18061`, `canvas-18086`, `canvas-18212`, `canvas-18322` and `mathml-18394`. |
+| The same pages in the build that compares each kept box | 23,698 kept boxes compared. None differ, and the same six pages fail. |
 | `blocks-below-floats.html`, `append-children.html` and `block-changes.html` | All pass. |
 
 The 14,356 WPT pages in the directories that #139's other entries used give the same results, apart from four:
@@ -57,6 +58,6 @@ Medians in ms over eight paired rounds, for 8,000 sections with `display: flow-r
 
 No change on the pages with other sections is clearly slower or faster, but the intervals are wide: several reach 0.65, and changing the last text with a float beside all sections reaches 1.78. Building all boxes again takes about the same time, with and without formatting contexts.
 
-The first load of the page for that, which is almost empty until the timings start, took longer after: 66.5 ms instead of 61.1 (0.938, 0.831–0.988) with formatting contexts and 67.3 instead of 60.4 (0.927, 0.832–1.01) without. Nothing on it uses this entry at that point. It is being measured again with more rounds.
+Loading the page for that, which only has an empty element until the timings start, took longer in those rounds. Over 30 more rounds the load event comes at 65.3 ms instead of 62 (0.961, 0.888–1) with formatting contexts and at 64.3 instead of 62.9 (0.983, 0.958–1.01) without. The first frame is slower beyond its interval on both: 69.4 instead of 64.5 (0.932, 0.89–0.99) and 69.7 instead of 65.5 (0.982, 0.913–0.998). The two pages are the same until then and have almost nothing to keep, so the cause isn't known. Building the boxes takes the same time in these rounds too.
 
 Speedometer 3 over five rounds has a geometric mean of 1.005 for before/after across 32 suites, which range from 0.91 to 1.115. No suite is slower beyond its interval.
