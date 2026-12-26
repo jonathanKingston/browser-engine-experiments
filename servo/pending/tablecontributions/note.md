@@ -1,1 +1,0 @@
-**Ignore percentage columns in the contribution of a nested table.** A table in a flex, grid or table container already ignored them, but not entirely. The container came out too wide. The table can still fill its container. See [csswg-drafts issue 3336](https://github.com/w3c/csswg-drafts/issues/3336). Drop when upstream Servo does this.

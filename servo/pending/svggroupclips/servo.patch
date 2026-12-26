@@ -1,0 +1,199 @@
+Subject: [PATCH] servo: Clip foreignObject elements with the clip-path of a group
+
+diff --git a/components/layout/foreign_object.rs b/components/layout/foreign_object.rs
+index 5e335dfe25e6da7b708adc4fcb51d469ad771fa1..d228e65c916641d5ab465a0277e4eaaa8e7a747d 100644
+--- a/components/layout/foreign_object.rs
++++ b/components/layout/foreign_object.rs
+@@ -17,6 +17,7 @@ use script::layout_dom::{ServoLayoutNode, svg_style_matrix};
+ use servo_arc::Arc as ServoArc;
+ use style::Zero;
+ use style::computed_values::mix_blend_mode::T as MixBlendMode;
++use style::computed_values::pointer_events::T as PointerEvents;
+ use style::computed_values::position::T as Position;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+@@ -24,7 +25,7 @@ use style::properties::longhands::{filter, mask_image};
+ use style::values::computed::basic_shape::ClipPath;
+ use style::values::computed::{
+     Display, Length, LengthPercentage, OffsetPath, Overflow, Rotate, Scale, Size, TransformBox,
+-    TransformOrigin, Translate,
++    TransformOrigin, Translate, Zoom,
+ };
+ use style::values::generics::transform::{GenericTransform, Matrix, TransformOperation};
+ use web_atoms::local_name;
+@@ -317,13 +318,7 @@ impl ForeignObject {
+         let reference = Rect::new(0., 0., viewport.0, viewport.1);
+         // TODO: Support an `offset-path` that refers to a shape.
+         let unknown_shape = |_: &str| "M 0 0".to_owned();
+-        let mut matrix = to_box;
+-        let mut opacity = style.get_effects().opacity;
+-        for ancestor in &self.ancestors {
+-            matrix *= svg_style_matrix(ancestor, |_| reference, unknown_shape);
+-            opacity *= ancestor.get_effects().opacity;
+-        }
+-        matrix *= svg_style_matrix(
++        let element_matrix = svg_style_matrix(
+             style,
+             |transform_box| match transform_box {
+                 TransformBox::ViewBox => reference,
+@@ -331,6 +326,40 @@ impl ForeignObject {
+             },
+             unknown_shape,
+         );
++        let mut matrix = to_box;
++        let mut opacity = style.get_effects().opacity;
++        let mut clipping_boxes = Vec::new();
++        for (index, ancestor) in self.ancestors.iter().enumerate() {
++            matrix *= svg_style_matrix(ancestor, |_| reference, unknown_shape);
++            opacity *= ancestor.get_effects().opacity;
++            let clip_path = &ancestor.get_svg().clip_path;
++            if without_effects || matches!(clip_path, ClipPath::None) {
++                continue;
++            }
++            // TODO: The bounding box of an ancestor also has the other elements in it.
++            let inner_matrix = self.ancestors[index + 1..]
++                .iter()
++                .fold(Affine::IDENTITY, |matrix, inner| {
++                    matrix * svg_style_matrix(inner, |_| reference, unknown_shape)
++                });
++            let bounds = (inner_matrix * element_matrix)
++                .transform_rect_bbox(Rect::from_origin_size((x, y), (width, height)));
++            let box_matrix =
++                matrix * Affine::translate(bounds.origin().to_vec2()) * Affine::scale(1. / zoom);
++            if !box_matrix.is_finite() || !bounds.is_finite() {
++                return None;
++            }
++            clipping_boxes.push(ClippingBox::new(
++                layout_context,
++                clip_path.clone(),
++                box_matrix,
++                bounds,
++                viewport,
++                style.effective_zoom,
++            ));
++            matrix = Affine::scale(zoom) * Affine::translate(-bounds.origin().to_vec2());
++        }
++        matrix *= element_matrix;
+         // The content is laid out with zoomed lengths.
+         matrix = matrix * Affine::translate((x, y)) * Affine::scale(1. / zoom);
+         if !matrix.is_finite() {
+@@ -341,18 +370,8 @@ impl ForeignObject {
+             Au::from_f64_px(width * zoom),
+             Au::from_f64_px(height * zoom),
+         );
+-        // A box at a whole position keeps its text sharp.
+-        let [a, b, c, d, e, f] = matrix.as_coeffs();
+-        let origin = if [a, b, c, d] == [1., 0., 0., 1.] {
+-            (e, f)
+-        } else {
+-            (0., 0.)
+-        };
+-        let mut style = box_style(
+-            style,
+-            matrix.then_translate((-origin.0, -origin.1).into()),
+-            opacity,
+-        );
++        let (origin, matrix) = split_translation(matrix);
++        let mut style = box_style(style, matrix, opacity);
+         if without_effects {
+             let style = ServoArc::make_mut(&mut style);
+             let effects = style.mutate_effects();
+@@ -369,7 +388,6 @@ impl ForeignObject {
+             box_style.overflow_x = Overflow::Hidden;
+             box_style.overflow_y = Overflow::Hidden;
+         }
+-        let origin = PhysicalPoint::new(Au::from_f64_px(origin.0), Au::from_f64_px(origin.1));
+ 
+         let user_origin = PhysicalPoint::new(Au::from_f64_px(x * zoom), Au::from_f64_px(y * zoom));
+         let user_viewport = PhysicalSize::new(
+@@ -411,7 +429,89 @@ impl ForeignObject {
+         positioning_context.layout_collected_children(layout_context, &mut fragment);
+         let fragment = Fragment::Box(Arc::new(fragment));
+         contents.base.set_fragment(fragment.clone());
+-        Some((fragment, PhysicalRect::new(origin, size)))
++        let base_fragment_info = contents.base.base_fragment_info;
++        let contents = (fragment, PhysicalRect::new(origin, size));
++        Some(
++            clipping_boxes
++                .into_iter()
++                .rev()
++                .fold(contents, |contents, clipping_box| {
++                    clipping_box.wrap(contents, base_fragment_info)
++                }),
++        )
++    }
++}
++
++/// A box around a `foreignObject` element for the `clip-path` of an ancestor of it that has no
++/// CSS box.
++struct ClippingBox {
++    style: ServoArc<ComputedValues>,
++    rect: PhysicalRect<Au>,
++    user_origin: PhysicalPoint<Au>,
++    user_viewport: PhysicalSize<Au>,
++}
++
++impl ClippingBox {
++    /// `matrix` maps the box to its parent. `bounds` are in the user space of the ancestor.
++    fn new(
++        layout_context: &LayoutContext,
++        clip_path: ClipPath,
++        matrix: Affine,
++        bounds: Rect,
++        viewport: (f64, f64),
++        zoom: Zoom,
++    ) -> Self {
++        let (origin, matrix) = split_translation(matrix);
++        let stylist = layout_context.style_context.stylist;
++        let mut style = box_style(stylist.device().default_computed_values(), matrix, 1.);
++        let values = ServoArc::make_mut(&mut style);
++        values.effective_zoom = zoom;
++        values.mutate_svg().clip_path = clip_path;
++        values.mutate_inherited_ui().pointer_events = PointerEvents::None;
++        let zoomed = |value: f64| Au::from_f64_px(value * f64::from(zoom.value()));
++        Self {
++            style,
++            rect: PhysicalRect::new(
++                origin,
++                PhysicalSize::new(zoomed(bounds.width()), zoomed(bounds.height())),
++            ),
++            user_origin: PhysicalPoint::new(zoomed(bounds.x0), zoomed(bounds.y0)),
++            user_viewport: PhysicalSize::new(zoomed(viewport.0), zoomed(viewport.1)),
++        }
++    }
++
++    fn wrap(
++        self,
++        (fragment, rect): (Fragment, PhysicalRect<Au>),
++        base_fragment_info: BaseFragmentInfo,
++    ) -> (Fragment, PhysicalRect<Au>) {
++        let writing_mode = self.style.writing_mode;
++        let containing_block = LogicalVec2::from_physical_size(&self.rect.size, writing_mode);
++        let rect = LogicalRect::from_physical(rect, writing_mode, containing_block);
++        let clipping_box = BoxFragment::new(
++            base_fragment_info,
++            self.style,
++            FragmentChildren(vec![FragmentAndLogicalRect::new(fragment, rect)]),
++            self.rect.size,
++            Default::default(),
++            Some(SpecificLayoutInfo::ForeignObject(
++                self.user_origin,
++                self.user_viewport,
++            )),
++        );
++        (Fragment::Box(Arc::new(clipping_box)), self.rect)
++    }
++}
++
++/// Take out the translation if there is nothing else. A box at a whole position keeps its text
++/// sharp.
++fn split_translation(matrix: Affine) -> (PhysicalPoint<Au>, Affine) {
++    let [a, b, c, d, e, f] = matrix.as_coeffs();
++    if [a, b, c, d] == [1., 0., 0., 1.] {
++        let origin = PhysicalPoint::new(Au::from_f64_px(e), Au::from_f64_px(f));
++        (origin, Affine::IDENTITY)
++    } else {
++        (PhysicalPoint::origin(), matrix)
+     }
+ }
+ 

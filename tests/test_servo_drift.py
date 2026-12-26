@@ -1,13 +1,19 @@
+import hashlib
+import io
 import json
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import servo_drift
 from replay_servo import CRATES, locked_crate, prepare
 from servo_drift import (
-    changed, changed_urls, expectation_changes, fetch, locked, materialize, render, replay,
+    changed, changed_urls, crate_revision, crate_targets, expectation_changes, fetch, locked,
+    materialize, render, replay,
     save_resolved, saved_rows, toolchain, write_series,
 )
 from setup import git
@@ -105,6 +111,60 @@ class Fixture(unittest.TestCase):
                 for entry in results]
 
 
+class CrateTargetsTests(unittest.TestCase):
+    def package(self, crate, path, git, copies=1):
+        data = json.dumps({"git": git, "path_in_vcs": path}).encode()
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
+            member = tarfile.TarInfo(f"{crate.package}-{crate.version}/.cargo_vcs_info.json")
+            member.size = len(data)
+            for _ in range(copies):
+                bundle.addfile(member, io.BytesIO(data))
+        raw = archive.getvalue()
+        return crate._replace(checksum=hashlib.sha256(raw).hexdigest()), raw
+
+    def targets(self, old, new, archives):
+        def lock(crates):
+            stylo = f'[[package]]\nname = "stylo"\nsource = "git+https://github.com/servo/stylo?rev={STYLO}#{STYLO}"\n'
+            return stylo.encode() + b"".join(b"[[package]]" + c.header() + c.source() for c in crates)
+
+        pins = {"servo": "1" * 40, "patches": [{"files": {"hyper": "", "mozjs": "", "gif": ""}}]}
+        with patch.object(servo_drift, "PINS", pins), patch.object(servo_drift, "fetch"), \
+                patch.object(servo_drift, "show", side_effect=[lock(old), lock(new)]), \
+                patch.object(servo_drift, "urlopen", side_effect=lambda url, timeout: io.BytesIO(archives[url])):
+            return crate_targets(Path("drift"), "2" * 40)
+
+    def test_moves_root_and_workspace_crates_and_ignores_a_locally_added_crate(self):
+        old = [CRATES["hyper"], CRATES["mozjs"]]
+        self.assertEqual(self.targets(old, old, {}), {})
+        one, first = self.package(old[0]._replace(version="1.13.1"), "", {"sha1": "a" * 40})
+        two, second = self.package(old[1]._replace(version="153.9.0-1"), "mozjs-sys",
+                                   {"sha1": "b" * 40, "dirty": False})
+        versions = self.targets(old, [one, two], {
+            "https://static.crates.io/crates/hyper/hyper-1.13.1.crate": first,
+            "https://static.crates.io/crates/mozjs_sys/mozjs_sys-153.9.0-1.crate": second})
+        self.assertEqual(versions, {
+            "hyper": {"version": one.version, "checksum": one.checksum, "revision": "a" * 40},
+            "mozjs": {"version": two.version, "checksum": two.checksum, "revision": "b" * 40}})
+
+    def test_missing_ambiguous_or_unverified_packages_stop_the_move(self):
+        old = CRATES["hyper"]
+        new = old._replace(version="1.13.1")
+        for crates in ([], [new, new], [new._replace(checksum="")]):
+            with self.assertRaises(ValueError):
+                self.targets([old], crates, {})
+        with patch.object(servo_drift, "urlopen", return_value=io.BytesIO(b"other")):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                crate_revision(new)
+        for directory, source, copies in [("other", {"sha1": STYLO}, 1), ("", {"sha1": "short"}, 1),
+                                          ("", {"sha1": STYLO, "dirty": True}, 1),
+                                          ("", {"sha1": STYLO}, 2), ("", {}, 0)]:
+            crate, raw = self.package(new, directory, source, copies)
+            with patch.object(servo_drift, "urlopen", return_value=io.BytesIO(raw)):
+                with self.assertRaises(ValueError):
+                    crate_revision(crate)
+
+
 class DriftTests(Fixture):
     def test_series_on_its_own_pins_is_unchanged(self):
         results = self.replay(self.pins)
@@ -139,17 +199,35 @@ class DriftTests(Fixture):
 
         results = self.replay(self.head)
         self.assertEqual(results[2]["result"], "merged")
+        self.pins["crates"] = {"usvg": {"version": "0.51.0", "checksum": "1" * 64}}
         target = {"revision": self.head["taffy"], "version": "99.0.0", "checksum": "0" * 64}
         kept = write_series(self.series, self.repos, self.pins, self.head, results,
                             self.patches.__getitem__, crates={"taffy": target})
         pins = json.loads((self.series / "pins.json").read_text())
         self.assertEqual((kept, pins["taffy"]), (3, self.head["taffy"]))
+        self.assertEqual(pins["crates"]["usvg"], self.pins["crates"]["usvg"])
         self.assertNotIn("taffy", pins["patches"][1]["trees"])
         self.assertEqual(pins["patches"][2]["trees"], results[2]["trees"])
         crate = locked_crate("taffy", pins)
         self.assertEqual((crate.version, crate.checksum), ("99.0.0", "0" * 64))
         self.assertEqual(crate.package, CRATES["taffy"].package)
         self.assertEqual(locked_crate("taffy", self.pins), CRATES["taffy"])
+
+    def test_crate_replacement_with_an_extra_upstream_assertion(self):
+        repo = self.sources / "servo"
+        base = self.pins["servo"]
+        git(repo, "checkout", "-q", "--detach", base)
+        write(repo, {"kept": "value\ncopy\n"})
+        ours = commit(repo, "fix")
+        write(repo, {"kept": "assertion\nvalue\ncopy\n"})
+        upstream = commit(repo, "upstream fix")
+        self.assertTrue(servo_drift.already_replaced(repo, base, ours, upstream))
+        write(repo, {"kept": "assertion\nvalue\nwrong\n"})
+        wrong = commit(repo, "different replacement")
+        self.assertFalse(servo_drift.already_replaced(repo, base, ours, wrong))
+        write(repo, {"kept": "value\ncopy\n", "another": "also needed\n"})
+        more = commit(repo, "another file")
+        self.assertFalse(servo_drift.already_replaced(repo, base, more, upstream))
 
     def test_series_merges_or_reports_each_conflict(self):
         results = self.replay(self.head)

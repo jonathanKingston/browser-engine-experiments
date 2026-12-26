@@ -1,0 +1,353 @@
+Subject: [PATCH] layout: run transitions between positions that depend on an anchor
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index d0e577dc4d06545ad0020a16c73ae5b553fe63aa..3ac94325107addde8d9d8c75f850a9fb7f887b9d 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -2768,6 +2768,16 @@ impl LayoutThread {
+             dirty_root = dangerous_root_element;
+         }
+ 
++        if self.follow_position_transitions(
++            &layout_context,
++            dangerous_root_element,
++            reflow_request,
++            rayon_pool,
++            accessibility_damage,
++        ) {
++            phases.insert(ReflowPhasesRun::RanLayout);
++        }
++
+         self.forget_fragments_left_out(dangerous_root_element.as_node().layout_node());
+ 
+         let iframe_sizes = std::mem::take(&mut *layout_context.iframe_sizes.lock());
+@@ -3225,6 +3235,52 @@ impl LayoutThread {
+         );
+     }
+ 
++    /// Run the transitions of boxes that depend on their anchor or on position options.
++    /// Their start and end positions are only known after layout.
++    /// <https://github.com/w3c/csswg-drafts/issues/9598>
++    fn follow_position_transitions<'dom>(
++        &self,
++        layout_context: &LayoutContext,
++        root_element: ServoDangerousStyleElement<'dom>,
++        reflow_request: &ReflowRequest,
++        rayon_pool: Option<&rayon::ThreadPool>,
++        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
++    ) -> bool {
++        if !self
++            .position_options
++            .lock()
++            .update_transitions(&reflow_request.animations, &layout_context.style_context)
++        {
++            return false;
++        }
++        {
++            let box_tree = self.box_tree.borrow();
++            let Some(box_tree) = box_tree.as_ref() else {
++                return false;
++            };
++            self.layout_box_tree(box_tree, layout_context, rayon_pool);
++        }
++        self.need_new_stacking_context_tree.set(true);
++        self.need_new_display_list.set(true);
++        if let Some(damage) = accessibility_damage.as_deref_mut() {
++            let root = root_element.as_node().layout_node();
++            damage
++                .entry(root.opaque())
++                .or_insert((root, AccessibilityDamage::empty()))
++                .1
++                .insert(AccessibilityDamage::Layout);
++        }
++        // Moving a box can move the anchor of another one.
++        self.follow_moved_anchors(
++            layout_context,
++            root_element,
++            reflow_request,
++            rayon_pool,
++            accessibility_damage,
++        );
++        true
++    }
++
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+             .contains(ReflowPhases::StackingContextTreeConstruction)
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 8cddfa6e05200ef0f82e5fb56d86ebe01b5f4457..555340566494a673b16bf9b87f5476994a588118 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -921,6 +921,27 @@ impl HoistedAbsolutelyPositionedBox {
+         } else {
+             containing_block_rect
+         };
++        // Transitions of the position have no effect on which position option is used.
++        let resolved_style = query
++            .as_ref()
++            .map_or_else(|| style.clone(), |query| query.style.clone());
++        let transition_style = independent_formatting_context
++            .base_fragment_info()
++            .tag
++            .and_then(|tag| {
++                layout_context.position_options.lock().resolve(
++                    tag,
++                    self.absolutely_positioned_box.downgrade(),
++                    &resolved_style,
++                    query.is_some(),
++                    &layout_context.style_context,
++                )
++            });
++        let has_transition = transition_style.is_some();
++        let resolved_style = transition_style.unwrap_or(resolved_style);
++        if let Some(query) = &mut query {
++            query.style = resolved_style.clone();
++        }
+         let containing_block = DefiniteContainingBlock {
+             size: LogicalVec2::from_physical_size(
+                 &containing_block_rect.size,
+@@ -952,6 +973,7 @@ impl HoistedAbsolutelyPositionedBox {
+                 self.resolved_alignment,
+                 original_parent_writing_mode,
+                 overflow_space,
++                &resolved_style,
+                 query.as_ref(),
+             );
+ 
+@@ -961,8 +983,10 @@ impl HoistedAbsolutelyPositionedBox {
+         // affect ancestor layout.
+         // A query needs its siblings' up-to-date geometry on relayout.
+         let hoisted_descendants = !positioning_context.is_empty();
+-        let is_layout_root =
+-            !hoisted_descendants && query.is_none() && !AnchorMap::is_anchor(style);
++        let is_layout_root = !hoisted_descendants &&
++            query.is_none() &&
++            !has_transition &&
++            !AnchorMap::is_anchor(style);
+ 
+         // Any hoisted boxes that remain in this positioning context are going to be hoisted
+         // up above this absolutely positioned box. These will necessarily be fixed position
+@@ -1052,12 +1076,14 @@ impl IndependentFormattingContext {
+         resolved_alignment: LogicalVec2<AlignFlags>,
+         original_parent_writing_mode: WritingMode,
+         overflow_space: OverflowSpace,
++        style: &ServoArc<ComputedValues>,
+         query: Option<&AnchorQuery>,
+     ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
+         let cbis = containing_block.size.inline;
+         let cbbs = containing_block.size.block;
+         let containing_block_writing_mode = containing_block.style.writing_mode;
+-        let style = query.map_or_else(|| self.style().clone(), |query| query.style.clone());
++        let style = style.clone();
++        let has_own_style = ServoArc::ptr_eq(&style, self.style());
+         let layout_style = match self.layout_style() {
+             LayoutStyle::Default(_, flags) => LayoutStyle::Default(&style, flags),
+             LayoutStyle::SVGObjectRoot(_) => LayoutStyle::SVGObjectRoot(&style),
+@@ -1353,6 +1379,7 @@ impl IndependentFormattingContext {
+ 
+         if is_cached &&
+             query.is_none() &&
++            has_own_style &&
+             let Some(old_fragment) = self.base.fragments().first() &&
+             let Some(old_box_fragment) = old_fragment
+                 .retrieve_box_fragment()
+@@ -1364,6 +1391,10 @@ impl IndependentFormattingContext {
+                 .flags
+                 .contains(FragmentFlags::IS_HIDDEN_BY_POSITION_VISIBILITY) ==
+                 hidden &&
++            !old_box_fragment
++                .base
++                .flags
++                .contains(FragmentFlags::DEPENDS_ON_ANCHOR) &&
+             !positioning_context.is_missing_hoisted_descendants(&old_box_fragment)
+         {
+             // Drain the nested absolutes for which we are a containing block.
+@@ -1375,6 +1406,10 @@ impl IndependentFormattingContext {
+         let mut info = self.base_fragment_info();
+         info.flags
+             .set(FragmentFlags::IS_HIDDEN_BY_POSITION_VISIBILITY, hidden);
++        if !has_own_style {
++            // Layout has resolved the style, so CSSOM has to use that one.
++            info.flags.insert(FragmentFlags::DEPENDS_ON_ANCHOR);
++        }
+         let style = query.map_or(style, AnchorQuery::fragment_style);
+         let mut new_box_fragment = BoxFragment::new(
+             info,
+@@ -1846,6 +1881,7 @@ impl LayoutRootLayoutInputs {
+             self.resolved_alignment,
+             self.original_parent_writing_mode,
+             self.overflow_space,
++            context.style(),
+             None,
+         );
+ 
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 2347b752f2a4f8fb04ebcee7880afdeb3b66988b..5624e9e3b88a72a41b6fa12a425afffdfa23aa65 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -18,10 +18,12 @@ use servo_arc::Arc as ServoArc;
+ use servo_base::id::PipelineId;
+ use servo_geometry::FastLayoutTransform;
+ use style::Zero;
++use style::animation::{AnimationSetKey, DocumentAnimationSet};
+ use style::context::SharedStyleContext;
+ use style::dom::OpaqueNode;
+ use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
+ use style::properties::ComputedValues;
++use style::properties::animated_properties::AnimationValue;
+ use style::rule_tree::CascadeLevel;
+ use style::values::DashedIdent;
+ use style::values::computed::length_percentage::{CalcNode, Unpacked};
+@@ -534,14 +536,18 @@ impl AnchorInput {
+     /// The containing block reads the anchors, so lay it out again, as well as
+     /// everything between it and the positioned box.
+     fn invalidate(&self) {
+-        let Some(query) = self.query.upgrade() else {
+-            return;
+-        };
+-        let mut parent = query.borrow().context.base.parent_box();
+-        while let Some(layout_box) = parent {
+-            layout_box.with_base(|base| base.clear_fragments_and_dirty_fragment_cache());
+-            parent = layout_box.parent();
+-        }
++        invalidate_containing_block(&self.query);
++    }
++}
++
++fn invalidate_containing_block(query: &WeakRefCell<AbsolutelyPositionedBox>) {
++    let Some(query) = query.upgrade() else {
++        return;
++    };
++    let mut parent = query.borrow().context.base.parent_box();
++    while let Some(layout_box) = parent {
++        layout_box.with_base(|base| base.clear_fragments_and_dirty_fragment_cache());
++        parent = layout_box.parent();
+     }
+ }
+ 
+@@ -612,6 +618,21 @@ pub(crate) struct PositionOptions {
+     options: FxHashMap<Tag, PositionOption>,
+     /// How many times this layout has measured the contents of each box.
+     measured: FxHashMap<Tag, u32>,
++    resolved: FxHashMap<Tag, ResolvedPosition>,
++}
++
++/// The position of a box as layout has resolved it, which transitions start from.
++/// <https://github.com/w3c/csswg-drafts/issues/9598>
++struct ResolvedPosition {
++    query: WeakRefCell<AbsolutelyPositionedBox>,
++    /// The style with the resolved position, without the transitions that layout applies.
++    style: ServoArc<ComputedValues>,
++    /// That style at the previous style change.
++    before: Option<ServoArc<ComputedValues>>,
++    /// Whether the style still depends on an anchor or on position options.
++    depends_on_anchor: bool,
++    /// The current values of the transitions that layout applies.
++    values: Vec<AnimationValue>,
+ }
+ 
+ /// Every nested box with fallbacks multiplies the measurements of those in it.
+@@ -672,6 +693,95 @@ impl PositionOptions {
+         );
+     }
+ 
++    /// Note the position of a box that depends on its anchor, or that did at the previous
++    /// style change. Returns the style to use instead while the box has a transition.
++    pub(super) fn resolve(
++        &mut self,
++        tag: Tag,
++        query: WeakRefCell<AbsolutelyPositionedBox>,
++        style: &ServoArc<ComputedValues>,
++        depends_on_anchor: bool,
++        context: &SharedStyleContext,
++    ) -> Option<ServoArc<ComputedValues>> {
++        if !depends_on_anchor && !self.resolved.contains_key(&tag) {
++            return None;
++        }
++        let resolved = self
++            .resolved
++            .entry(tag)
++            .or_insert_with(|| ResolvedPosition {
++                query: query.clone(),
++                style: style.clone(),
++                before: None,
++                depends_on_anchor,
++                values: Vec::new(),
++            });
++        resolved.query = query;
++        resolved.style = style.clone();
++        resolved.depends_on_anchor = depends_on_anchor;
++        if resolved.values.is_empty() {
++            return None;
++        }
++        let mut style = style.clone();
++        let mutable_style = ServoArc::make_mut(&mut style);
++        for value in &resolved.values {
++            value.set_in_style_for_servo(mutable_style, context);
++        }
++        Some(style)
++    }
++
++    /// Start the transitions between the previous positions and the new ones, and sample
++    /// those that are running. Returns whether any box has to be laid out again.
++    pub(crate) fn update_transitions(
++        &mut self,
++        animations: &DocumentAnimationSet,
++        context: &SharedStyleContext,
++    ) -> bool {
++        self.resolved
++            .retain(|_, resolved| resolved.query.upgrade().is_some());
++        if self.resolved.is_empty() {
++            return false;
++        }
++        let mut changed = false;
++        let mut sets = animations.sets.write();
++        self.resolved.retain(|tag, resolved| {
++            let chain = tag.pseudo_element_chain;
++            if chain.secondary.is_some() {
++                return true;
++            }
++            let key = AnimationSetKey::new(tag.node, chain.primary);
++            let mut before = resolved.before.replace(resolved.style.clone());
++            if before.is_none() {
++                before = sets
++                    .get_mut(&key)
++                    .and_then(|set| set.take_before_layout_style());
++            }
++            if let Some(before) = before &&
++                !ServoArc::ptr_eq(&before, &resolved.style) &&
++                (sets.contains_key(&key) || resolved.style.get_ui().specifies_transitions())
++            {
++                sets.entry(key.clone())
++                    .or_default()
++                    .update_transitions_for_new_position(context, &before, &resolved.style);
++            }
++            let mut values = Vec::new();
++            if let Some(set) = sets.get_mut(&key) {
++                set.take_before_layout_style();
++                values = set.position_transition_values(context.current_time_for_animations);
++                if set.is_empty() {
++                    sets.remove(&key);
++                }
++            }
++            if values != resolved.values {
++                resolved.values = values;
++                invalidate_containing_block(&resolved.query);
++                changed = true;
++            }
++            resolved.depends_on_anchor || !resolved.values.is_empty()
++        });
++        changed
++    }
++
+     /// Only a rendering update makes an option the last successful one, never
+     /// a layout for a CSSOM query.
+     pub(crate) fn remember(&mut self) {
+@@ -1341,6 +1451,7 @@ impl AnchorQuery<'_> {
+                 self.original_parent_writing_mode,
+                 // This only measures the box, so where it ends up doesn't matter.
+                 Default::default(),
++                &self.style,
+                 Some(self),
+             );
+             let size = content_rect.size;

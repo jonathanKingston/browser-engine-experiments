@@ -1,0 +1,631 @@
+Subject: [PATCH] servo: Add preservesPitch
+
+diff --git a/components/media/audio/media_element_source_node.rs b/components/media/audio/media_element_source_node.rs
+index cdbb7a729b909ba82a507d408711a63ec419f542..533e6d553a4801eb359ca7758e1dd8c17657b7d2 100644
+--- a/components/media/audio/media_element_source_node.rs
++++ b/components/media/audio/media_element_source_node.rs
+@@ -28,10 +28,11 @@ pub(crate) struct MediaElementSourceNode {
+ }
+ 
+ impl MediaElementSourceNode {
+-    pub fn new(channel_info: ChannelInfo) -> Self {
++    pub fn new(channel_info: ChannelInfo, sample_rate: f32) -> Self {
+         let buffers = Arc::new(Mutex::new(Vec::new()));
+         let renderer = Arc::new(Mutex::new(MediaElementSourceNodeRenderer::new(
+             buffers.clone(),
++            sample_rate,
+         )));
+         Self {
+             channel_info,
+@@ -118,19 +119,25 @@ struct MediaElementSourceNodeRenderer {
+     buffers: Arc<Mutex<Vec<Vec<f32>>>>,
+     channels: HashMap<u32, usize>,
+     is_silent: bool,
++    sample_rate: f32,
+ }
+ 
+ impl MediaElementSourceNodeRenderer {
+-    pub fn new(buffers: Arc<Mutex<Vec<Vec<f32>>>>) -> Self {
++    pub fn new(buffers: Arc<Mutex<Vec<Vec<f32>>>>, sample_rate: f32) -> Self {
+         Self {
+             buffers,
+             channels: HashMap::new(),
+             is_silent: false,
++            sample_rate,
+         }
+     }
+ }
+ 
+ impl AudioRenderer for MediaElementSourceNodeRenderer {
++    fn sample_rate(&self) -> f32 {
++        self.sample_rate
++    }
++
+     fn render(&mut self, sample: Box<dyn AsRef<[f32]>>, channel_pos: u32) {
+         let channel = match self.channels.entry(channel_pos) {
+             Entry::Occupied(entry) => *entry.get(),
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 28fc3518c19d3d7e92894d413e53957a00d7be3c..e0974cea91ac8a8e6bdd5ea891781b4a2312e729 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -300,7 +300,9 @@ impl AudioRenderThread {
+             },
+             AudioNodeInit::ChannelSplitterNode => Box::new(ChannelSplitterNode::new(ch)),
+             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),
+-            AudioNodeInit::MediaElementSourceNode => Box::new(MediaElementSourceNode::new(ch)),
++            AudioNodeInit::MediaElementSourceNode => {
++                Box::new(MediaElementSourceNode::new(ch, self.sample_rate))
++            },
+             AudioNodeInit::IIRFilterNode(options) => Box::new(IIRFilterNode::new(options, ch)),
+             _ => unimplemented!(),
+         };
+diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
+index 6b5cf26a18ef09f4a390a4ecb198b6f25604f028..e715ce53b19b08ab4ba09f4caf0c977c0ed9c92c 100644
+--- a/components/media/backends/gstreamer/lib.rs
++++ b/components/media/backends/gstreamer/lib.rs
+@@ -14,6 +14,7 @@ mod media_source_decoder;
+ mod media_source_player;
+ pub mod media_stream;
+ mod media_stream_source;
++mod pitch_filter;
+ pub mod player;
+ mod recorder;
+ mod registry_scanner;
+diff --git a/components/media/backends/gstreamer/media_source_player.rs b/components/media/backends/gstreamer/media_source_player.rs
+index d90e1d062bc3c4e4348cdaf9339f814c78d8b321..83192a33c759cd368ef853f0e32b05849587a518 100644
+--- a/components/media/backends/gstreamer/media_source_player.rs
++++ b/components/media/backends/gstreamer/media_source_player.rs
+@@ -36,6 +36,7 @@ use servo_media_streams::registry::MediaStreamId;
+ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
+ 
+ use crate::media_source_decoder::{DecodedFrame, TrackDecoder, to_clock_time};
++use crate::pitch_filter::PitchFilter;
+ use crate::render::GStreamerRender;
+ 
+ /// How often the position changes.
+@@ -86,6 +87,7 @@ struct State {
+     generation: u64,
+     wants_to_play: bool,
+     rate: f64,
++    preserves_pitch: bool,
+     volume: f64,
+     is_muted: bool,
+     /// The position when the clock started, or stopped.
+@@ -117,6 +119,7 @@ impl Default for State {
+             generation: 0,
+             wants_to_play: false,
+             rate: 1.,
++            preserves_pitch: true,
+             volume: 1.,
+             is_muted: false,
+             position: Time::ZERO,
+@@ -314,16 +317,21 @@ struct AudioOutput {
+     /// The position and the rate for which the decoder starts to push audio.
+     start: Time,
+     rate: f64,
++    pitch_filter: PitchFilter,
+ }
+ 
+ impl AudioOutput {
+     fn new(
+         clock: &gstreamer::Clock,
+         renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
++        preserves_pitch: bool,
+     ) -> Result<Self, glib::BoolError> {
+         let make = |name: &str| gstreamer::ElementFactory::make(name).build();
+         let volume = make("volume")?;
++        let pitch_filter = PitchFilter::new(preserves_pitch)?;
+         let elements = [
++            make("audioconvert")?,
++            pitch_filter.element().clone(),
+             make("audioconvert")?,
+             make("audioresample")?,
+             volume.clone(),
+@@ -365,6 +373,7 @@ impl AudioOutput {
+             volume,
+             start: Time::ZERO,
+             rate: 1.,
++            pitch_filter,
+         })
+     }
+ 
+@@ -406,9 +415,11 @@ impl AudioOutput {
+ }
+ 
+ /// A sink for a `MediaElementAudioSourceNode`.
+-fn audio_renderer_sink(renderer: Arc<Mutex<dyn AudioRenderer>>) -> AppSink {
++pub(crate) fn audio_renderer_sink(renderer: Arc<Mutex<dyn AudioRenderer>>) -> AppSink {
++    let sample_rate = renderer.lock().unwrap().sample_rate();
+     let caps = gstreamer_audio::AudioCapsBuilder::new_interleaved()
+         .format(gstreamer_audio::AUDIO_FORMAT_F32)
++        .rate(sample_rate as i32)
+         .build();
+     AppSink::builder()
+         .caps(&caps)
+@@ -853,7 +864,9 @@ impl GStreamerMediaSourcePlayer {
+     }
+ 
+     fn create_audio_output(&self) -> Option<AudioOutput> {
+-        AudioOutput::new(&self.shared.clock, self.audio_renderer.borrow().clone())
++        let preserves_pitch = self.shared.state().preserves_pitch;
++        let renderer = self.audio_renderer.borrow().clone();
++        AudioOutput::new(&self.shared.clock, renderer, preserves_pitch)
+             .inspect_err(|error| warn!("Could not create the audio pipeline: {error}"))
+             .ok()
+     }
+@@ -971,6 +984,24 @@ impl Player for GStreamerMediaSourcePlayer {
+         self.shared.state().rate
+     }
+ 
++    fn set_preserves_pitch(&self, preserves_pitch: bool) -> Result<(), PlayerError> {
++        self.update(|state| {
++            if mem::replace(&mut state.preserves_pitch, preserves_pitch) == preserves_pitch {
++                return;
++            }
++            let Some(output) = &state.audio_output else {
++                return;
++            };
++            output.pitch_filter.set_preserves_pitch(preserves_pitch);
++            // At the normal speed the filter does nothing.
++            if state.rate != 1. {
++                state.restart(state.position(&self.shared.clock));
++            }
++        });
++        self.wake_decoders();
++        Ok(())
++    }
++
+     fn push_data(&self, _: Vec<u8>) -> Result<(), PlayerError> {
+         Err(PlayerError::BufferPushFailed)
+     }
+diff --git a/components/media/backends/gstreamer/pitch_filter.rs b/components/media/backends/gstreamer/pitch_filter.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa9784bbaf126763200977b339dadfb0d63b9210
+--- /dev/null
++++ b/components/media/backends/gstreamer/pitch_filter.rs
+@@ -0,0 +1,185 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++
++use gstreamer::prelude::*;
++use gstreamer::{
++    Caps, ClockTime, Element, EventView, FormattedSegment, Pad, PadProbeData, PadProbeInfo,
++    PadProbeReturn, PadProbeType,
++};
++
++/// An audio filter that plays audio at another speed, with or without its original pitch.
++///
++/// `scaletempo` keeps the pitch. To change it, the samples get the sample rate that they are played
++/// with, and `audioresample` turns that into one that a sink can take.
++pub(crate) struct PitchFilter {
++    element: Element,
++    preserves_pitch: Arc<AtomicBool>,
++}
++
++impl PitchFilter {
++    pub(crate) fn new(preserves_pitch: bool) -> Result<Self, glib::BoolError> {
++        let resample = gstreamer::ElementFactory::make("audioresample").build()?;
++        let scaletempo = gstreamer::ElementFactory::make("scaletempo").build()?;
++        let bin = gstreamer::Bin::new();
++        bin.add_many([&resample, &scaletempo])?;
++        resample.link(&scaletempo)?;
++
++        let static_pad = |element: &Element, name| {
++            element
++                .static_pad(name)
++                .ok_or_else(|| glib::bool_error!("An audio filter has no {name} pad"))
++        };
++        let sink = static_pad(&resample, "sink")?;
++        bin.add_pad(&gstreamer::GhostPad::with_target(&sink)?)?;
++        bin.add_pad(&gstreamer::GhostPad::with_target(&static_pad(
++            &scaletempo,
++            "src",
++        )?)?)?;
++
++        let preserves_pitch = Arc::new(AtomicBool::new(preserves_pitch));
++        let input = Input {
++            preserves_pitch: preserves_pitch.clone(),
++            state: Mutex::new(InputState {
++                speed: 1.,
++                start: ClockTime::ZERO,
++                caps: None,
++            }),
++        };
++        sink.add_probe(
++            PadProbeType::EVENT_DOWNSTREAM | PadProbeType::BUFFER,
++            move |pad, info| input.handle(pad, info),
++        );
++
++        Ok(Self {
++            element: bin.upcast(),
++            preserves_pitch,
++        })
++    }
++
++    pub(crate) fn element(&self) -> &Element {
++        &self.element
++    }
++
++    /// Change what happens to the audio after the next segment event, for example after a seek.
++    pub(crate) fn set_preserves_pitch(&self, preserves_pitch: bool) {
++        self.preserves_pitch
++            .store(preserves_pitch, Ordering::Relaxed);
++    }
++}
++
++/// What comes into a [`PitchFilter`].
++struct Input {
++    preserves_pitch: Arc<AtomicBool>,
++    state: Mutex<InputState>,
++}
++
++struct InputState {
++    /// How much faster the audio plays with another pitch. This is 1 if the pitch stays the same.
++    speed: f64,
++    /// The start of the segment.
++    start: ClockTime,
++    caps: Option<Caps>,
++}
++
++impl Input {
++    fn handle(&self, pad: &Pad, info: &mut PadProbeInfo) -> PadProbeReturn {
++        match &mut info.data {
++            Some(PadProbeData::Buffer(buffer)) => {
++                let state = self.state.lock().unwrap();
++                if state.speed != 1. {
++                    let buffer = buffer.make_mut();
++                    buffer.set_pts(buffer.pts().map(|time| state.scale_position(time)));
++                    buffer.set_duration(buffer.duration().map(|time| state.scale(time)));
++                }
++            },
++            Some(PadProbeData::Event(event)) => {
++                let replacement = match event.view() {
++                    EventView::Caps(caps) => self.handle_caps(caps.caps_owned()),
++                    EventView::Segment(segment) => segment
++                        .segment()
++                        .downcast_ref::<ClockTime>()
++                        .and_then(|segment| self.handle_segment(pad, segment)),
++                    _ => None,
++                };
++                if let Some(replacement) = replacement {
++                    *event = replacement;
++                }
++            },
++            _ => {},
++        }
++        PadProbeReturn::Ok
++    }
++
++    fn handle_caps(&self, caps: Caps) -> Option<gstreamer::Event> {
++        let mut state = self.state.lock().unwrap();
++        state.caps = Some(caps.clone());
++        if state.speed == 1. {
++            return None;
++        }
++        let rate = caps.structure(0)?.get::<i32>("rate").ok()?;
++        let mut caps = caps;
++        caps.make_mut()
++            .set("rate", ((rate as f64 * state.speed).round() as i32).max(1));
++        Some(gstreamer::event::Caps::new(&caps))
++    }
++
++    /// Return a segment at the normal speed, unless the pitch stays the same.
++    fn handle_segment(
++        &self,
++        pad: &Pad,
++        segment: &FormattedSegment<ClockTime>,
++    ) -> Option<gstreamer::Event> {
++        let rate = segment.rate();
++        // `scaletempo` also handles audio that plays backwards.
++        let speed = if self.preserves_pitch.load(Ordering::Relaxed) || rate <= 0. {
++            1.
++        } else {
++            rate
++        };
++        let start = segment.start().unwrap_or_default();
++        let new_caps = {
++            let mut state = self.state.lock().unwrap();
++            state.start = start;
++            let has_changed = state.speed != speed;
++            state.speed = speed;
++            state.caps.clone().filter(|_| has_changed)
++        };
++        if let Some(caps) = new_caps {
++            // This comes back to `handle_caps`.
++            pad.send_event(gstreamer::event::Caps::new(&caps));
++        }
++        if speed == 1. {
++            return None;
++        }
++
++        let state = self.state.lock().unwrap();
++        let mut scaled = segment.clone();
++        scaled.set_rate(1.);
++        scaled.set_applied_rate(segment.applied_rate() * speed);
++        scaled.set_stop(segment.stop().map(|stop| state.scale_position(stop)));
++        scaled.set_position(
++            segment
++                .position()
++                .map(|position| state.scale_position(position)),
++        );
++        Some(gstreamer::event::Segment::new(&scaled))
++    }
++}
++
++impl InputState {
++    fn scale(&self, time: ClockTime) -> ClockTime {
++        ClockTime::from_nseconds((time.nseconds() as f64 / self.speed) as u64)
++    }
++
++    fn scale_position(&self, position: ClockTime) -> ClockTime {
++        if position < self.start {
++            self.start.saturating_sub(self.scale(self.start - position))
++        } else {
++            self.start + self.scale(position - self.start)
++        }
++    }
++}
+diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
+index c4dec284180cfbc04eb094ccbe3850fef812fff8..2528739a08fd61fac7ab011440e2960824877ddd 100644
+--- a/components/media/backends/gstreamer/player.rs
++++ b/components/media/backends/gstreamer/player.rs
+@@ -9,11 +9,9 @@ use std::sync::mpsc::{self, Sender};
+ use std::sync::{Arc, Mutex, Once};
+ use std::{mem, time};
+ 
+-use byte_slice_cast::AsSliceOf;
+ use glib;
+ use glib::prelude::*;
+ use gstreamer;
+-use gstreamer_app;
+ use gstreamer_play;
+ use gstreamer_play::prelude::*;
+ use log::warn;
+@@ -32,8 +30,10 @@ use servo_media_streams::registry::{MediaStreamId, get_stream};
+ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
+ 
+ use super::BACKEND_BASE_TIME;
++use crate::media_source_player::audio_renderer_sink;
+ use crate::media_stream::GStreamerMediaStream;
+ use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
++use crate::pitch_filter::PitchFilter;
+ use crate::render::GStreamerRender;
+ use crate::source::{ServoSrc, register_servo_src};
+ 
+@@ -41,6 +41,7 @@ const DEFAULT_MUTED: bool = false;
+ const DEFAULT_PAUSED: bool = true;
+ const DEFAULT_CAN_RESUME: bool = false;
+ const DEFAULT_PLAYBACK_RATE: f64 = 1.0;
++const DEFAULT_PRESERVES_PITCH: bool = true;
+ const DEFAULT_VOLUME: f64 = 1.0;
+ const DEFAULT_TIME_RANGES: Vec<Range<f64>> = vec![];
+ 
+@@ -112,13 +113,6 @@ fn metadata_from_media_info(media_info: &gstreamer_play::PlayMediaInfo) -> Resul
+     })
+ }
+ 
+-pub struct GStreamerAudioChunk(gstreamer::buffer::MappedBuffer<gstreamer::buffer::Readable>);
+-impl AsRef<[f32]> for GStreamerAudioChunk {
+-    fn as_ref(&self) -> &[f32] {
+-        self.0.as_ref().as_slice_of::<f32>().unwrap_or_default()
+-    }
+-}
+-
+ #[derive(PartialEq)]
+ enum PlayerSource {
+     Seekable(ServoSrc),
+@@ -148,6 +142,9 @@ struct PlayerInner {
+     paused: Cell<bool>,
+     can_resume: Cell<bool>,
+     playback_rate: Cell<f64>,
++    preserves_pitch: Cell<bool>,
++    #[ignore_malloc_size_of = "External Type"]
++    pitch_filter: Option<PitchFilter>,
+     muted: Cell<bool>,
+     volume: Cell<f64>,
+     stream_type: StreamType,
+@@ -233,6 +230,25 @@ impl PlayerInner {
+         self.playback_rate.get()
+     }
+ 
++    pub fn set_preserves_pitch(&mut self, preserves_pitch: bool) -> Result<(), PlayerError> {
++        if self.preserves_pitch.replace(preserves_pitch) == preserves_pitch {
++            return Ok(());
++        }
++        let Some(pitch_filter) = &self.pitch_filter else {
++            return Ok(());
++        };
++        pitch_filter.set_preserves_pitch(preserves_pitch);
++
++        // The filter changes after a seek. At the normal speed it does nothing.
++        if self.playback_rate.get() != 1. &&
++            self.last_metadata.is_some() &&
++            let Some(position) = self.seek_position.or_else(|| self.player.position())
++        {
++            self.player.seek(position);
++        }
++        Ok(())
++    }
++
+     pub fn play(&mut self) -> Result<(), PlayerError> {
+         if !self.paused.get() {
+             return Ok(());
+@@ -650,55 +666,15 @@ impl GStreamerPlayer {
+             .map_err(|e| PlayerError::Backend(e.to_string()))?;
+ 
+         if let Some(ref audio_renderer) = self.audio_renderer {
+-            let audio_sink =
+-                gstreamer::ElementFactory::make("appsink")
+-                    .build()
+-                    .map_err(|error| {
+-                        PlayerError::Backend(format!("appsink creation failed: {error:?}"))
+-                    })?;
+-
+-            pipeline.set_property("audio-sink", &audio_sink);
+-
+-            let audio_sink = audio_sink.dynamic_cast::<gstreamer_app::AppSink>().unwrap();
+-
+-            let weak_audio_renderer = Arc::downgrade(audio_renderer);
++            pipeline.set_property("audio-sink", audio_renderer_sink(audio_renderer.clone()));
++        }
+ 
+-            audio_sink.set_callbacks(
+-                gstreamer_app::AppSinkCallbacks::builder()
+-                    .new_preroll(|_| Ok(gstreamer::FlowSuccess::Ok))
+-                    .new_sample(move |audio_sink| {
+-                        let sample = audio_sink
+-                            .pull_sample()
+-                            .map_err(|_| gstreamer::FlowError::Eos)?;
+-                        let buffer = sample.buffer_owned().ok_or(gstreamer::FlowError::Error)?;
+-                        let audio_info = sample
+-                            .caps()
+-                            .and_then(|caps| gstreamer_audio::AudioInfo::from_caps(caps).ok())
+-                            .ok_or(gstreamer::FlowError::Error)?;
+-                        let positions =
+-                            audio_info.positions().ok_or(gstreamer::FlowError::Error)?;
+-
+-                        let Some(audio_renderer) = weak_audio_renderer.upgrade() else {
+-                            return Err(gstreamer::FlowError::Flushing);
+-                        };
+-
+-                        for position in positions.iter() {
+-                            let buffer = buffer.clone();
+-                            let map = match buffer.into_mapped_buffer_readable() {
+-                                Ok(map) => map,
+-                                _ => {
+-                                    return Err(gstreamer::FlowError::Error);
+-                                },
+-                            };
+-                            let chunk = Box::new(GStreamerAudioChunk(map));
+-                            let channel = position.to_mask() as u32;
+-
+-                            audio_renderer.lock().unwrap().render(chunk, channel);
+-                        }
+-                        Ok(gstreamer::FlowSuccess::Ok)
+-                    })
+-                    .build(),
+-            );
++        // `GstPlay` has a filter that always preserves the pitch.
++        let pitch_filter = PitchFilter::new(DEFAULT_PRESERVES_PITCH)
++            .inspect_err(|error| warn!("Could not create an audio filter: {error}"))
++            .ok();
++        if let Some(pitch_filter) = &pitch_filter {
++            pipeline.set_property("audio-filter", pitch_filter.element());
+         }
+ 
+         let video_sink = self.render.lock().unwrap().setup_video_sink(&pipeline)?;
+@@ -749,6 +725,8 @@ impl GStreamerPlayer {
+             paused: Cell::new(DEFAULT_PAUSED),
+             can_resume: Cell::new(DEFAULT_CAN_RESUME),
+             playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
++            preserves_pitch: Cell::new(DEFAULT_PRESERVES_PITCH),
++            pitch_filter,
+             muted: Cell::new(DEFAULT_MUTED),
+             volume: Cell::new(DEFAULT_VOLUME),
+             stream_type: self.stream_type,
+@@ -1190,6 +1168,7 @@ impl Player for GStreamerPlayer {
+     inner_player_proxy_getter!(muted, bool, DEFAULT_MUTED);
+     inner_player_proxy!(set_playback_rate, playback_rate, f64);
+     inner_player_proxy_getter!(playback_rate, f64, DEFAULT_PLAYBACK_RATE);
++    inner_player_proxy!(set_preserves_pitch, preserves_pitch, bool);
+     inner_player_proxy!(push_data, data, Vec<u8>);
+     inner_player_proxy!(seek, time, f64);
+     inner_player_proxy!(set_volume, volume, f64);
+diff --git a/components/media/player/audio.rs b/components/media/player/audio.rs
+index 9f851539d4a664853e35df6ec1f1b23c867f7b0c..8192467b2db45777c8ce2a1119467453ce7876aa 100644
+--- a/components/media/player/audio.rs
++++ b/components/media/player/audio.rs
+@@ -5,6 +5,8 @@
+ use malloc_size_of::MallocSizeOf;
+ 
+ pub trait AudioRenderer: Send + MallocSizeOf + 'static {
++    /// The rate of the samples to render.
++    fn sample_rate(&self) -> f32;
+     fn render(&mut self, sample: Box<dyn AsRef<[f32]>>, channel: u32);
+     /// Whether to render silence instead of the samples, because script must not read them.
+     fn set_silent(&mut self, silent: bool);
+diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
+index b4042181b59d0478ca7fcc8349cf384dd2a4f201..e9dcf2560f10e37994d7e749927a753f85c13c14 100644
+--- a/components/media/player/lib.rs
++++ b/components/media/player/lib.rs
+@@ -127,6 +127,10 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
+     fn set_download_buffering_enabled(&self, enabled: bool) -> Result<(), PlayerError>;
+     fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError>;
+     fn playback_rate(&self) -> f64;
++    /// Whether to keep the original pitch of the audio at other playback rates.
++    fn set_preserves_pitch(&self, _preserves_pitch: bool) -> Result<(), PlayerError> {
++        Ok(())
++    }
+     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError>;
+     fn end_of_stream(&self) -> Result<(), PlayerError>;
+     /// Get the list of time ranges in seconds that have been buffered.
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index fd9ee1d4017709d169dbca3aa7b6063b30e91edf..fc9ca4db1b1257de854806baa10e6b9b16a7ed6d 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -219,6 +219,8 @@ pub(crate) struct HTMLMediaElement {
+     default_playback_rate: Cell<f64>,
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-playbackrate>
+     playback_rate: Cell<f64>,
++    /// <https://html.spec.whatwg.org/multipage/#dom-media-preservespitch>
++    preserves_pitch: Cell<bool>,
+     /// <https://html.spec.whatwg.org/multipage/#attr-media-autoplay>
+     autoplaying: Cell<bool>,
+     /// <https://html.spec.whatwg.org/multipage/#delaying-the-load-event-flag>
+@@ -464,6 +466,7 @@ impl HTMLMediaElement {
+             paused: Cell::new(true),
+             default_playback_rate: Cell::new(1.0),
+             playback_rate: Cell::new(1.0),
++            preserves_pitch: Cell::new(true),
+             stream_was_playable: Cell::new(false),
+             stream_ended: Cell::new(false),
+             media_source: Default::default(),
+@@ -551,6 +554,9 @@ impl HTMLMediaElement {
+                     if let Err(error) = player.set_playback_rate(self.effective_playback_rate()) {
+                         warn!("Could not set the playback rate: {error:?}");
+                     }
++                    if let Err(error) = player.set_preserves_pitch(self.preserves_pitch.get()) {
++                        warn!("Could not set whether to preserve the pitch: {error:?}");
++                    }
+                     if let Err(error) = player.set_volume(self.volume.get()) {
+                         warn!("Could not set the volume: {error:?}");
+                     }
+@@ -4332,6 +4338,22 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+         Ok(())
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-media-preservespitch>
++    fn PreservesPitch(&self) -> bool {
++        self.preserves_pitch.get()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-media-preservespitch>
++    fn SetPreservesPitch(&self, _cx: &mut JSContext, value: bool) {
++        self.preserves_pitch.set(value);
++        if self.is_potentially_playing() &&
++            let Some(player) = &*self.player.borrow() &&
++            let Err(error) = player.lock().unwrap().set_preserves_pitch(value)
++        {
++            warn!("Could not set whether to preserve the pitch: {error:?}");
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
+     fn Duration(&self) -> f64 {
+         self.duration.get()
+diff --git a/components/script_bindings/webidls/HTMLMediaElement.webidl b/components/script_bindings/webidls/HTMLMediaElement.webidl
+index 1acf0eb398ec3d237a556418bd6b5045c7a3a7d6..067cb52ab45e4cda4fcc65e31497810ed39e0ced 100644
+--- a/components/script_bindings/webidls/HTMLMediaElement.webidl
++++ b/components/script_bindings/webidls/HTMLMediaElement.webidl
+@@ -44,6 +44,7 @@ interface HTMLMediaElement : HTMLElement {
+   readonly attribute boolean paused;
+   [Throws] attribute double defaultPlaybackRate;
+   [Throws] attribute double playbackRate;
++  attribute boolean preservesPitch;
+   readonly attribute TimeRanges played;
+   readonly attribute TimeRanges seekable;
+   readonly attribute boolean ended;

@@ -1,1 +1,0 @@
-**Support `revert`, `revert-layer` and `revert-rule` from a reference in a custom property.** If `var()`, `if()` or a custom function resolves to one of these keywords, the property now uses the declaration that it reverts to. It was unset. Drop when upstream Stylo does this.

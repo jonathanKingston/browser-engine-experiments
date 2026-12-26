@@ -1,0 +1,235 @@
+Subject: [PATCH] servo: Start audio worklet nodes after the script that makes them
+
+diff --git a/components/media/audio/audio_node.rs b/components/media/audio/audio_node.rs
+index 2a324ee47f0126a617e0f18548b7bb5726f4705f..a17a3ab66a968297d2afa14b1eaf219fd1836732 100644
+--- a/components/media/audio/audio_node.rs
++++ b/components/media/audio/audio_node.rs
+@@ -12,7 +12,7 @@ use servo_media_streams::MediaStreamId;
+ use servo_media_streams::live::LiveStreamHandle;
+ 
+ use crate::analyser_node::AnalyserInput;
+-use crate::audio_worklet_node::AudioWorkletNodeOptions;
++use crate::audio_worklet_node::{AudioWorkletNodeMessage, AudioWorkletNodeOptions};
+ use crate::biquad_filter_node::{BiquadFilterNodeMessage, BiquadFilterNodeOptions};
+ use crate::block::{Block, Chunk, Tick};
+ use crate::buffer_source_node::{AudioBufferSourceNodeMessage, AudioBufferSourceNodeOptions};
+@@ -273,6 +273,7 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
+ pub enum AudioNodeMessage {
+     AudioBufferSourceNode(AudioBufferSourceNodeMessage),
+     AudioScheduledSourceNode(AudioScheduledSourceNodeMessage),
++    AudioWorkletNode(AudioWorkletNodeMessage),
+     BiquadFilterNode(BiquadFilterNodeMessage),
+     ConvolverNode(ConvolverNodeMessage),
+     DynamicsCompressorNode(DynamicsCompressorNodeMessage),
+diff --git a/components/media/audio/audio_worklet_node.rs b/components/media/audio/audio_worklet_node.rs
+index 6a1396dd4245d92dd31239f8ff6b59ece80d25d3..c44b0ddb562e1b28e76adec516b65b704a04b3da 100644
+--- a/components/media/audio/audio_worklet_node.rs
++++ b/components/media/audio/audio_worklet_node.rs
+@@ -57,6 +57,12 @@ pub struct AudioWorkletNodeOptions {
+     pub processor: Box<dyn AudioWorkletProcessor>,
+ }
+ 
++#[derive(Debug, MallocSizeOf)]
++pub enum AudioWorkletNodeMessage {
++    /// Process audio from now on.
++    Start,
++}
++
+ /// <https://webaudio.github.io/web-audio-api/#audioworkletnode>
+ #[derive(AudioNodeCommon)]
+ pub(crate) struct AudioWorkletNode {
+@@ -65,6 +71,7 @@ pub(crate) struct AudioWorkletNode {
+     number_of_outputs: u32,
+     output_channel_count: Option<Vec<u8>>,
+     params: Vec<Param>,
++    is_started: bool,
+     /// This is `None` once the script can no longer be called.
+     processor: Option<Box<dyn AudioWorkletProcessor>>,
+     /// <https://webaudio.github.io/web-audio-api/#active-source>
+@@ -89,11 +96,18 @@ impl AudioWorkletNode {
+             number_of_outputs: options.number_of_outputs,
+             output_channel_count: options.output_channel_count,
+             params,
++            is_started: false,
+             processor: Some(options.processor),
+             active_source: true,
+         }
+     }
+ 
++    fn handle_message(&mut self, message: AudioWorkletNodeMessage, _sample_rate: f32) {
++        match message {
++            AudioWorkletNodeMessage::Start => self.is_started = true,
++        }
++    }
++
+     /// <https://webaudio.github.io/web-audio-api/#configuring-channels-with-audioworkletnodeoptions>
+     fn output_channels(&self, inputs: &Chunk) -> SmallVec<[u8; 1]> {
+         if let Some(channels) = &self.output_channel_count {
+@@ -128,6 +142,12 @@ impl AudioNodeEngine for AudioWorkletNode {
+ 
+     /// <https://webaudio.github.io/web-audio-api/#rendering-loop>
+     fn process(&mut self, inputs: Chunk, info: &BlockInfo) -> Chunk {
++        if !self.is_started {
++            return Chunk {
++                blocks: SmallVec::from_elem(Block::default(), self.number_of_outputs as usize),
++            };
++        }
++
+         let output_channels = self.output_channels(&inputs);
+         // The automation goes on even if script isn't called.
+         let params = self
+@@ -190,4 +210,6 @@ impl AudioNodeEngine for AudioWorkletNode {
+     fn into_any(self: Box<Self>) -> Box<dyn Any> {
+         self
+     }
++
++    make_message_handler!(AudioWorkletNode: handle_message);
+ }
+diff --git a/components/media/audio/context.rs b/components/media/audio/context.rs
+index cf4b67b1a2a787df5d87c1298aee265db3876fa5..eae9f6556f4bafe472ebe5c948264ed9f4c8e2a9 100644
+--- a/components/media/audio/context.rs
++++ b/components/media/audio/context.rs
+@@ -280,6 +280,13 @@ impl AudioContext {
+         let _ = self.sender.send(AudioRenderThreadMsg::MessageNode(id, msg));
+     }
+ 
++    /// Let these nodes process audio, all from the same block on.
++    pub fn start_audio_worklet_nodes(&self, ids: Vec<NodeId>) {
++        let _ = self
++            .sender
++            .send(AudioRenderThreadMsg::StartAudioWorkletNodes(ids));
++    }
++
+     pub fn connect_ports(&self, from: PortId<OutputPort>, to: PortId<InputPort>) {
+         let _ = self
+             .sender
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index e0974cea91ac8a8e6bdd5ea891781b4a2312e729..f9f70a24525a3a17f7c14da8a20678e75ace36f1 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -13,7 +13,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
+ use crate::AudioBackend;
+ use crate::analyser_node::AnalyserNode;
+ use crate::audio_node::{AudioNodeEngine, AudioNodeInit, AudioNodeMessage, BlockInfo, ChannelInfo};
+-use crate::audio_worklet_node::AudioWorkletNode;
++use crate::audio_worklet_node::{AudioWorkletNode, AudioWorkletNodeMessage};
+ use crate::biquad_filter_node::BiquadFilterNode;
+ use crate::block::{Chunk, FRAMES_PER_BLOCK, Tick};
+ use crate::buffer_source_node::AudioBufferSourceNode;
+@@ -50,6 +50,8 @@ pub enum AudioRenderThreadMsg {
+     CreateNode(AudioNodeInit, Sender<Option<NodeId>>, ChannelInfo),
+     ConnectPorts(PortId<OutputPort>, PortId<InputPort>),
+     MessageNode(NodeId, AudioNodeMessage),
++    /// Let these nodes process audio, all from the same block on.
++    StartAudioWorkletNodes(Vec<NodeId>),
+     Resume(Sender<StateChangeResult>),
+     Suspend(Sender<StateChangeResult>),
+     /// Suspend before rendering the block that starts at this frame.
+@@ -392,6 +394,16 @@ impl AudioRenderThread {
+                 AudioRenderThreadMsg::GetCurrentTime(response) => {
+                     response.send(context.current_time).unwrap()
+                 },
++                AudioRenderThreadMsg::StartAudioWorkletNodes(ids) => {
++                    let current_frame = context.current_frame;
++                    for id in ids {
++                        context.graph.node_mut(id).message(
++                            AudioNodeMessage::AudioWorkletNode(AudioWorkletNodeMessage::Start),
++                            sample_rate,
++                            current_frame,
++                        );
++                    }
++                },
+                 AudioRenderThreadMsg::MessageNode(id, msg) => {
+                     let current_frame = context.current_frame;
+                     context
+diff --git a/components/script/dom/audio/audioworkletnode.rs b/components/script/dom/audio/audioworkletnode.rs
+index 65bde20253891cbdb73eeb19dbae84cb2fc9a53c..9974da6b0788ae7856d431337caa5e23d279b961 100644
+--- a/components/script/dom/audio/audioworkletnode.rs
++++ b/components/script/dom/audio/audioworkletnode.rs
+@@ -349,6 +349,10 @@ impl AudioWorkletNodeMethods<crate::DomTypeHolder> for AudioWorkletNode {
+             }
+         }));
+ 
++        if let Some(node_id) = node.node.node_id() {
++            context.start_audio_worklet_node(cx, node_id);
++        }
++
+         Ok(node)
+     }
+ 
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index a4f969c16f7523b3b5dc3bf364c3243877b68985..31929da23a5c762485b090514e2940ba03d41463 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -97,10 +97,12 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::domexception::{DOMErrorName, DOMException};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::event_loop::script_thread::ScriptThread;
++use crate::runtime::job_queue::MicrotaskRunnable;
+ 
+ pub(crate) enum BaseAudioContextOptions {
+     AudioContext(RealTimeAudioContextOptions),
+@@ -144,6 +146,20 @@ pub(crate) struct BaseAudioContext {
+     /// been "closed()".
+     state: Cell<AudioContextState>,
+     channel_count: u32,
++    /// The worklet nodes that script has made since the last microtask checkpoint.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    new_audio_worklet_nodes: DomRefCell<Vec<NodeId>>,
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct StartAudioWorkletNodes(Dom<BaseAudioContext>);
++
++impl MicrotaskRunnable for StartAudioWorkletNodes {
++    fn handler(&self, _cx: &mut JSContext) {
++        self.0.start_new_audio_worklet_nodes();
++    }
+ }
+ 
+ impl BaseAudioContext {
+@@ -176,6 +192,7 @@ impl BaseAudioContext {
+             sample_rate,
+             state: Cell::new(AudioContextState::Suspended),
+             channel_count: channel_count.into(),
++            new_audio_worklet_nodes: Default::default(),
+         })
+     }
+ 
+@@ -196,6 +213,28 @@ impl BaseAudioContext {
+         self.audio_context_impl.lock().unwrap().listener()
+     }
+ 
++    /// Let a new worklet node process audio, but not before script had the chance to connect it.
++    pub(crate) fn start_audio_worklet_node(&self, cx: &mut JSContext, node_id: NodeId) {
++        let is_first = self.new_audio_worklet_nodes.borrow().is_empty();
++        self.new_audio_worklet_nodes.borrow_mut().push(node_id);
++        if self.is::<OfflineAudioContext>() {
++            // Rendering only starts when script asks for it.
++            self.start_new_audio_worklet_nodes();
++        } else if is_first {
++            ScriptThread::await_stable_state(
++                cx,
++                Box::new(StartAudioWorkletNodes(Dom::from_ref(self))),
++            );
++        }
++    }
++
++    fn start_new_audio_worklet_nodes(&self) {
++        self.audio_context_impl
++            .lock()
++            .unwrap()
++            .start_audio_worklet_nodes(self.new_audio_worklet_nodes.take());
++    }
++
+     // https://webaudio.github.io/web-audio-api/#allowed-to-start
+     pub(crate) fn is_allowed_to_start(&self) -> bool {
+         // The state can still be "running" if the context was just told to stop.

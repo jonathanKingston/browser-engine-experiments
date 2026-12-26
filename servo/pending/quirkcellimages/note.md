@@ -1,1 +1,0 @@
-**Don't break lines next to images for the width of a table cell in quirks mode.** This is the [table cell width calculation quirk](https://quirks.spec.whatwg.org/#the-table-cell-width-calculation-quirk). Drop when upstream Servo has it.

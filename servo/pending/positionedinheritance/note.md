@@ -1,1 +1,0 @@
-**Inherit the position and size that an anchor or a fallback gives.** A child with `height: inherit` in a positioned box got the style from before layout. It now gets the [resolved one](https://drafts.csswg.org/css-anchor-position-1/#interleaving), after another style pass. Drop when upstream Servo has this.

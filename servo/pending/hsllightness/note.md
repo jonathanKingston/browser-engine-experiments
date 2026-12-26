@@ -1,0 +1,1 @@
+**Keep a lightness or saturation above 100% in `hsl()` with a math function.** Such a color keeps its function until the font is known, and its numbers were cut off at 100. CSS Color only limits the saturation, and only below zero. `hslrange` fixed the same for other colors. Send upstream to Stylo.

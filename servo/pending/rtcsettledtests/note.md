@@ -1,0 +1,1 @@
+**Let two WebRTC tests wait for what libwebrtc records late.** `sound_arrives` and `statistics_follow_the_connection` read sound levels, sources and statistics just after the events that lead to them. libwebrtc can record those later, so the first test failed on every run on macOS, and both sometimes did on a busy machine. Only the tests change.

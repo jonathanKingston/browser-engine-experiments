@@ -57,6 +57,22 @@ The operating system or a crash can end a content process. The constellation use
 
 The tab test kills processes to check each of these, except the last one and WebGPU.
 
+## The first full run
+
+The first full run with `--multiprocess` was on macOS at stage 2978, `avifsignature`. It passed 114,672 pages, against 114,683 with one process on the same build. 46 pages crashed, against one. The pending batch that ends in `quietprocessexit` fixes these causes:
+
+| Pages | Cause | Entry |
+| --- | --- | --- |
+| 31 crashes, and timeouts under `clear-site-data` and `client-hints` | The browser hung on a `Clear-Site-Data` header, and later pages in it hung too | `storageclearer` |
+| 14 crashes | A response header with a lone carriage return could not be read by the page process | `carriagereturns` |
+| `gpc/navigator-globalPrivacyControl.https.html` | A changed preference did not reach shared and service workers | `workerpreferences` |
+| `canvas-visited-privacy.html` and `2d.imageData.createImageBitmap.svg.dataURI.html` | An SVG image was drawn without the HTML in it | `foreignobjectlists` |
+| None | Page processes crashed at exit when the browser was gone | `quietprocessexit` |
+
+The first two share a pattern. A callback runs on the router thread in this mode, and on the thread that sends in the other. It must not wait for anything there, and what it sends must be readable after serialization. I searched the callbacks in the tree for direct waits and found no other.
+
+Not fixed: `ServiceWorkerContainer-register-from-ServiceWorker.https.html` times out, because the worker can miss `updatefound` for the worker it registers. `multiple-append-mutated-in-unload.https.html` hangs in both modes.
+
 ## The first comparison
 
 This was at stage 1289 (`capturedeviceids`) and on the unpatched pin, on Ubuntu x86_64 with four cores.

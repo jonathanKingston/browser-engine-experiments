@@ -11,10 +11,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import servo_drift
 import servo_resolve
 from servo_resolve import (
     AGENT, CHECK, accept, ask, attempt, baseline, blocked, brief, command, conflicts, later_stages,
-    open_stage, record, stage_note, stopped, upstream_diff,
+    open_stage, record, resolve_all, stage_note, stopped, upstream_diff,
 )
 from setup import git
 from test_servo_drift import LINES, Fixture, edited
@@ -150,6 +151,80 @@ class ResolveTests(Fixture):
         (self.checkout / "note.md").unlink()
         self.assertEqual(accept(candidate, saved, self.checkout, self.stage, rebase),
                          "No note was written.")
+
+    @contextmanager
+    def nightly(self, answers):
+        # Exercise the real replay, checkouts and gates with local sources and a fake model.
+        for file, raw in self.patches.items():
+            (self.directory / file).parent.mkdir(exist_ok=True)
+            (self.directory / file).write_bytes(raw)
+
+        def survey(out, revisions, resolved, targets):
+            report, _ = self.survey(out, revisions, resolved)
+            return {**report, "upstream": self.head}, [f"/{report['series']['stages']}.html"]
+
+        def ask(agent, checkout, text, minutes, env):
+            answer = next(answers)
+            if not answer:
+                return "No answer"
+            (checkout / "servo/clash").write_text(edited(11, answer))
+            (checkout / "note.md").write_text(answer)
+
+        with mock.patch.object(servo_drift, "DATA", self.directory), \
+                mock.patch.object(servo_resolve, "PINS", self.pins), \
+                mock.patch.object(servo_resolve, "patched_files", return_value={}), \
+                mock.patch.object(servo_resolve, "survey", side_effect=survey) as replay, \
+                mock.patch.object(servo_resolve, "ask", side_effect=ask) as model, \
+                mock.patch.object(servo_resolve, "local_sources"), \
+                mock.patch.object(servo_resolve, "type_check", return_value="") as check:
+            yield replay, model, check
+
+    def complete(self, start, targets=None):
+        return resolve_all(self.directory, self.head, self.accepted.parent, chat="http://local",
+                           model="server", ensure_server=start, targets=targets)
+
+    def test_nightly_carries_successive_stops_and_returns_the_final_survey(self):
+        del self.pins["patches"][5:]
+        start = mock.Mock()
+        with self.nightly(iter(["other", "ours again"])) as (replay, model, check):
+            targets = {"hyper": {"version": "1.13.1"}}
+            report, urls = self.complete(start, targets)
+            self.assertTrue(all(call.args[3] == targets for call in replay.call_args_list))
+            self.assertEqual((report["series"]["stages"], urls), (5, ["/5.html"]))
+            self.assertEqual((replay.call_count, model.call_count, check.call_count), (3, 2, 4))
+            self.assertEqual((self.accepted.parent / "notes.md").read_text(),
+                             "\n## same\n\nother\n\n## next\n\nours again\n")
+            # A later run resumes without an agent or a second copy of the notes.
+            self.assertEqual(self.complete(start), (report, urls))
+            self.assertEqual(replay.call_count, 4)
+            start.assert_called_once_with()
+
+    def test_nightly_retries_then_resumes_only_the_accepted_stages(self):
+        del self.pins["patches"][5:]
+        with self.nightly(iter(["other", None, None, "ours again"])) as (_, model, _check):
+            with self.assertRaisesRegex(ValueError, "next is not resolved: No answer"):
+                self.complete(mock.Mock())
+            self.assertEqual(model.call_count, 3)
+            self.assertEqual(list(self.accepted.iterdir()), [self.accepted / "same.patch"])
+            self.assertEqual(self.complete(mock.Mock())[1], ["/5.html"])
+            self.assertEqual(model.call_count, 4)
+
+    def test_nightly_drops_only_exact_upstream_matches_without_a_model(self):
+        start = mock.Mock()
+        with self.nightly(iter([])) as (_, _, check):
+            check.return_value = "compiler error"
+            with self.assertRaisesRegex(ValueError, "fails before same"):
+                self.complete(start)
+            self.head["servo"] = self.pins["patches"][0]["trees"]["servo"]
+            del self.pins["patches"][1:]
+            report, urls = self.complete(start)
+            self.assertEqual(urls, ["/1.html"])
+            self.assertEqual(report["stages"][0]["dropped"], ["servo"])
+            self.assertEqual(report["stages"][0]["result"], "resolved")
+            kept, = json.loads((self.series / "pins.json").read_text())["patches"]
+            self.assertEqual(kept["files"], {})
+            self.assertIn("plain", (self.accepted.parent / "notes.md").read_text())
+            start.assert_not_called()
 
     def test_failing_work_is_reported_and_not_saved(self):
         marked = (self.checkout / "servo/clash").read_text()
