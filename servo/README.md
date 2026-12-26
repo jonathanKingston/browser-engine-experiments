@@ -484,7 +484,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 399. **Add inter-script spacing to inline text.** Use Stylo’s experimental text-autospace property and Unicode character properties to determine eligible character boundaries across inline boxes.
 400. **Resolve transform lengths and origins against the selected box.** Account for the content box offset when positioning a transform relative to the border box.
 401. **Set the SVG transform origin in the user agent sheet.** Use the SVG origin for graphics and nested viewports. Retain the CSS initial value on outer roots and roots inside foreignObject.
-402. **Resolve SVG transforms using the geometry of the selected box.** Compute reference boxes for basic shapes in usvg before applying the origin and transform. Groups, text, images and `use` still resolve against the view box.
+402. **Resolve SVG transforms using the geometry of the selected box.** Compute reference boxes for basic shapes in usvg before applying the origin and transform. At this stage groups, text, images and `use` resolve against the view box. Stage 1815 adds support for the fill and stroke boxes of groups in SVG images.
 403. **Transfer computed transform properties when serializing SVG.** Preserve styles from the containing document when rendering a detached SVG image.
 404. **Pass CSS transforms to the SVG renderer as matrices.** Keep the SVG attribute syntax intact when there is no overriding CSS transform.
 405. **Resolve replaced item block constraints during grid measurement.** Apply the existing minimum and maximum size resolver before transferring the size through the item’s ratio.
@@ -508,7 +508,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 423. **Reflect SVG class names through a live animated string.** Route base value changes through the regular attribute setter and retain object identity.
 424. **Expose animated href strings on SVG elements.** Preserve the namespace when changing an existing legacy XLink reference.
 425. **Expose SVG anchor link properties.** Use the shared animated string implementation on SVG links.
-426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence for links and the reflected `href`. `use` still resolves only the unprefixed attribute.
+426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence for links and the reflected `href`. At this stage `use` only follows the unprefixed attribute. Stage 2025 adds the XLink fallback for `use` across inline SVGs.
 427. **Provide DOM interfaces for descriptive SVG elements.** Construct the dedicated title, description and metadata element types.
 428. **Expose the SVG switch element interface.** Use the SVG graphics element inheritance chain for switch.
 429. **Reflect the dimensions of SVG foreignObject.** Expose x, y, width and height through the existing animated length machinery.
@@ -587,7 +587,7 @@ The third rebase holds all 1,756 stages through `topanchormode`, while moving fr
 502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure. Every `data` URL is now fetched, so an object that is not a raster image makes a request and fires `error`.
 503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
 504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
-505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
+505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG. The root `svg` and the selected `view` now use the same parser for `viewBox`. It requires exactly four numbers and ignores rectangles with a negative width or height.
 506. **Use the embedding viewport for SVG view selection.** Use the default object size when the document supplies no dimensions.
 507. **Compose explicit SVG view transforms.** Resolve the fragment transform in view coordinates before the final viewport fit.
 508. **Count visible lines in a clamped inline formatting context.** Stop producing lines at the requested limit while excluding phantom lines.
