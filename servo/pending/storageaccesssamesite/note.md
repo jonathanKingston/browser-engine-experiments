@@ -1,1 +1,0 @@
-**Keep storage access when a frame navigates within its origin.** A document of the same site can now start that navigation, for example the parent that sets `src`. The specification only keeps the access when the frame navigates itself.
