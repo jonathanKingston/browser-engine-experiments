@@ -297,15 +297,24 @@ class DashboardTests(unittest.TestCase):
         builds = {"base-asan": build({}, fuzz=4, wpt=5), "base-tsan": build({"a": "data race"}, fuzz=2),
                   "old-asan": build({"e": "overflow", "f": "overflow"}, fuzz=4), "new-asan": build({"d": "overflow"}, fuzz=4, wpt=1200),
                   "new-tsan": build({"a": "data race", "b": "data race", "c": "lock order"}, fuzz=2)}
-        found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
+        pins = {"servo": "servo-pin", "wpt": "wpt-pin"}
+        saved = {**pins, "builds": builds}
+        found = sanitizer_measure(saved, {"base": 0, "old": 3, "new": 7}, pins)
         # The thread reports are in the note only, because their count changes with timing.
         self.assertEqual(found["value"], "1 memory error")
+        self.assertFalse(found["historical"])
         self.assertIn("on 1,204 fuzz and WPT pages at stage 7. Unpatched Servo had 0 on 9 pages.", found["note"])
         self.assertIn("ThreadSanitizer reported 3 distinct problems on 2 pages and 1 for unpatched Servo.", found["note"])
+        for key in ("servo", "wpt"):
+            stale = sanitizer_measure({**saved, key: "older-pin"}, {"base": 0, "old": 3, "new": 7}, pins)
+            self.assertTrue(stale["historical"])
+            self.assertIn("pin differs from the active pins", stale["note"])
         # A stage that only ThreadSanitizer ran on is not the newest with a memory count.
         del builds["new-asan"]
-        found = sanitizer_measure({"builds": builds}, {"base": 0, "old": 3, "new": 7})
+        found = sanitizer_measure(saved, {"base": 0, "old": 3, "new": 7}, pins)
         self.assertEqual(found["value"], "2 memory errors")
+        self.assertTrue(found["historical"])
+        self.assertIn("4 later stages have no saved AddressSanitizer validation", found["note"])
         self.assertIn("on 4 fuzz and WPT pages at stage 3.", found["note"])
         self.assertNotIn("ThreadSanitizer", found["note"])
 

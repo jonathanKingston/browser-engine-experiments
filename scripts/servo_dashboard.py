@@ -39,6 +39,7 @@ import servo_positions
 import servo_privacy
 import servo_releases
 import servo_sanitizer
+import servo_security
 import servo_screenreader
 import servo_site_reports
 import servo_sites
@@ -474,7 +475,7 @@ def release_measure(saved):
     return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
 
 
-def sanitizer_measure(saved, index):
+def sanitizer_measure(saved, index, pins):
     """Give the memory errors that AddressSanitizer reports at the newest stage with such a build.
 
     ThreadSanitizer's reports stay in the note. Whether a race shows depends on timing, so their count is no score.
@@ -494,7 +495,14 @@ def sanitizer_measure(saved, index):
         unpatched = " and {} for unpatched Servo".format(found("base-tsan")[0]) if "base-tsan" in builds else ""
         note += (f" ThreadSanitizer reported {races} distinct problems on {raced:,} pages{unpatched}."
                  " Whether a race shows depends on timing.")
-    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note}
+    later = max(index.values()) - index[stage]
+    if later:
+        note += f" Historical result: {later:,} later stages have no saved AddressSanitizer validation here."
+    changed = any(saved.get(key) != pins[key] for key in ("servo", "wpt"))
+    if changed:
+        note += " The saved Servo or WPT pin differs from the active pins."
+    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note,
+            "historical": bool(later) or changed}
 
 
 def screenreader_measure(saved):
@@ -931,6 +939,10 @@ def build(tentative=False):
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
+        "security_review": servo_security.review_measure(
+            json.loads((RESULTS / "security-review.json").read_text()), PINS),
+        "pending_validation": servo_security.pending_measure(
+            json.loads((RESULTS / "pending-validation.json").read_text())),
         "baseline": baseline_measure(features, {"servo": latest, "ahead": ahead, **browsers}),
         "jetstream": speed_measure(timed["jetstream"]) if "jetstream" in timed
         else benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
@@ -942,7 +954,7 @@ def build(tentative=False):
                                        [patch["name"] for patch in PINS["patches"]]),
         "privacy": privacy_measure(json.loads(servo_privacy.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
-        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index),
+        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index, PINS),
         "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
         "tls": tls_measure(servo_tls.load()),

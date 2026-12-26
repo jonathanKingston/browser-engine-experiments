@@ -81,6 +81,11 @@ The batch that ends at `serializedbodytypes` covers pages that still failed at s
 
 The saved comparison has 5,848 related pages, run with a process for each site on top of stage 3,054, `quietprocessexit`. 5,048 passed before and 5,062 pass after.
 
+No page is lost. Pages that got worse in that run come and go on both builds when repeated. Two pages that failed before lose one test each:
+
+* `html/browsers/windows/clear-window-name.https.html`: when a page sets `opener` to null just after `window.open()`, a document in another process can still get the opener back. `remoteopener` causes this.
+* `fetch/api/response/response-consume.html` expects the form of the MIME type from before `serializedbodytypes`.
+
 These pages still fail, and no patch is planned:
 
 * `content-security-policy/frame-ancestors/frame-ancestors-from-serviceworker-cross-site.https.sub.html` wants a service worker for a frame that has a cross-site ancestor. Its storage is partitioned, as in Chrome, so no service worker controls it.

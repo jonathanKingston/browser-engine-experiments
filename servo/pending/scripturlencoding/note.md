@@ -1,0 +1,1 @@
+**Use the encoding of the page for the address of a script.** The `src` of a script is [encoding-parsed](https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element), like that of an image. Servo always wrote the query in UTF-8, so on pages in another encoding the server got other bytes than from other browsers. Drop when upstream does.

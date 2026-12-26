@@ -1,4 +1,4 @@
-"""Carry the series onto Servo main, test it and queue one upgrade for GitHub's required checks."""
+"""Carry the series onto Servo main, test it and open one upgrade pull request."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -24,15 +24,6 @@ REPO = HISTORY.removeprefix("https://github.com/").removesuffix(".git")
 
 def gh(*args):
     return subprocess.check_output(["gh", *args], cwd=ROOT, text=True).strip()
-
-
-def check_rules():
-    """Never request a merge if main has lost its required GitHub Actions check."""
-    rules = json.loads(gh("api", f"repos/{REPO}/rules/branches/main"))
-    if not any(check["context"] == "ci-ok" and check.get("integration_id") == 15368
-               for rule in rules if rule["type"] == "required_status_checks"
-               for check in rule["parameters"]["required_status_checks"]):
-        raise ValueError("main must require ci-ok from GitHub Actions")
 
 
 def save(path, state):
@@ -115,26 +106,26 @@ def candidate(out, base, series, report, title):
         git(repo, "add", "--", "servo")
         git(repo, "commit", "-qm", title)
         commit = git(repo, "rev-parse", "HEAD")
-        # Retain the exact tested commit across a failed push, PR creation or auto-merge request.
+        # Retain the exact tested commit across a failed push or PR creation.
         git(ROOT, "fetch", "-q", str(repo), "HEAD")
         git(ROOT, "update-ref", "refs/servo-rebase/validated", commit)
         return commit
 
 
 def publish(out, state):
-    """Resume only our own validated head. Do not reopen a PR or overwrite a branch."""
+    """Resume only our own validated head. Never merge, reopen a PR or overwrite a branch."""
     commit = state["commit"]
     branch = f"rebase/servo-{state['servo'][:12]}-{state['pins'][:10]}"
     if git(ROOT, "rev-parse", "refs/servo-rebase/validated") != commit:
         raise ValueError("The validated commit has changed")
     prs = json.loads(gh("pr", "list", "-R", REPO, "--head", branch, "--state", "all",
                         "--json", "state,baseRefName,headRefOid,isCrossRepository,isDraft,"
-                        "autoMergeRequest,url,mergeable,statusCheckRollup"))
+                        "url,mergeable,statusCheckRollup"))
     if prs:
         pr = prs[0]
         if (len(prs) != 1 or pr["isCrossRepository"] or pr["baseRefName"] != "main" or
                 pr["headRefOid"] != commit or pr["isDraft"]):
-            raise ValueError(f"Unexpected pull request for {branch}. Refusing to merge")
+            raise ValueError(f"Unexpected pull request for {branch}")
         if pr["state"] == "CLOSED":
             save(out / "target.json", {**state, "closed": state["servo"]})
             print(f"Leaving {pr['url']} closed.")
@@ -149,13 +140,8 @@ def publish(out, state):
             if (check.get("name") == "ci-ok" and check.get("status") == "COMPLETED" and
                     check.get("conclusion") != "SUCCESS"):
                 raise ValueError(f"ci-ok ended with {check['conclusion']} on {url}")
-        if pr["autoMergeRequest"]:
-            print(f"{url} is queued.")
-            return
-        if state.get("queued"):
-            raise ValueError(f"Auto-merge was disabled on {url}. Leaving it disabled")
+        print(f"{url} is waiting for someone to merge it.")
     else:
-        check_rules()
         ref = "refs/heads/" + branch
         remote = git(ROOT, "ls-remote", "--heads", "origin", ref)
         if remote and remote.split()[0] != commit:
@@ -167,10 +153,7 @@ def publish(out, state):
                 "and without our patches. See the rebase notes and the saved comparison in this PR.")
         url = gh("pr", "create", "-R", REPO, "--head", branch, "--base", "main",
                  "--title", state["title"], "--body", body)
-    print(url, flush=True)
-    check_rules()
-    gh("pr", "merge", url, "-R", REPO, "--auto", "--merge", "--match-head-commit", commit)
-    save(out / "target.json", {**state, "queued": True})
+        print(url, flush=True)
 
 
 def run(out, publish_changes):
@@ -218,7 +201,7 @@ def run(out, publish_changes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--publish", action="store_true", help="push the upgrade PR and request auto-merge")
+    parser.add_argument("--publish", action="store_true", help="push the upgrade and open its pull request")
     args = parser.parse_args()
     out = ROOT / ".runs/servo-rebase"
     out.mkdir(parents=True, exist_ok=True)
