@@ -1,0 +1,1 @@
+**Partition `localStorage` and `sessionStorage` by top-level site.** A frame on another site has its own storage for each top-level site, as Chrome and Firefox do, and storage events stay in it. What such frames saved before stays with the first party. See `servo/notes/storage-partitioning.md`. Same preference, `compat_storage_partitioning_enabled`.

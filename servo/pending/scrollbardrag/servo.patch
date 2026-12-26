@@ -1,0 +1,552 @@
+Subject: [PATCH] servo: Scroll by clicking and dragging scrollbars
+
+diff --git a/components/layout/display_list/scrollbar.rs b/components/layout/display_list/scrollbar.rs
+index 09cb7cf173fd534f53ed2fa3e25f983cb3d92ab6..a99c3e4de0e82791e3223d30b7e4be2fff8c4fbe 100644
+--- a/components/layout/display_list/scrollbar.rs
++++ b/components/layout/display_list/scrollbar.rs
+@@ -40,6 +40,8 @@ struct Scrollbars<'a> {
+     /// The padding box, or the scrollport of the viewport.
+     scrollport: PhysicalRect<Au>,
+     scroll_node_id: Option<ScrollTreeNodeId>,
++    /// The node of the scroll tree that has [`Self::spatial_id`].
++    parent_node_id: ScrollTreeNodeId,
+     spatial_id: SpatialId,
+     clip_chain_id: wr::ClipChainId,
+ }
+@@ -69,6 +71,7 @@ impl BuilderForBoxFragment<'_> {
+                 .inner_rect(anonymous_content_box_inset(self.fragment))
+                 .translate(self.containing_block_origin.to_vector()),
+             scroll_node_id: self.fragment.generated_scroll_tree_node_id(),
++            parent_node_id: state.spatial_id,
+             spatial_id: builder.spatial_id(state.spatial_id),
+             clip_chain_id: builder.clip_chain_id(state.clip_id),
+         }
+@@ -92,6 +95,7 @@ impl DisplayListBuilder<'_> {
+             is_viewport: true,
+             scrollport: self.fragment_tree.initial_containing_block,
+             scroll_node_id: Some(self.paint_info.root_scroll_node_id),
++            parent_node_id: self.paint_info.root_reference_frame_id,
+             spatial_id: self.spatial_id(self.paint_info.root_reference_frame_id),
+             clip_chain_id: wr::ClipChainId::INVALID,
+         }
+@@ -237,6 +241,10 @@ impl Scrollbars<'_> {
+                 external_id,
+                 scroll_node_id,
+                 factor: along(factor),
++                parent_node_id: self.parent_node_id,
++                track,
++                thumb,
++                is_vertical,
+             });
+         self.push_rect(builder, thumb, spatial_id, color);
+     }
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index d0e577dc4d06545ad0020a16c73ae5b553fe63aa..8dd175618ca3ca7cdef8c6f319814c4d813c47c3 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -40,7 +40,7 @@ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use net_traits::image_cache::{ImageCache, ImageCacheRequest};
+ use paint_api::display_list::{
+-    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType,
++    AxesScrollSensitivity, PaintDisplayListInfo, PointOnScrollbar, ScrollTree, ScrollType,
+ };
+ use paint_api::{CrossProcessPaintApi, ImageUpdate};
+ use parking_lot::{Mutex, RwLock};
+@@ -1665,6 +1665,23 @@ impl Layout for LayoutThread {
+         ))
+     }
+ 
++    fn point_on_scrollbars(
++        &self,
++        id: ExternalScrollId,
++        point: webrender_api::units::LayoutPoint,
++    ) -> Vec<PointOnScrollbar> {
++        self.stacking_context_tree
++            .borrow()
++            .as_ref()
++            .map(|tree| {
++                tree.paint_info
++                    .scroll_tree
++                    .point_on_scrollbars(id, point)
++                    .collect()
++            })
++            .unwrap_or_default()
++    }
++
+     fn is_scroll_snap_container(&self, id: ExternalScrollId) -> bool {
+         self.stacking_context_tree
+             .borrow()
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index ac7fab90e3b721bc861401dc8d11985afd8bb329..62e0173e9a10188e1c04715bfd181e644e43658a 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2989,7 +2989,7 @@ impl Document {
+     ) {
+         if self.user_scrolls.borrow().is_empty() ||
+             self.window.throttled() ||
+-            self.event_handler().has_active_touches()
++            self.event_handler().is_user_holding_scroller()
+         {
+             return;
+         }
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index d0450e677de38eaf1a266f36bd53dd650104d2e4..f6dd0f58cea5498a5730a5ba0b7f09222143de7d 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -112,6 +112,7 @@ use crate::dom::window::windowproxy::WindowOpenType;
+ use crate::drag::drag_gesture::{DragGesture, DragHandler};
+ use crate::drag::drag_session::DragSource;
+ use crate::drag::resize_drag::ResizeDragHandler;
++use crate::drag::scrollbar_drag::ScrollbarDragHandler;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::messaging::CommonScriptMsg;
+ use crate::navigation::navigate;
+@@ -1960,6 +1961,13 @@ impl DocumentEventHandler {
+             None
+         };
+ 
++        // Scrollbars work even if the events are canceled.
++        let is_on_scrollbar = mouse_button_event.action == MouseButtonAction::Down &&
++            mouse_button == MouseButton::Primary &&
++            !is_compatibility_event_for_touch &&
++            self.pointer_lock.target().is_none() &&
++            self.press_scrollbar(cx, &hit_test_result);
++
+         let mouse_event = MouseEvent::for_platform_button_event(
+             cx,
+             mouse_event_type,
+@@ -2065,6 +2073,16 @@ impl DocumentEventHandler {
+                         .upcast::<Event>()
+                         .dispatch(cx, node.upcast(), false);
+ 
++                // Pressing a scrollbar doesn't do anything else, and the release is not a click.
++                if is_on_scrollbar {
++                    mouse_event.upcast::<Event>().mark_as_handled();
++                    let mut button_click_state =
++                        self.button_click_state.safe_borrow_mut(cx.no_gc());
++                    button_click_state.take_mouse_down(mouse_button);
++                    button_click_state.reset_all();
++                    return;
++                }
++
+                 // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
+                 // called on them, call the default mousdown handler on retargeted node
+                 // (`mouse_event.target` is mutated by `dispatch` above).
+@@ -3525,9 +3543,14 @@ impl DocumentEventHandler {
+             .find_map(DomRoot::downcast::<Element>)
+     }
+ 
+-    /// Whether at least one finger is touching the page.
+-    pub(crate) fn has_active_touches(&self) -> bool {
+-        !self.active_pointer_ids.borrow().is_empty()
++    /// Whether the user touches the screen or holds the thumb of a scrollbar, so that a scroll
++    /// isn't over even if nothing moves.
++    pub(crate) fn is_user_holding_scroller(&self) -> bool {
++        !self.active_pointer_ids.borrow().is_empty() ||
++            self.drag_gesture
++                .borrow()
++                .as_ref()
++                .is_some_and(DragGesture::is_scrolling)
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
+@@ -4660,6 +4683,21 @@ impl DocumentEventHandler {
+             .is_some()
+     }
+ 
++    /// Starts to drag the thumb of a scrollbar, or scrolls by a page if the pointer is beside the
++    /// thumb. Returns whether the pointer is on a scrollbar.
++    fn press_scrollbar(&self, cx: &mut JSContext, hit_test_result: &HitTestResult) -> bool {
++        ScrollbarDragHandler::new(hit_test_result)
++            .map(|handler| {
++                if handler.is_on_thumb() {
++                    self.install_drag_gesture(DragGesture::new(DragHandler::Scrollbar(handler)));
++                } else {
++                    // The handler is not traced, but this roots what it points to.
++                    handler.scroll_by_page(cx);
++                }
++            })
++            .is_some()
++    }
++
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+     pub(crate) fn install_drag_gesture(&self, drag_gesture: DragGesture) {
+         *self.drag_gesture.borrow_mut() = Some(drag_gesture);
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3cdec24383c10112957dca480a3bc63c7f41e663..d708b94d23d634baf781597fd29187132041d849 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3381,6 +3381,33 @@ impl Window {
+         }
+     }
+ 
++    /// Scroll a box as the user drags its scrollbar.
++    pub(crate) fn scroll_by_scrollbar(
++        &self,
++        cx: &mut JSContext,
++        scroll_id: ExternalScrollId,
++        delta: LayoutVector2D,
++        element: Option<&Element>,
++    ) {
++        let position = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
++        let requested = position + delta;
++        let Some((_, destination)) = self.layout().script_scroll_offsets(scroll_id, requested)
++        else {
++            return;
++        };
++        if destination == position {
++            return;
++        }
++        self.mark_has_dispatched_scroll_event();
++        let document = self.Document();
++        document.cancel_smooth_scroll(scroll_id);
++        document.handle_user_scroll(scroll_id);
++        if self.apply_scroll_position(cx, scroll_id, destination, element) {
++            self.paint_api()
++                .generate_frame(vec![self.webview_id().into()]);
++        }
++    }
++
+     /// Update layout and schedule scroll events for one instant scroll or
+     /// one sample of a smooth scroll. The caller requests the paint frame.
+     pub(crate) fn apply_scroll_position(
+diff --git a/components/script/drag/drag_gesture.rs b/components/script/drag/drag_gesture.rs
+index d56f4c8cf5a7ed6a92185c6d3ae9ceda5a19f4b7..64cd05cd47a3ab452e100b15dc358a6a57ee5e4b 100644
+--- a/components/script/drag/drag_gesture.rs
++++ b/components/script/drag/drag_gesture.rs
+@@ -9,6 +9,7 @@ use crate::dom::inputevent::HitTestResult;
+ use crate::dom::text_input::TextInputSelectionDragHandler;
+ use crate::drag::document_selection_drag::DocumentSelectionDragHandler;
+ use crate::drag::resize_drag::ResizeDragHandler;
++use crate::drag::scrollbar_drag::ScrollbarDragHandler;
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+@@ -33,6 +34,7 @@ impl DragGesture {
+             DragHandler::TextInputSelection(handler) => handler.still_connected(),
+             DragHandler::DocumentSelection(handler) => handler.still_connected(),
+             DragHandler::Resize(handler) => handler.still_connected(),
++            DragHandler::Scrollbar(handler) => handler.still_connected(),
+         }
+     }
+ 
+@@ -52,9 +54,16 @@ impl DragGesture {
+             DragHandler::TextInputSelection(handler) => handler.moved(cx, hit_test_result),
+             DragHandler::DocumentSelection(handler) => handler.moved(cx, hit_test_result),
+             DragHandler::Resize(handler) => handler.moved(cx, hit_test_result),
++            DragHandler::Scrollbar(handler) => {
++                handler.moved(cx, hit_test_result.point_in_frame.to_untyped())
++            },
+         }
+     }
+ 
++    pub(crate) fn is_scrolling(&self) -> bool {
++        matches!(self.handler, DragHandler::Scrollbar(..))
++    }
++
+     pub(crate) fn need_dom_position_from_hit_test(&self) -> bool {
+         matches!(self.handler, DragHandler::DocumentSelection(..))
+     }
+@@ -66,4 +75,5 @@ pub(crate) enum DragHandler {
+     TextInputSelection(TextInputSelectionDragHandler),
+     DocumentSelection(DocumentSelectionDragHandler),
+     Resize(ResizeDragHandler),
++    Scrollbar(ScrollbarDragHandler),
+ }
+diff --git a/components/script/drag/mod.rs b/components/script/drag/mod.rs
+index b46c6a41bb59bf9b6d49e1be253e8fa2f8dadcfc..ed986807a408dad40741a7a5236da9d359b94dae 100644
+--- a/components/script/drag/mod.rs
++++ b/components/script/drag/mod.rs
+@@ -7,3 +7,4 @@ pub(crate) mod drag_data_store;
+ pub(crate) mod drag_gesture;
+ pub(crate) mod drag_session;
+ pub(crate) mod resize_drag;
++pub(crate) mod scrollbar_drag;
+diff --git a/components/script/drag/scrollbar_drag.rs b/components/script/drag/scrollbar_drag.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..baa5735df8eafd663762a745d9960c00459ec09a
+--- /dev/null
++++ b/components/script/drag/scrollbar_drag.rs
+@@ -0,0 +1,149 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use euclid::default::Point2D as UntypedPoint2D;
++use js::context::JSContext;
++use layout_api::ScrollContainerQueryFlags;
++use paint_api::display_list::PointOnScrollbar;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::inheritance::Castable;
++use script_bindings::root::{Dom, DomRoot};
++use webrender_api::ExternalScrollId;
++use webrender_api::units::LayoutVector2D;
++
++use crate::dom::element::Element;
++use crate::dom::inputevent::HitTestResult;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::window::Window;
++
++/// The part of the scrollport that a press beside the thumb scrolls by. The rest of it stays
++/// in view.
++const PAGE_FACTOR: f32 = 0.9;
++
++/// The user pressed on a scrollbar.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct ScrollbarDragHandler {
++    window: Dom<Window>,
++    /// The scroll container, or `None` if it is the viewport.
++    element: Option<Dom<Element>>,
++    #[no_trace]
++    scroll_id: ExternalScrollId,
++    is_vertical: bool,
++    /// How far the pointer was from the start of the thumb and from its end when it was pressed.
++    from_thumb_start: f32,
++    from_thumb_end: f32,
++}
++
++impl ScrollbarDragHandler {
++    /// The handler for a press at this point, if it is on a scrollbar that can scroll.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new(hit_test_result: &HitTestResult) -> Option<Self> {
++        let window = hit_test_result.node.owner_window();
++        let point = hit_test_result.point_in_frame.cast_unit();
++        let handler = |element: Option<&Element>, scroll_id: ExternalScrollId| {
++            let point = window
++                .layout()
++                .point_on_scrollbars(scroll_id, point)
++                .into_iter()
++                .find(|point| point.is_inside)?;
++            Some(Self {
++                window: Dom::from_ref(&*window),
++                element: element.map(Dom::from_ref),
++                scroll_id,
++                is_vertical: point.is_vertical,
++                from_thumb_start: point.from_thumb_start,
++                from_thumb_end: point.from_thumb_end,
++            })
++        };
++
++        // The scrollbars of the viewport are above everything else. Others can be covered, so
++        // the scroll container must have been hit itself.
++        let viewport = ExternalScrollId(0, window.pipeline_id().into());
++        handler(None, viewport).or_else(|| {
++            let element = hit_test_result
++                .node
++                .inclusive_ancestors(ShadowIncluding::Yes)
++                .find_map(DomRoot::downcast::<Element>)?;
++            handler(Some(&element), window.scroll_id_for_element(&element))
++        })
++    }
++
++    pub(crate) fn is_on_thumb(&self) -> bool {
++        self.from_thumb_start >= 0. && self.from_thumb_end <= 0.
++    }
++
++    pub(crate) fn still_connected(&self) -> bool {
++        self.element
++            .as_ref()
++            .is_none_or(|element| element.upcast::<Node>().is_connected())
++    }
++
++    /// Scroll towards a press beside the thumb by almost the length of the scrollport.
++    pub(crate) fn scroll_by_page(&self, cx: &mut JSContext) {
++        let element = self.element.as_ref().map(|element| element.as_rooted());
++        let window = self.window.as_rooted();
++        let flags = ScrollContainerQueryFlags::Inclusive;
++        let scrolling_box = match &element {
++            Some(element) => element.scrolling_box(cx, flags),
++            None => Some(window.Document().viewport_scrolling_box(cx, flags)),
++        };
++        let Some(scrolling_box) = scrolling_box else {
++            return;
++        };
++        let size = scrolling_box.optimal_viewing_size(cx);
++        let length = if self.is_vertical {
++            size.height
++        } else {
++            size.width
++        };
++        let page = length * PAGE_FACTOR;
++        self.scroll_by(
++            cx,
++            if self.from_thumb_start < 0. {
++                -page
++            } else {
++                page
++            },
++        );
++    }
++
++    /// Returns `true` if the drag should continue and `false` otherwise.
++    pub(crate) fn moved(&self, cx: &mut JSContext, point: UntypedPoint2D<f32>) -> bool {
++        let point = self
++            .window
++            .layout()
++            .point_on_scrollbars(self.scroll_id, point.cast_unit())
++            .into_iter()
++            .find(|point| point.is_vertical == self.is_vertical);
++        if let Some(PointOnScrollbar {
++            from_thumb_start,
++            scroll_per_pixel,
++            ..
++        }) = point
++        {
++            // Keep the thumb where it was below the pointer.
++            self.scroll_by(
++                cx,
++                (from_thumb_start - self.from_thumb_start) * scroll_per_pixel,
++            );
++        }
++        self.still_connected()
++    }
++
++    fn scroll_by(&self, cx: &mut JSContext, distance: f32) {
++        if distance == 0. {
++            return;
++        }
++        let delta = if self.is_vertical {
++            LayoutVector2D::new(0., distance)
++        } else {
++            LayoutVector2D::new(distance, 0.)
++        };
++        let element = self.element.as_ref().map(|element| element.as_rooted());
++        let window = self.window.as_rooted();
++        window.scroll_by_scrollbar(cx, self.scroll_id, delta, element.as_deref());
++    }
++}
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 4ee1e2701989cbe6c3d3d2ad7f9afe65d49dbd84..b868d82a67cbe2a8fc568ef171eacf8680e562b0 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2693,7 +2693,7 @@ impl ScriptThread {
+             .layout()
+             .is_scroll_snap_container(scroll_states.scrolled_node);
+         // Other wheel scrolls end at once.
+-        if is_snap_container || document.event_handler().has_active_touches() {
++        if is_snap_container || document.event_handler().is_user_holding_scroller() {
+             document.handle_user_scroll(scroll_states.scrolled_node);
+         }
+         document
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index d8627f0703dd1764143435929e759a3c735c92ce..e9fdbb7c137f822c222d6311c08b30d4e39287b2 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -56,7 +56,7 @@ use net_traits::image_cache::{
+ };
+ use net_traits::request::{CorsSettings, InternalRequest};
+ use paint_api::CrossProcessPaintApi;
+-use paint_api::display_list::{PaintTimingInfo, StickyNodeInfo};
++use paint_api::display_list::{PaintTimingInfo, PointOnScrollbar, StickyNodeInfo};
+ use parking_lot::RwLock;
+ use pixels::{RasterImage, Repeat};
+ use profile_traits::mem::Report;
+@@ -724,6 +724,13 @@ pub trait Layout {
+         intent: ScrollIntent,
+     ) -> Option<LayoutVector2D>;
+ 
++    /// Where a point of the viewport is on each of the scrollbars of a scroll container.
++    fn point_on_scrollbars(
++        &self,
++        id: ExternalScrollId,
++        point: LayoutPoint,
++    ) -> Vec<PointOnScrollbar>;
++
+     /// Whether the scroll container with this id snaps in any axis.
+     fn is_scroll_snap_container(&self, id: ExternalScrollId) -> bool;
+ 
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index 41ac2a6c823d8a58d6161bf4b0b3d08610679df8..b9717c6f639b3d8ee71c800d95e675296ca72290 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -223,6 +223,34 @@ pub struct ScrollbarThumbInfo {
+ 
+     /// How far the thumb moves for each pixel that the container scrolls.
+     pub factor: LayoutVector2D,
++
++    /// The node whose coordinate system the rectangles are in.
++    pub parent_node_id: ScrollTreeNodeId,
++
++    /// The area that the thumb moves in.
++    pub track: LayoutRect,
++
++    /// Where the thumb is when the container isn't scrolled.
++    pub thumb: LayoutRect,
++
++    pub is_vertical: bool,
++}
++
++/// Where a point is on a scrollbar, or beside it.
++#[derive(Clone, Copy, Debug)]
++pub struct PointOnScrollbar {
++    pub is_vertical: bool,
++
++    /// Whether the point is inside of the scrollbar.
++    pub is_inside: bool,
++
++    /// How far the point is from the start of the thumb and from its end, in the direction that
++    /// the thumb moves in.
++    pub from_thumb_start: f32,
++    pub from_thumb_end: f32,
++
++    /// How far the container scrolls for each pixel that the thumb moves.
++    pub scroll_per_pixel: f32,
+ }
+ 
+ impl ScrollbarThumbInfo {
+@@ -835,6 +863,52 @@ impl ScrollTree {
+             .map(move |thumb| (thumb.external_id, thumb.offset(container_offset)))
+     }
+ 
++    /// Where a point of the root coordinate system is on each of the scrollbars of a container.
++    /// Scrollbars without a thumb are left out, because they can't scroll anything.
++    pub fn point_on_scrollbars(
++        &self,
++        id: ExternalScrollId,
++        point: LayoutPoint,
++    ) -> impl Iterator<Item = PointOnScrollbar> {
++        self.scrollbar_thumbs.iter().filter_map(move |thumb| {
++            let container = self.get_node(thumb.scroll_node_id);
++            if container.external_id() != Some(id) {
++                return None;
++            }
++            let point = self
++                .cumulative_root_to_node_transform(thumb.parent_node_id)?
++                .project_point2d(point)?;
++            let moved = container.offset()?.component_mul(thumb.factor);
++            let (position, start, end, offset, factor) = if thumb.is_vertical {
++                (
++                    point.y,
++                    thumb.thumb.min.y,
++                    thumb.thumb.max.y,
++                    moved.y,
++                    thumb.factor.y,
++                )
++            } else {
++                (
++                    point.x,
++                    thumb.thumb.min.x,
++                    thumb.thumb.max.x,
++                    moved.x,
++                    thumb.factor.x,
++                )
++            };
++            if factor <= 0. {
++                return None;
++            }
++            Some(PointOnScrollbar {
++                is_vertical: thumb.is_vertical,
++                is_inside: thumb.track.contains(point),
++                from_thumb_start: position - start - offset,
++                from_thumb_end: position - end - offset,
++                scroll_per_pixel: factor.recip(),
++            })
++        })
++    }
++
+     /// Get the scroll frame data of the node with the given [`ExternalScrollId`].
+     pub fn scroll_node_info(&self, id: ExternalScrollId) -> Option<&ScrollableNodeInfo> {
+         self.nodes.iter().find_map(|node| match &node.info {

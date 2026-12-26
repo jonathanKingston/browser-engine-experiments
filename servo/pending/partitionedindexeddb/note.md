@@ -1,0 +1,1 @@
+**Partition IndexedDB and `navigator.storage` by top-level site.** This includes the private file system. Same preference as `partitionedwebstorage`. Databases that a third-party frame saved before stay with the first party.

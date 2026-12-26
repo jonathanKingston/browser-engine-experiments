@@ -1,0 +1,1 @@
+**Use a `SharedArrayBuffer`, or a view on one, as an IndexedDB key.** Servo refused them, but Web IDL counts them as buffer source types. Fixes `IndexedDB/sharedarraybuffer-key.https.html` where pages are cross-origin isolated, which takes a process for each site. Send upstream.
