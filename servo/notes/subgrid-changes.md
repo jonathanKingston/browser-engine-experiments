@@ -37,6 +37,12 @@ A change of tracks now marks the subgrid's cached sizes and layout as stale and 
 
 The pin passes because a subgrid is an ordinary grid there, both before and after each change. The four that `subgridrelease` fixes are former subgrids. The two it leaves are the measured ones.
 
+### The items inside it: not fixed
+
+`subgridmeasure` keeps the box of the subgrid, but not the boxes of its items. `justify-items` on the block around the outer grid can change what that grid is measured for. Measuring lays out the items of the subgrid with provisional tracks, and that layout replaces the fragments that scripts read. If the layout of the outer grid then comes from the cache, the items stay with fragments that aren't on the page. `getBoundingClientRect()` returns an empty box at the origin for them, until something else lays them out again. They are still painted in the right place, also after a change of color, and `elementFromPoint()` finds them.
+
+[`subgrid-measured-items.html`](../bench/subgrid-measured-items.html) fails 1 of 12 checks on the series through `popupopener`. It needs text on more than one line, and doesn't happen with an ordinary nested grid. The pin passes, but has no subgrid. This was the rest of the failures on the page for [formatting contexts](in-flow-formatting-contexts.md). The explanation comes from reading the code and hasn't been tested with a fix.
+
 ## Computed alignment keywords
 
 Stage 53 made `flex-start` and `flex-end` compute to `flow-start` and `flow-end` when `layout_css_display_grid_lanes_enabled` is on, as css-align now asks. It wrote that as the conversion for `AlignFlags`. The six alignment properties hold their flags inside `ContentDistribution`, `SelfAlignment` and `ItemPlacement`. A derived conversion for a type with no parameters copies it, so the code never ran. The three types now forward to it.
