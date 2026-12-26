@@ -4495,6 +4495,22 @@ Two full runs of `avifsignature` on the Mac, both with GStreamer, libwebrtc and 
 * **Crashes:** 46 pages crash with several processes and one without, counting tentative tests. For 31, a page cleared its site data, which blocks the browser and hangs the pages after it. For 14, a response header could not be decoded in another process.
 * **Repeats:** three more runs in each mode, of 178 lost pages, counting tentative tests. Of the 75 pages lost with several processes, 27 fail every time there and pass every time in one process. The two causes above fit 23 of them. The other 48 vary, or no longer differ between the modes. Another 103 pages passed at stage 2008 and fail in both modes, and 102 of them never passed in the repeats.
 
+## Stage 3177
+
+The [serializedbodytypes report](results/full/serializedbodytypes.json.xz) records 115,025 passes out of 128,648 URLs (89.41%), up 353 from stage 2978. It uses one process for each site, GStreamer, libwebrtc and the patched SpiderMonkey, on the same Mac. One page crashes, `multiple-append-mutated-in-unload.https.html`, where 46 did before. It also hangs in one process.
+
+These counts leave out tentative tests:
+
+| Pages | URLs | Stage 2978 | Stage 3177 |
+|---|---:|---:|---:|
+| All | 123,550 | 112,849 | 113,169 |
+| Those that Chrome and Safari both pass | 94,145 | 93,758 | 93,922 |
+| `webrtc*` that both pass | 194 | 193 | 193 |
+| Media elements that both pass | 258 | 255 | 257 |
+| `webcodecs` that both pass | 123 | 97 | 97 |
+
+It gains 341 of these pages and loses 21. The last WebRTC page, `RTCPeerConnection-generateCertificate.html`, asks for an RSA key of 1,024 bits, which Servo refuses because it is no longer safe. Safari passes 377 pages that Servo doesn’t.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
