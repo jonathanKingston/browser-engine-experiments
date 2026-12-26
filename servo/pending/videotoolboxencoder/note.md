@@ -1,1 +1,0 @@
-**Encode H.264 with macOS's own encoder.** WebCodecs uses it if x264 is not installed, so nothing has to be shipped. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).
