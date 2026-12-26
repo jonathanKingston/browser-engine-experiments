@@ -11,6 +11,7 @@ A layered color font describes each glyph as a stack of ordinary outlines, one c
 | `palettemix` | Parses, computes and paints `palette-mix()` |
 | `palettemixanim` | Animates `font-palette` smoothly, through a `palette-mix()` |
 | `canvasfontpalette` | Uses the palette in canvas text. See [below](#canvas-text) |
+| `maccolorfonts` | Turns the first six on for macOS. See [below](#macos) |
 
 ## How it works
 
@@ -44,7 +45,7 @@ Gecko keeps its own `FontPalette` type and discrete animation. The property code
 
 ## What is supported
 
-| Kind of font | Page text on Linux | Canvas text |
+| Kind of font | Page text on Linux and macOS | Canvas text |
 |---|---|---|
 | `COLR` version 0 | Yes, new | Yes, as before, and palettes with `canvasfontpalette` |
 | `COLR` version 1 | Yes, new | Yes, as before, and palettes with `canvasfontpalette` |
@@ -54,7 +55,19 @@ A glyph with both versions uses version 1. `text-stroke` and `background-clip: t
 
 `::selection` changes the background but not the color of text, color glyphs or not. That was so before.
 
-macOS and Windows are not tested. The new code is turned off there, because WebRender uses the system's text drawing, which should paint the layers itself. `font-palette` parses there but has no effect.
+macOS has this from `maccolorfonts` on, see [below](#macos). Windows is not tested. The new code is turned off there, because WebRender uses the system's text drawing, which should paint the layers itself. `font-palette` parses there but has no effect.
+
+## macOS
+
+WebRender drew a font with a `COLR` table as a color font of the system, and that ignored `font-palette`. `maccolorfonts` paints the layers as on Linux, and `tech()` accepts color fonts. The system still draws the fonts with bitmaps.
+
+The patch ran on a Mac at stage 3,177, against the build without it. The run had 1,221 pages: all of `css-fonts`, `css-conditional` and the canvas text pages. 1,011 pass, up from 993:
+
+- 19 pages are won: 17 for `font-palette` and `tech()`, and `palette-values-rule-add.html` and `palette-values-rule-delete.html`.
+- `font-palette-23b.html` is lost. It passed only because palettes had no effect, and fails [on Linux too](#results).
+- `font-face-src-tech.html` passes 4 more assertions. The 4 that are left fail on Linux too.
+
+Apple Color Emoji paints the same pixels as before, on a page and on a canvas, at 24 and 80 pixels. The raw reports of this run are not in the repository. A comparison on Linux can't show the change.
 
 ## Version 1 glyphs
 
@@ -147,7 +160,7 @@ A new font size in every frame has to paint every emoji again, as it does for bi
 
 Stylo can parse `tech()`, but it was turned off for Servo, so a source with it was ignored even if the font would have worked. `fonttech` turns it on and answers for each technology:
 
-| Technology | Linux | macOS and Windows |
+| Technology | Linux, and macOS with `maccolorfonts` | Windows |
 |---|---|---|
 | `features-opentype` | Yes | Yes |
 | `variations` | With `layout_css_font_variations_enabled` | The same |

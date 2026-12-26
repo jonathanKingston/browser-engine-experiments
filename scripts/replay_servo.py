@@ -141,6 +141,17 @@ def verify(repo, revision, tree):
         raise ValueError(f"Unstaged changes in {repo}")
 
 
+def check_added_lines(repo, before, after):
+    """Refuse the whitespace errors and conflict markers that a stage adds, even if a later one
+    removes them. `git apply` doesn't look for markers."""
+    # Git loads the index, with its 200,000 files, even to compare two trees.
+    env = dict(os.environ, GIT_INDEX_FILE=str(repo.resolve() / ".git/no-index"))
+    found = subprocess.run(["git", "diff", "--check", before, after], cwd=repo, env=env, text=True,
+                           stdout=subprocess.PIPE)
+    if found.returncode:
+        raise ValueError(f"git diff --check failed in {repo.name}:\n{found.stdout}")
+
+
 def patch_bytes(pins, file, fetch_history=False):
     """Use current bytes only on a digest match; otherwise read the pinned Git history."""
     expected = pins["patch_sha256"][file]
@@ -196,8 +207,8 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
     for name in repos:
         verify(out / name, pins[name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
-        # apply --index updates only the named repositories. Check this patch's
-        # whitespace and the complete set of tree IDs at every step, without
+        # apply --index updates only the named repositories. Check the lines that
+        # this patch adds and the complete set of tree IDs at every step, without
         # rescanning all the working directories.
         for name, patch in stage["files"].items():
             if patch in historical:
@@ -205,7 +216,8 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
                                cwd=out / name, input=historical[patch], check=True)
             else:
                 git(out / name, "apply", "--index", "--whitespace=error-all", (data or DATA) / patch)
-            trees[name] = git(out / name, "write-tree")
+            before, trees[name] = trees[name], git(out / name, "write-tree")
+            check_added_lines(out / name, before, trees[name])
         if trees != expected[index]:
             raise ValueError(f"Wrong staged tree after {stage['name']}")
         print("Verified", stage["name"], flush=True)
