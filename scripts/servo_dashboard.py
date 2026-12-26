@@ -31,6 +31,7 @@ import servo_extra_results
 import servo_footprint
 import servo_interop_scores
 import servo_latest
+import servo_libraries
 import servo_media
 import servo_modes
 import servo_pageload
@@ -997,6 +998,7 @@ def build(tentative=False):
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
         "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
+        "libraries": servo_libraries.load(),
         "speed": list(timed.values()),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
