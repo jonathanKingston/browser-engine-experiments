@@ -29,6 +29,17 @@ We also recorded a chart on artificialanalysis.ai itself for 14 seconds, with th
 
 We did not run it on macOS.
 
-## What is left
+## Let a drawing finish: `svgdrawinprogress`
 
-Each change still cancels the drawing that is under way. In the second page above, the chart therefore keeps its old look until the script stops, instead of moving slowly. Letting a drawing finish before starting the next one would fix that.
+With `svglastdrawing` alone, each change still cancels the drawing under way. The heavier chart above therefore kept its old look until the script stopped. On the live page, the highlight under the pointer lagged for the same reason.
+
+`svgdrawinprogress` makes changes wait while a drawing is under way. They go into the next drawing together, so the SVG moves as fast as it can be drawn. The last change is always drawn. An element that leaves the document, or is no longer drawn, stops waiting.
+
+| Page | What we counted | `svglastdrawing` | With both |
+|---|---|---:|---:|
+| The heavier chart | Shades shown over 9 seconds | 3 | 22 |
+| The chart on artificialanalysis.ai | Changes of the highlight over 14 seconds | 2 | 15 |
+
+Neither page had a frame without bars. The heavier chart stood still for 7 frames at most.
+
+The 3,171 WPT pages give the same results again, down to each assertion. After that run we only added checks to the unit test, which isn't part of the browser. A page that hides, moves, removes and resizes SVGs in the middle of a drawing ends up the same on all three builds.
