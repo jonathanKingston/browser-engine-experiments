@@ -1,0 +1,1 @@
+**Play muted `autoplay` videos only while they are visible.** They start when they enter the viewport and pause when they leave it, as in Safari and Chrome. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

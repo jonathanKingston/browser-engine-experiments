@@ -1,0 +1,1 @@
+**Clip HTML inside an SVG group.** A `clip-path` on a `g` element had no effect on the `foreignObject` elements in it. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

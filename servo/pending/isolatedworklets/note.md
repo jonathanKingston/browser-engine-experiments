@@ -1,0 +1,1 @@
+**Let worklets share memory with their document.** A worklet is now in the agent cluster of its document, and cross-origin isolated if that is. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).
