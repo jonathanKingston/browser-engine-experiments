@@ -39,7 +39,7 @@ The 14,356 WPT pages in the directories that #139's other entries used give the 
 - `flexbox-align-self-baseline-horiz-001b.xhtml` and `flexbox-align-self-horiz-001-table.xhtml` in `css-flexbox` failed after, and `scroll-marker-focus-scroll-crash.html` in `css-overflow` timed out after. All three pass in each of 12 more runs on both builds.
 - `caption-orthogonal-margin-in-table-block-axis.html` in `css-tables` had different subtest results. It passes only some of the time on both builds: in 4 of 12 more runs before and 3 of 12 after.
 
-The failures on the check page are older. Most have an absolutely positioned box that moves with its container. Its fragment is used again and its saved overflow still includes the old position. The others are with subgrids and haven't been looked into.
+The failures on the check page are older. Most have an absolutely positioned box that moves with its container. Its fragment is used again and its saved overflow still includes the old position. The others are with subgrids that were laid out to be measured, which [`measuredlayouts`](measured-layouts.md) fixes.
 
 To see whether the check page would notice a mistake, five rules were left out one at a time. Without the comparison of `text-align`, ten more comparisons fail. The page passes the same comparisons as before without the other four:
 
