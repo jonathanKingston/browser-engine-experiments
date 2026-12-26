@@ -1,1 +1,0 @@
-**Add `preservesPitch` to media elements.** Without it, audio that plays faster also sounds higher. Media elements in a Web Audio graph also get samples at the rate of the audio context. See [the notes](../../notes/safari-gap-media.md#after-the-full-runs-of-stage-2978).

@@ -1,1 +1,0 @@
-**Scroll by clicking and dragging a scrollbar.** Servo drew scrollbars that did nothing, and a press on one went to the page below. The thumb can now be dragged, and a press on the track moves it there. An inert scroller keeps its scrollbar usable. Fixes `inert-scrollbar-hittest`. Send upstream.

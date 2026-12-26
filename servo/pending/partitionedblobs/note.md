@@ -1,1 +1,0 @@
-**Partition `blob:` URLs by top-level site.** A `blob:` URL can only be fetched, framed or revoked in the partition that made it, as File API says. A page can open one from another site, but without an opener, as HTML says. Fixes the four `FileAPI/BlobURL/cross-partition` pages. Same preference as `partitionedwebstorage`, except for the opener.
