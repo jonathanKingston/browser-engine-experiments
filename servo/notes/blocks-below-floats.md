@@ -215,11 +215,11 @@ The check page has 30 more kinds of page. It also makes several changes in a row
 
 | Check | Result |
 |---|---|
-| Check page | Still running. |
-| Check page in the checking build | Still running. |
+| Check page | All 41,185 comparisons are equal, before and after. Six rounds of one seed. |
+| Check page in the checking build | Three seeds with six rounds: 728,353 skipped layouts compared. None differ, and the page passes. Longer runs compared another 1,180,521 before they ran out of time, and none of those differ. |
 | `servo_fuzz.py --relayout`, 3,600 pages | The same six fail before and after: `typed-21007`, `canvas-21024`, `edit-21054`, `idb-21150`, `mixed-21224` and `canvas-21397`. |
 | The same pages in the checking build | 9,408 skipped layouts compared. None differ, and the same six pages fail. |
-| Other pages that compare layouts | Still running. |
+| Other pages that compare layouts | `append-children.html` and `block-changes.html` pass. In `moved-overflow.html` the "vertical" case fails before and after. |
 
 Of the 14,356 WPT pages above, five differ. These are their failures in 12 more runs on each build:
 
@@ -260,7 +260,7 @@ In the last two rows the float of the section before pushes each section down, s
 
 No change is clearly slower without `clear`, for the pages without floats, with one at the top, beside all sections or in each, and with sections that are formatting contexts. Peak memory doesn't change clearly. Building all boxes of 2,000 sections again shows no clear difference, apart from sections that clear a float: 107 ms instead of 110 (1.02, 1.01–1.03).
 
-Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.939 to 1.11. `TodoMVC-JavaScript-ES6-Webpack` was slower beyond its interval and is being repeated.
+Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.939 to 1.11. `TodoMVC-JavaScript-ES6-Webpack` was slower beyond its interval (0.968, 0.93–0.98). In 24 more pairs it is not (0.999, 0.994–1.01).
 
 ## What is left
 
