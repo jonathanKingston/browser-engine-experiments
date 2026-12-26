@@ -441,6 +441,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(len({check["name"] for check in checks}), len(checks))
         self.assertEqual([checks[0][key] for key in ("passed", "urls")], [latest["priority"], totals["priority"]])
         named = {check["name"]: check for check in checks}
+        extensions = named["WebExtensions"]
+        self.assertEqual(extensions["state"], "absent")
+        self.assertTrue(extensions["link"].endswith("/servo/notes/webextensions.md"))
+        self.assertFalse({"urls", "count", "seconds", "score", "value", "expected"} & extensions.keys())
+        self.assertIn("Passwords and autofill", named)
         self.assertEqual(named["Acid3 score"]["value"], "100 of 100")
         self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [2, 2])
         for check in checks:
