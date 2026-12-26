@@ -1,0 +1,1 @@
+**Replace an image request that is out of date.** When the environment changed, `currentSrc` kept the old URL of an image that cannot load. A later [update](https://html.spec.whatwg.org/multipage/#update-the-image-data) for another URL then fetched it, but left the previous pending request in place. Step 16 aborts that request. Drop when upstream does the same.
