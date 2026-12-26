@@ -35,6 +35,28 @@ The first move takes over half a second either way. In stage one, drawing the SV
 
 The slowest case we know is many elements that each need a document. The first list for an SVG with 1,000 `use` elements takes 208 ms. After that, changing a shape next to them takes about 2 ms. If the element that all of them refer to changes, they are all made again.
 
+## Animated opacity and transforms (`svgkeptdrawings`)
+
+The home page of artificialanalysis.ai has a background of eight `use` elements with masks that fade in and out. Direct drawing handled it, but made all eight again for every frame. Four things were in the way:
+
+- An animation makes a new style for every frame, and any new style meant a new drawing. Now only a difference in the values counts, and not in the opacity or transform of the element itself.
+- Every frame of a CSS animation also gave the element a new version, as if its content had changed.
+- The shapes are in another `svg` element of the page, where the check for changes didn't look.
+- The background is in a link, so its styles have a second one for visited links. That one is compared too.
+
+Script time to update the background for a frame, on Linux with a quick build:
+
+| Page | Before | After |
+|---|---:|---:|
+| The live page | 3.1 ms | 0.2 ms |
+| Only the background, in a test page | 3.6 ms | 0.13 ms |
+
+On this machine the live page doesn't use less of the processor. It draws about 38 frames a second instead of 22, and most of the time goes to drawing in software. We did not measure it on macOS.
+
+The renderer also warned that it can't parse `transform: none`, about 300 times a second on that page. It now accepts it. The drawings were right before too.
+
+The 3,171 SVG pages and 1,198 pages for animations, scroll animations, highlights and live collections give the same results as before, apart from `svg-with-outline.html`, which varies on every build. This was built at stage 3,184 with the SVG entries up to `svgdirectdrawing`. The patches apply to stage 3,211, but we did not build that.
+
 ## Memory
 
 Each change to an SVG that becomes one image can leave an image behind, which `svgabandonedimages` fixes. Drawing the elements directly doesn't have that problem. This is the memory of the process that holds the page, on Linux:
