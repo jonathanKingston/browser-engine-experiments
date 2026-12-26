@@ -168,6 +168,19 @@ def stop_process_group(process):
     process.wait()
 
 
+class BrowserStartupError(RuntimeError):
+    def __init__(self, phase, error, output, cleanup_error=None, profile=None):
+        self.panics = [line for line in output.splitlines() if PANIC.match(line)]
+        self.cleanup_error = cleanup_error
+        message = f"{phase}: {type(error).__name__}: {error}"
+        if cleanup_error is not None:
+            message += (f"; process cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}"
+                        f"; retained profile: {profile}")
+        if output:
+            message += "\nStartup output (last 8192 characters):\n" + output[-8192:]
+        super().__init__(message)
+
+
 class Browser:
     """A WebDriver session in its own process."""
     def __init__(self, binary, mode, server_port, prefs=()):
@@ -176,28 +189,54 @@ class Browser:
         self.had_content_processes = False
         self.origins = [f"http://{site}:{server_port}" for site in SITES]
         self.profile = Path(tempfile.mkdtemp())
-        hosts = self.profile / "hosts"
-        hosts.write_text("".join(f"127.0.0.1 {site}\n" for site in SITES))
-        env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
-        env["HOST_FILE"] = str(hosts)
-        engine = Path(binary).resolve().parents[2]
-        flags = ["--force-ipc"] if mode == "ipc" else process_flags(binary, self.multiprocess)
-        command = [binary, f"--webdriver={self.port}", "--headless", "--temporary-storage",
-                   "--enable-experimental-web-platform-features", *flags,
-                   "--prefs-file", str(engine / "resources/wpt-prefs.json"),
-                   *(f"--pref={pref}" for pref in (*PREFS, *prefs)), "about:blank"]
-        self.log = open(self.profile / "log", "w+")
-        self.process = subprocess.Popen(command, cwd=engine, env=env,
-                                        stdout=self.log, stderr=self.log, start_new_session=True)
-        for _ in range(100):
+        self.process = self.log = self.session = None
+        phase = "process launch"
+        try:
+            hosts = self.profile / "hosts"
+            hosts.write_text("".join(f"127.0.0.1 {site}\n" for site in SITES))
+            env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
+            env["HOST_FILE"] = str(hosts)
+            engine = Path(binary).resolve().parents[2]
+            flags = ["--force-ipc"] if mode == "ipc" else process_flags(binary, self.multiprocess)
+            command = [binary, f"--webdriver={self.port}", "--headless", "--temporary-storage",
+                       "--enable-experimental-web-platform-features", *flags,
+                       "--prefs-file", str(engine / "resources/wpt-prefs.json"),
+                       *(f"--pref={pref}" for pref in (*PREFS, *prefs)), "about:blank"]
+            self.log = open(self.profile / "log", "w+")
+            self.process = subprocess.Popen(command, cwd=engine, env=env,
+                                            stdout=self.log, stderr=self.log, start_new_session=True)
+            phase = "WebDriver status"
+            for attempt in range(100):
+                try:
+                    self.command("GET", "/status")
+                    break
+                except OSError:
+                    if attempt == 99:
+                        raise
+                    time.sleep(0.2)
+            phase = "WebDriver session"
+            self.session = "/session/" + self.command(
+                "POST", "/session", {"capabilities": {"alwaysMatch": {}}})["sessionId"]
+            phase = "initial window"
+            self.first = self.run("GET", "/window")
+        except BaseException as error:
             try:
-                self.command("GET", "/status")
-                break
-            except OSError:
-                time.sleep(0.2)
-        self.session = "/session/" + self.command(
-            "POST", "/session", {"capabilities": {"alwaysMatch": {}}})["sessionId"]
-        self.first = self.run("GET", "/window")
+                output = self._stop()
+            except Exception as cleanup_error:
+                try:
+                    output = self._read_log()
+                except Exception as log_error:
+                    output = f"Could not read startup output: {log_error}"
+                if self.log is not None:
+                    try:
+                        self.log.close()
+                    except Exception as close_error:
+                        output += f"\nCould not close startup log: {close_error}"
+                raise BrowserStartupError(phase, error, output, cleanup_error,
+                                          self.profile) from cleanup_error
+            if not isinstance(error, Exception):
+                raise
+            raise BrowserStartupError(phase, error, output) from error
 
     def command(self, method, path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=LIMIT)
@@ -269,12 +308,24 @@ class Browser:
             self.command("DELETE", self.session)
         except (OSError, RuntimeError, AttributeError):
             pass
-        stop_process_group(self.process)
+        output = self._stop()
+        return [line for line in output.splitlines() if PANIC.match(line)]
+
+    def _read_log(self):
+        if self.log is None:
+            return ""
+        self.log.flush()
         self.log.seek(0)
-        panics = [line for line in self.log.read().splitlines() if PANIC.match(line)]
-        self.log.close()
+        return self.log.read()
+
+    def _stop(self):
+        if self.process is not None:
+            stop_process_group(self.process)
+        output = self._read_log()
+        if self.log is not None:
+            self.log.close()
         shutil.rmtree(self.profile, ignore_errors=True)
-        return panics
+        return output
 
 
 CASES = {}
@@ -897,6 +948,7 @@ def judge(name, mode, outcome):
 
 def run_case(binary, mode, port, name, prefs):
     browser = None
+    panics = []
     try:
         browser = Browser(binary, mode, port, prefs)
         result = CASES[name][0](browser)
@@ -904,8 +956,13 @@ def run_case(binary, mode, port, name, prefs):
         if mode == "multi" and not browser.had_content_processes:
             result = "No content process ran"
     except Exception as error:
+        if isinstance(error, BrowserStartupError):
+            if error.cleanup_error is not None:
+                raise  # A possibly live owned process must stop the run, not just fail this case.
+            panics = error.panics
         result = f"{type(error).__name__}: {error}"
-    panics = browser.close() if browser else []
+    if browser:
+        panics = browser.close()
     return {"result": result, "panics": panics}
 
 
