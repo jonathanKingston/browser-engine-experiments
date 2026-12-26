@@ -564,15 +564,19 @@ def browser_name(browser, version):
 
 
 def speed(name, history, index):
-    """Every run of a benchmark by stage, and the newest one's times for each test beside unpatched Servo's."""
+    """Every run of a benchmark by stage, and the newest one's times for each test beside another browser's.
+
+    That is unpatched Servo, or Safari if unpatched Servo is missing from a run. It can't load JetStream on the Mac."""
+    other = "base" if all("base" in run["results"] for run in history["runs"]) else "safari"
+    unequal = UNEQUAL if other == "base" else set()
     runs = []
     for run, before in zip(history["runs"], [None, *history["runs"]]):
         results = run["results"]
         rounds = range(len(results["series"]["scores"]))
-        shared = [name for name in results["series"]["ms"] if name not in UNEQUAL and name in results["base"]["ms"]]
+        shared = [name for name in results["series"]["ms"] if name not in unequal and name in results[other]["ms"]]
 
         def typical(browser):
-            """The geometric mean of the suites that both builds run in full, for each round."""
+            """The geometric mean of the suites that both browsers run in full, for each round."""
             times = results[browser]["ms"]
             return [math.exp(statistics.fmean(math.log(times[name][number]) for name in shared))
                     if results[browser]["scores"][number] else None for number in rounds]
@@ -580,11 +584,10 @@ def speed(name, history, index):
         row = {"stage": run["stage"], "number": index[run["stage"]], "date": run["date"], "machine": run["machine"],
                "servo": full_revision(run["stage"]),
                "browsers": {browser: browser_name(browser, run["browsers"][browser]) for browser in MAJOR if browser in results},
-               "against": paired(typical("series"), typical("base")),
+               "against": paired(typical("series"), typical(other)),
                **{browser: {"score": statistics.median(found), "low": min(found), "high": max(found), "rounds": len(found)}
-                  # A score without every test can't stand beside the others.
                   for browser, result in results.items()
-                  if not result.get("skipped") and (found := [score for score in result["scores"] if score])}}
+                  if (found := [score for score in result["scores"] if score])}}
         # Times from another machine don't show what the patches changed.
         if before and before["machine"] == run["machine"]:
             row.update(speed_changes(run, before))
@@ -593,10 +596,10 @@ def speed(name, history, index):
     suites = []
     for test in shared:
         times = {browser: result["ms"][test] for browser, result in newest.items() if test in result["ms"]}
-        ratio = paired(times["series"], times["base"])
+        ratio = paired(times["series"], times[other])
         suites.append({"name": test, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
                        "ms": {browser: statistics.median(time for time in found if time) for browser, found in times.items()}})
-    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "runs": runs,
+    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "against": other, "runs": runs,
             "note": REPOSITORY + "servo/notes/speedometer-history.md",
             "left_out": sorted(newest["series"]["ms"].keys() - set(shared)),
             "suites": sorted(suites, key=lambda row: (-row["ratio"], row["name"]))}
@@ -606,7 +609,7 @@ def speed_measure(timed):
     """The newest score of a benchmark, beside the other browsers' on the same machine."""
     newest = timed["runs"][-1]
     when = datetime.fromisoformat(newest["date"])
-    base = f"scores {newest['base']['score']:.1f}" if "base" in newest else "has no score, because it does not finish every test"
+    base = f"scores {newest['base']['score']:.1f}" if "base" in newest else "can't load the benchmark there"
     return {"score": newest["series"]["score"],
             "scores": {browser: newest[browser]["score"] for browser in MAJOR if browser in newest},
             "note": f"Higher is better. The median of {newest['series']['rounds']} runs at stage {newest['number']:,}. "
