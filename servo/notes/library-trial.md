@@ -285,7 +285,7 @@ These still differ from Chromium:
 
 ## Dashboard run
 
-On 26 December 2026 the [saved run](../libraries/series.json) at [stage 3044](https://github.com/jonathanKingston/browser-engine-experiments/tree/f8d8d8e821173a2bf168b0660a930dd43765f47c), `stacklimitrace`, passed every step on the first try in React (41/41), Vue (38/38), Svelte (38/38), Angular (38/38) and jQuery (34/34). A second run on the same binary produced an identical step log. Chromium 156 passed each step in a separate run.
+On 26 December 2026 the [saved run](../libraries/series.json) at [stage 3054](https://github.com/jonathanKingston/browser-engine-experiments/tree/2030baf472897980b8bccf15f9bc8ac7de22c1fc), `quietprocessexit`, passed every step on the first try in React (41/41), Vue (38/38), Svelte (38/38), Angular (38/38) and jQuery (34/34). A second run on the same binary produced an identical step log. Chromium 156 passed each step in a separate run.
 
 The eight [SVG patches](#shapes-inside-svg) are stages 1867–1874 in this series. The harness checks the width of the circle with `getBBox()` and `getBoundingClientRect()`. Separately, we measured the painted circle in WebDriver screenshots at one device pixel per CSS pixel. Clicking `#more-cols` grew both diameters from 20 to 30 pixels in every app. At 12 pixels to the right of centre, white turned black and `elementFromPoint()` now found `#circle`. These checks add no steps to the totals.
 
@@ -296,7 +296,7 @@ python3 scripts/servo_dashboard.py --out .runs/servo-dashboard
 
 Use a dedicated output directory. The first command builds the five production apps from their lockfiles, verifies the pinned trees, builds Servo and calls `servo/libraries/run.py` once. The apps use a loopback server. Servo runs headless with experimental features, the default process mode, the RTC backend and dummy media.
 
-The detailed log stays in `library-steps.json` in the output directory. Without `--save`, the summary stays there too. With it, the command replaces `servo/libraries/series.json` for the dashboard. Each row gives the app, step, tries and failures. A step that passes immediately runs once. An initial failure gets two retries in fresh browsers. Three failures count as failed, one or two as flaky. Missing steps stay unmeasured. The original trial and the SVG patch comparisons contribute no steps to this run.
+The detailed log stays in `library-steps.json` in the output directory. Without `--save`, the summary stays there too. With it, the command replaces `servo/libraries/series.json` for the dashboard. Each row gives the app, step, tries and failures. A step that passes immediately runs once. An initial failure gets two retries in fresh browsers. Three failures count as failed, one or two as flaky. Missing steps stay unmeasured. If the pinned trees differ from the saved run, the dashboard shows the measured stage and marks the checked-out series unmeasured. The original trial and the SVG patch comparisons contribute no steps to this run.
 
 ## Run it again
 
