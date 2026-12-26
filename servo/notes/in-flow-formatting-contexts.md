@@ -1,6 +1,6 @@
 # Keeping blocks that are formatting contexts
 
-`inflowcontexts` is another part of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139). An ordinary block keeps its last layout if nothing in it changed. A block with `display: flow-root`, `overflow: hidden`, `flex` or `grid` only kept its contents. Its own sizes and margins were worked out again after every change on the page, and it got a new fragment. That also drops the overflow and the part of the stacking context tree that were saved for the old fragment. With 8,000 such sections, a small change takes about five times as long as with ordinary blocks.
+`inflowcontexts` is another part of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139). An ordinary block keeps its last layout if nothing in it changed. A block with `display: flow-root`, `overflow: hidden`, `flex` or `grid` only kept its contents. Its own sizes and margins were worked out again after every change on the page, and it got a new fragment. That also drops the overflow and the part of the stacking context tree that were saved for the old fragment. With 8,000 such sections, a small change takes three to six times as long as with ordinary blocks.
 
 The box is now saved next to its contents and used again.
 
@@ -20,3 +20,34 @@ The box is now saved next to its contents and used again.
 | A fieldset with a legend, and the legend | Laid out again. The legend has a height from its last layout. |
 | Replaced elements, tables and subgrids | Laid out again. |
 | Changes that keep fragments, such as a new color or transform, and only repair the current ones | A saved box is forgotten before the box is laid out in any other way, for example beside a float. So the saved one is always the current one. |
+
+## Checks
+
+Before is the series through `svgusecustompaint` with `blockswithfloats`.
+
+| Check | Result |
+|---|---|
+| Screenshots of the check page after changes | 1,000 pages look the same as when only the last state is painted, on both builds. |
+| `servo_fuzz.py --relayout`, 3,600 pages | The same six fail before and after: `layout-18041`, `typed-18061`, `canvas-18086`, `canvas-18212`, `canvas-18322` and `mathml-18394`. |
+| `blocks-below-floats.html`, `append-children.html` and `block-changes.html` | All pass. |
+
+The 14,356 WPT pages in the directories that #139's other entries used give the same results, apart from four:
+
+- `flexbox-align-self-baseline-horiz-001b.xhtml` and `flexbox-align-self-horiz-001-table.xhtml` in `css-flexbox` failed after, and `scroll-marker-focus-scroll-crash.html` in `css-overflow` timed out after. All three pass in each of 12 more runs on both builds.
+- `caption-orthogonal-margin-in-table-block-axis.html` in `css-tables` had different subtest results. It passes only some of the time on both builds: in 4 of 12 more runs before and 3 of 12 after.
+
+## Timings
+
+Medians in ms over eight paired rounds, for 8,000 sections with `display: flow-root`. The interval is for before/after. The [results](../bench/compare/inflowcontexts) have every round.
+
+| Change | Before | After | Ratio (95% interval) |
+|---|---:|---:|---|
+| Append a section | 14.2 | 6.79 | 1.99 (1.79–3.06) |
+| Change the last text | 11.8 | 2.96 | 4.1 (3.5–5.26) |
+| Change a padding | 13.5 | 5.45 | 2.65 (2.14–3) |
+
+No change on the pages with other sections is clearly slower or faster, but the intervals are wide: several reach 0.65, and changing the last text with a float beside all sections reaches 1.78. Building all boxes again takes about the same time, with and without formatting contexts.
+
+The first load of the page for that, which is almost empty until the timings start, took longer after: 66.5 ms instead of 61.1 (0.938, 0.831–0.988) with formatting contexts and 67.3 instead of 60.4 (0.927, 0.832–1.01) without. Nothing on it uses this entry at that point. It is being measured again with more rounds.
+
+Speedometer 3 over five rounds has a geometric mean of 1.005 for before/after across 32 suites, which range from 0.91 to 1.115. No suite is slower beyond its interval.
