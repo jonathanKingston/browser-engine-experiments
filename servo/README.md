@@ -3701,9 +3701,9 @@ A resolved patch replaces the merge for its stage. It must apply to the new tree
 
 ### Rebase in progress
 
-No rebase is in progress. The last one ended with the [move to `158dd1a988`](notes/rebase-158dd1a988.md).
+[The nightly job](#run-it-each-night) keeps work in its own clone until it opens an upgrade pull request. [The rebase history](rebases.json) lists completed moves and their comparisons.
 
-While one is, `rebase/target.json` names the Servo and WPT revisions that the series is being moved to, and `rebase/patches` holds the stages resolved against them. For a patched crate that Servo has moved to another version, the target also gives its revision, version and checksum. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
+For a manual rebase, `rebase/target.json` names the Servo and WPT revisions that the series is being moved to, and `rebase/patches` holds the stages resolved against them. For a patched crate that Servo has moved to another version, the target also gives its revision, version and checksum. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
 
 To resolve the stop, check out the refreshed series and apply the conflicting stage to the working trees. Use `-stylo.patch` in the Stylo checkout when the stage has one.
 
@@ -3772,13 +3772,22 @@ The command's work is judged afterwards, whatever it reports:
 
 A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
 
-`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge.
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so another invocation waits for the last draft to merge.
 
 ### Run it each night
 
-[`scripts/servo_rebase_nightly.sh`](../scripts/servo_rebase_nightly.sh) is one night's run on a machine with a local model. It pulls `main` and starts `muse-inference`, unless a server already answers on its port. It then runs the runner with `--chat` and `--pull-request` at low priority, and stops the server if it started it. A stop that the model resolves becomes a draft pull request. A stop it cannot resolve leaves a line in `.runs/servo-resolve/trials.jsonl` and nothing else. While no rebase is in progress it prints that and stops before starting the model. Committing a `rebase/target.json` to `main` is what starts the next one.
+[The nightly job](../scripts/servo_rebase_nightly.sh) fast-forwards a dedicated clone of this repository and runs [the rebase](../scripts/servo_rebase.py) at low priority. It picks the tip of Servo main, follows the Stylo revision in its lockfile and keeps the WPT pin. It does nothing when Servo is current or a manual `servo/rebase/target.json` exists on main. The separate [drift workflow](../.github/workflows/servo-drift.yml) still reports daily without writing to the repository.
 
-Give it a clone that nothing else uses, because the runner switches branches there. On a Mac:
+1. Replay the series. Start the local model at the first eligible conflict, check each answer as above and carry on from the last accepted stage. When applying a patch leaves the tree identical, drop that diff and keep the measured stage. A conflict involving another crate, an unsupported dependency move or an answer that fails the checks stops the run.
+2. [Build and test](../scripts/servo_rebase_validate.py) both revisions with and without the patches. Run the affected URLs and include each resolved stage's saved comparison, at its own boundaries too. If no URL was affected, use the last comparison. Repeat any losses in isolation. A lost pass, a new crash, timeout or error, or incomplete results stop publication even if the repeat passes.
+3. [Archive the measured sources](../scripts/servo_rebase_record.py), install the refreshed series and regenerate the score and comparison tables in a disposable checkout. Save the tested commit at `refs/servo-rebase/validated`.
+4. With `--publish`, push one `rebase/servo-REVISION-PINS` branch and open a pull request against main. Ask GitHub to auto-merge that commit after the required checks pass. The job checks for the GitHub Actions `ci-ok` rule, refuses a changed head and leaves a closed pull request closed. It never pushes to main.
+
+Run `python3 scripts/servo_rebase.py` directly to stop after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and request auto-merge, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
+
+The job keeps its target, accepted patches, notes and `trials.jsonl` in `.runs/servo-rebase`. See `drift/affected.txt` for the selection and `validation/reports-*/` for the measurements and any `losses.json`. A retry uses the same target while the pins are unchanged. It can finish opening or queuing a tested PR without rebuilding. To set aside a blocked attempt, move that directory elsewhere while the job is idle. Check for an existing PR before starting another attempt.
+
+Give it a clean clone on main that nothing else uses. On a Mac:
 
 * Keep the clone on the internal disk. A launchd job cannot read an external disk until the user allows it in Privacy settings.
 * Two files in this repository have names that differ only by case. On a disk that ignores case, leave them out, or the tree is never clean:
@@ -3816,15 +3825,15 @@ A launchd agent in `~/Library/LaunchAgents` then runs the script from that clone
 
 `launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once now. Run it once that way before trusting the schedule: a launchd job starts with a bare path and none of a terminal's settings.
 
-The job does one stop a night and then waits. While a stage's `rebase/STAGE` branch exists and `main` lacks its patch, later nights skip it. Merge the draft to move on. To have a stage tried again, close its draft and delete the branch.
+### Check a manual resolution
 
-The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
+For a manual rebase, `servo_resolve.py --pull-request` still opens one draft at a time. Merge the draft to move on, or close it and delete the branch before retrying that stage.
 
 Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
 
 The runner is not the machine that saved the comparisons, and it differs from them on a few pages whatever the series. [Pages the hosted runner decides differently](notes/hosted-runner-differences.md) lists the ones with a known cause, by pair. Before blaming a resolution for a page, build the same stage without rebase mode and see whether the runner differs there too. Each build keeps its raw logs, which hold the screenshots of the reftests that failed. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
-### Finish a rebase
+### Finish a manual rebase
 
 1. Run the pages in `affected.txt` on both patched builds. Repeat each loss and find its cause.
 2. Run a selection on four builds: both revisions, with and without the series. Save it as the report that [rebases.json](rebases.json) names.

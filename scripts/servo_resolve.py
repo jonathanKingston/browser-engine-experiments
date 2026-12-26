@@ -336,6 +336,110 @@ def publish(names, revisions, body):
         git(ROOT, "switch", "-")
 
 
+def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed=False):
+    """Resolve up to the requested stops and return the last accepted survey."""
+    stages = PINS["patches"]
+    checkout, series = out / "checkout", out / "drift/series"
+    accepted = rebase / "patches"
+    # judge() already replays the entire series to check each candidate. On success
+    # that replay is the starting point for the next stop, including its affected URLs.
+    current = candidate_result = None
+
+    def replay_candidate(drift, target, patches):
+        nonlocal candidate_result
+        candidate_result = survey(drift, target, patches)
+        return candidate_result
+
+    done = []
+    failures = []
+    for _ in range(args.stops):
+        if current is None:
+            current = survey(out / "drift", dict(revisions), accepted)
+        report, _ = current
+        found = stopped(report, stages)
+        if not found:
+            print("The series is carried in full.")
+            break
+        stage, entry = found
+        position = report["series"]["stages"] + 1
+        if drop_landed and entry["result"] == "landed":
+            # Git found exactly the same tree with and without these diffs. Keep the
+            # measured stage, and have validation run its original pair before publishing.
+            accepted.mkdir(parents=True, exist_ok=True)
+            for name in entry["files"]:
+                file = stage["files"][name]
+                raw = read_patch(file)
+                (accepted / Path(file).name).write_bytes(raw[:raw.index(b"diff --git")])
+            with (rebase / "notes.md").open("a") as stream:
+                stream.write(f"\n## {stage['name']}\n\nDropped the patch for {', '.join(entry['files'])}. "
+                             "Applying it to the refreshed series left the tree unchanged.\n")
+            current = None
+            continue
+        reason = blocked(stage, entry, series)
+        if reason:
+            print(f"{stage['name']} needs a person: {reason}.")
+            break
+        if args.pull_request and git(ROOT, "ls-remote", "--heads", "origin", branch(stage["name"])):
+            print(f"{stage['name']} already has the branch {branch(stage['name'])}.")
+            break
+        pins = open_stage(checkout, series, stage, ready=args.check and (
+            lambda pins: baseline(checkout, pins, stage["name"])))
+        (checkout / "upstream.diff").write_bytes(
+            upstream_diff(out / "drift", stage, PINS, report["upstream"]))
+        text = brief(stage, entry, position, report["upstream"], stage_note(position),
+                     later_stages(stage, stages, patched_files()), args.check)
+        if ensure_server and not done:
+            ensure_server()
+        started, history = time.monotonic(), []
+        for number in range(1, args.attempts + 1):
+            print(f"{stage['name']}: attempt {number:,}", flush=True)
+            candidate, saved, failures = attempt(out, checkout, stage, pins, text,
+                                                 conflicts(report), revisions, args,
+                                                 accepted, replay_candidate)
+            history.append([failure.split("\n")[0] for failure in failures])
+            if not failures:
+                break
+            print("\n\n".join(failures), flush=True)
+            text += ("\n## The last attempt failed\n\n" + "\n\n".join(failures) +
+                     "\n\nThe working trees are as you left them. Fix these.\n")
+        seconds = time.monotonic() - started
+        record(out, stage["name"], args, history, seconds)
+        if failures:
+            print(f"{stage['name']} is not resolved. The checkout is in {checkout}.")
+            break
+        note = accept(candidate, saved, checkout, stage, rebase)
+        current = candidate_result
+        done.append((stage["name"], f"Attempts: {len(history):,}. Minutes: {seconds / 60:.1f}."
+                                    f"\n\n{note}"))
+        print(f"Resolved {stage['name']}: {', '.join(saved)}" +
+              ". Nothing has compiled it" * (not args.check), flush=True)
+    return done, failures, current
+
+
+def resolve_all(out, revisions, rebase, *, chat, model, attempts=2, minutes=60, ensure_server=None):
+    """Resume the checked resolutions in rebase. Return a complete survey or raise.
+
+    The caller owns the directories and the lock. Never push a branch or skip a check.
+    """
+    if not chat or attempts < 1 or minutes < 1:
+        raise ValueError("A chat server and positive attempt and minute limits are required")
+    agent, env = command(chat=chat, model=model)
+    stages = PINS["patches"]
+    args = argparse.Namespace(chat=chat, model=model, agent=agent, env=env, attempts=attempts,
+                              minutes=minutes, check=True, pull_request=False, stops=len(stages) + 1)
+    try:
+        _, failures, current = resolve_stages(out, revisions, rebase, args, ensure_server,
+                                               drop_landed=True)
+    except SystemExit as error:
+        raise ValueError(str(error)) from error
+    found = stopped(current[0], stages)
+    if found:
+        stage, entry = found
+        reason = "\n".join(failures) or blocked(stage, entry, out / "drift/series")
+        raise ValueError(f"{stage['name']} is not resolved: {reason or 'incomplete series'}")
+    return current
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True,
@@ -376,56 +480,10 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error(f"Another run is using {out}")
-    checkout, series = out / "checkout", out / "drift/series"
     if args.pull_request and git(ROOT, "status", "--porcelain"):
         parser.error("--pull-request needs a clean working tree")
     revisions = rebase_target()
-    stages = PINS["patches"]
-    done = []
-    failures = []
-    for _ in range(args.stops):
-        report, _ = survey(out / "drift", dict(revisions), REBASE / "patches")
-        found = stopped(report, stages)
-        if not found:
-            print("The series is carried in full.")
-            break
-        stage, entry = found
-        position = report["series"]["stages"] + 1
-        reason = blocked(stage, entry, series)
-        if reason:
-            print(f"{stage['name']} needs a person: {reason}.")
-            break
-        if args.pull_request and git(ROOT, "ls-remote", "--heads", "origin", branch(stage["name"])):
-            print(f"{stage['name']} already has the branch {branch(stage['name'])}.")
-            break
-        pins = open_stage(checkout, series, stage, ready=args.check and (
-            lambda pins: baseline(checkout, pins, stage["name"])))
-        (checkout / "upstream.diff").write_bytes(
-            upstream_diff(out / "drift", stage, PINS, report["upstream"]))
-        text = brief(stage, entry, position, report["upstream"], stage_note(position),
-                     later_stages(stage, stages, patched_files()), args.check)
-        started, history = time.monotonic(), []
-        for number in range(1, args.attempts + 1):
-            print(f"{stage['name']}: attempt {number:,}", flush=True)
-            candidate, saved, failures = attempt(out, checkout, stage, pins, text,
-                                                 conflicts(report), revisions, args,
-                                                 REBASE / "patches")
-            history.append([failure.split("\n")[0] for failure in failures])
-            if not failures:
-                break
-            print("\n\n".join(failures), flush=True)
-            text += ("\n## The last attempt failed\n\n" + "\n\n".join(failures) +
-                     "\n\nThe working trees are as you left them. Fix these.\n")
-        seconds = time.monotonic() - started
-        record(out, stage["name"], args, history, seconds)
-        if failures:
-            print(f"{stage['name']} is not resolved. The checkout is in {checkout}.")
-            break
-        note = accept(candidate, saved, checkout, stage)
-        done.append((stage["name"], f"Attempts: {len(history):,}. Minutes: {seconds / 60:.1f}."
-                                    f"\n\n{note}"))
-        print(f"Resolved {stage['name']}: {', '.join(saved)}" +
-              ". Nothing has compiled it" * (not args.check), flush=True)
+    done, failures, _ = resolve_stages(out, revisions, REBASE, args)
     if done and args.pull_request:
         checked = ("applies after the series, leaves no more later stages failing, is formatted" +
                    " and type-checks" * args.check)
