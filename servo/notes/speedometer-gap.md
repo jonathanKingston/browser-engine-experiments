@@ -96,6 +96,29 @@ The five later ones:
 
 `unfetchedparses` leaves out a log message for each `DOMParser` call, 2% of ES5. `asciiscripts` finds the script of ASCII characters at once, 3% of TipTap. Both shares are from the profile.
 
+## Charts with direct SVG drawing (`svgdirectspeed`)
+
+[Direct SVG drawing](svg-direct-drawing.md) (stage 3,210) makes the six suites with a to-do list and a sidebar of icons 5 to 19% faster on Linux. The two suites with SVG charts got slower. Medians in ms, 4 runs of 5 iterations:
+
+| | Before direct drawing (3,192) | With it (3,211) | With `svgdirectspeed` |
+|---|---:|---:|---:|
+| observable-plot | 126 | 189 | 151 |
+| React-Stockcharts | 220 | 269 | 252 |
+
+Labels and shapes are now laid out and drawn on the page's own thread, inside the timed part. Three costs were avoidable:
+
+* usvg parsed the font again for each text label. Its `FontData` now keeps the parsed font, and all labels share it.
+* Each shape's path was written out as text to compare it with the last one. The shapes are now compared directly.
+* Layers of clipped groups were blended with tiny-skia's general pipeline. Layers without opacity now use whole numbers. Layers with opacity still use tiny-skia: our own version rounded 184 edge pixels of `marker-009.svg` in another way, and the page failed.
+
+A warning that usvg logged for each label took another 3 to 4%; [`svgkeptdrawings`](svg-direct-drawing.md#animated-opacity-and-transforms-svgkeptdrawings) fixes it. Most of what remains used to happen after the timed part. We did not move the drawing to another thread, because a scroll frame could then show a chart blank until its images arrive.
+
+## Changes that only repaint (`paintonlystyles`)
+
+Stylo asked for a new layout when a `border-*-color`, `box-shadow`, `transition-*` or `animation-*` value changed. None of them moves anything, so a repaint is enough. Borders of collapsed tables are the exception, and Stylo already handles those separately. Ticking a checkbox also threw its box away, although only its style changes.
+
+Over ten suites, with 3 runs of 5 iterations, this takes 4% less time. Ticking the to-dos takes 10 to 22% less in most of them.
+
 ## Checks
 
 * 12,006 WPT pages about markup, forms, the DOM, custom elements, fonts, text, painting, positions and transforms give the same results, apart from seven. All seven vary between runs without the entries too, or pass on both builds when repeated five times: `at-font-face-font-matching.html`, `hide-before-reveal.html` and `select-appearance-button-after-option.html` are the ones that lost something in the single run.
@@ -137,6 +160,7 @@ Smaller ones that were found but not changed:
 * Moving nodes out of a fragment runs the removal steps for each of them, about 6% of the jQuery suite.
 * The page's thread waits for other threads and processes in 3.6% of the scored time, and loses its core to them in another 0.9%. The largest single wait is for a message from another process, 1.1%.
 * `canvascurves` splits curves into lines in a way that takes a quarter of the canvas thread in chartjs. A simpler formula with the same precision saves 30% of the thread's time, but the suite takes as long as before, because the page doesn't wait for that thread.
-* Inline SVG is serialized and parsed again after each change, 13% of observable-plot.
+* Text labels in SVG are still copied, written out as markup and parsed again after each change.
+* observable-plot and React-Stockcharts are slower than in Servo without our patches, on a Mac at stage 3,192 by 1.21 and 1.32 times. The cause is older than stage 2,030 and not known.
 
 Only the time inside the `-sync` and `-async` measures counts for the score. A profile of the whole run mostly shows the preparation of each suite. Use release settings with one codegen unit and without incremental compilation, or calls between units that are normally inlined take over the profile.
