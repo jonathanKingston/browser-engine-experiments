@@ -1,1 +1,0 @@
-**Resolve variable paints in each SVG `use` copy.** A symbol whose fill or stroke depends on custom properties used the original's fallback colors. Recompute the styles when the copy inherits different properties and redraw it when they change. Drop when upstream Servo styles the shadow trees of `use` elements.
