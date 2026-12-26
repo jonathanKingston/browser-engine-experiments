@@ -534,13 +534,17 @@ def main():
                          args.manifest, args.python, args.stage, args.runner_stage, args.out, args.preflight,
                          args.no_save, args.resume_tabs)),
                 "--save-prepared takes no other options")
-        save_prepared(args.save_prepared.resolve())
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            save_prepared(args.save_prepared.resolve())
         return 0
     if args.resume_tabs:
         require(args.out and not any((args.record, args.trees, args.source_repo, args.resources, args.wpt,
                                      args.manifest, args.python, args.stage, args.runner_stage)),
                 "--resume-tabs requires --out and accepts only --no-save or --preflight")
-        plan = prepare_resume(args.resume_tabs.resolve(), args.out.resolve(), args.no_save)
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            plan = prepare_resume(args.resume_tabs.resolve(), args.out.resolve(), args.no_save)
         return 0 if args.preflight else resume_tabs(plan)
     for name in ("record", "trees", "source_repo", "wpt", "manifest", "python", "stage", "out"):
         require(getattr(args, name), f"Missing --{name.replace('_', '-')}")
@@ -549,7 +553,12 @@ def main():
             # WPT dependencies. Hash the real executable but invoke the venv path.
             path = getattr(args, name)
             setattr(args, name, path.absolute() if name == "python" else path.resolve())
-    plan = prepare(args)
+    # Harness verification uses Git write-tree, which briefly locks its index.
+    # Serialize preparation too, then release before execute() acquires the lock.
+    with LOCK.open("a") as lock:
+        print(f"Waiting for {LOCK} before preparation", flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        plan = prepare(args)
     print(json.dumps({"prepared": str(args.out), "pages": 404, "runs": 4,
                       "tab_cases": 26, "runtime_status": "not-run"}), flush=True)
     return 0 if args.preflight else execute(plan)
