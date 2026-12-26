@@ -1,6 +1,6 @@
 # Which WPTs does Servo miss that other engines pass?
 
-On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `hyphensproperty-gstreamer` misses **4,953** of them. All three browsers pass **2,231** of those misses.
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `avifsignature-multiprocess` misses **1,573** of them. All three browsers pass **315** of those misses.
 
 The [complete local runs](../full) use macOS arm64, and experimental features. The [score table](../progress.md#local-runs) names the media and WebRTC backends. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
@@ -30,6 +30,8 @@ The [complete local runs](../full) use macOS arm64, and experimental features. T
 | Local [hyphensproperty](../full/hyphensproperty.json.xz) | 109,128 / 128,648 (84.83%) | 104,454 / 109,684 (95.23%) | 90,245 / 92,701 (97.35%) |
 | Local [hyphensproperty-libwebrtc](../full/hyphensproperty-libwebrtc.json.xz) | 109,258 / 128,648 (84.93%) | 104,564 / 109,684 (95.33%) | 90,344 / 92,701 (97.46%) |
 | Local [hyphensproperty-gstreamer](../full/hyphensproperty-gstreamer.json.xz) | 109,489 / 128,648 (85.11%) | 104,731 / 109,684 (95.48%) | 90,470 / 92,701 (97.59%) |
+| Local [avifsignature](../full/avifsignature.json.xz) | 114,683 / 128,648 (89.14%) | 108,134 / 109,684 (98.59%) | 92,409 / 92,701 (99.69%) |
+| Local [avifsignature-multiprocess](../full/avifsignature-multiprocess.json.xz) | 114,672 / 128,648 (89.14%) | 108,111 / 109,684 (98.57%) | 92,386 / 92,701 (99.66%) |
 
 ## Firefox and Safari
 
@@ -58,6 +60,8 @@ The first set contains URLs that both Firefox and Safari pass, regardless of Chr
 | Local [hyphensproperty](../full/hyphensproperty.json.xz) | 91,386 / 94,029 (97.19%) | 106,245 / 112,894 (94.11%) | 2,643 | 6,649 |
 | Local [hyphensproperty-libwebrtc](../full/hyphensproperty-libwebrtc.json.xz) | 91,488 / 94,029 (97.30%) | 106,369 / 112,894 (94.22%) | 2,541 | 6,525 |
 | Local [hyphensproperty-gstreamer](../full/hyphensproperty-gstreamer.json.xz) | 91,616 / 94,029 (97.43%) | 106,544 / 112,894 (94.38%) | 2,413 | 6,350 |
+| Local [avifsignature](../full/avifsignature.json.xz) | 93,686 / 94,029 (99.64%) | 110,547 / 112,894 (97.92%) | 343 | 2,347 |
+| Local [avifsignature-multiprocess](../full/avifsignature-multiprocess.json.xz) | 93,666 / 94,029 (99.61%) | 110,529 / 112,894 (97.91%) | 363 | 2,365 |
 
 To replay the latest local gaps, use `python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. Use `--missing either` for the larger set, with the common gaps first. Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).
 
@@ -67,35 +71,35 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 
 | Only these peers pass | URLs | Local Servo passes | Local Servo misses |
 |---|---:|---:|---:|
-| Chrome, Firefox, Safari | 92,701 | 90,470 | 2,231 |
-| Chrome, Firefox | 13,172 | 11,391 | 1,781 |
-| Chrome, Safari | 2,483 | 1,724 | 759 |
-| Firefox, Safari | 1,328 | 1,146 | 182 |
+| Chrome, Firefox, Safari | 92,701 | 92,386 | 315 |
+| Chrome, Firefox | 13,172 | 12,080 | 1,092 |
+| Chrome, Safari | 2,483 | 2,365 | 118 |
+| Firefox, Safari | 1,328 | 1,280 | 48 |
 
 ## Largest gaps by test directory
 
 | Area | At least two pass | Servo misses | Of those, all three pass |
 |---|---:|---:|---:|
-| `webdriver/tests` | 469 | 339 | 3 |
-| `third_party/test262` | 52,542 | 183 | 9 |
-| `html/canvas` | 3,277 | 176 | 75 |
-| `html/semantics` | 2,466 | 134 | 57 |
-| `css/css-text-decor` | 303 | 126 | 28 |
-| `webcodecs` | 232 | 108 | 42 |
-| `css/filter-effects` | 411 | 97 | 52 |
-| `css/css-text` | 1,629 | 94 | 42 |
-| `html/syntax` | 399 | 90 | 58 |
-| `webaudio/the-audio-api` | 280 | 89 | 54 |
-| `webvtt/rendering` | 92 | 88 | 32 |
-| `html/browsers` | 680 | 68 | 29 |
-| `css/css-masking` | 560 | 66 | 30 |
-| `speculation-rules/prefetch` | 66 | 66 | 0 |
-| `css/css-inline` | 266 | 63 | 27 |
-| `media-source` | 64 | 63 | 40 |
-| `css/css-overflow` | 494 | 62 | 24 |
-| `svg/painting` | 198 | 62 | 49 |
-| `css/css-grid` | 1,665 | 60 | 40 |
-| `jpegxl` | 63 | 60 | 34 |
+| `webdriver/tests` | 469 | 306 | 0 |
+| `webcodecs` | 232 | 77 | 26 |
+| `css/css-text-decor` | 303 | 65 | 2 |
+| `html/semantics` | 2,466 | 46 | 18 |
+| `css/css-fonts` | 490 | 31 | 21 |
+| `html/canvas` | 3,277 | 31 | 1 |
+| `css/css-overflow` | 494 | 29 | 3 |
+| `css/filter-effects` | 411 | 29 | 1 |
+| `client-hints/accept-ch-stickiness` | 26 | 25 | 25 |
+| `css/css-text` | 1,629 | 25 | 5 |
+| `css/css-break` | 897 | 23 | 6 |
+| `loading/early-hints` | 44 | 22 | 1 |
+| `css/CSS2` | 6,263 | 21 | 1 |
+| `IndexedDB` | 814 | 20 | 19 |
+| `css/css-masking` | 560 | 20 | 4 |
+| `document-picture-in-picture` | 20 | 19 | 0 |
+| `fetch/compression-dictionary` | 20 | 17 | 0 |
+| `html/browsers` | 680 | 17 | 2 |
+| `scheduler/tentative` | 17 | 17 | 0 |
+| `css/css-multicol` | 643 | 16 | 8 |
 
 See [every area with a URL that two peers pass](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
 

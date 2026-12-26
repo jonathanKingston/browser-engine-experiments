@@ -4266,6 +4266,25 @@ These counts leave out tentative tests, as the dashboard does:
 * **Repeats:** three more runs of each build show 13 real losses: the 11 capture pages, and `video-default-object-width-constrained-by-max-height.html` and `video-default-object-height-constrained-by-max-width.html`, which give a PNG to a `<video>`. The other losses and the crash didn’t repeat. None of the four pages lost with libwebrtc did either.
 * **Fake devices:** the package of a macOS build leaves out the GStreamer plugins `videotestsrc` and `audiotestsrc`, which make the fake camera and microphone. `GST_PLUGIN_PATH` supplied them for this run. The entry `capturetestsources` packages them. With it, ten capture pages gave the same results without the variable, and none crashed.
 
+## Stage 2978 in one process and in several
+
+Two full runs of `avifsignature` on the Mac, both with GStreamer, libwebrtc and the patched SpiderMonkey. The [first](results/full/avifsignature.json.xz) uses one process, and the [second](results/full/avifsignature-multiprocess.json.xz) one for each site, as later full runs do. These counts leave out tentative tests, as the dashboard does:
+
+| Pages | URLs | Stage 2008, GStreamer | Stage 2978, one process | Stage 2978, one per site |
+|---|---:|---:|---:|---:|
+| All | 123,550 | 107,906 | 112,863 | 112,849 |
+| Those that Chrome and Safari both pass | 94,145 | 91,318 | 93,785 | 93,758 |
+| `webrtc*` that both pass | 194 | 137 | 192 | 193 |
+| `mediacapture*` that both pass | 107 | 99 | 107 | 107 |
+| Media elements that both pass | 258 | 254 | 256 | 255 |
+| `webcodecs` that both pass | 123 | 79 | 87 | 97 |
+| `webvtt` that both pass | 110 | 47 | 110 | 110 |
+
+* **Against stage 2008:** the run with a process per site gains 5,076 pages and loses 133.
+* **Several processes:** 60 pages gained and 74 lost against one process.
+* **Crashes:** 46 pages crash with several processes and one without, counting tentative tests. For 31, a page cleared its site data, which blocks the browser and hangs the pages after it. For 14, a response header could not be decoded in another process.
+* **Repeats:** three more runs in each mode, of 178 lost pages, counting tentative tests. Of the 75 pages lost with several processes, 27 fail every time there and pass every time in one process. The two causes above fit 23 of them. The other 48 vary, or no longer differ between the modes. Another 103 pages passed at stage 2008 and fail in both modes, and 102 of them never passed in the repeats.
+
 ## Pending patches together
 
 A [macOS run of 184 patches](notes/pending-together-stage-1299.md) compared stage 1299 with the same stage plus every patch then pending. It passed 106,509 of 128,648 URLs, up from 105,588, and 90,103 of the 95,184 that Chrome and Safari both pass, up from 89,422. Two repeats reproduced 932 gains and 11 losses, five of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
