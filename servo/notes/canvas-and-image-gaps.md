@@ -39,7 +39,9 @@ Text follows the attributes of the context, then the `font` attribute. The [diff
 
 ## HTML in SVG images
 
-Servo gives the HTML in a `foreignObject` of an SVG image a layout of its own, and draws the display list from it into the image. With several processes, the display list goes through another thread, and Servo drew the image without the HTML if the list had not arrived yet. `foreignobjectprocesses` waits for it. A page that draws 150 such images on a canvas got 34 of them right with several processes before, and all 150 after. With one process it always got all of them.
+Servo gives the HTML in a `foreignObject` of an SVG image a layout of its own, and draws the display list from it into the image. With several processes, the display list goes through another thread, and Servo drew the image without the HTML if the list had not arrived yet. `foreignobjectlists` waits for it. A page that drew 150 such images on a canvas got 34 of them right with several processes before a fix of this kind, and all 150 after. With one process it always got all of them.
+
+The saved comparison of `islamiceras` was measured with another version of that fix, before `foreignobjectlists` landed. So two of the eight pages it gains belong to that stage: `createImageBitmap.svg.dataURI.html` and `svg-script-is-ignored.html`.
 
 ## Pages that still fail
 
