@@ -1,0 +1,147 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 8a934ed38..63a957f54 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -447,13 +447,16 @@ pub struct Preferences {
+     /// The only implemented backend is `vello_cpu`; empty and unknown values
+     /// also select it, to make it easier to add backends in future.
+     pub dom_canvas_backend: String,
+-    /// Maximum number of buffered canvas commands before an automatic flush is triggered.
++    /// Number of buffered canvas commands at which the first automatic flush is triggered.
+     ///
+     /// A lower value keeps the paint thread fed with work (better parallelism),
+     /// while a higher value improves batching efficiency (fewer channel operations, lower power).
+     ///
+     /// See <https://github.com/servo/servo/pull/45301> for measurements.
+     pub dom_canvas_msg_buffer_size: u64,
++    /// Each automatic flush doubles the number of commands for the next one, up to this number.
++    /// The paint thread has work by then.
++    pub dom_canvas_msg_buffer_max_size: u64,
+     pub dom_composition_event_enabled: bool,
+     // feature: Credential Management API | #38788 | Web/API/Credential_Management_API
+     pub dom_credential_management_enabled: bool,
+@@ -951,6 +954,7 @@ impl Preferences {
+             dom_canvas_text_enabled: true,
+             dom_canvas_backend: String::new(),
+             dom_canvas_msg_buffer_size: 16,
++            dom_canvas_msg_buffer_max_size: 256,
+             dom_composition_event_enabled: false,
+             dom_credential_management_enabled: false,
+             dom_crypto_subtle_enabled: true,
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index a3ab16ada..9b139b76a 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -372,7 +372,8 @@ impl CanvasState {
+             buffered_sender: GenericBufferedSender::new(
+                 canvas_thread_sender,
+                 Box::new(move |cmds| (canvas_id, CanvasCommand::ProcessBatchMessages(cmds))),
+-                servo_config::pref!(dom_canvas_msg_buffer_size) as usize,
++                pref!(dom_canvas_msg_buffer_size) as usize,
++                pref!(dom_canvas_msg_buffer_max_size) as usize,
+             ),
+         })
+     }
+diff --git a/components/shared/base/generic_channel/buffered.rs b/components/shared/base/generic_channel/buffered.rs
+index d4800fa1a..79c385404 100644
+--- a/components/shared/base/generic_channel/buffered.rs
++++ b/components/shared/base/generic_channel/buffered.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::mem;
+ use std::panic::Location;
+ 
+@@ -14,8 +14,10 @@ use super::{GenericSender, SendResult};
+ /// A buffered sender that collects individual messages (`U`) and sends them
+ /// as a single batched message (`T`) via a user-provided packing closure.
+ ///
+-/// The buffer is flushed automatically when it reaches `max_buffer` items,
+-/// or explicitly via [`flush`](GenericBufferedSender::flush).
++/// The buffer is flushed automatically when it is full, or explicitly via
++/// [`flush`](GenericBufferedSender::flush). It is full at `min_buffer` items after an explicit
++/// flush, so that the receiver can start early. Each automatic flush doubles that, up to
++/// `max_buffer` items, because the receiver has work by then.
+ /// [`send_immediate`](GenericBufferedSender::send_immediate)
+ /// combines the current buffer contents with the new message into a single
+ /// packed message, ensuring ordering without an extra flush step.
+@@ -28,7 +30,10 @@ where
+     buffer: RefCell<Vec<U>>,
+     #[ignore_malloc_size_of = "dyn are difficult to measure"]
+     buffering: Box<dyn Fn(Vec<U>) -> T>,
++    min_buffer: usize,
+     max_buffer: usize,
++    /// The number of items at which the next automatic flush happens.
++    current_buffer: Cell<usize>,
+ }
+ 
+ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+@@ -36,17 +41,21 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+     ///
+     /// * `sender` — the underlying `GenericSender<T>` that delivers packed messages.
+     /// * `buffering` — closure that packs a `Vec<U>` into a single `T`.
+-    /// * `max_buffer` — automatic flush is triggered when the buffer reaches this size.
++    /// * `min_buffer` — the first automatic flush is triggered when the buffer reaches this size.
++    /// * `max_buffer` — the largest size to which automatic flushes raise that.
+     pub fn new(
+         sender: GenericSender<T>,
+         buffering: Box<dyn Fn(Vec<U>) -> T>,
++        min_buffer: usize,
+         max_buffer: usize,
+     ) -> Self {
+         Self {
+             sender,
+             buffer: RefCell::new(Vec::new()),
+             buffering,
++            min_buffer,
+             max_buffer,
++            current_buffer: Cell::new(min_buffer),
+         }
+     }
+ 
+@@ -62,10 +71,14 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+ 
+     /// Buffer a message for later batched delivery.
+     ///
+-    /// If the buffer reaches `max_buffer` items an automatic flush is triggered.
++    /// If the buffer is full an automatic flush is triggered.
+     pub fn send(&self, msg: U) -> SendResult {
+-        if self.buffer.borrow().len() + 1 >= self.max_buffer {
+-            self.send_immediate(msg)
++        let current_buffer = self.current_buffer.get();
++        if self.buffer.borrow().len() + 1 >= current_buffer {
++            let result = self.send_immediate(msg);
++            self.current_buffer
++                .set((current_buffer * 2).min(self.max_buffer.max(self.min_buffer)));
++            result
+         } else {
+             self.buffer.borrow_mut().push(msg);
+             Ok(())
+@@ -76,7 +89,7 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+     #[track_caller]
+     /// Buffer a message for later batched delivery.
+     ///
+-    /// If the buffer reaches `max_buffer` items an automatic flush is triggered.
++    /// If the buffer is full an automatic flush is triggered.
+     /// Errors on automatic flush are logged.
+     pub fn send_or_warn(&self, msg: U) {
+         if let Err(error) = self.send(msg) {
+@@ -88,6 +101,7 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+     /// Deliver a message immediately, combining it with any
+     /// buffered messages into a single packed `T`.
+     pub fn send_immediate(&self, msg: U) -> SendResult {
++        self.current_buffer.set(self.min_buffer);
+         let mut buffer = self.buffer.borrow_mut();
+         buffer.push(msg);
+         let msgs = mem::take(&mut *buffer);
+@@ -114,6 +128,7 @@ impl<T: Serialize, U> GenericBufferedSender<T, U> {
+     /// Flush all buffered messages by packing them into a single `T` and
+     /// sending it.
+     pub fn flush(&self) -> SendResult {
++        self.current_buffer.set(self.min_buffer);
+         let mut buffer = self.buffer.borrow_mut();
+         if buffer.is_empty() {
+             return Ok(());
