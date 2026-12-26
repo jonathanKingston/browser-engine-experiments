@@ -1,1 +1,0 @@
-**Close windows of other origins.** `close()` did nothing on a window whose document is in another script thread, and `opener` was `undefined` there. The sandboxing [flags](https://html.spec.whatwg.org/multipage/#allowed-to-navigate) that forbid it are checked too. Drop when upstream closes them.
