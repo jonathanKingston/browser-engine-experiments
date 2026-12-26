@@ -1,1 +1,0 @@
-**Resize a box along its inline and block axes.** `resize: inline` and `resize: block` had no effect on a drag of the resizer. They now [follow the writing mode of the box](https://drafts.csswg.org/css-logical-1/#resize). Drop when upstream Servo does this.

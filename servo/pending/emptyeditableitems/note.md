@@ -1,1 +1,0 @@
-**Give an empty editable flex or grid container a line.** An editing host needs room for the caret, which only a block container had. Containers with items that are all out of flow now have it as well, in the direction of their writing mode. Drop when upstream Servo does this.
