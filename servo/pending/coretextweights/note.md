@@ -1,0 +1,1 @@
+**Pick the right font weight on macOS.** Core Text rates a bold face 0.4 on [its own scale](https://developer.apple.com/documentation/appkit/nsfont/weight), which isn't linear. Servo read that as 640, so a page that asked for 700 got the heavy face, and one that asked for 500 got the regular one.
