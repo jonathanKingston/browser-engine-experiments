@@ -1,0 +1,126 @@
+Subject: [PATCH] servo: Cancel the upload stream once a service worker has answered
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 90659ee122e29a14801e4f9692ed683b21eb0652..780d46758360e2535ccaef51d21acf4bf923f671 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1054,7 +1054,10 @@ pub(crate) async fn http_fetch(
+                 // TODO Step 3.5.3. Set fetchParams’s timing info’s service worker timing info to
+                 // response’s service worker timing info.
+                 // Step 3.5.4. If request’s body is non-null, then cancel request’s body with undefined.
+-                // Note: done at the end of the fetch, which does not read the body anymore.
++                // Note: this cancels the stream of the page, unless the worker still reads its body.
++                if let Some(body) = &request.body {
++                    body.close_stream();
++                }
+                 // Step 3.5.5. Set internalResponse to response, if response is not a filtered
+                 // response; otherwise to response’s internal response.
+                 // TODO Step 3.5.6. Run the WebDriver BiDi response started steps with request and
+diff --git a/components/net/request_body_tee.rs b/components/net/request_body_tee.rs
+index 39ae019fa79d805ba6724919295f10eb41ea194d..f8d35b218777f21a7dc4a366fe7755b948639b3d 100644
+--- a/components/net/request_body_tee.rs
++++ b/components/net/request_body_tee.rs
+@@ -19,10 +19,12 @@ use servo_base::generic_channel::GenericSharedMemory;
+ ///
+ /// The chunks of `body` are only requested once one of the two bodies needs them.
+ pub(crate) fn tee_request_body(body: &RequestBody) -> Option<(RequestBody, RequestBody)> {
++    // The end of the fetch closes the channel of `body`, which the worker can still read then.
++    let source = body.with_channel(body.clone_stream().lock().clone()?);
+     let (first_sender, first_receiver) = ipc::channel().ok()?;
+     let (second_sender, second_receiver) = ipc::channel().ok()?;
+     let tee = Arc::new(Mutex::new(RequestBodyTee {
+-        source: Some(body.clone()),
++        source: Some(source),
+         is_connected: false,
+         is_reading: false,
+         chunks: VecDeque::new(),
+@@ -202,8 +204,15 @@ impl Drop for ReaderRoute {
+         let mut tee = self.tee.lock();
+         tee.readers.remove(&self.id);
+         tee.drop_chunks();
+-        if tee.readers.is_empty() {
+-            tee.source = None;
++        if tee.readers.is_empty() &&
++            let Some(source) = tee.source.take() &&
++            tee.end.is_none() &&
++            let Some(sender) = &*source.clone_stream().lock()
++        {
++            // <https://fetch.spec.whatwg.org/#concept-http-fetch>
++            // The body of the request is canceled once a service worker has responded, and the
++            // stream that both come from is once the worker has canceled its own.
++            let _ = sender.send(BodyChunkRequest::Cancel);
+         }
+     }
+ }
+@@ -240,6 +249,8 @@ fn route_reader(tee: &Arc<Mutex<RequestBodyTee>>, receiver: IpcReceiver<BodyChun
+                     }
+                     RequestBodyTee::transmit(&route.tee);
+                 },
++                // Note: a reader is canceled by dropping the sender.
++                BodyChunkRequest::Cancel => {},
+             }
+         }),
+     );
+diff --git a/components/script/fetch/body.rs b/components/script/fetch/body.rs
+index d692ea82cfdba79d2f15e3b688ebef228b597dad..7ddfa26e0984426cfd74dae362adcd6e341e6c05 100644
+--- a/components/script/fetch/body.rs
++++ b/components/script/fetch/body.rs
+@@ -149,6 +149,7 @@ impl TransmitBodyConnectHandler {
+                     self.clone_body(receiver);
+                 },
+                 BodyChunkRequest::Chunk => self.transmit_body_chunk(),
++                BodyChunkRequest::Cancel => self.cancel(),
+             }),
+         );
+     }
+@@ -182,11 +183,37 @@ impl TransmitBodyConnectHandler {
+                         body_handler.clone_body(receiver);
+                     },
+                     BodyChunkRequest::Chunk => body_handler.transmit_source(),
++                    BodyChunkRequest::Cancel => body_handler.cancel(),
+                 }
+             }),
+         );
+     }
+ 
++    /// Cancel a stream that script has provided.
++    fn cancel(&self) {
++        let SendableBody::Stream {
++            stream,
++            task_source,
++            source: BodySource::Null,
++        } = &self.body
++        else {
++            return;
++        };
++        let stream = stream.clone();
++        task_source.queue(task!(cancel_request_body: move |cx| {
++            let stream = stream.root();
++            if !stream.is_readable() {
++                return;
++            }
++            let global = stream.global();
++            let mut realm = enter_auto_realm(cx, &*global);
++            let cx = &mut realm.current_realm();
++            stream
++                .cancel(cx, &global, HandleValue::undefined())
++                .set_promise_is_handled(cx);
++        }));
++    }
++
+     /// In case of re-direct, and of a source available in memory,
+     /// send it all in one chunk.
+     ///
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 2832bdae3f48dfdedae761945d99a80054571443..56bca90f59b3196447dd7670c3cbb5b2c538dac8 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -566,6 +566,8 @@ pub enum BodyChunkRequest {
+     Clone(IpcReceiver<BodyChunkRequest>),
+     /// Ask for another chunk.
+     Chunk,
++    /// Cancel the stream, because nothing reads the rest of the body.
++    Cancel,
+ }
+ 
+ /// A process local view into <https://fetch.spec.whatwg.org/#bodies>.

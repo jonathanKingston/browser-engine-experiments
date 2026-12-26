@@ -1,1 +1,0 @@
-**Fill the space that a float leaves when it moves to the next column.** The lines after a float that spans the whole width started below it, also when the float had moved to another column. They now [start where the float was](https://drafts.csswg.org/css-break-3/#parallel-flows), and skip its column. Drop when upstream Servo does this.

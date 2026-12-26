@@ -1,0 +1,211 @@
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 46f7c53a4..8814d6853 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -54,6 +54,7 @@ use selectors::context::{
+ use selectors::matching::{ElementSelectorFlags, matches_selector_list};
+ use selectors::parser::SelectorList;
+ use selectors::sink::Push;
++use selectors::subtree_filter::hash_for_subtree_filter;
+ use selectors::{Element as SelectorsElement, OpaqueElement};
+ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+ use servo_base::text::{RangeAny, Utf32CodeUnits};
+@@ -61,6 +62,7 @@ use servo_url::ServoUrl;
+ use smallvec::SmallVec;
+ use style::applicable_declarations::ApplicableDeclarationBlock;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer, parse_unsigned_integer};
++use style::bloom::AtomExt;
+ use style::context::QuirksMode;
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::element_wrapper::ElementSnapshot;
+@@ -272,6 +274,10 @@ pub struct Element {
+     /// A bit for the local name of each attribute that this element has, or had. It answers most
+     /// questions about missing attributes without a look at the list.
+     attribute_names: AtomicU32,
++    /// The names of elements, classes and attributes in the subtree of this element, itself
++    /// included, as a [`selectors::subtree_filter`]. An ancestor always has the bits of its
++    /// descendants. Bits stay set when a name goes away.
++    subtree_filter: Cell<u64>,
+     rare_data: DomRefCell<Option<Box<ElementRareData>>>,
+ 
+     /// Style data for this node. This is accessed and mutated by style
+@@ -379,6 +385,7 @@ impl Element {
+         if local_name == local_name!("bdi") && namespace == ns!(html) {
+             state.insert(ElementState::HAS_DIR_ATTR_LIKE_AUTO);
+         }
++        let subtree_filter = hash_for_subtree_filter(local_name.get_hash32());
+         Element {
+             node: Node::new_inherited(document),
+             local_name,
+@@ -393,6 +400,7 @@ impl Element {
+             state: Cell::new(state),
+             selector_flags: Default::default(),
+             attribute_names: Default::default(),
++            subtree_filter: Cell::new(subtree_filter),
+             rare_data: Default::default(),
+             style_data: Default::default(),
+         }
+@@ -1720,6 +1728,30 @@ fn attribute_name_bit(local_name: &LocalName) -> u32 {
+     1 << (local_name.get_hash().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59)
+ }
+ 
++/// The bits of an attribute in a subtree filter: its name, and the classes in it.
++fn subtree_filter_for_attribute(attr: AttrRef<'_>) -> u64 {
++    let local_name = attr.local_name();
++    let mut filter = hash_for_subtree_filter(local_name.get_hash32());
++    // Selectors look for the lowercase name in HTML elements, also when only a descendant
++    // from another namespace has the attribute.
++    if local_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
++        filter |= hash_for_subtree_filter(local_name.to_ascii_lowercase().get_hash32());
++    }
++    if *local_name == local_name!("class") && *attr.namespace() == ns!() {
++        match &*attr.value() {
++            AttrValue::TokenList(_, classes) => filter |= subtree_filter_for_classes(classes),
++            _ => return u64::MAX,
++        }
++    }
++    filter
++}
++
++pub(crate) fn subtree_filter_for_classes(classes: &[Atom]) -> u64 {
++    classes.iter().fold(0, |filter, class| {
++        filter | hash_for_subtree_filter(class.get_hash32())
++    })
++}
++
+ #[inline]
+ #[expect(unsafe_code)]
+ pub(crate) fn get_attr_for_layout<'dom>(
+@@ -2471,6 +2503,11 @@ impl<'dom> LayoutDom<'dom, Element> {
+         AtomString::default()
+     }
+ 
++    #[inline]
++    pub(crate) fn subtree_filter_for_layout(self) -> u64 {
++        self.unsafe_get().subtree_filter()
++    }
++
+     #[inline]
+     pub(crate) fn get_state_for_layout(self) -> ElementState {
+         (self.unsafe_get()).state.get()
+@@ -3248,6 +3285,10 @@ impl Element {
+         old_value: Option<&AttrValue>,
+         new_value: Option<&AttrValue>,
+     ) {
++        if new_value.is_some() {
++            self.add_to_subtree_filter(cx.no_gc(), subtree_filter_for_attribute(attr));
++        }
++
+         // Step 1. Queue a mutation record of "attributes" for element with attribute’s local name,
+         // attribute’s namespace, oldValue, « », « », null, and null.
+         let name = attr.local_name().clone();
+@@ -4273,6 +4314,29 @@ impl Element {
+             .fetch_or(attribute_name_bit(local_name), Ordering::Relaxed);
+     }
+ 
++    pub(crate) fn subtree_filter(&self) -> u64 {
++        self.subtree_filter.get()
++    }
++
++    /// Add bits for new names in the subtree of this element to it and its ancestors.
++    pub(crate) fn add_to_subtree_filter(&self, no_gc: &NoGC, filter: u64) {
++        // The ancestors of an element with these bits have them too.
++        let add = |element: &Element| {
++            let old = element
++                .subtree_filter
++                .replace(element.subtree_filter.get() | filter);
++            old & filter != filter
++        };
++        if !add(self) {
++            return;
++        }
++        for ancestor in self.upcast::<Node>().ancestors_unrooted(no_gc) {
++            if !ancestor.downcast::<Element>().is_some_and(add) {
++                return;
++            }
++        }
++    }
++
+     /// Whether this element can have an attribute with the local name, in any namespace.
+     #[inline]
+     fn may_have_attribute(&self, local_name: &LocalName) -> bool {
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 0bf0ed1a7..d38987dea 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -380,6 +380,11 @@ impl Node {
+         }
+ 
+         new_child.parent_node.set(Some(self));
++        if let Some(parent) = self.downcast::<Element>() &&
++            let Some(child) = new_child.downcast::<Element>()
++        {
++            parent.add_to_subtree_filter(cx.no_gc(), child.subtree_filter());
++        }
+         self.children_count.set(self.children_count.get() + 1);
+ 
+         let parent_is_in_a_document_tree = self.is_in_a_document_tree();
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index aef43b3f4..dd8d51adf 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -54,7 +54,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+ use crate::dom::bindings::trace::CustomTraceable;
+ use crate::dom::dompoint::DOMPoint;
+-use crate::dom::element::Element;
++use crate::dom::element::{Element, subtree_filter_for_classes};
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::svg::svgangle::Orientation;
+ use crate::dom::svg::svganimatedenumeration::Enumeration;
+@@ -926,6 +926,9 @@ impl AnimationSet {
+         let mut changed = false;
+         let mut set_classes = |target: &SVGElement, classes: Option<Rc<[Atom]>>| {
+             let element = target.upcast::<Element>();
++            if let Some(classes) = &classes {
++                element.add_to_subtree_filter(no_gc, subtree_filter_for_classes(classes));
++            }
+             {
+                 let mut data = element.ensure_rare_data(no_gc);
+                 if data.smil_classes == classes {
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index c573f5d7d..4dd78a3ea 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -1076,6 +1076,11 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         self.element.namespace() == ns
+     }
+ 
++    #[inline]
++    fn subtree_filter(&self) -> u64 {
++        self.element.subtree_filter_for_layout()
++    }
++
+     #[inline]
+     fn is_same_type(&self, other: &Self) -> bool {
+         self.element.local_name() == other.element.local_name() &&
+diff --git a/tests/unit/script/size_of.rs b/tests/unit/script/size_of.rs
+index afc33b6a9..d729effae 100644
+--- a/tests/unit/script/size_of.rs
++++ b/tests/unit/script/size_of.rs
+@@ -31,13 +31,13 @@ macro_rules! sizeof_checker (
+ // Update the sizes here
+ sizeof_checker!(size_event_target, EventTarget, 32);
+ sizeof_checker!(size_node, Node, 136);
+-sizeof_checker!(size_element, Element, 288);
+-sizeof_checker!(size_htmlelement, HTMLElement, 304);
+-sizeof_checker!(size_div, HTMLDivElement, 304);
+-sizeof_checker!(size_span, HTMLSpanElement, 304);
+-sizeof_checker!(size_htmlscript, HTMLScriptElement, 456);
+-sizeof_checker!(size_htmlimage, HTMLImageElement, 552);
+-sizeof_checker!(size_htmlvideo, HTMLVideoElement, 1168);
++sizeof_checker!(size_element, Element, 296);
++sizeof_checker!(size_htmlelement, HTMLElement, 312);
++sizeof_checker!(size_div, HTMLDivElement, 312);
++sizeof_checker!(size_span, HTMLSpanElement, 312);
++sizeof_checker!(size_htmlscript, HTMLScriptElement, 464);
++sizeof_checker!(size_htmlimage, HTMLImageElement, 560);
++sizeof_checker!(size_htmlvideo, HTMLVideoElement, 1176);
+ sizeof_checker!(size_text, Text, 168);
+ sizeof_checker!(size_characterdata, CharacterData, 168);
+ sizeof_checker!(size_contentattributedata, ContentAttributeData, 72);

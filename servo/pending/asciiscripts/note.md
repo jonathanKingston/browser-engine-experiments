@@ -1,1 +1,0 @@
-**Look up the script of ASCII characters without a search.** Before shaping, layout searched a table of all Unicode scripts for each character of a text. ASCII only has Latin letters and characters that are common to all scripts. That search was 3% of Speedometer's TipTap editor. [Timings](notes/speedometer-gap.md). Send upstream.

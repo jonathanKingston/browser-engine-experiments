@@ -1,0 +1,318 @@
+Subject: [PATCH] layout: inherit the position and size that an anchor or a fallback gives
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index d1cb348331ecbc32bfd169fa487b654372379f97..d20a6e1e0905cf3f96f784768ee88ffce1e49106 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -267,18 +267,7 @@ fn update_query_containers(
+                 // Include pseudo-elements of the container itself.
+                 data.hint.insert(RestyleHint::restyle_subtree());
+                 changed = true;
+-                let mut ancestor = element.traversal_parent();
+-                while let Some(parent) = ancestor {
+-                    if parent.has_dirty_descendants() {
+-                        break;
+-                    }
+-                    // SAFETY: the parallel style and layout traversals
+-                    // have both finished. Script cannot mutate the DOM here.
+-                    unsafe {
+-                        parent.set_dirty_descendants();
+-                    }
+-                    ancestor = parent.traversal_parent();
+-                }
++                mark_ancestors_dirty(element);
+             }
+         }
+         if !data.styles.is_display_none() {
+@@ -326,6 +315,64 @@ fn update_highlight_query_containers(root: ServoDangerousStyleElement) -> bool {
+     changed
+ }
+ 
++/// Make the next style traversal reach this element. The parallel style and layout traversals
++/// must both have finished.
++fn mark_ancestors_dirty(element: ServoDangerousStyleElement) {
++    let mut ancestor = element.traversal_parent();
++    while let Some(parent) = ancestor {
++        if parent.has_dirty_descendants() {
++            break;
++        }
++        // SAFETY: no traversal is running, and script cannot mutate the DOM here.
++        unsafe {
++            parent.set_dirty_descendants();
++        }
++        ancestor = parent.traversal_parent();
++    }
++}
++
++/// <https://drafts.csswg.org/css-anchor-position-1/#interleaving>
++/// Restyle the children that explicitly inherit a position or size from a box, if layout has
++/// changed it because of an anchor or of a position option. Returns whether there are any.
++fn update_positioned_styles(
++    root: ServoDangerousStyleElement,
++    options: &mut PositionOptions,
++) -> bool {
++    let mut styles = options.take_changed_styles();
++    let mut changed = false;
++    let mut elements = vec![root];
++    while !styles.is_empty() &&
++        let Some(element) = elements.pop()
++    {
++        let children = || {
++            element
++                .traversal_children()
++                .filter_map(|child| child.as_element())
++        };
++        elements.extend(children());
++        let Some(style) = styles.remove(&element.as_node().opaque()) else {
++            continue;
++        };
++        element.set_positioned_style(style);
++        for child in children() {
++            let Some(mut data) = child.mutate_data() else {
++                continue;
++            };
++            let inherits = data.styles.get_primary().is_some_and(|style| {
++                style
++                    .flags
++                    .contains(ComputedValueFlags::INHERITS_RESET_STYLE)
++            });
++            if inherits {
++                data.hint.insert(RestyleHint::RECASCADE_SELF);
++                mark_ancestors_dirty(child);
++                changed = true;
++            }
++        }
++    }
++    changed
++}
++
+ /// Information needed by layout.
+ pub struct LayoutThread {
+     /// The ID of the pipeline that we belong to.
+@@ -2680,6 +2727,7 @@ impl LayoutThread {
+         // Each round can reveal another nested query container. Bound work
+         // even for a cycle involving layout outside the contained axis.
+         const MAX_QUERY_PASSES: usize = 64;
++        const MAX_INHERITED_POSITION_PASSES: usize = 4;
+         self.auto_scrollbar_boxes.write().start_reflow();
+         let mut phases = ReflowPhasesRun::empty();
+         let mut intrinsic = FxHashMap::default();
+@@ -2756,14 +2804,23 @@ impl LayoutThread {
+                 dirty_root = dangerous_root_element;
+                 continue;
+             }
+-            if pass + 1 == MAX_QUERY_PASSES ||
+-                !update_query_containers(
++            if pass + 1 == MAX_QUERY_PASSES {
++                break;
++            }
++            let containers_changed = update_query_containers(
++                dangerous_root_element,
++                pass,
++                &mut layout_context,
++                &intrinsic,
++            );
++            // The children can change the size of the box and so its position. Don't follow
++            // that forever.
++            let positions_changed = pass < MAX_INHERITED_POSITION_PASSES &&
++                update_positioned_styles(
+                     dangerous_root_element,
+-                    pass,
+-                    &mut layout_context,
+-                    &intrinsic,
+-                )
+-            {
++                    &mut self.position_options.lock(),
++                );
++            if !containers_changed && !positions_changed {
+                 break;
+             }
+             if let Some(styles) = &mut layout_context.style_context.before_query_styles {
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 5641cfb519578480ae295e2bb491acd53372931c..5a8c0899d33a7538b0fc74cbf77ced8ddfd61534 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -654,6 +654,8 @@ struct ResolvedPosition {
+     depends_on_anchor: bool,
+     /// The current values of the transitions that layout applies.
+     values: Vec<AnimationValue>,
++    /// The style of the box tree and the resolved style that children last inherited from.
++    inherited: Option<(ServoArc<ComputedValues>, ServoArc<ComputedValues>)>,
+ }
+ 
+ /// Every nested box with fallbacks multiplies the measurements of those in it.
+@@ -736,6 +738,7 @@ impl PositionOptions {
+                 before: None,
+                 depends_on_anchor,
+                 values: Vec::new(),
++                inherited: None,
+             });
+         resolved.query = query;
+         resolved.style = style.clone();
+@@ -751,6 +754,33 @@ impl PositionOptions {
+         Some(style)
+     }
+ 
++    /// The boxes whose position or size has changed since the last call because of an anchor or
++    /// of a position option, with their styles. Pseudo-elements have no children that could
++    /// inherit from them.
++    pub(crate) fn take_changed_styles(
++        &mut self,
++    ) -> FxHashMap<OpaqueNode, ServoArc<ComputedValues>> {
++        self.resolved
++            .iter_mut()
++            .filter(|(tag, resolved)| {
++                resolved.depends_on_anchor && tag.pseudo_element_chain.is_empty()
++            })
++            .filter_map(|(tag, resolved)| {
++                let base = resolved.query.upgrade()?.borrow().context.style().clone();
++                let style = &resolved.style;
++                if resolved.inherited.as_ref().is_some_and(|(old_base, old)| {
++                    ServoArc::ptr_eq(old_base, &base) &&
++                        old.get_position() == style.get_position() &&
++                        old.get_margin() == style.get_margin()
++                }) {
++                    return None;
++                }
++                resolved.inherited = Some((base, style.clone()));
++                Some((tag.node, style.clone()))
++            })
++            .collect()
++    }
++
+     /// Start the transitions between the previous positions and the new ones, and sample
+     /// those that are running. Returns whether any box has to be laid out again.
+     pub(crate) fn update_transitions(
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index b588350eec5ce17dc631b4edbfd51652f24b13d7..056bf0fd87d19a278cf0ec00a4d5587ecd5b8ac9 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -98,6 +98,7 @@ use style::context::QuirksMode;
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::invalidation::stylesheets::RuleChangeKind;
++use style::properties::ComputedValues;
+ use style::selector_parser::Snapshot;
+ use style::servo::selector_parser::SnapshotFlags;
+ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+@@ -444,6 +445,14 @@ impl RefreshRedirectDue {
+     }
+ }
+ 
++/// The style of a box after layout has applied its anchor and position options.
++/// <https://drafts.csswg.org/css-anchor-position-1/#interleaving>
++pub(crate) struct PositionedStyle {
++    /// The style that this one was made from.
++    pub(crate) base: Arc<ComputedValues>,
++    pub(crate) style: Arc<ComputedValues>,
++}
++
+ #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf, PartialEq)]
+ pub(crate) enum IsHTMLDocument {
+     HTMLDocument,
+@@ -997,6 +1006,11 @@ pub(crate) struct Document {
+     #[no_trace]
+     #[ignore_malloc_size_of = "Stylo"]
+     query_container_dependencies: RwLock<FxHashMap<OpaqueNode, ContainerSizeDependencies>>,
++    /// The styles that layout has given to boxes that depend on an anchor or on position
++    /// options. The children of these elements inherit from them.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Shared with layout"]
++    positioned_styles: AtomicRefCell<FxHashMap<OpaqueNode, PositionedStyle>>,
+     /// Whether each element with `content-visibility: auto` is currently relevant to the user.
+     /// Elements that have not been checked since they were connected are not in this map.
+     /// <https://drafts.csswg.org/css-contain-2/#currently-relevant-to-the-user>
+@@ -7323,6 +7337,12 @@ impl<'dom> LayoutDom<'dom, Document> {
+         &self.unsafe_get().query_container_dependencies
+     }
+ 
++    pub(crate) fn positioned_styles(
++        self,
++    ) -> &'dom AtomicRefCell<FxHashMap<OpaqueNode, PositionedStyle>> {
++        &self.unsafe_get().positioned_styles
++    }
++
+     pub(crate) fn elements_with_id(self, id: &Atom) -> &[LayoutDom<'dom, Element>] {
+         self.unsafe_get().id_map.get_all_for_layout(id)
+     }
+@@ -7632,6 +7652,7 @@ impl Document {
+             svg_resource_documents: Default::default(),
+             query_container_sizes: Default::default(),
+             query_container_dependencies: Default::default(),
++            positioned_styles: Default::default(),
+             content_relevancy: Default::default(),
+             selection_relevancy_dirty: Default::default(),
+             container_first_render_times: DomRefCell::new(Default::default()),
+@@ -8815,6 +8836,11 @@ impl Document {
+                     .write()
+                     .remove(&node.to_opaque());
+             }
++            if !self.positioned_styles.borrow().is_empty() {
++                self.positioned_styles
++                    .borrow_mut()
++                    .remove(&node.to_opaque());
++            }
+             self.content_relevancy
+                 .borrow_mut()
+                 .remove(&node.to_opaque());
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index c573f5d7d28d5b4fcfa0bd44823ce535f593a772..b7a91f0bf6e74e52d434c6a53f844c540ca5107e 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -50,6 +50,7 @@ use stylo_dom::ElementState;
+ 
+ use crate::dom::bindings::inheritance::{CharacterDataTypeId, DocumentFragmentTypeId, NodeTypeId};
+ use crate::dom::bindings::root::LayoutDom;
++use crate::dom::document::PositionedStyle;
+ use crate::dom::element::Element;
+ use crate::dom::html::htmlslotelement::HTMLSlotElement;
+ use crate::dom::node::{Node, NodeFlags};
+@@ -173,6 +174,24 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
+         affects_style
+     }
+ 
++    /// Publish the style that layout has given to a box that depends on an anchor or on position
++    /// options, for the children that inherit from it. Called serially, like
++    /// [`Self::update_query_container_size`].
++    pub fn set_positioned_style(self, style: Arc<ComputedValues>) {
++        let Some(base) = self
++            .borrow_data()
++            .and_then(|data| data.styles.primary.clone())
++        else {
++            return;
++        };
++        let node = self.as_node();
++        node.node
++            .owner_doc_for_layout()
++            .positioned_styles()
++            .borrow_mut()
++            .insert(node.opaque(), PositionedStyle { base, style });
++    }
++
+     pub(crate) fn rooted(self) -> DomRoot<Element> {
+         DomRoot::from_ref(unsafe { self.element.as_ref() })
+     }
+@@ -662,6 +681,23 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+         dependencies.write().entry(key).or_default().add(condition);
+     }
+ 
++    fn positioned_style(&self, primary: &Arc<ComputedValues>) -> Option<Arc<ComputedValues>> {
++        if !primary.get_box().position.is_absolutely_positioned() {
++            return None;
++        }
++        let node = self.as_node();
++        let styles = node
++            .node
++            .owner_doc_for_layout()
++            .positioned_styles()
++            .borrow();
++        // The style can have changed since that layout. The next one gives it a new position.
++        styles
++            .get(&node.opaque())
++            .filter(|positioned| Arc::ptr_eq(&positioned.base, primary))
++            .map(|positioned| positioned.style.clone())
++    }
++
+     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
+         self.element.get_selector_flags().contains(flags)
+     }

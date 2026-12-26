@@ -26,11 +26,17 @@ All of test262 was run in a small program that links the engine, without modules
 
 `import defer` has two halves. SpiderMonkey parses it, tracks which modules a deferred one waits for, and evaluates the module when a property of its namespace is read. Servo loads the files. Servo also had its own steps to link and evaluate the module of an `import()`, which did not know the phase. `jsdynamicimportdefer` removes them and lets the engine do it, once Servo has loaded every dependency.
 
+## Start functions of WebAssembly
+
+`WebAssembly.instantiate()` runs the start function of a module in a task of its own. SpiderMonkey starts that task, so Servo pushes no entry settings object for it. A start function that calls `window.open()` with a relative URL then used the URL of the wrong page. `wasmentry` adds `JS::GetOutermostScriptedGlobal`, which returns the global of the outermost JavaScript function on the stack. Servo asks for it only if it has no entry of its own.
+
+## Eras of the Islamic calendars
+
+`Intl.DateTimeFormat` with `era` showed the year 600 as -22 AH. The data in ICU has the name of the era before the Hijrah, but the code has one era for these calendars. `islamiceras` adds the second one to ICU, and that year is 23 BH now. Dates after the Hijrah don't change. `Temporal` doesn't use this code.
+
 ## What still fails
 
 | Pages | Cause |
 |---:|---|
 | 34 | `tco-*`: proper tail calls. The language requires them, but only Safari has them. |
 | 37 | The test harness. It fails a page on `unhandledrejection`, unless the `load` event has ended the test first. HTML queues the rejection first. See [the notes on test262](atomics.md#pages-still-failing). With [a fixed wrapper](../harness/README.md#unhandled-rejections-in-test262) they pass. |
-| 1 | `Intl.DateTimeFormat` with `era`, which needs newer data for the calendars in ICU. |
-| 2 | `wasm/jsapi/functions/entry*.html`: a start function that runs in a task of its own has no entry settings object. The realm would have to come from the outermost frame, which SpiderMonkey doesn't report to Servo. |

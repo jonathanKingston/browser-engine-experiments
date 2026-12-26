@@ -31,6 +31,7 @@ import servo_extra_results
 import servo_footprint
 import servo_interop_scores
 import servo_latest
+import servo_libraries
 import servo_media
 import servo_modes
 import servo_pageload
@@ -38,6 +39,7 @@ import servo_positions
 import servo_privacy
 import servo_releases
 import servo_sanitizer
+import servo_security
 import servo_screenreader
 import servo_site_reports
 import servo_sites
@@ -473,7 +475,7 @@ def release_measure(saved):
     return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
 
 
-def sanitizer_measure(saved, index):
+def sanitizer_measure(saved, index, pins):
     """Give the memory errors that AddressSanitizer reports at the newest stage with such a build.
 
     ThreadSanitizer's reports stay in the note. Whether a race shows depends on timing, so their count is no score.
@@ -493,7 +495,14 @@ def sanitizer_measure(saved, index):
         unpatched = " and {} for unpatched Servo".format(found("base-tsan")[0]) if "base-tsan" in builds else ""
         note += (f" ThreadSanitizer reported {races} distinct problems on {raced:,} pages{unpatched}."
                  " Whether a race shows depends on timing.")
-    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note}
+    later = max(index.values()) - index[stage]
+    if later:
+        note += f" Historical result: {later:,} later stages have no saved AddressSanitizer validation here."
+    changed = any(saved.get(key) != pins[key] for key in ("servo", "wpt"))
+    if changed:
+        note += " The saved Servo or WPT pin differs from the active pins."
+    return {"value": f"{errors} memory error{'' if errors == 1 else 's'}", "note": note,
+            "historical": bool(later) or changed}
 
 
 def screenreader_measure(saved):
@@ -563,15 +572,19 @@ def browser_name(browser, version):
 
 
 def speed(name, history, index):
-    """Every run of a benchmark by stage, and the newest one's times for each test beside unpatched Servo's."""
+    """Every run of a benchmark by stage, and the newest one's times for each test beside another browser's.
+
+    That is unpatched Servo, or Safari if unpatched Servo is missing from a run. It can't load JetStream on the Mac."""
+    other = "base" if all("base" in run["results"] for run in history["runs"]) else "safari"
+    unequal = UNEQUAL if other == "base" else set()
     runs = []
     for run, before in zip(history["runs"], [None, *history["runs"]]):
         results = run["results"]
         rounds = range(len(results["series"]["scores"]))
-        shared = [name for name in results["series"]["ms"] if name not in UNEQUAL and name in results["base"]["ms"]]
+        shared = [name for name in results["series"]["ms"] if name not in unequal and name in results[other]["ms"]]
 
         def typical(browser):
-            """The geometric mean of the suites that both builds run in full, for each round."""
+            """The geometric mean of the suites that both browsers run in full, for each round."""
             times = results[browser]["ms"]
             return [math.exp(statistics.fmean(math.log(times[name][number]) for name in shared))
                     if results[browser]["scores"][number] else None for number in rounds]
@@ -579,11 +592,10 @@ def speed(name, history, index):
         row = {"stage": run["stage"], "number": index[run["stage"]], "date": run["date"], "machine": run["machine"],
                "servo": full_revision(run["stage"]),
                "browsers": {browser: browser_name(browser, run["browsers"][browser]) for browser in MAJOR if browser in results},
-               "against": paired(typical("series"), typical("base")),
+               "against": paired(typical("series"), typical(other)),
                **{browser: {"score": statistics.median(found), "low": min(found), "high": max(found), "rounds": len(found)}
-                  # A score without every test can't stand beside the others.
                   for browser, result in results.items()
-                  if not result.get("skipped") and (found := [score for score in result["scores"] if score])}}
+                  if (found := [score for score in result["scores"] if score])}}
         # Times from another machine don't show what the patches changed.
         if before and before["machine"] == run["machine"]:
             row.update(speed_changes(run, before))
@@ -592,10 +604,10 @@ def speed(name, history, index):
     suites = []
     for test in shared:
         times = {browser: result["ms"][test] for browser, result in newest.items() if test in result["ms"]}
-        ratio = paired(times["series"], times["base"])
+        ratio = paired(times["series"], times[other])
         suites.append({"name": test, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
                        "ms": {browser: statistics.median(time for time in found if time) for browser, found in times.items()}})
-    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "runs": runs,
+    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "against": other, "runs": runs,
             "note": REPOSITORY + "servo/notes/speedometer-history.md",
             "left_out": sorted(newest["series"]["ms"].keys() - set(shared)),
             "suites": sorted(suites, key=lambda row: (-row["ratio"], row["name"]))}
@@ -605,7 +617,7 @@ def speed_measure(timed):
     """The newest score of a benchmark, beside the other browsers' on the same machine."""
     newest = timed["runs"][-1]
     when = datetime.fromisoformat(newest["date"])
-    base = f"scores {newest['base']['score']:.1f}" if "base" in newest else "has no score, because it does not finish every test"
+    base = f"scores {newest['base']['score']:.1f}" if "base" in newest else "can't load the benchmark there"
     return {"score": newest["series"]["score"],
             "scores": {browser: newest[browser]["score"] for browser in MAJOR if browser in newest},
             "note": f"Higher is better. The median of {newest['series']['rounds']} runs at stage {newest['number']:,}. "
@@ -927,6 +939,10 @@ def build(tentative=False):
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
+        "security_review": servo_security.review_measure(
+            json.loads((RESULTS / "security-review.json").read_text()), PINS),
+        "pending_validation": servo_security.pending_measure(
+            json.loads((RESULTS / "pending-validation.json").read_text())),
         "baseline": baseline_measure(features, {"servo": latest, "ahead": ahead, **browsers}),
         "jetstream": speed_measure(timed["jetstream"]) if "jetstream" in timed
         else benchmark_measure(json.loads(servo_benchmarks.SAVED.read_text()), "jetstream", index),
@@ -938,7 +954,7 @@ def build(tentative=False):
                                        [patch["name"] for patch in PINS["patches"]]),
         "privacy": privacy_measure(json.loads(servo_privacy.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
-        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index),
+        "sanitizer": sanitizer_measure(json.loads(servo_sanitizer.SAVED.read_text()), index, PINS),
         "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
         "tls": tls_measure(servo_tls.load()),
@@ -997,6 +1013,7 @@ def build(tentative=False):
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
         "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
+        "libraries": servo_libraries.load(),
         "speed": list(timed.values()),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],

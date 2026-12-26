@@ -108,7 +108,7 @@ The function `JSContext::resetJitStackLimit` writes the limit to one field, read
 
 SpiderMonkey has many settings, and Servo's were compared with those of Firefox's content processes. Batches of jobs were one difference. The others:
 
-* **Compiled code stays writable in Firefox.** SpiderMonkey can keep the memory of compiled code read-only, and make it writable only while it changes it. Firefox turns that off in content processes, and Servo leaves it on. Turning it off gained about 7% in one set of six rounds, on ten tests that compile a lot, and 3% in a shorter one. Over the whole of JetStream it gained 2.5% in four rounds, and one of the four was slower. SpiderMonkey was compiled with GCC in those runs, in both modes. It isn't changed here, because it is a choice about security: a script that can already write to any memory could then replace compiled code directly. Firefox's content processes run in a sandbox. Servo's don't by default. `--sandbox` turns one on, but only on x86-64 Linux and on Intel Macs.
+* **Compiled code stays writable in Firefox.** SpiderMonkey can keep the memory of compiled code read-only, and make it writable only while it changes it. Firefox turns that off in content processes, and Servo leaves it on. Turning it off gained about 7% in one set of six rounds, on ten tests that compile a lot, and 3% in a shorter one. Over the whole of JetStream it gained 2.4% in seven rounds, and one of the seven was slower. It stays as it is, which is a decision about security: a script that can already write to any memory could then replace compiled code directly. Firefox's content processes run in a sandbox. Servo's don't by default. `--sandbox` turns one on, but only on x86-64 Linux and on Intel Macs.
 * **Firefox collects single zones.** That gained 3% in the same tests, which is within the noise.
 
 ## WPT
@@ -139,6 +139,12 @@ JetStream is in the first table and shows no loss. The links are medians of 100 
 * Pre-barriers would allow true incremental collection. That shortens pauses. In the trial `splay` was as fast with it as with `backgroundsweep`, and `pdfjs` a little faster.
 * Profile-guided optimization isn't worth its upkeep for now.
 * The rest needs work on SpiderMonkey itself, mostly on promises.
+
+## Promises after the fixes
+
+With all the fixes, tests of promises and async functions are the furthest behind Firefox. In two rounds, `doxbee-async` scored 70 against 120, `async-fs` 50 against 70 and `doxbee-promise` 59 against 80.
+
+In a profile of `doxbee-async`, 86% of the time is in native code, and nearly all of that is SpiderMonkey's own. Servo's Rust code takes 4%, so little is left to gain there. No single function stands out, but many tiny ones, such as `NativeObject::setFixedSlot` with 6%, are not inlined. An earlier build of SpiderMonkey that was optimized with a profile, as Firefox's is, went from 53 to 60 on this test. It gained only about 1% over the whole suite, so it isn't used.
 
 ## Not checked
 

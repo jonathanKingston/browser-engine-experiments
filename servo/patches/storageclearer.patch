@@ -1,0 +1,148 @@
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7b73b92e9..045b9162a 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -161,7 +161,7 @@ pub struct HttpState {
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+     pub opaque_response_media_urls: Mutex<MediaUrls>,
+     /// Deletes the storage of an origin. The storage threads start after the resource thread.
+-    pub storage_clearer: OnceLock<GenericCallback<ImmutableOrigin>>,
++    pub storage_clearer: OnceLock<GenericCallback<(ImmutableOrigin, GenericCallback<()>)>>,
+     pub navigational_prefetches: NavigationalPrefetches,
+ }
+ 
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 878540c8a..c1be3ad25 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -33,7 +33,7 @@ use net_traits::{
+ use parking_lot::Mutex;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+-use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_base::generic_channel::{GenericCallback, GenericSender, SendResult};
+ use servo_base::id::ServiceWorkerRegistrationId;
+ use servo_config::compat;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+@@ -1149,7 +1149,7 @@ pub(crate) async fn clear_site_data(
+     }
+     // TODO: only clear the partition of this response here too, once this storage has partitions.
+     if clears_storage && let Some(storage_clearer) = context.state.storage_clearer.get() {
+-        let _ = storage_clearer.send(url.origin());
++        wait_until_done(|done| storage_clearer.send((url.origin(), done))).await;
+     }
+ 
+     // Note: a response only clears the partition that it is used in. That is the one which a
+@@ -1191,6 +1191,12 @@ pub(crate) async fn clear_site_data(
+     let Some(manager) = context.state.service_workers.read().manager(&storage_key) else {
+         return;
+     };
++    wait_until_done(|done| manager.send(ServiceWorkerNetMsg::ClearRegistrations(done))).await;
++}
++
++/// Ask another thread to clear data, and wait until it did, so that the data is gone before the
++/// response is used. The callback is dropped if that thread goes away, which also ends the wait.
++async fn wait_until_done(ask: impl FnOnce(GenericCallback<()>) -> SendResult) {
+     let (sender, receiver) = oneshot::channel();
+     let mut sender = Some(sender);
+     let done = GenericCallback::new(move |_| {
+@@ -1198,12 +1204,8 @@ pub(crate) async fn clear_site_data(
+             let _ = sender.send(());
+         }
+     });
+-    // Note: wait for the manager, so that the data is cleared before the response is used.
+-    // The sender is dropped if the manager goes away.
+     if let Ok(done) = done &&
+-        manager
+-            .send(ServiceWorkerNetMsg::ClearRegistrations(done))
+-            .is_ok()
++        ask(done).is_ok()
+     {
+         let _ = receiver.await;
+     }
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index fd06cb821..c4588e6c7 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -96,6 +96,7 @@ use servo_geometry::{
+ };
+ use servo_media::ServoMedia;
+ use servo_media::player::context::GlContext;
++use servo_url::ImmutableOrigin;
+ use servo_wakelock::DefaultWakeLockDelegate;
+ use storage::{
+     CacheStorageThreadFactory, DataDirectory, new_storage_threads, new_web_locks_thread,
+@@ -1268,18 +1269,9 @@ impl Servo {
+             Some(file_registry),
+         );
+ 
+-        let storage_clearer = |storage_threads: &StorageThreads| {
+-            let storage_threads = storage_threads.clone();
+-            GenericCallback::new(move |origin: Result<servo_url::ImmutableOrigin, _>| {
+-                if let Ok(origin) = origin {
+-                    storage_threads.clear_data_for_origin(origin);
+-                }
+-            })
+-            .expect("Could not create a callback")
+-        };
+         let _ = service_worker_managers.send(CoreResourceMsg::SetStorageClearers(
+-            storage_clearer(&public_storage_threads),
+-            storage_clearer(&private_storage_threads),
++            launch_storage_clearer(&public_storage_threads),
++            launch_storage_clearer(&private_storage_threads),
+         ));
+ 
+         create_constellation(
+@@ -1653,6 +1645,32 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
+     log::set_max_level(filter);
+ }
+ 
++/// Start a thread that deletes the storage of an origin whenever net asks for it.
++///
++/// Deleting waits for the client storage thread, which gets its messages from the router. In
++/// multiprocess mode the callback runs on the router too, so it can't wait there.
++fn launch_storage_clearer(
++    storage_threads: &StorageThreads,
++) -> GenericCallback<(ImmutableOrigin, GenericCallback<()>)> {
++    let storage_threads = storage_threads.clone();
++    let (sender, receiver) = unbounded::<(ImmutableOrigin, GenericCallback<()>)>();
++    thread::Builder::new()
++        .name("StorageClearer".to_owned())
++        .spawn(move || {
++            for (origin, done) in receiver {
++                storage_threads.clear_data_for_origin(origin);
++                let _ = done.send(());
++            }
++        })
++        .expect("Thread spawning failed");
++    GenericCallback::new(move |message| {
++        if let Ok(message) = message {
++            let _ = sender.send(message);
++        }
++    })
++    .expect("Could not create a callback")
++}
++
+ /// Start a script parser for net, in a process of its own in multiprocess mode.
+ fn launch_script_parser() -> Option<GenericSender<ScriptParserRequest>> {
+     let (sender, receiver) = generic_channel::channel()?;
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index c7c0d10d5..37aceaaf5 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -1018,11 +1018,11 @@ pub enum CoreResourceMsg {
+         GenericSender<RegistrationPublisher>,
+     ),
+     /// Set what deletes the storage of an origin, for the `Clear-Site-Data` header: first for normal
+-    /// and then for private browsing. This is only accepted from the channel of
+-    /// [`Self::NetworkMediator`].
++    /// and then for private browsing. It uses the callback in the message when it is done. This is
++    /// only accepted from the channel of [`Self::NetworkMediator`].
+     SetStorageClearers(
+-        GenericCallback<ImmutableOrigin>,
+-        GenericCallback<ImmutableOrigin>,
++        GenericCallback<(ImmutableOrigin, GenericCallback<()>)>,
++        GenericCallback<(ImmutableOrigin, GenericCallback<()>)>,
+     ),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),

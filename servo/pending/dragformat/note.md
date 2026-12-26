@@ -1,1 +1,0 @@
-**Trim formats in `DataTransfer`.** `getData()` with `" url "` returned nothing, and so did `text/uri-list;charset=utf-8`. Other browsers ignore spaces and the parameters of these [formats](https://html.spec.whatwg.org/multipage/#dom-datatransfer-getdata). `compat_drag_format_enabled` turns this off. Drop when upstream does the same.

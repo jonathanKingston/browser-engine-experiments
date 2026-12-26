@@ -9,10 +9,11 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from urllib.request import urlopen
 
-from replay_servo import CRATES
-from servo_score import DATA, PINS
+from replay_servo import CRATES, locked_crate
+from servo_score import DATA, PINS, REBASES, archived_pins
 from setup import checkout, git
 
 RELEASES = "https://github.com/jonathanKingston/browser-engine-experiments/releases/download"
@@ -41,6 +42,18 @@ def patches(pins=PINS, data=DATA):
     while tree in waiting:
         path, tree = waiting.pop(tree)
         found.append((path, tree))
+    # A rebase keeps pending measurements at the source trees they were made on.
+    # Only a chain rooted at a known archived tip can be left out of this build.
+    for move in reversed(REBASES):
+        if not waiting:
+            break
+        old = archived_pins(move)
+        if old.get("mozjs") == revision:
+            continue
+        prior = old["patches"][-1]["trees"].get("mozjs")
+        while prior and prior in waiting:
+            path, prior = waiting.pop(prior)
+            print(f"{path.parent.name} still needs refitting to the new SpiderMonkey pin", file=sys.stderr)
     if waiting:
         raise ValueError(f"Not based on the other patches: {', '.join(p.parent.name for p, _ in waiting.values())}")
     if not found or not revision:
@@ -49,7 +62,7 @@ def patches(pins=PINS, data=DATA):
 
 
 def tag(tree):
-    return f"spidermonkey-{CRATES['mozjs'].version.split('-')[0]}-{tree[:12]}"
+    return f"spidermonkey-{locked_crate('mozjs').version.split('-')[0]}-{tree[:12]}"
 
 
 def prepare(out, revision, found):

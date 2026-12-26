@@ -8,32 +8,24 @@ No layout is skipped, so there is nothing new to invalidate.
 
 ## Checks
 
-- A test that isn't part of the entry ran the old and the new tree next to each other. They had the same nodes and levels after each of 298,894 random changes, and so did the copies made along the way.
+- A test that isn't part of the entry ran the old and the new tree next to each other. They had the same nodes and levels after each of 298,894 random changes, and so did the copies made along the way. That was before the entry was moved to the end of the series, which didn't change it.
 - Servo's tests for floats pass. A new one checks that a change to a tree doesn't affect its copies.
-- [`blocks-below-floats.html`](../bench/blocks-below-floats.html) with `?rounds=8&seed=61` compares changed layouts with fresh ones. All 15,232 are equal before and after.
-- `servo_fuzz.py --relayout` fails on the same three of 3,600 pages before and after: `idb-9016`, `canvas-9063` and `dom-9211`.
-- WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom` differs on three of 14,356 pages. Over 12 repeats, `iframe-document-preserve.window.html` fails 7 times on both builds, and the other two pass every time on both. `moveBefore-iframe-crash.html` timed out once before. `flexbox-align-self-baseline-horiz-001a.xhtml` failed once after. It has no floats, and it also failed once on an older build without this entry.
+- The check page, the fuzzer and the WPT pages ran on a chain of builds that ends with this entry. The [note on blocks below floats](blocks-below-floats.md#checks) has the results. The three WPT pages that differ here pass every time or also fail some of the time without it.
 
 ## Timings
 
-Medians in ms over eight paired rounds, for 8,000 sections with a float in each. The [results](../bench/compare/floattreeinplace) have every round.
+Medians in ms over five paired rounds, for 8,000 sections with a float in each. Before is the series through `serializedbodytypes` with `blocksbelowfloats` and `blocksbesidefloats`. The [results](../bench/compare/blocksbelowfloats) have every round.
 
-| Build | Change | Before | After | Ratio (95% interval) |
-|---|---|---:|---:|---|
-| Series through `firstletterfloat` | Append a section | 223 | 193 | 1.13 (1.11–1.19) |
-| | Change the first text | 223 | 188 | 1.16 (1.1–1.19) |
-| | Change the last text | 223 | 192 | 1.14 (1.1–1.21) |
-| | Change a padding | 218 | 189 | 1.17 (1.11–1.21) |
-| With the five pending entries for #139 | Append a section | 106 | 72.7 | 1.47 (1.4–1.52) |
-| | Change the first text | 99.4 | 67.4 | 1.49 (1.44–1.54) |
-| | Change the last text | 99.2 | 68.1 | 1.49 (1.41–1.57) |
-| | Change a padding | 101 | 69.4 | 1.46 (1.42–1.54) |
+| Change | Before | After | Ratio (95% interval) |
+|---|---:|---:|---|
+| Append a section | 95.7 | 71.4 | 1.33 (1.09–1.36) |
+| Change the first text | 89.3 | 66.8 | 1.35 (1.31–1.37) |
+| Change the last text | 91 | 66.2 | 1.37 (1.34–1.41) |
+| Change a padding | 90.6 | 66.3 | 1.36 (1.35–1.4) |
 
-The five are `blockrebuild`, `plainboxes`, `appendinplace`, `blocksbelowfloats` and `blocksbesidefloats`.
+With all three entries, such a change takes about a third of the time that it takes without them. Changing the first text goes from 200 ms to 66.8.
 
-Building all boxes of 2,000 such sections again takes 152 ms instead of 158 ms, a ratio of 1.05 (1.04–1.09). Pages without floats or with a single one don't change clearly. The lowest ratio there is 0.943 (0.921–1.04), for a padding without floats. Peak memory doesn't change clearly either.
-
-Speedometer 3 over six rounds has a geometric mean of 1.007 for before/after across 32 suites, which range from 0.946 to 1.05.
+Pages without floats or with a single one don't change clearly, and neither does peak memory. At stage 2994, building all boxes of 2,000 sections again shows no clear difference. Speedometer 3 over five rounds has a geometric mean of 1.013 for before/after there, across 32 suites that range from 0.918 to 1.19.
 
 ## What is left
 

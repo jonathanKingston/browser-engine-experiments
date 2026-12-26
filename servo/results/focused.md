@@ -986,3 +986,46 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [navigationcanceling](focused/navigationcanceling.json.gz) on `firstletterfloat` (recorded trees) | 171 / 5,497 (3.11%) | 4,726 / 5,497 (85.97%) | 4,684 | 129 | 2,310 | 46 | 35,834 | 1,093 | 1 | 15 | 67 | 28 |
 | [highlightroots – initialbodycolor](focused/initialbodycolor.json.gz) | 1,359 / 1,576 (86.23%) | 1,396 / 1,576 (88.58%) | 37 | 0 | 19 | 0 | 267 | 0 | 13 | 0 | 0 | 0 |
 | [avifsignature](focused/avifsignature.json.gz) on `navigationcanceling` (recorded trees) | 4,340 / 5,456 (79.55%) | 4,338 / 5,456 (79.51%) | 3 | 5 | 1 | 4 | 19 | 24 | 3 | 3 | 0 | 1 |
+| [nestedcheckpoint](focused/nestedcheckpoint.json.gz) on `firstletterfloat` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,248 / 7,665 (81.51%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [backgroundsweep](focused/backgroundsweep.json.gz) on `nestedcheckpoint` (recorded trees) | 6,248 / 7,665 (81.51%) | 6,245 / 7,665 (81.47%) | 0 | 3 | 0 | 3 | 0 | 6 | 0 | 0 | 2 | 0 |
+| [clientresults](focused/clientresults.json.gz) on `firstletterfloat` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,247 / 7,665 (81.50%) | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
+| [microtaskbatches](focused/microtaskbatches.json.gz) on `clientresults` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,247 / 7,665 (81.50%) | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [finishedworkers](focused/finishedworkers.json.gz) on `microtaskbatches` (recorded trees) | 6,247 / 7,665 (81.50%) | 6,248 / 7,665 (81.51%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [simplemarkup – hiddencontexts](focused/hiddencontexts.json.gz) on `navigationcanceling` (recorded trees) | 10,582 / 12,006 (88.14%) | 10,584 / 12,006 (88.16%) | 4 | 2 | 1 | 1 | 4 | 7 | 0 | 0 | 0 | 0 |
+| [keptcontexts – unchangedtransitions](focused/unchangedtransitions.json.gz) on `hiddencontexts` (recorded trees) | 15,162 / 17,450 (86.89%) | 15,162 / 17,450 (86.89%) | 1 | 1 | 1 | 0 | 7 | 1 | 0 | 0 | 1 | 0 |
+| [attributenames](focused/attributenames.json.gz) on `unchangedtransitions` (recorded trees) | 5,838 / 6,724 (86.82%) | 5,840 / 6,724 (86.85%) | 2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [activechain – fieldsetscrollarea](focused/fieldsetscrollarea.json.gz) on `initialbodycolor` (recorded trees) | 11,887 / 13,501 (88.05%) | 11,911 / 13,501 (88.22%) | 24 | 0 | 14 | 0 | 31 | 0 | 0 | 0 | 0 | 0 |
+| [canvaslightdark – radiotabstop](focused/radiotabstop.json.gz) on `initialbodycolor` (recorded trees) | 3,029 / 4,090 (74.06%) | 3,084 / 4,090 (75.40%) | 56 | 1 | 4 | 1 | 106 | 1 | 0 | 0 | 0 | 0 |
+| [gifnopalette](focused/gifnopalette.json.gz) on `navigationcanceling` (recorded trees) | 10,584 / 12,735 (83.11%) | 10,584 / 12,735 (83.11%) | 3 | 3 | 1 | 3 | 1 | 3 | 0 | 0 | 0 | 0 |
+| [imageerrortask](focused/imageerrortask.json.gz) on `navigationcanceling` (recorded trees) | 6,320 / 7,358 (85.89%) | 6,320 / 7,358 (85.89%) | 1 | 1 | 0 | 1 | 8 | 3 | 2 | 2 | 1 | 0 |
+| [flexlimit](focused/flexlimit.json.gz) on `navigationcanceling` (recorded trees) | 13,248 / 14,630 (90.55%) | 13,247 / 14,630 (90.55%) | 2 | 3 | 1 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [selecttext](focused/selecttext.json.gz) on `navigationcanceling` (recorded trees) | 5,654 / 6,697 (84.43%) | 5,657 / 6,697 (84.47%) | 4 | 1 | 0 | 1 | 17 | 20 | 0 | 0 | 1 | 0 |
+| [tabletext](focused/tabletext.json.gz) on `navigationcanceling` (recorded trees) | 5,654 / 6,697 (84.43%) | 5,652 / 6,697 (84.40%) | 3 | 5 | 1 | 1 | 7 | 30 | 0 | 0 | 2 | 0 |
+| [webkitscrollbar](focused/webkitscrollbar.json.gz) on `navigationcanceling` (recorded trees) | 8,494 / 9,879 (85.98%) | 8,493 / 9,879 (85.97%) | 1 | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 1 | 0 |
+| [xmlcharacterreferences](focused/xmlcharacterreferences.json.gz) on `initialbodycolor` (recorded trees) | 1,976 / 2,107 (93.78%) | 1,976 / 2,107 (93.78%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [stylecancelorder – stacklimitrace](focused/stacklimitrace.json.gz) | 4,935 / 5,702 (86.55%) | 4,944 / 5,702 (86.71%) | 11 | 2 | 5 | 2 | 9 | 3 | 0 | 0 | 1 | 0 |
+| [fieldsetscrollbar – reopenedframeload](focused/reopenedframeload.json.gz) on `fieldsetscrollarea` (recorded trees) | 11,909 / 13,498 (88.23%) | 11,913 / 13,498 (88.26%) | 4 | 0 | 3 | 0 | 4 | 1 | 0 | 0 | 2 | 0 |
+| [closingremotewindow](focused/closingremotewindow.json.gz) on `reopenedframeload` (recorded trees) | 134 / 158 (84.81%) | 134 / 158 (84.81%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [storageclearer – quietprocessexit](focused/quietprocessexit.json.gz) on `avifsignature` (recorded trees) | 168 / 298 (56.38%) | 198 / 298 (66.44%) | 31 | 1 | 27 | 1 | 852 | 1 | 41 | 0 | 1 | 1 |
+| [typeddates – lateclientresults](focused/lateclientresults.json.gz) | 2,224 / 2,636 (84.37%) | 2,229 / 2,636 (84.56%) | 5 | 0 | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [wdframeids](focused/wdframeids.json.gz) on `unchangedtransitions` (recorded trees) | 9 / 12 (75.00%) | 10 / 12 (83.33%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [featureissuenumbers – screenshotimagestall](focused/screenshotimagestall.json.gz) on `avifsignature` (recorded trees) | 7,105 / 7,841 (90.61%) | 7,105 / 7,841 (90.61%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [subtreefilter – treewalkerroot](focused/treewalkerroot.json.gz) on `attributenames` (recorded trees) | 5,840 / 6,724 (86.85%) | 5,843 / 6,724 (86.90%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [swashsupports – verticaltextareascrollbar](focused/verticaltextareascrollbar.json.gz) on `unchangedtransitions` (recorded trees) | 34,995 / 39,257 (89.14%) | 35,082 / 39,257 (89.36%) | 91 | 4 | 61 | 2 | 74 | 0 | 0 | 0 | 0 | 0 |
+| [innersvgclip – closedinactivedocument](focused/closedinactivedocument.json.gz) | 2,797 / 3,587 (77.98%) | 2,814 / 3,587 (78.45%) | 20 | 3 | 14 | 1 | 17 | 0 | 1 | 0 | 1 | 0 |
+| [mathsizevalues](focused/mathsizevalues.json.gz) on `verticaltextareascrollbar` (recorded trees) | 594 / 620 (95.81%) | 596 / 620 (96.13%) | 2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [wdbidisession](focused/wdbidisession.json.gz) on `stacklimitrace` (recorded trees) | 3 / 7 (42.86%) | 6 / 7 (85.71%) | 3 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [hsllightness – svgmaskimages](focused/svgmaskimages.json.gz) on `avifsignature` (recorded trees) | 3,936 / 4,323 (91.05%) | 3,947 / 4,323 (91.30%) | 11 | 0 | 4 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [canvascolors – canvasbatches](focused/canvasbatches.json.gz) on `treewalkerroot` (recorded trees) | 3,448 / 4,488 (76.83%) | 3,448 / 4,488 (76.83%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [bilinearbitmaps – islamiceras](focused/islamiceras.json.gz) on `avifsignature` (recorded trees) | 2,200 / 2,795 (78.71%) | 2,206 / 2,795 (78.93%) | 8 | 2 | 4 | 2 | 25 | 3 | 1 | 1 | 0 | 0 |
+| [mirroredsubgridbaselines](focused/mirroredsubgridbaselines.json.gz) on `verticaltextareascrollbar` (recorded trees) | 2,865 / 3,055 (93.78%) | 2,866 / 3,055 (93.81%) | 1 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [alternativetextcounters](focused/alternativetextcounters.json.gz) on `mirroredsubgridbaselines` (recorded trees) | 257 / 286 (89.86%) | 258 / 286 (90.21%) | 1 | 0 | 0 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [moveformcallback](focused/moveformcallback.json.gz) on `quietprocessexit` (recorded trees) | 8 / 10 (80.00%) | 9 / 10 (90.00%) | 1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [wdloadstrategy](focused/wdloadstrategy.json.gz) on `quietprocessexit` (recorded trees) | 4 / 8 (50.00%) | 4 / 8 (50.00%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [textchangeonblur](focused/textchangeonblur.json.gz) on `quietprocessexit` (recorded trees) | 2 / 3 (66.67%) | 3 / 3 (100.00%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [workletrequests – tapandemphasis](focused/tapandemphasis.json.gz) on `quietprocessexit` (recorded trees) | 2,144 / 2,702 (79.35%) | 2,166 / 2,702 (80.16%) | 22 | 0 | 14 | 0 | 52 | 0 | 0 | 0 | 0 | 0 |
+| [workletupgrade – serializedbodytypes](focused/serializedbodytypes.json.gz) on `quietprocessexit` (recorded trees) | 5,048 / 5,848 (86.32%) | 5,062 / 5,848 (86.56%) | 20 | 6 | 8 | 5 | 64 | 10 | 0 | 0 | 0 | 0 |
+| [blocksbelowfloats](focused/blocksbelowfloats.json.gz) | 13,412 / 14,356 (93.42%) | 13,410 / 14,356 (93.41%) | 0 | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 1 | 0 |
+| [blocksbesidefloats](focused/blocksbesidefloats.json.gz) | 13,410 / 14,356 (93.41%) | 13,412 / 14,356 (93.42%) | 3 | 1 | 2 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [floattreeinplace](focused/floattreeinplace.json.gz) | 13,412 / 14,356 (93.42%) | 13,411 / 14,356 (93.42%) | 1 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [framegroups – svgusecustompaint](focused/svgusecustompaint.json.gz) | 2,559 / 3,223 (79.40%) | 2,560 / 3,223 (79.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |

@@ -1,0 +1,140 @@
+Subject: [PATCH] layout: restore the scroll position when a page reloads
+
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 87ec99fbed13f9e95f648730ccbdc0e3e9461abb..3d9c03154dbf8883c0bd3bfe8ec0bdec5419b2f4 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -22,7 +22,7 @@ use servo_base::id::HistoryStateId;
+ use servo_config::compat;
+ use servo_constellation_traits::{
+     HistoryTraversalSource, NavigationHistoryBehavior, NavigationTraversalTarget, SavedFormControl,
+-    SavedUserState, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
++    SavedScroll, SavedUserState, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
+     StructuredSerializedData, TraversalDirection,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+@@ -139,24 +139,67 @@ impl History {
+             self.set_stored_state(cx, state_id);
+         }
+ 
+-        // The user state belongs to the page at the URL of the entry. A redirect or
+-        // another sandbox can lead to a different one this time.
+         if let Some(state) = user_state &&
+             let Some(scroll) = state
+                 .scroll
+                 .iter()
+                 .find(|scroll| scroll.state_id == state_id) &&
+-            scroll.url.is_equal_excluding_fragments(&document.url()) &&
+-            is_same_origin(&state.origin, document.origin().immutable())
++            self.restore_scroll(document, state, scroll)
+         {
+             self.navigation.restore_scroll(&state.scroll);
+-            let scroll = HistoryScroll::from_saved(scroll);
+-            self.scroll_restoration.set(scroll.mode);
+-            self.restored_scroll.set(Some(scroll.position));
+             *self.restored_form_controls.borrow_mut() = state.form_controls.clone();
+         }
+     }
+ 
++    /// Restore the scroll position of a document that was reloaded, see
++    /// [`Self::user_state_for_reload`].
++    pub(crate) fn restore_after_reload(&self, document: &Document, state: &SavedUserState) {
++        if let Some(scroll) = state.scroll.first() {
++            self.restore_scroll(document, state, scroll);
++        }
++    }
++
++    /// Returns whether the document can have the saved user state.
++    fn restore_scroll(
++        &self,
++        document: &Document,
++        state: &SavedUserState,
++        scroll: &SavedScroll,
++    ) -> bool {
++        // The user state belongs to the page at the URL of the entry. A redirect or
++        // another sandbox can lead to a different one this time.
++        if !scroll.url.is_equal_excluding_fragments(&document.url()) ||
++            !is_same_origin(&state.origin, document.origin().immutable())
++        {
++            return false;
++        }
++        let scroll = HistoryScroll::from_saved(scroll);
++        self.scroll_restoration.set(scroll.mode);
++        self.restored_scroll.set(Some(scroll.position));
++        true
++    }
++
++    fn scroll_of(document: &Document, history: Option<&History>) -> HistoryScroll {
++        history.map_or_else(
++            || HistoryScroll {
++                mode: ScrollRestoration::Auto,
++                position: document.window().history_scroll_position(),
++            },
++            |history| history.current_scroll(),
++        )
++    }
++
++    /// What the document that replaces `document` keeps of its user state when it is reloaded.
++    /// Like in other browsers, this has the scroll position. It doesn't have the form controls.
++    pub(crate) fn user_state_for_reload(document: &Document) -> SavedUserState {
++        let scroll = Self::scroll_of(document, document.existing_history().as_deref());
++        SavedUserState {
++            origin: document.origin().immutable().clone(),
++            scroll: vec![scroll.save(None, document.url())],
++            form_controls: vec![],
++        }
++    }
++
+     pub(crate) fn restore_form_controls(&self, cx: &mut JSContext) {
+         let saved = self.restored_form_controls.take();
+         restore_form_controls(cx, &self.window.Document(), saved);
+@@ -183,13 +226,7 @@ impl History {
+             .map(|history| history.restored_form_controls.take())
+             .filter(|form_controls| !form_controls.is_empty())
+             .unwrap_or_else(|| save_form_controls(no_gc, document));
+-        let current = history.as_ref().map_or_else(
+-            || HistoryScroll {
+-                mode: ScrollRestoration::Auto,
+-                position: document.window().history_scroll_position(),
+-            },
+-            |history| history.current_scroll(),
+-        );
++        let current = Self::scroll_of(document, history.as_deref());
+         let mut scroll =
+             history.map_or_else(Vec::new, |history| history.navigation.saved_scroll(current));
+         if scroll.is_empty() {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 1b320d70a8eb8e1bf2c1367a0b5fdc18581475d0..1692b1670c632494514f150613220205bdd4b886 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4984,6 +4984,10 @@ impl ScriptThread {
+                 &document,
+                 incomplete.load_data.restored_user_state.as_ref(),
+             );
++        } else if incomplete.load_data.reload_navigation &&
++            let Some(state) = &incomplete.load_data.restored_user_state
++        {
++            document.history(cx).restore_after_reload(&document, state);
+         }
+ 
+         let window_proxy = window.window_proxy();
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 70afe0ba59a7cb0bfd1e2d0f5c632c1bfad86b63..8428aac50a3353781a8e3518df7fa252982c8b69 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -59,6 +59,7 @@ use crate::dom::document::{AbortReason, Document};
+ use crate::dom::element::Element;
+ use crate::dom::formdata::FormData;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::history::History;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::navigation::{NavigationHistory, NavigationKind, NavigationMethod};
+ use crate::dom::node::node::NodeTraits;
+@@ -1312,6 +1313,7 @@ pub(crate) fn navigate_with_source(
+     if force_reload {
+         // Step 7. If entry's document state's reload pending is true, then set request's reload-navigation flag.
+         load_data.reload_navigation = true;
++        load_data.restored_user_state = Some(History::user_state_for_reload(&document));
+     }
+ 
+     // The document that started the navigation can have other ancestors than the navigated frame.

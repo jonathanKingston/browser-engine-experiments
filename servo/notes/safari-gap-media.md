@@ -136,8 +136,26 @@ A run on a Mac Studio with GStreamer found two more problems. Two entries after 
 
 `decoderthreads`: FFmpeg starts a thread for each core, up to 16, and holds back a frame for each but one. With 18 cores, ten chunks gave no frame before `flush()`, and the H.264 variants of `videoDecoder-reconfigure` timed out. A Linux build that is set to 16 threads does the same. Decoders for WebCodecs now use four, except with `optimizeForLatency`, which already decodes one frame at a time.
 
+## After the full runs of stage 2,978
+
+Two full runs on a Mac Studio, with GStreamer and libwebrtc, still had 46 media and WebRTC pages that Safari passes and Servo fails. Eight entries after `unchangedtransitions` are for some of them, and for `clip-path-scaled-video`, which round seven broke. A run of 925 pages on the Mac went from 670 to 677, with none lost. The pages that are left, and why, are in [issue 808](https://github.com/jonathanKingston/browser-engine-experiments/issues/808).
+
+* `dav1dtables`: AVIF images brought in rav1d, and libwebrtc contains dav1d. Both export the same nine tables, so Linux builds with libwebrtc stopped linking at `avif`. The tables are byte for byte the same. macOS and builds with the `rtc` backend are not affected.
+* `fragmentedseek`: GStreamer can't seek in a fragmented MP4 file that it reads as a stream. When a seek fails, the player now starts again with a download to a temporary file, which it already uses for `preload=auto`, and then seeks.
+* `preservespitch` adds the attribute. It is on by default, as before. Audio that goes to a `MediaElementAudioSourceNode` now also arrives as samples at the rate of the audio context. It was read in the format and at the rate of the file before.
+* `visibleautoplay`: a muted video with `autoplay` only plays while it is in the viewport. The specification allows this, and Safari and Chrome do it. The steps for leaving the viewport fire `pause` twice. We fire it once, see [the list of differences](specification-differences.md).
+* `isolatedworklets`: a worklet is in the agent cluster of its document, so the two can share memory if the document is cross-origin isolated. This needs a process per site, since Servo isolates nothing with `--single-process`.
+* `workletstart`: an `AudioWorkletNode` in a real-time context starts to process after the script that made it. It could run once before script had connected it.
+* `svggroupclips`: a `clip-path` on a `g` element clips the `foreignObject` elements in it. `clip-path-scaled-video` depends on that. It passed before round seven because `foreignObject` showed nothing. With `clipPathUnits="objectBoundingBox"`, the box is that of the `foreignObject` alone, and not of the whole group.
+* `balancedties`: `text-wrap: balance` had two equally good ways to break some captions, and took the one with the longer last line. The wrapped caption pages, which Safari passes, expect the one with the shorter last line.
+
+Two more entries after `balancedties`:
+
+* `framegroups`: the player read the frames of a Media Source track in the order of their decode times. Streams with B-frames are decoded ahead of time, so where such a stream follows another, their decode times overlap. The player then went back and forth between the two, and the decoder of the second one got frames without the key frame before them. VideoToolbox outputs nothing for those. All frames after a key frame now stay together.
+* `videotoolboxencoder` encodes H.264 with VideoToolbox on macOS, if x264 is not installed. It is not used for more than one layer or for fixed quantizers. No encoder has to be shipped for it. The `vtenc_h264` of GStreamer 1.22 only sets the caps of its output when it gets a frame after it finished another, and fails at the end of the stream if it never did. A flush therefore repeats the last frame until the caps are there, and drops the output of those copies.
+
 ## Known problems
 
-`STYLE` blocks in WebVTT are not supported. Six pages of `webvtt/rendering/…/embedded_style_*` passed before only because no cue was drawn, and now fail. Safari fails them too.
+`STYLE` blocks in WebVTT are not supported. Six pages of `webvtt/rendering/…/embedded_style_*` passed before only because no cue was drawn, and now fail. Safari fails them too. Four of them, `media_queries`, `media_queries_resized`, `selectors` and `urls`, look like wrong tests: their files have no blank line after `WEBVTT`, so that [the specification](https://w3c.github.io/webvtt/#collect-a-webvtt-block) treats the `STYLE` block as part of the header.
 
 GStreamer 1.24.2 can crash in `gst_object_replace` when a video element stops, in `decodebin3`. The unpatched build does too. It costs a page of `video-rvfc` in some runs.
