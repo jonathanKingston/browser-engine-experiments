@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 from parity import changes, same_urls
-from servo_results import HEADER, encode, read, summary
+from servo_results import HEADER, PROCESS_MODES, encode, read, summary
 from servo_score import (
     FULL, PINS, ROOT, SETUP, check_inventory, check_processes, follows, full_sources, local_runs, machine,
     reference, run_name, targets,
@@ -70,25 +70,26 @@ def losses(before, after):
             yield change
 
 
-def shards(paths, stages):
+def shards(paths, stages, process_mode=None, *, isolated=False):
     """Read the same shards of two builds."""
-    before, platform = read(paths[0], stages[0])
-    after, other = read(paths[1], stages[1])
+    before, platform = read(paths[0], stages[0], process_mode, isolated=isolated)
+    after, other = read(paths[1], stages[1], process_mode, isolated=isolated)
     if platform != other:
         raise ValueError("Different platforms in a full comparison")
     same_urls(before, after)
     return before, after, platform
 
 
-def compare(stages, directory):
+def compare(stages, directory, process_mode=None):
     """Compare two builds on every page, and check each loss against the repeats of its page."""
-    before, after, platform = shards([sorted(directory.glob(f"{s}-[1-6].json")) for s in stages], stages)
+    reports = [sorted(directory.glob(f"{s}-[1-6].json")) for s in stages]
+    before, after, platform = shards(reports, stages, process_mode)
     check_inventory(before)
     again = [sorted(directory.glob(f"{s}-[1-6]-again.json")) for s in stages]
     repeated = set()
     pages = set()
     if any(again):
-        first, second, host = shards(again, stages)
+        first, second, host = shards(again, stages, process_mode, isolated=bool(process_mode))
         if host != platform:
             raise ValueError("Repeats on another platform")
         pages = set(first)
@@ -111,8 +112,12 @@ def main():
                        help="print the pages to repeat, from a report of one shard for each stage")
     group.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"),
                        help="compare STAGE-N.json and STAGE-N-again.json in a folder, without saving")
+    parser.add_argument("--process-mode", choices=PROCESS_MODES,
+                        help="require this mode and the matching Servo flag on every report")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
+    if args.process_mode and not (args.lost or args.compare):
+        parser.error("--process-mode needs --lost or --compare")
     if args.since:
         shown = subprocess.check_output(["git", "show", f"{args.since}:servo/pins.json"], cwd=ROOT)
         print(*since(json.loads(shown)))
@@ -120,17 +125,20 @@ def main():
     if args.lost:
         if len(args.reports) != 2:
             parser.error("Pass one report for each stage")
-        before, after, _ = shards([[path] for path in args.reports], args.lost)
+        before, after, _ = shards([[path] for path in args.reports], args.lost, args.process_mode)
         for test in sorted({change[0] for change in losses(before, after)}):
             print("/" + test)
         return
     if args.compare:
         if len(args.reports) != 1:
             parser.error("Pass the folder that holds the reports")
-        before, after, found = compare(args.compare, args.reports[0])
+        before, after, found = compare(args.compare, args.reports[0], args.process_mode)
         priority, _ = targets(reference()[1])
         print(*HEADER, sep="\n")
-        print(summary(" to ".join(args.compare), before, after, priority))
+        label = " to ".join(args.compare)
+        if args.process_mode:
+            label += f" ({args.process_mode})"
+        print(summary(label, before, after, priority))
         for change in found:
             print(json.dumps(change, ensure_ascii=False))
         return

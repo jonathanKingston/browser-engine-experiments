@@ -12,8 +12,8 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from replay_servo import LIBWEBRTC_STAGE, binary_name, default_webrtc
-from servo_score import PINS
-from servo_wpt import WPT_PREFS, content_processes, dual_stack, panics, stage_prefs
+from servo_score import MULTIPROCESS_STAGE, PINS
+from servo_wpt import WPT_PREFS, browser_processes, dual_stack, panics, stage_prefs
 
 
 # The runner changes directory, environment and sys.path, so start it in its own process.
@@ -28,7 +28,8 @@ import servo_wpt
 ipv6 = sys.argv.pop(1) == "ipv6"
 servo_wpt.dual_stack = lambda: ipv6
 running = int(sys.argv.pop(1))
-servo_wpt.content_processes = lambda binary: running
+observed = sys.argv.pop(1)
+servo_wpt.browser_processes = lambda binary: ({tuple(observed.split())}, running)
 sys.exit(servo_wpt.main())
 """
 WPTRUNNER = """
@@ -42,9 +43,12 @@ from . import wpttest
 def main():
     if "--log-raw" in sys.argv:
         open(sys.argv[sys.argv.index("--log-raw") + 1], "w").close()
-        time.sleep(1.5)
-    print(json.dumps([wpttest.get_run_info("metadata", product="servo"),
-                      webtransport_h3_server._connect_to_server.__name__, sys.argv[1:]]))
+    info = wpttest.get_run_info("metadata", product="servo")
+    if "process_mode" in info or "multiprocess" in info:
+        with open(sys.argv[sys.argv.index("--log-wptreport") + 1], "w") as report:
+            json.dump({"run_info": info}, report)
+        time.sleep(0.4)
+    print(json.dumps([info, webtransport_h3_server._connect_to_server.__name__, sys.argv[1:]]))
 """
 
 
@@ -81,7 +85,7 @@ class ServoWptTest(unittest.TestCase):
 
 class RunInfoTest(unittest.TestCase):
     def start(self, *extra, stage="base", binary="base", built="", ipv6=True, running=0, error=None,
-              script=""):
+              script="", observed="--multiprocess"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
@@ -103,17 +107,22 @@ class RunInfoTest(unittest.TestCase):
             built = root / "out/servo/target/release" / binary
             built.chmod(0o755)
             shutil.copy(built, built.with_name("base-asan"))
+            selection = [] if "--shard" in extra else ["--urls", root / "urls.txt"]
             done = subprocess.run(
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
-                 str(running),
+                 str(running), observed,
                  "--out", root / "out", "--wpt", root / "wpt",
-                 "--stage", stage, "--urls", root / "urls.txt", "--report", root / "report.json", *extra],
+                 "--stage", stage, *selection, "--report", root / "report.json", *extra],
                 capture_output=True, text=True)
             if error:
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(error, done.stderr)
+                if "--process-mode" in extra:
+                    self.assertFalse((root / "report.json").exists())
                 return None
             self.assertEqual(done.returncode, 0, done.stderr)
+            if "--process-mode" in extra:
+                self.assertTrue((root / "report.json").is_file())
             return json.loads(done.stdout)
 
     def test_reports_record_the_wpt_pin_and_harness(self):
@@ -141,6 +150,35 @@ class RunInfoTest(unittest.TestCase):
         options = self.start("--multiprocess", running=2, script="echo --single-process")[2]
         self.assertIn("--binary-arg=--multiprocess", options)
         self.assertNotIn("--binary-arg=--single-process", options)
+
+    def test_explicit_modes_keep_the_effective_flag_and_restart_for_repeats(self):
+        old = "echo '  -M, --multiprocess    Use content processes'"
+        current = dict(stage=MULTIPROCESS_STAGE, binary=MULTIPROCESS_STAGE,
+                       built="WebRTC-Bwe-", script=old + "\necho '    --single-process'")
+        for build, single in [({"script": old}, None), (current, "--single-process")]:
+            for mode, flag in [("single-process", single), ("process-per-site", "--multiprocess")]:
+                for args in [("--shard", "1"), ("--isolate",)]:
+                    info, _, options = self.start("--process-mode", mode, *args, **build,
+                                                  observed=flag or "", running=int(mode == "process-per-site"))
+                    self.assertEqual((info["process_mode"], info["process_flag"]), (mode, flag))
+                    self.assertEqual(info.get("multiprocess", False), mode == "process-per-site")
+                    self.assertEqual(info.get("isolated", False), "--isolate" in args)
+                    self.assertEqual("--fully-parallel" in options, "--isolate" in args)
+                    flags = [arg for arg in options if arg in ("--binary-arg=--single-process", "--binary-arg=--multiprocess")]
+                    self.assertEqual(flags, [f"--binary-arg={flag}"] if flag else [])
+
+    def test_explicit_modes_reject_bad_builds_flags_and_observations(self):
+        mode = ("--process-mode", "process-per-site")
+        self.start(*mode, "--multiprocess", error="not allowed")
+        self.start(*mode, "--isolate", "--shard", "1", error="--isolate needs --urls")
+        self.start(*mode, script="echo --multiprocess-other", error="does not support")
+        self.start("--process-mode", "single-process", stage=MULTIPROCESS_STAGE, binary=MULTIPROCESS_STAGE,
+                   built="WebRTC-Bwe-", script="echo --multiprocess", error="does not support")
+        self.start(*mode, script="echo --multiprocess", running=1, observed="--single-process",
+                   error="Expected Servo process flags")
+        self.start(*mode, script="echo --multiprocess", error="No content process ran")
+        self.start("--process-mode", "single-process", script="echo --multiprocess", running=1, observed="",
+                   error="Content processes ran")
 
     def test_libwebrtc_is_the_default_from_its_last_stage(self):
         names = [item["name"] for item in PINS["patches"]]
@@ -193,12 +231,14 @@ class RunInfoTest(unittest.TestCase):
         self.assertNotIn("sanitizer", self.start()[0])
         self.assertNotIn("--timeout-multiplier", self.start()[2])
 
-    def test_only_content_processes_of_the_build_count(self):
-        shown = ("/out/base --multiprocess --webdriver=1\n"
-                 "/out/base --content-process /tmp/token\n"
-                 "/out/other --content-process /tmp/token\n")
+    def test_only_content_processes_of_our_browser_count(self):
+        shown = (f"10 {os.getpid()} /out/base --multiprocess --webdriver=1\n"
+                 "11 10 /out/base --content-process /tmp/token\n"
+                 "12 10 /out/other --content-process /tmp/token\n"
+                 "13 1 /out/base --single-process --webdriver=2\n"
+                 "14 13 /out/base --content-process /tmp/token\n")
         with patch("subprocess.check_output", return_value=shown):
-            self.assertEqual(content_processes("/out/base"), 1)
+            self.assertEqual(browser_processes("/out/base"), ({("--multiprocess",)}, 1))
 
     def test_panics_in_the_browser_output_are_counted(self):
         panic = "called `Option::unwrap()` on a `None` value (thread Script#1, at a/b.rs:12)"
