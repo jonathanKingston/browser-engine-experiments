@@ -1,1 +1,0 @@
-**Find `ui-monospace`, `ui-rounded` and `ui-serif` on macOS.** These [names for the system's own fonts](https://drafts.csswg.org/css-fonts-4/#ui-serif-def) fell through to the next family in the list. Servo now opens the font files that macOS has for them.
