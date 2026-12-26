@@ -1,1 +1,0 @@
-**Don't play an image in a video element.** GStreamer decodes a PNG or JPEG file as a video with one frame. Other browsers treat it as an unsupported format, so the element now fails if the server says that the file is an image. This broke two pages of `html/rendering/replaced-elements` with GStreamer. See [the notes](../../notes/safari-gap-media.md#after-the-first-run-on-macos).

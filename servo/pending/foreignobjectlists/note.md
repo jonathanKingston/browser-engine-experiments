@@ -1,0 +1,1 @@
+**Wait for the display list of an SVG image with HTML in it.** In multiprocess mode it arrives after layout returns, so the content of [`foreignObject`](https://svgwg.org/svg2-draft/embedded.html#ForeignObjectElement) was missing from the image. Another thread reads the list, because sending a large one can block until it is read.

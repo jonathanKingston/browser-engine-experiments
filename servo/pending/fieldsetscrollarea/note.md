@@ -1,1 +1,0 @@
-**Leave the legend out of the scrollable overflow of a fieldset.** The overflow of a fieldset applies to its [anonymous content box](https://html.spec.whatwg.org/multipage/#anonymous-fieldset-content-box), not to the rendered legend. `fieldsetscrollport` keeps the legend out of the clip, but `scrollHeight` still counted its space. Drop together with `fieldsetscrollport`.

@@ -1,0 +1,1 @@
+**Let a carriage return in a response header cross processes.** The parser keeps one inside a header value, as browsers do, but the code that sends headers between processes refused it. The page process then lost all its later responses. A request still never has such a value.

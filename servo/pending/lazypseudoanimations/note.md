@@ -1,1 +1,0 @@
-**Run CSS animations on `::backdrop` and other lazy pseudo-elements.** Only animations from script reached pseudo-elements whose styles are computed during layout. `getAnimations()` now lays out the page while something is in the top layer, because the styles of `::backdrop` depend on its box. Transitions on these pseudo-elements still don’t run. Drop when upstream animates them.

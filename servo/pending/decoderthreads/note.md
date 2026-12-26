@@ -1,1 +1,0 @@
-**Limit video decoders to four threads.** FFmpeg starts up to 16 on a machine with many cores, and holds back a frame for each but one. A page that decodes ten frames then gets none until it calls `flush()`. `videoDecoder-reconfigure` waited forever for that reason on a Mac with 18 cores. See [the notes](../../notes/safari-gap-media.md#after-the-first-run-on-macos).
