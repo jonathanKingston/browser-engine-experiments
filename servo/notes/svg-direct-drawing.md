@@ -2,11 +2,11 @@
 
 Servo draws an inline `svg` element as an image: it writes the element out as markup, reads that again and draws it on another thread. [Earlier patches](svg-last-drawing.md) stop it from vanishing or lagging far behind on a change, but every change still draws all of it again.
 
-`svgdirectdrawing` draws the elements from the DOM instead, and only the ones that changed. It is off by default.
+`svgdirectdrawing` draws the elements from the DOM instead, and only the ones that changed. It is on by default, wherever the SVG properties (`layout_css_svg_properties_enabled`) are.
 
 ## What it does
 
-Set `layout_svg_direct_drawing_enabled` and `layout_css_svg_properties_enabled` to turn it on. `layout_svg_direct_drawing_log_enabled` prints how long each drawing took, or why the SVG became one image.
+It needs `layout_css_svg_properties_enabled`, which comes with the experimental features. Without that nothing changes. Set `layout_svg_direct_drawing_enabled` to false to go back to one image. `layout_svg_direct_drawing_log_enabled` prints how long each drawing took, or why the SVG became one image.
 
 - Script makes a list of what the elements draw, from their computed style. It does this after layout and before the display list, so a change shows in the same frame.
 - The display list builder asks for the images, because only it knows the transforms around the SVG. They are drawn with tiny-skia at that scale, so a scaled SVG stays sharp.
@@ -55,6 +55,12 @@ We ran the 3,171 WPT pages in the `svg` folder or with `<svg` in their source.
 - `mask-nested-clip-path-010.svg` fails. It has a 10,000 pixel wide SVG, which still becomes one image that is blurry at that size. The reference is drawn directly now, and is sharp.
 - `old-content-object-view-box-clip-path-reference.html` failed in some runs of the first version, only with it on. It passed in the runs of this one. We did not find out why it failed.
 
+On macOS we ran all 128,648 pages with it on, a process per site, at stage 3,192 (`popupopener`). 115,097 pass, against 115,025 at stage 3,177. Most of the difference comes from the 15 stages between them. We repeated every page that got worse three times with it on and three times with it off, and two of them ten more times:
+
+- Only `mask-nested-clip-path-010.svg` is lost because of it.
+- The one crash, `multiple-append-mutated-in-unload.https.html`, also happens with it off and at stage 3,177.
+- `webdriver/tests/classic/element_click/iframe.py` fails with it on and off, and passed at stage 3,177. It has nothing to do with this preference, and we did not trace it.
+
 [`svg-changes.py`](../bench/svg-changes.py) makes random changes to SVGs from script. What script measures is the same with it on and off, on all 51 pages. The pictures differ on 24 of them, by at most 143 pixels at the edges of shapes.
 
 A page with ten kinds of blending looks the same both ways, apart from a group with both `opacity` and a blend mode. The single image leaves out its blend mode, which is wrong.
@@ -73,6 +79,5 @@ These are rare on real pages, and still draw as they did before, so we left them
 
 ## What is left
 
-- A full Mac run before turning it on.
 - The first image of a page waits for a key from the painting thread, once for 237 ms while the page loaded.
-- On macOS we ran only the SVG pages so far: 2,771 pass with it off and 2,773 with it on. We did not measure an optimized build. It has no unit tests of its own.
+- We did not measure the speed on macOS or in an optimized build. It has no unit tests of its own.
