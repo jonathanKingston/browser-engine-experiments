@@ -1,1 +1,0 @@
-**Give years before the Hijrah their own era.** ICU counted them as negative years of the era AH, so `Intl.DateTimeFormat` showed -22 AH for the year 600. Its data has a name for the other era, which the code never asked for. That year is 23 BH now. See [the notes on SpiderMonkey](notes/spidermonkey.md#eras-of-the-islamic-calendars). Drop when `mozjs` has an ICU with it.

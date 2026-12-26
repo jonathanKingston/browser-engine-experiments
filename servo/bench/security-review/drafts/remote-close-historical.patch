@@ -1,0 +1,339 @@
+Subject: [PATCH] servo: Close windows of other origins
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index ce5b97b83ec3b7a1494f2a4fbf1c366141d28b38..a1eb10508119bd2ce7de2d171a69fcb00141c053 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2286,15 +2286,22 @@ where
+                 );
+                 let _ = response_sender.send(allowed);
+             },
+-            ScriptToConstellationMessage::CloseRemoteBrowsingContext(target) => {
+-                if let Some(pipeline) = self
++            ScriptToConstellationMessage::CloseRemoteBrowsingContext(
++                target,
++                params,
++                response_sender,
++            ) => {
++                let allowed =
++                    self.handle_close_remote_browsing_context(source_pipeline_id, target, params);
++                let _ = response_sender.send(allowed);
++            },
++            ScriptToConstellationMessage::GetOpenerOfRemoteWindow(target, response_sender) => {
++                // Only a top-level browsing context has an opener.
++                let opener = self
+                     .browsing_context_in_group_of_webview(target, webview_id)
+-                    .and_then(|context| self.pipelines.get(&context.pipeline_id))
+-                {
+-                    let _ = pipeline
+-                        .event_loop
+-                        .send(ScriptThreadMessage::CloseWindow(pipeline.id));
+-                }
++                    .filter(|context| target == context.webview_id)
++                    .and_then(|context| self.pipelines.get(&context.pipeline_id)?.opener);
++                let _ = response_sender.send(opener);
+             },
+             ScriptToConstellationMessage::AbortLoadUrl => {
+                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
+@@ -6851,6 +6858,38 @@ where
+         true
+     }
+ 
++    /// Ask the event loop of `target` to close it on behalf of another document, if that is
++    /// allowed to navigate it, and return whether it is.
++    /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
++    fn handle_close_remote_browsing_context(
++        &mut self,
++        source_pipeline_id: PipelineId,
++        target: BrowsingContextId,
++        params: SourceSnapshotParams,
++    ) -> bool {
++        let Some(source) = self.pipelines.get(&source_pipeline_id) else {
++            return false;
++        };
++        let Some(target_pipeline) = self
++            .browsing_context_in_group_of_webview(target, source.webview_id)
++            .filter(|context| target == context.webview_id)
++            .and_then(|context| self.pipelines.get(&context.pipeline_id))
++        else {
++            return false;
++        };
++        // The opener is the one permitted sandboxed navigator of its popup.
++        if target_pipeline.opener != Some(source.browsing_context_id) &&
++            !self.allowed_by_sandboxing_to_navigate(source, target, params)
++        {
++            return false;
++        }
++        let target_pipeline_id = target_pipeline.id;
++        let msg = ScriptThreadMessage::CloseWindow(target_pipeline_id);
++        if let Err(error) = target_pipeline.event_loop.send(msg) {
++            self.handle_send_error(target_pipeline_id, error.into());
++        }
++        true
++    }
+     /// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+     ///
+     /// `target` is another browsing context than that of `source`, so the step for the
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 62ce6e10081b4fcc918182b7edab8a7e40fff628..74f26916958a9c567b1a2e22f21b538316cdc38a 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -188,6 +188,7 @@ mod from_script {
+                 Self::NavigateRemoteBrowsingContext(..) => {
+                     target!("NavigateRemoteBrowsingContext")
+                 },
++                Self::GetOpenerOfRemoteWindow(..) => target!("GetOpenerOfRemoteWindow"),
+                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
+                 Self::CancelNavigation => target!("CancelNavigation"),
+                 Self::PostMessage { .. } => target!("PostMessage"),
+diff --git a/components/script/dom/window/dissimilaroriginwindow.rs b/components/script/dom/window/dissimilaroriginwindow.rs
+index abe218d454e593a432eef2ac785c767ccc83f366..b5e9a9cde27a438533f43d86c692faff79eddd69 100644
+--- a/components/script/dom/window/dissimilaroriginwindow.rs
++++ b/components/script/dom/window/dissimilaroriginwindow.rs
+@@ -7,7 +7,7 @@
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+ use js::jsapi::JSObject;
+-use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
+ use js::rust::{CustomAutoRooterGuard, HandleValue, MutableHandleValue};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::interfaces::HasOrigin;
+@@ -191,15 +191,26 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
+         let Some(incumbent) = GlobalScope::incumbent() else {
+             return;
+         };
++        let Some(source) = incumbent.downcast::<Window>() else {
++            return;
++        };
++        // Step 4. The constellation checks that the calling script can reach this window and is
++        // allowed to navigate it.
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return;
++        };
++        source.send_to_constellation(ScriptToConstellationMessage::CloseRemoteBrowsingContext(
++            self.window_proxy.browsing_context_id(),
++            source.source_snapshot_params(),
++            sender,
++        ));
++        if !receiver.recv().unwrap_or(false) {
++            return;
++        }
+         // The other steps run where the window is, but whether it is closing shows here at once.
+         if self.window_proxy.is_auxiliary() || self.window_proxy.is_created_by_web_content() {
+             self.window_proxy.close();
+         }
+-        let _ = incumbent.script_to_constellation_chan().send(
+-            ScriptToConstellationMessage::CloseRemoteBrowsingContext(
+-                self.window_proxy.browsing_context_id(),
+-            ),
+-        );
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-closed>
+@@ -237,9 +248,9 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+-    fn Opener(&self, _: &mut JSContext, mut retval: MutableHandleValue) {
+-        // TODO: Implement x-origin opener
+-        retval.set(UndefinedValue());
++    fn Opener(&self, cx: &mut JSContext, retval: MutableHandleValue) {
++        self.window_proxy
++            .opener(&mut CurrentRealm::assert(cx), retval);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index dfd588f75e9c31291bf6ce0bf9a1e580d2eec9ce..57026687d7db8298a47a3c21da4d240c774e2442 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -104,7 +104,7 @@ use servo_canvas_traits::webgl::WebGLChan;
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
+-    ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
++    ScriptToConstellationSender, SourceSnapshotParams, StructuredSerializedData, WindowSizeType,
+ };
+ use servo_geometry::DeviceIndependentIntRect;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+@@ -1278,6 +1278,43 @@ impl Window {
+         self.definitely_close(cx);
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params>
++    pub(crate) fn source_snapshot_params(&self) -> SourceSnapshotParams {
++        SourceSnapshotParams {
++            has_transient_activation: self.has_transient_activation(),
++            has_sticky_activation: self.has_sticky_activation(),
++            sandboxing_flags: self.Document().active_sandboxing_flag_set(),
++        }
++    }
++
++    /// Whether this window can close `target`, a top-level window in the same event loop. The
++    /// constellation checks this for other event loops.
++    /// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
++    fn is_allowed_by_sandboxing_to_close(&self, target: &Window) -> bool {
++        let source_proxy = self.window_proxy();
++        let target_proxy = target.window_proxy();
++        // If source is target, then return true.
++        if source_proxy == target_proxy {
++            return true;
++        }
++        let params = self.source_snapshot_params();
++        // If target is an ancestor of source:
++        if *source_proxy.top() == *target_proxy {
++            let flag = if params.has_transient_activation {
++                SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
++            } else {
++                SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITHOUT_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
++            };
++            return !params.sandboxing_flags.contains(flag);
++        }
++        // If source's sandboxed navigation browsing context flag is set, only the one permitted
++        // sandboxed navigator can navigate target.
++        !params
++            .sandboxing_flags
++            .contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG) ||
++            target_proxy.opener_id() == Some(source_proxy.browsing_context_id())
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#definitely-close-a-top-level-traversable>
+     fn definitely_close(&self, cx: &mut JSContext) {
+         let document = self.Document();
+@@ -1983,6 +2020,20 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         if window_proxy.is_closing() {
+             return;
+         }
++        // Step 4. If all the following are true: [...]
++        // - the incumbent global object's browsing context is familiar with thisTraversable's
++        //   active browsing context; and
++        // - the incumbent global object's navigable is allowed by sandboxing to navigate
++        //   thisTraversable, given sourceSnapshotParams,
++        // TODO: Check for a familiar browsing context.
++        //
++        // Note: The constellation checked this for a script in another event loop.
++        if GlobalScope::incumbent()
++            .and_then(DomRoot::downcast::<Window>)
++            .is_some_and(|source| !source.is_allowed_by_sandboxing_to_close(self))
++        {
++            return;
++        }
+         // Note: check the length of the "session history", as opposed to the joint session history?
+         // see https://github.com/whatwg/html/issues/3734
+         if let Ok(history_length) = self.History(cx).GetLength() {
+@@ -1998,9 +2049,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+                 is_created_by_web_content ||
+                 pref!(dom_allow_scripts_to_close_windows);
+ 
+-            // TODO: rest of Step 3:
+-            // Is the incumbent settings object's responsible browsing context familiar with current?
+-            // Is the incumbent settings object's responsible browsing context allowed to navigate current?
+             if is_script_closable {
+                 // Step 6.1. Set thisTraversable's is closing to true.
+                 window_proxy.close();
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index db73e41f79838f4541e69b131f777c003187fef9..fca0ad6b8e4750bb58d9ea2c1b01656ca24f3389 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -67,7 +67,7 @@ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use servo_config::compat;
+ use servo_constellation_traits::{
+     AuxiliaryWebViewCreationRequest, LoadData, LoadOrigin, NavigationHistoryBehavior,
+-    ScriptToConstellationMessage, SourceSnapshotParams,
++    ScriptToConstellationMessage,
+ };
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::webstorage_thread::WebStorageThreadMsg;
+@@ -497,27 +497,33 @@ impl WindowProxy {
+         if self.disowned.get() {
+             return retval.set(NullValue());
+         }
+-        let opener_id = match self.opener.get() {
+-            Some(opener_browsing_context_id) => opener_browsing_context_id,
+-            None => return retval.set(NullValue()),
++        let current_global = GlobalScope::from_current_realm(cx);
++        let opener = match self.document() {
++            Some(..) => self.opener.get(),
++            None => self.opener_in_another_event_loop(),
++        };
++        let Some(opener_id) = opener else {
++            return retval.set(NullValue());
+         };
+         let parent_browsing_context = self.parent.as_deref();
+         let opener_proxy = match self.script_window_proxies.find_window_proxy(opener_id) {
+             Some(window_proxy) => window_proxy,
+             None => {
+-                let sender_pipeline_id = self.currently_active().unwrap();
++                let sender_pipeline_id = self
++                    .currently_active()
++                    .or_else(|| Some(GlobalScope::incumbent()?.pipeline_id()))
++                    .unwrap_or_else(|| current_global.pipeline_id());
+                 match ScriptThread::get_top_level_for_browsing_context(
+                     self.webview_id(),
+                     sender_pipeline_id,
+                     opener_id,
+                 ) {
+                     Some(opener_top_id) => {
+-                        let global_to_clone_from = GlobalScope::from_current_realm(cx);
+                         let creator =
+                             CreatorBrowsingContextInfo::from(parent_browsing_context, None);
+                         WindowProxy::new_dissimilar_origin(
+                             cx,
+-                            &global_to_clone_from,
++                            &current_global,
+                             opener_id,
+                             opener_top_id,
+                             None,
+@@ -535,6 +541,20 @@ impl WindowProxy {
+         opener_proxy.to_jsval(cx, retval);
+     }
+ 
++    /// The browsing context that opened this one, whose active document is in another event loop.
++    /// This one can have disowned its opener there.
++    fn opener_in_another_event_loop(&self) -> Option<BrowsingContextId> {
++        let (sender, receiver) = generic_channel::channel()?;
++        GlobalScope::incumbent()?
++            .script_to_constellation_chan()
++            .send(ScriptToConstellationMessage::GetOpenerOfRemoteWindow(
++                self.browsing_context_id,
++                sender,
++            ))
++            .ok()?;
++        receiver.recv().ok()?
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#window-open-steps>
+     pub(crate) fn open(
+         &self,
+@@ -813,11 +833,7 @@ impl WindowProxy {
+             self.browsing_context_id,
+             load_data,
+             history_handling,
+-            SourceSnapshotParams {
+-                has_transient_activation: source.has_transient_activation(),
+-                has_sticky_activation: source.has_sticky_activation(),
+-                sandboxing_flags: source.Document().active_sandboxing_flag_set(),
+-            },
++            source.source_snapshot_params(),
+             sender,
+         ));
+         if receiver.recv().unwrap_or(true) {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 616bcd05c379ac90d9a6ba30677a8128cc8fceb7..ede3881fb4dad16f980739a4570059358cf00272 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1443,7 +1443,12 @@ pub enum ScriptToConstellationMessage {
+     ),
+     /// Run the steps of `window.close()` for a window whose document is in another event loop.
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
+-    CloseRemoteBrowsingContext(BrowsingContextId),
++    ///
++    /// The reply is whether the source document is allowed to navigate it.
++    CloseRemoteBrowsingContext(BrowsingContextId, SourceSnapshotParams, GenericSender<bool>),
++    /// Get the opener of a browsing context whose active document is in another event loop.
++    /// <https://html.spec.whatwg.org/multipage/#dom-opener>
++    GetOpenerOfRemoteWindow(BrowsingContextId, GenericSender<Option<BrowsingContextId>>),
+     /// Abort loading after sending a LoadUrl message.
+     AbortLoadUrl,
+     /// Stop the navigations of the browsing context to other documents, except for those of a

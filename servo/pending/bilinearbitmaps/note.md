@@ -1,1 +1,0 @@
-**Make `resizeQuality: "low"` bilinear.** `createImageBitmap()` averaged all pixels that end up in one, as it does for `medium` and `high`. `low` now blends the four nearest ones, like `drawImage()` does by default. See [the notes on canvas](notes/canvas-and-image-gaps.md#pages-that-draw-a-video).

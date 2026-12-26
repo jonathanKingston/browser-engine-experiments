@@ -25,12 +25,17 @@ charts. --history saves to it. Give the browsers the names it expects:
       --browser chrome=PATH/chrome --browser firefox=PATH/firefox
   servo_benchmarks.py --history FILE... --stage STAGE
 
+Keep the original JSONL files. Each new history row lists their SHA-256 digests in
+input order and the zero-based rounds from each file. The digests identify the reports
+only. In particular two different Servo builds can print the same version.
+
 safari=webkit builds the web view in servo/bench/safari, which needs a Mac. A run starts only
 on an idle machine, unless --busy is given.
 """
 import argparse
 from collections import defaultdict
 from datetime import date
+import hashlib
 import itertools
 import json
 import math
@@ -324,18 +329,47 @@ def table(suite, summary):
     return "\n".join(lines)
 
 
+def unique_fields(pairs):
+    """A second browser key in one JSON object would hide the first version too."""
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate field {key}")
+        fields[key] = value
+    return fields
+
+
 def read(paths):
     """Group the samples of report files by suite, with the setup they must share."""
     suites = {}
     for path in paths:
-        lines = [json.loads(line) for line in Path(path).read_text().splitlines()]
-        setup = lines[0]
-        entry = suites.setdefault(setup["suite"], {"setup": setup, "records": []})
-        for key in ("source", "machine", "fps"):
+        raw = Path(path).read_bytes()
+        lines = [json.loads(line, object_pairs_hook=unique_fields) for line in raw.splitlines()]
+        if len(lines) < 2 or not isinstance(lines[0], dict) or not {"suite", "source", "machine", "date"} <= lines[0].keys():
+            raise ValueError(f"{path} needs a setup and samples")
+        setup, *samples = lines
+        if not isinstance(setup["suite"], str) or setup["suite"] not in SUITES:
+            raise ValueError(f"{path} has an unknown benchmark")
+        browsers = setup.get("browsers")
+        if not isinstance(browsers, dict) or not all(name.strip() and isinstance(v, str) and v.strip()
+                                                     for name, v in browsers.items()):
+            raise ValueError(f"{path} needs browser names and versions")
+        if any(not isinstance(row, dict) or not isinstance(row.get("browser"), str) or row["browser"] not in browsers
+               or type(row.get("round")) is not int or row["round"] < 0 for row in samples):
+            raise ValueError(f"{path} has an undeclared browser or invalid round")
+        entry = suites.setdefault(setup["suite"], {"setup": setup, "records": [], "reports": {}})
+        for key in ("source", "machine", "fps", "date"):
             if entry["setup"].get(key) != setup.get(key):
                 raise ValueError(f"{path} has another {key}")
-        entry["setup"] = {**entry["setup"], "browsers": {**entry["setup"]["browsers"], **setup["browsers"]}}
-        entry["records"] += [{**line, "report": str(path)} for line in lines[1:]]
+        for name, version in browsers.items():
+            if entry["setup"]["browsers"].setdefault(name, version) != version:
+                raise ValueError(f"{path} has another version for {name}")
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in entry["reports"]:
+            raise ValueError(f"{path} repeats a report")
+        index = len(entry["reports"])
+        entry["reports"][digest] = sorted({row["round"] for row in samples})
+        entry["records"].extend({**row, "report": index} for row in samples)
     return suites
 
 
@@ -349,8 +383,15 @@ def add_run(entry, stage, path=None):
     path = path or HISTORIES[suite]
     if setup["source"] != SOURCES[suite]:
         raise ValueError(f"The history is of {SUITES[suite]['name']} at {SOURCES[suite]}")
-    history = json.loads(path.read_text())["runs"] if path.exists() else []
+    history = []
+    if path.exists():
+        saved = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        if saved.get("source") != setup["source"]:
+            raise ValueError(f"{path} has another benchmark source")
+        history = saved["runs"]
     names = [patch["name"] for patch in PINS["patches"]]
+    if len({(row["report"], row["round"], row["browser"]) for row in entry["records"]}) != len(entry["records"]):
+        raise ValueError("Expected only one sample per browser and round")
     rounds = sorted({(record["report"], record["round"]) for record in entry["records"]})
     results = {}
     for browser in setup["browsers"]:
@@ -370,6 +411,8 @@ def add_run(entry, stage, path=None):
     run = {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
            "results": results}
     runs = [old for old in history if old["stage"] != stage] + [run]
+    if "reports" in entry:
+        run["reports"] = [{"sha256": digest, "rounds": numbers} for digest, numbers in entry["reports"].items()]
     runs.sort(key=lambda run: names.index(run["stage"]))
     # One line for each run keeps the file readable and its changes small.
     rows = ",\n".join(json.dumps(run, separators=(",", ":")) for run in runs)
@@ -531,4 +574,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

@@ -1,1 +1,0 @@
-**Give a new window its requested size at once.** `window.open()` with a size resized the window, but its page only learned that from a later message. A view transition that started in between was aborted because the viewport changed. The size now goes to the page before `window.open()` returns, if the embedder resizes at once. Send upstream.
