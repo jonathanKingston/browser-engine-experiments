@@ -1,0 +1,1 @@
+**Keep the target element that a `load` listener removes.** Servo scrolls to the [fragment](https://html.spec.whatwg.org/multipage/#scrolling-to-a-fragment) before the load event and again after it. If a listener had removed the element, the second time set the target element to null, and `autofocus` then took the focus. Drop when upstream scrolls once.

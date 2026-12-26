@@ -1,1 +1,0 @@
-**Share user activation with frames of other origins.** A click [activates](https://html.spec.whatwg.org/multipage/#user-activation-processing-model) all ancestor windows, and using the activation consumes it in the whole tree. Servo only did so for windows in the same script thread. The constellation now tells the others. Drop when upstream does.

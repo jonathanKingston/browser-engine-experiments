@@ -1,1 +1,0 @@
-**Return the options of a `<select>` in `innerText`.** The options of a select that opens a list are not in the flat tree, so they have no style and their text was left out. [HTML](https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps) treats them as blocks that are being rendered. Drop when upstream Servo does this.

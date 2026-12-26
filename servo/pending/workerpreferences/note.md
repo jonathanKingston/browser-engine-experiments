@@ -1,0 +1,1 @@
+**Tell shared and service workers when a preference changes.** They have processes of their own, which kept the preferences they started with. [`navigator.globalPrivacyControl`](https://w3c.github.io/gpc/#dom-globalprivacycontrol-globalprivacycontrol) could then differ between a page and its workers.
