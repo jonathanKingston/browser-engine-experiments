@@ -1,0 +1,115 @@
+Subject: [PATCH] ipc-channel: seal the size of shared memory
+
+diff --git a/src/platform/unix/mod.rs b/src/platform/unix/mod.rs
+index 82d5cb014f67059f8ee729e01480e251068970cb..96283da7e037ab603e7a791e445e110382cd00c7 100644
+--- a/src/platform/unix/mod.rs
++++ b/src/platform/unix/mod.rs
+@@ -826,6 +826,9 @@ impl BackingStore {
+ 
+     pub unsafe fn map_file(&self, length: Option<size_t>) -> (*mut u8, size_t) {
+         let length = length.unwrap_or_else(|| {
++            if !has_sealed_size(self.fd) {
++                return 0;
++            }
+             let mut st = mem::MaybeUninit::uninit();
+             if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
+                 panic!("error stating fd {}: {}", self.fd, UnixError::last());
+@@ -906,6 +909,9 @@ impl Deref for OsIpcSharedMemory {
+ 
+     #[inline]
+     fn deref(&self) -> &[u8] {
++        if self.ptr.is_null() {
++            return &[];
++        }
+         unsafe { slice::from_raw_parts(self.ptr, self.length) }
+     }
+ }
+@@ -918,6 +924,9 @@ impl OsIpcSharedMemory {
+     /// and serializing/deserializing only once.
+     #[inline]
+     pub unsafe fn deref_mut(&mut self) -> &mut [u8] {
++        if self.ptr.is_null() {
++            return &mut [];
++        }
+         unsafe { slice::from_raw_parts_mut(self.ptr, self.length) }
+     }
+ 
+@@ -1218,12 +1227,77 @@ unsafe fn memfd_create(name: *const c_char, flags: c_uint) -> Result<c_int, Unix
+ 
+ fn create_shmem(name: CString, length: usize) -> c_int {
+     unsafe {
+-        let fd = memfd_create(name.as_ptr(), libc::MFD_CLOEXEC).unwrap();
++        #[cfg(target_os = "linux")]
++        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
++        #[cfg(not(target_os = "linux"))]
++        let flags = libc::MFD_CLOEXEC;
++        let fd = memfd_create(name.as_ptr(), flags).unwrap();
+         assert_eq!(libc::ftruncate(fd, length as off_t), 0);
++        #[cfg(target_os = "linux")]
++        assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+         fd
+     }
+ }
+ 
++/// Whether nothing can shrink this memory. Reading a part that another process has cut off would
++/// end this one with a `SIGBUS`, so received memory without this seal counts as empty. An error
++/// would stop a router, along with all its other channels.
++#[cfg(target_os = "linux")]
++fn has_sealed_size(fd: c_int) -> bool {
++    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
++    seals >= 0 && seals & libc::F_SEAL_SHRINK != 0
++}
++
++#[cfg(not(target_os = "linux"))]
++fn has_sealed_size(_: c_int) -> bool {
++    true
++}
++
++#[cfg(all(test, target_os = "linux"))]
++mod sealed_shared_memory_tests {
++    use super::*;
++
++    fn receive(region: OsIpcSharedMemory) -> OsIpcSharedMemory {
++        let (sender, receiver) = channel().unwrap();
++        sender.send(b"1", vec![], vec![region]).unwrap();
++        let mut message = receiver.recv().unwrap();
++        message.os_ipc_shared_memory_regions.remove(0)
++    }
++
++    #[test]
++    fn sent_memory_cannot_shrink() {
++        let region = OsIpcSharedMemory::from_byte(0xba, 100_000);
++        let sender_fd = unsafe { libc::dup(region.store.fd()) };
++        let received = receive(region);
++        assert_eq!(unsafe { libc::ftruncate(sender_fd, 0) }, -1);
++        unsafe { libc::close(sender_fd) };
++        assert_eq!(received.len(), 100_000);
++        assert!(received.iter().all(|byte| *byte == 0xba));
++    }
++
++    #[test]
++    fn memory_that_can_shrink_is_received_empty() {
++        let region = unsafe {
++            let fd = memfd_create(c"unsealed".as_ptr(), libc::MFD_ALLOW_SEALING).unwrap();
++            assert_eq!(libc::ftruncate(fd, 100_000), 0);
++            let store = BackingStore::from_fd(fd);
++            let (address, _) = store.map_file(Some(100_000));
++            OsIpcSharedMemory::from_raw_parts(address, 100_000, store)
++        };
++        assert!(receive(region).is_empty());
++    }
++
++    #[test]
++    fn a_file_is_received_empty() {
++        let mut file = tempfile::tempfile().unwrap();
++        io::Write::write_all(&mut file, &[1; 100]).unwrap();
++        let store = BackingStore::from_fd(file.into_raw_fd());
++        let (address, _) = unsafe { store.map_file(Some(100)) };
++        let region = unsafe { OsIpcSharedMemory::from_raw_parts(address, 100, store) };
++        assert!(receive(region).is_empty());
++    }
++}
++
+ struct UnixCmsg {
+     cmsg_buffer: *mut cmsghdr,
+     msghdr: msghdr,
