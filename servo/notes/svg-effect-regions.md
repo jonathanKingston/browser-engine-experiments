@@ -22,7 +22,9 @@ This isn't what the earlier patch for shapes with huge coordinates fixed. That o
 | Tiny pattern on a tiny shape | Browser crashes | Panics, not drawn | Drawn |
 | `blur()` on a huge shape | Browser crashes | Panics, not drawn | Drawn |
 
-`servo_fuzz.py` found this with `svg` seed 23002: `scripts/servo_fuzz.py --start 23002 --count 1 --kinds svg --relayout`. That page passes with the backport.
+`servo_fuzz.py` found this with `svg` seed 23002: `scripts/servo_fuzz.py --start 23002 --count 1 --kinds svg --relayout`. That page passes with the backport. In 600 more `svg` pages from seed 26000, two panic in the same place without it and none with it. Another one, seed 26195, has a stale layout with and without it.
+
+2,699 WPT pages in `svg`, `css-masking` and `filter-effects` give the same results before and after.
 
 In the tests of `usvg`, `effect_regions_out_of_range`, `mask_with_object_units_multi_use` and `preserve_text_in_mask` fail without the backport and pass with it. The last two only differ in the last digit of a mask's size, and their expected files come with the backport. All 97 tests pass.
 
