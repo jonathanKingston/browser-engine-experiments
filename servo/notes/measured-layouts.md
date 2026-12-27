@@ -95,6 +95,18 @@ The 2 failures with only `measuredlayouts` are the widths that `orthogonalheight
 
 A run of the 6,632 WPT pages in `css-writing-modes`, `css-sizing`, `css-grid`, `css-tables` and `css-flexbox` gives the same results, apart from `flexbox-align-self-horiz-001-block.xhtml` and `flexbox-align-self-horiz-001-table.xhtml`. Each failed once, and both pass in 12 more runs on each build.
 
+The 14,356 pages of the list above also ran on the longer series, and the entries have that comparison. Five differ between the three builds. These are their failures in 12 more runs on each:
+
+| Page | Before | `measuredlayouts` | Both |
+|---|---:|---:|---:|
+| `caption-orthogonal-margin-in-table-block-axis.html` | 7 | 9 | 7 |
+| `moveBefore-range-iframe-crash.html` | 7 | 5 | 8 |
+| `moveBefore-legend-input-crash.html` | 1 | 3 | 3 |
+| `flexbox-align-self-horiz-001-table.xhtml` | 0 | 0 | 0 |
+| `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 |
+
+`moveBefore-legend-input-crash.html` only times out while other pages run. Alone it passes in 19 of 19 runs, before and with `measuredlayouts`.
+
 ## Timings
 
 Medians in ms over eight paired rounds on a 4-core Linux container. The first two kinds of page have 2,000 sections in a float, which are laid out to measure them. The others have 8,000 sections. The [results](../bench/compare/measuredlayouts) have every round. The interval is for before/both.
