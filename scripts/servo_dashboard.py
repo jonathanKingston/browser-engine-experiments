@@ -37,6 +37,7 @@ import servo_pageload
 import servo_positions
 import servo_privacy
 import servo_releases
+import servo_render
 import servo_sanitizer
 import servo_screenreader
 import servo_site_reports
@@ -539,6 +540,33 @@ def paired(after, before):
     return {"ratio": math.exp(middle), "low": math.exp(middle - half), "high": math.exp(middle + half)}
 
 
+def performance_trial(report, path):
+    """Compare only complete, matched rounds on the same machine."""
+    suite = report.get("suite")
+    rows = list(servo_render.rows(report))
+    rounds = report.get("rounds") or len(report["results"]["series"]["scores"])
+    for row in rows:
+        samples = row.pop("samples")
+        if {"trial", "series"} <= samples.keys() and 2 <= rounds <= len(STUDENT) + 1:
+            row["change"] = paired(samples["trial"], samples["series"])
+    scores = {name: statistics.median(result["scores"]) for name, result in report.get("results", {}).items()
+              if len(result["scores"]) == rounds and all(result["scores"])}
+    name = report.get("name") or (servo_benchmarks.SUITES[suite]["name"] if suite else "Rendering")
+    return {"name": name, "suite": suite, "rounds": rounds, "scores": scores, "rows": rows,
+            "source": REPOSITORY + "servo/results/trials/" + path.name,
+            "prefs": report.get("prefs", {}), "builds": report.get("builds", {}),
+            "args": report.get("servo_args", []),
+            **{key: report[key] for key in ("date", "stage", "machine", "browsers")}}
+
+
+def performance_trials(directory=servo_render.TRIALS):
+    """Opt-in runs live outside the series history."""
+    order = {"speedometer": 0, "jetstream": 1, None: 2, "pageload": 3}
+    trials = [performance_trial(report, path) for path in sorted(directory.glob("*.json"))
+              for report in servo_render.views(json.loads(path.read_text()))]
+    return sorted(trials, key=lambda item: order.get(item["suite"], len(order)))
+
+
 def speed_changes(run, before):
     """The suites whose times moved by at least 5% since the run before, with no overlap between the rounds."""
     slower, faster = [], []
@@ -563,15 +591,21 @@ def browser_name(browser, version):
 
 
 def speed(name, history, index):
-    """Every run of a benchmark by stage, and the newest one's times for each test beside unpatched Servo's."""
+    """Keep a single comparison browser throughout the chart.
+
+    Unpatched Servo cannot load JetStream on the Mac. Use the WebKit view
+    for the entire history if a run has no unpatched result.
+    """
+    other = "base" if all("base" in run["results"] for run in history["runs"]) else "safari"
+    unequal = UNEQUAL if other == "base" else set()
     runs = []
     for run, before in zip(history["runs"], [None, *history["runs"]]):
         results = run["results"]
         rounds = range(len(results["series"]["scores"]))
-        shared = [name for name in results["series"]["ms"] if name not in UNEQUAL and name in results["base"]["ms"]]
+        shared = [name for name in results["series"]["ms"] if name not in unequal and name in results[other]["ms"]]
 
         def typical(browser):
-            """The geometric mean of the suites that both builds run in full, for each round."""
+            """The geometric mean of the suites that both browsers run in full, for each round."""
             times = results[browser]["ms"]
             return [math.exp(statistics.fmean(math.log(times[name][number]) for name in shared))
                     if results[browser]["scores"][number] else None for number in rounds]
@@ -579,7 +613,7 @@ def speed(name, history, index):
         row = {"stage": run["stage"], "number": index[run["stage"]], "date": run["date"], "machine": run["machine"],
                "servo": full_revision(run["stage"]),
                "browsers": {browser: browser_name(browser, run["browsers"][browser]) for browser in MAJOR if browser in results},
-               "against": paired(typical("series"), typical("base")),
+               "against": paired(typical("series"), typical(other)),
                **{browser: {"score": statistics.median(found), "low": min(found), "high": max(found), "rounds": len(found)}
                   # A score without every test can't stand beside the others.
                   for browser, result in results.items()
@@ -592,10 +626,10 @@ def speed(name, history, index):
     suites = []
     for test in shared:
         times = {browser: result["ms"][test] for browser, result in newest.items() if test in result["ms"]}
-        ratio = paired(times["series"], times["base"])
+        ratio = paired(times["series"], times[other])
         suites.append({"name": test, **ratio, "slower": ratio["low"] > 1 + SPEED_NOISE, "faster": ratio["high"] < 1 - SPEED_NOISE,
                        "ms": {browser: statistics.median(time for time in found if time) for browser, found in times.items()}})
-    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "runs": runs,
+    return {"key": name, "name": servo_benchmarks.SUITES[name]["name"], "against": other, "runs": runs,
             "note": REPOSITORY + "servo/notes/speedometer-history.md",
             "left_out": sorted(newest["series"]["ms"].keys() - set(shared)),
             "suites": sorted(suites, key=lambda row: (-row["ratio"], row["name"]))}
@@ -998,6 +1032,7 @@ def build(tentative=False):
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
         "safari_sites": safari_sites(json.loads(SAFARI_SITES.read_text())),
         "speed": list(timed.values()),
+        "trials": performance_trials(),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
