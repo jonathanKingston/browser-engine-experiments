@@ -17,8 +17,10 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [toggleattribute](../servo/patches/toggleattribute.patch), stage 898 |
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | [teeclose](../servo/notes/teed-streams-and-moved-stylesheets.md#teeclose), pending |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | [stylemove](../servo/notes/teed-streams-and-moved-stylesheets.md#stylemove), pending |
+| [svg-effect-region](servo/svg-effect-region.html) | Found by `servo_fuzz.py`, `svg` seed 23002 | `tiny-skia-path`, `rect.rs:691`, called by `usvg` | [svgeffectregions](../servo/notes/svg-effect-regions.md), pending |
+| [hidden-foreign-object](servo/hidden-foreign-object.html) | Found by `servo_fuzz.py`, `svg` seeds 27187 and 27426 | `display_list.rs:656` in `components/shared/paint`, index out of bounds. Not in the unpatched pin | [hiddenforeignobjects](../servo/notes/hidden-foreign-objects.md), pending |
 
-With these fixes applied together, all nine pages finish without a panic.
+With these fixes applied together, all nine pages finish without a panic. `svg-effect-region` and `hidden-foreign-object` came later and aren't among them.
 
 We compared 3,414 related URLs with and without the fixes. Both builds passed 38,340 assertions. Five URLs differed: `anchor-inline-box-vrl.html`, `font-feature-settings-descriptor-01.html`, `caption-orthogonal-margin-in-table-block-axis.html`, `iframe-document-preserve.window.html` and `scroll-marker-focus-scroll-crash.html`. In four more runs of each build, no loss repeated consistently. The last one is a separate panic, described next.
 
