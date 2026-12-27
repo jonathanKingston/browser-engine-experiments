@@ -256,64 +256,12 @@ Medians in ms over eight paired rounds, for 8,000 sections with a float in each.
 | On each section, with a float taller than it | Append a section | 39.9 | 39.4 | 1.01 (0.97–1.05) |
 | On each section, with a float taller than it | Change the first text | 34.7 | 33.2 | 1.05 (1.02–1.08) |
 
-In the last two rows the float of the section before pushes each section down, so all of them are still laid out again. [`pushedblocks`](#blocks-that-an-earlier-float-pushes-down-pushedblocks) changes that.
+In the last two rows the float of the section before pushes each section down, so all of them are still laid out again.
 
 No change is clearly slower without `clear`, for the pages without floats, with one at the top, beside all sections or in each, and with sections that are formatting contexts. Peak memory doesn't change clearly. Building all boxes of 2,000 sections again shows no clear difference, apart from sections that clear a float: 107 ms instead of 110 (1.02, 1.01–1.03).
 
 Speedometer 3 over five rounds has a geometric mean of 1.002 for before/after across 32 suites, which range from 0.939 to 1.11. `TodoMVC-JavaScript-ES6-Webpack` was slower beyond its interval (0.968, 0.93–0.98). In 24 more pairs it is not (0.999, 0.994–1.01).
 
-## Blocks that an earlier float pushes down: `pushedblocks`
-
-If a float before a block with `clear` ends below the block's top, the block gets clearance and moves down. `clearedblocks` lays such a block out after every change. But once it is moved, its contents start below everything it clears. So the layout is now looked at in two parts: finding the clearance, and all that comes after.
-
-| What it depends on | How a change to it is noticed |
-|---|---|
-| The clearance: the margins and position before the block, the floats that it clears and its own top margin | Nothing is assumed. It is calculated again each time with the margin from the last layout, and must come out the same. The blocks around it note what this reads, as in a layout. |
-| The margin of its contents at the top, which also counts for the clearance | The layout is only kept if the margin used for the clearance is the one that the block ended up with. |
-| Floats next to the contents, for example on the side that isn't cleared | What the contents search for is noted from the end of the clearance on, and compared as for other blocks. |
-| Floats inside | As for `blockswithfloats`: only kept if all earlier floats end above the contents. |
-| A block with clearance but nothing in it | Not kept, as before. |
-
-### Checks
-
-Before is the series through `blankframecanvas` with `clearedblocks`.
-
-| Check | Result |
-|---|---|
-| `blocks-below-floats.html`, with 23 more kinds of page | All 47,122 comparisons are equal, before and after. |
-| The same page in the checking build, three seeds | 908,392 skipped layouts compared. None differ, and the page passes. |
-| `servo_fuzz.py --relayout`, 3,600 pages from seed 24000 | The same four fail before and after: `edit-24116`, `canvas-24270`, `layout-24297` and `canvas-24396`. Two more only failed after. `svg-24241` passes in 12 more runs on each build. `svg-24329` takes about as long as the limit of 15 seconds on every build, also without `clearedblocks`. |
-| The same pages in the checking build | 7,213 skipped layouts compared. None differ. |
-| Other pages that compare layouts | `append-children.html` and `block-changes.html` pass. In `moved-overflow.html` the "vertical" case fails before and after, and in `in-flow-formatting-contexts.html` the same 11 of 27,864, which `measuredlayouts` fixes. |
-| WPT, the 14,356 pages above | Four differ once: `flexbox-align-self-baseline-horiz-001a.xhtml`, `flexbox-align-self-horiz-001-block.xhtml`, `moveBefore-iframe-crash.html` and `moveBefore-legend-input-crash.html`. All pass in 12 more runs on each build. |
-
-Five parts were left out one at a time, to see whether the check page would notice. It fails without comparing the clearance, without comparing the margin, without comparing the floats next to the contents, and if the blocks around don't note what the clearance reads. It still passes if they don't get the margins that were noted before the clearance. From reading the code, leaving that out can't lead to a wrong layout, but no test shows it. It stays, so that what they note is complete.
-
-### Timings
-
-Medians in ms over 12 rounds, for 8,000 sections with a float in each that is taller than the section. The third build is a copy of the first, to show what differs by chance. The [results](../bench/compare/pushedblocks) have every round.
-
-| Change | Before | After | Before/after (95% interval) | Before/copy |
-|---|---:|---:|---|---:|
-| Append a section | 28.2 | 10.4 | 2.74 (2.62–2.83) | 1.00 |
-| Change the first text | 24.3 | 6.03 | 4.04 (3.83–4.16) | 0.99 |
-| Change the last text | 24.4 | 5.99 | 4.1 (3.96–4.16) | 1.03 |
-| Change a padding | 25.3 | 7.84 | 3.28 (3.14–3.32) | 1.03 |
-
-Some changes to pages without such blocks take a little longer, as every block that can be skipped has more to check:
-
-| Page | Change | Before | After | Before/after (95% interval) | Before/copy |
-|---|---|---:|---:|---|---:|
-| A float at the top | Change the first text | 1.98 | 2.1 | 0.949 (0.941–0.953) | 0.985 |
-| A float at the top | Change a padding | 3.3 | 3.42 | 0.958 (0.953–0.993) | 1.00 |
-| A float at the top | Append a section | 5.52 | 5.74 | 0.971 (0.955–0.99) | 0.987 |
-| A float beside all sections | Change the first text | 2.16 | 2.29 | 0.952 (0.928–0.96) | 0.982 |
-| A float beside all sections | Change a padding | 3.44 | 3.58 | 0.966 (0.953–0.974) | 0.972 |
-
-Pages without floats, and those with floats that end inside their section, differ by up to 4%, about as much as the copy. Building all boxes of 2,000 sections again takes the same time.
-
-Speedometer 3 over five rounds has a geometric mean of 1.003 for before/after across 32 suites. `TodoMVC-Preact-Complex-DOM` (0.923) and `TodoMVC-Lit-Complex-DOM` (0.951) were the lowest. In 24 more rounds they are at 0.954 (0.92–0.998) and 0.984 (0.962–1.01), but the copy of the first build is too: 0.957 (0.912–1) and 0.981 (0.964–1.01).
-
 ## What is left
 
-Blocks that have floats next to earlier floats are still laid out each time. So are list items whose first child has a margin of its own.
+Blocks that a float of an earlier section pushes down with `clear`, or that have floats next to earlier floats, are still laid out each time. So are list items whose first child has a margin of its own.
