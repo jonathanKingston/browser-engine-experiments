@@ -1,0 +1,133 @@
+Subject: [PATCH] servo: Collect the garbage of hidden pages
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 4b3ed9957..5bfe486a4 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -709,6 +709,10 @@ pub struct Preferences {
+     pub js_mem_gc_high_frequency_high_limit_mb: u64,
+     pub js_mem_gc_high_frequency_low_limit_mb: u64,
+     pub js_mem_gc_high_frequency_time_limit_ms: u64,
++    /// The least time in seconds between the garbage collections of a process that only has hidden
++    /// pages. It collects garbage then even if little seems to be in use, because SpiderMonkey does
++    /// not know about all the memory that DOM objects keep. Use 0 to leave it to SpiderMonkey.
++    pub js_mem_gc_hidden_pages_interval_s: u64,
+     /// Whether or not incremental garbage collection is turned on. This is currently
+     /// turned off by default as pre-barriers are not implemented yet. If turned on, it
+     /// will likely lead to memory corruption.
+@@ -1129,6 +1133,7 @@ impl Preferences {
+             js_mem_gc_high_frequency_high_limit_mb: 500,
+             js_mem_gc_high_frequency_low_limit_mb: 100,
+             js_mem_gc_high_frequency_time_limit_ms: 1000,
++            js_mem_gc_hidden_pages_interval_s: 60,
+             js_mem_gc_incremental_enabled: false,
+             js_mem_gc_incremental_slice_ms: 10,
+             js_mem_gc_low_frequency_heap_growth: 150,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index fe8844f90..73e096168 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -321,6 +321,20 @@ impl Default for SharedRwLocks {
+     }
+ }
+ 
++/// The state of the garbage collections while a [`ScriptThread`] only has hidden pages.
++#[derive(Default)]
++struct HiddenPagesGC {
++    timer: Cell<Option<TimerId>>,
++    is_due: Arc<AtomicBool>,
++    /// The time to wait before the next collection, once there was one since the pages were hidden.
++    next_delay: Cell<Option<Duration>>,
++}
++
++impl HiddenPagesGC {
++    /// Long enough that switching between tabs does not collect garbage each time.
++    const FIRST_DELAY: Duration = Duration::from_secs(10);
++}
++
+ #[derive(JSTraceable)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
+@@ -409,6 +423,10 @@ pub struct ScriptThread {
+     #[no_trace]
+     timer_scheduler: RefCell<TimerScheduler>,
+ 
++    /// The next garbage collection while all pages of this [`ScriptThread`] are hidden.
++    #[no_trace]
++    hidden_pages_gc: HiddenPagesGC,
++
+     /// A proxy to the `SystemFontService` to use for accessing system font lists.
+     #[no_trace]
+     system_font_service: Arc<SystemFontServiceProxy>,
+@@ -1210,6 +1228,7 @@ impl ScriptThread {
+                     background_hang_monitor,
+                     closing,
+                     timer_scheduler: Default::default(),
++                    hidden_pages_gc: Default::default(),
+                     js_runtime: Rc::new(runtime),
+                     mutation_observers: Default::default(),
+                     drag_and_drop: Default::default(),
+@@ -1964,10 +1983,63 @@ impl ScriptThread {
+             cx.no_gc(),
+             built_any_display_lists,
+         );
++        self.maybe_collect_garbage_of_hidden_pages(cx);
+ 
+         ControlFlow::Continue(())
+     }
+ 
++    /// SpiderMonkey decides when to collect garbage by the memory that it knows of. That leaves
++    /// out most of what DOM objects keep, such as the bodies of responses and the pixels of
++    /// images, so a page can hold on to a lot of it for a long time. Nobody notices the pause of
++    /// a collection in a hidden page, so do one soon after the pages of this thread are hidden,
++    /// and then now and again while they do any work.
++    fn maybe_collect_garbage_of_hidden_pages(&self, cx: &mut JSContext) {
++        let interval = Duration::from_secs(pref!(js_mem_gc_hidden_pages_interval_s));
++        let only_hidden_pages = {
++            let documents = self.documents.borrow();
++            documents.iter().next().is_some() &&
++                documents
++                    .iter()
++                    .all(|(_, document)| document.window().throttled())
++        };
++        if interval.is_zero() || !only_hidden_pages {
++            if let Some(timer_id) = self.hidden_pages_gc.timer.take() {
++                self.cancel_timer(timer_id);
++            }
++            self.hidden_pages_gc.is_due.store(false, Ordering::Relaxed);
++            self.hidden_pages_gc.next_delay.set(None);
++            return;
++        }
++
++        if self.hidden_pages_gc.is_due.swap(false, Ordering::Relaxed) {
++            self.hidden_pages_gc.timer.take();
++            let start = Instant::now();
++            #[expect(unsafe_code)]
++            unsafe {
++                JS_GC(cx, GCReason::API)
++            };
++            // Large heaps take longer, so this limits the time spent here to about 1%.
++            self.hidden_pages_gc
++                .next_delay
++                .set(Some(interval.max(start.elapsed() * 100)));
++            // The next message schedules another one, so idle pages stay idle.
++            return;
++        }
++
++        if self.hidden_pages_gc.timer.get().is_none() {
++            let is_due = self.hidden_pages_gc.is_due.clone();
++            let timer_id = self.schedule_timer(TimerEventRequest {
++                callback: Box::new(move || is_due.store(true, Ordering::Relaxed)),
++                duration: self
++                    .hidden_pages_gc
++                    .next_delay
++                    .get()
++                    .unwrap_or(HiddenPagesGC::FIRST_DELAY.min(interval)),
++            });
++            self.hidden_pages_gc.timer.set(Some(timer_id));
++        }
++    }
++
+     fn handle_message(&self, cx: &mut JSContext, message: MixedMessage) -> ControlFlow<()> {
+         debug!("Processing: {message:?}");
+ 
