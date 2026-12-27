@@ -128,6 +128,7 @@ Over ten suites, with 3 runs of 5 iterations, this takes 4% less time. Ticking t
 * For `subtreefilter` and `treewalkerroot`, the same 6,724 pages. Four differ, and none passed before and fails now.
 * [`subtree-filter.html`](../bench/subtree-filter.html) changes a tree at random, with moves, clones, markup, SVG elements and names in upper case. It compares `querySelectorAll` with a walk over all elements that asks `matches()`. 48,000 queries have no difference. At first it had some without the filter too: `nextNode()` of a `TreeWalker` left a root without children. `treewalkerroot` fixes that.
 * For `canvascolors` and `canvasbatches`, 4,488 WPT pages about canvases and paint worklets. All have the same results. [`canvas-colors.html`](../bench/canvas-colors.html) sets 8,000 random colors, some of which depend on the element, and finds no difference from a new canvas.
+* For `svgdirectspeed` and `paintonlystyles`, 11,450 WPT pages: 1,569 of SVG, and others about borders, shadows, tables, form controls, masks, images, transitions, animations and page breaks. All have the same results as with `svgkeptdrawings`.
 * A build that checks `keptcontexts` against the full walk found [no difference](stacking-context-reuse.md#boxes-that-are-not-plain).
 * 700 random pages of nested boxes with `visibility`, `z-index`, transforms, filters, opacity and scrolling have the same picture on both builds. In half of them a script changes `visibility` after the first frames. On two pages WebRender smooths some letters in another way.
 
