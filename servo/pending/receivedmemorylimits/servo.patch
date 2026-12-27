@@ -1,0 +1,537 @@
+Subject: [PATCH] paint: check the size of memory from pages before copying it
+
+diff --git a/components/canvas/canvas_data.rs b/components/canvas/canvas_data.rs
+index c9d82a3f7ece7ec50d9d873c2000a28c63a91ea9..9fd34fa905a04cf00839f51a7d961d2864c5b6de 100644
+--- a/components/canvas/canvas_data.rs
++++ b/components/canvas/canvas_data.rs
+@@ -4,6 +4,7 @@
+ 
+ use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+ use euclid::vec2;
++use log::warn;
+ use malloc_size_of::MallocSizeOfOps;
+ use paint_api::{CrossProcessPaintApi, SerializableImageData};
+ use pixels::{PixelColorSpace, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+@@ -460,7 +461,10 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
+     pub(crate) fn put_image_data(&mut self, mut snapshot: Snapshot, rect: Rect<u32>) {
+-        assert_eq!(rect.size, snapshot.size());
++        // Both may come from another process, and all pages share this thread.
++        if rect.size != snapshot.size() {
++            return warn!("Received image data of the wrong size");
++        }
+         if self.is_opaque {
+             // The alpha of the image data is ignored.
+             snapshot.transform(
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7ff407f8c71edb74b4a0fef507cdc1c18fe46da1..560499bfe07569aec0f1afa59b22914c27122d91 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -559,6 +559,10 @@ impl BodySink {
+     }
+ }
+ 
++/// The largest chunk of a request body that is copied from another process. A body in memory is one
++/// chunk, and this is the size of the largest `ArrayBuffer`.
++const MAX_BODY_CHUNK_SIZE: u64 = 16 * 1024 * 1024 * 1024;
++
+ fn request_body_stream_closed_error(action: &str) -> NetworkError {
+     NetworkError::Crash(format!(
+         "Request body stream has already been closed while trying to {action}."
+@@ -1029,7 +1033,14 @@ fn obtain_response_setup_router_callback(
+         body_port,
+         Box::new(move |message| {
+             info!("Received message");
+-            let bytes = match message.unwrap() {
++            let response = match message.unwrap() {
++                BodyChunkResponse::Chunk(bytes) if bytes.len() as u64 > MAX_BODY_CHUNK_SIZE => {
++                    error!("Received a request body chunk of {} bytes", bytes.len());
++                    BodyChunkResponse::Error
++                },
++                response => response,
++            };
++            let bytes = match response {
+                 BodyChunkResponse::Chunk(bytes) => bytes,
+                 BodyChunkResponse::Done => {
+                     // Step 2.2.2. If fetchParams’s process request end-of-body is non-null,
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 65d73f587d7f6ec567172bdf9e036a525cbf73d5..83e8f4ce21c6b4e3a35f1424f55958b935954b9d 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -27,6 +27,7 @@ use paint_api::viewport_description::ViewportDescription;
+ use paint_api::{
+     ImageUpdate, PipelineExitSource, SendableFrameTree, SerializableDisplayListPayload,
+     SerializableImageData, WebRenderExternalImageHandlers, WebRenderImageHandlerType, WebViewTrait,
++    image_data_covers_descriptor,
+ };
+ use profile_traits::time::{ProfilerCategory, ProfilerChan};
+ use profile_traits::time_profile;
+@@ -52,10 +53,10 @@ use webrender_api::units::{
+ use webrender_api::{
+     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
+     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceKey,
+-    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData, ImageKey,
+-    NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, PropertyBindingKey,
+-    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset, SpaceAndClipInfo,
+-    SpatialId, TransformStyle,
++    FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation, ImageData,
++    ImageDescriptor, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId,
++    PropertyBinding, PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons,
++    SampledScrollOffset, SpaceAndClipInfo, SpatialId, TransformStyle,
+ };
+ use wr_malloc_size_of::MallocSizeOfOps;
+ 
+@@ -72,6 +73,10 @@ use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, Web
+ /// The WebRender pipeline that contains the root pipeline of every `WebView`.
+ const ROOT_PIPELINE: WebRenderPipelineId = WebRenderPipelineId(0, 1);
+ 
++/// The largest font that is copied from another process. FreeType takes the size as a `long`, which
++/// has 32 bits on some systems.
++const MAX_FONT_DATA_SIZE: usize = i32::MAX as usize;
++
+ /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
+ /// This holds all of the WebRender specific data structures and state necessary for painting
+ /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
+@@ -147,6 +152,9 @@ pub(crate) struct Painter {
+     /// for animated images, which only need to update their offset in the data.
+     animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
+ 
++    /// The fonts that WebRender has from this [`Painter`].
++    fonts: FxHashSet<FontKey>,
++
+     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
+     /// manages blinking caret animations.
+     web_content_animator: WebContentAnimator,
+@@ -321,6 +329,7 @@ impl Painter {
+             frame_delayer: Default::default(),
+             waiting_for_frame_from_script: false,
+             animation_image_cache: FxHashMap::default(),
++            fonts: Default::default(),
+             web_content_animator: WebContentAnimator::new(
+                 paint.event_loop_waker.clone_box(),
+                 (*timer_refresh_driver).clone(),
+@@ -1342,22 +1351,18 @@ impl Painter {
+             .prepare_screenshot_requests_for_render(self)
+     }
+ 
+-    fn serializable_image_data_to_image_data_maybe_caching(
++    fn serializable_image_data_to_image_maybe_caching(
+         &mut self,
+         key: ImageKey,
++        descriptor: ImageDescriptor,
+         data: SerializableImageData,
+         is_animated_image: bool,
+-    ) -> ImageData {
+-        match data {
+-            SerializableImageData::Raw(shared_memory) => {
+-                let data = shared_memory.into_arc_vec();
+-                if is_animated_image {
+-                    self.animation_image_cache.insert(key, Arc::clone(&data));
+-                }
+-                ImageData::Raw(data)
+-            },
+-            SerializableImageData::External(image) => ImageData::External(image),
++    ) -> (ImageDescriptor, ImageData) {
++        let (descriptor, data) = data.into_image(descriptor);
++        if is_animated_image && let ImageData::Raw(data) = &data {
++            self.animation_image_cache.insert(key, Arc::clone(data));
+         }
++        (descriptor, data)
+     }
+ 
+     pub(crate) fn update_images(&mut self, updates: SmallVec<[ImageUpdate; 1]>) {
+@@ -1365,16 +1370,13 @@ impl Painter {
+         for update in updates {
+             match update {
+                 ImageUpdate::AddImage(key, description, data, is_animated_image) => {
+-                    txn.add_image(
++                    let (description, data) = self.serializable_image_data_to_image_maybe_caching(
+                         key,
+                         description,
+-                        self.serializable_image_data_to_image_data_maybe_caching(
+-                            key,
+-                            data,
+-                            is_animated_image,
+-                        ),
+-                        None,
++                        data,
++                        is_animated_image,
+                     );
++                    txn.add_image(key, description, data, None);
+                 },
+                 ImageUpdate::DeleteImage(key) => {
+                     txn.delete_image(key);
+@@ -1387,13 +1389,18 @@ impl Painter {
+                     if let Some(epoch) = epoch {
+                         self.frame_delayer.update_image(key, epoch);
+                     }
+-                    txn.update_image(key, desc, data.into(), &DirtyRect::All)
++                    let (desc, data) = data.into_image(desc);
++                    txn.update_image(key, desc, data, &DirtyRect::All)
+                 },
+                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
+                     let Some(image) = self.animation_image_cache.get(&image_key) else {
+                         error!("Could not find image key in image cache.");
+                         continue;
+                     };
++                    if !image_data_covers_descriptor(image, &desc) {
++                        error!("Received a frame outside of its image.");
++                        continue;
++                    }
+                     txn.update_image(
+                         image_key,
+                         desc,
+@@ -1440,7 +1447,13 @@ impl Painter {
+     ) {
+         // In single process mode, this avoids a copy, as it only clones the
+         // GenericSharedMemory which has cheap clones.
+-        let data = Arc::unwrap_or_clone(data).into_arc_vec();
++        let data = Arc::unwrap_or_clone(data)
++            .into_arc_vec_within(MAX_FONT_DATA_SIZE)
++            .filter(|data| !data.is_empty());
++        let Some(data) = data else {
++            return error!("Received a font that is empty or too large");
++        };
++        self.fonts.insert(font_key);
+         let mut transaction = Transaction::new();
+         transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
+             font_key, data, index,
+@@ -1449,6 +1462,7 @@ impl Painter {
+     }
+ 
+     pub(crate) fn add_system_font(&mut self, font_key: FontKey, native_handle: NativeFontHandle) {
++        self.fonts.insert(font_key);
+         let mut transaction = Transaction::new();
+         transaction.add_native_font(font_key, native_handle);
+         self.send_transaction(transaction);
+@@ -1463,6 +1477,11 @@ impl Painter {
+         font_instance_platform_options: FontInstancePlatformOptions,
+         variations: Vec<FontVariation>,
+     ) {
++        // WebRender panics if the font is missing. It doesn't paint text without a font instance.
++        if !self.fonts.contains(&font_key) {
++            return error!("Received an instance of a missing font");
++        }
++
+         let variations = if pref!(layout_css_font_variations_enabled) {
+             variations
+         } else {
+@@ -1490,6 +1509,7 @@ impl Painter {
+             transaction.delete_font_instance(instance);
+         }
+         for key in keys.into_iter() {
++            self.fonts.remove(&key);
+             transaction.delete_font(key);
+         }
+ 
+diff --git a/components/pixels/snapshot.rs b/components/pixels/snapshot.rs
+index 714cdbc61e006d6e614bb1ce3fdaf619f7852c08..c1552d3fce23601c50d91bb695c61f95533a3bbe 100644
+--- a/components/pixels/snapshot.rs
++++ b/components/pixels/snapshot.rs
+@@ -543,8 +543,51 @@ impl From<Snapshot> for Vec<u8> {
+     }
+ }
+ 
++/// A [`SharedSnapshot`] before its size is compared with its data. Both may come from another
++/// process.
++#[derive(Deserialize)]
++struct UncheckedSharedSnapshot {
++    size: Size2D<u32>,
++    data: Arc<GenericSharedMemory>,
++    byte_range: Range<usize>,
++    format: SnapshotPixelFormat,
++    alpha_mode: SnapshotAlphaMode,
++    color_space: PixelColorSpace,
++    srgb_version: Option<Box<SharedSnapshot>>,
++}
++
++impl From<UncheckedSharedSnapshot> for SharedSnapshot {
++    /// Snapshots without the right amount of data become a transparent pixel. An error would stop
++    /// the thread that receives them for every page.
++    fn from(snapshot: UncheckedSharedSnapshot) -> Self {
++        let size = snapshot.size;
++        let expected_length =
++            compute_rgba8_byte_length_if_within_limit(size.width as usize, size.height as usize);
++        if snapshot
++            .data
++            .get(snapshot.byte_range.clone())
++            .is_none_or(|data| Some(data.len()) != expected_length)
++        {
++            log::warn!("Received a snapshot of {size:?} with the wrong amount of data");
++            return Self::cleared(Size2D::new(1, 1));
++        }
++        Self {
++            size,
++            data: snapshot.data,
++            byte_range: snapshot.byte_range,
++            format: snapshot.format,
++            alpha_mode: snapshot.alpha_mode,
++            color_space: snapshot.color_space,
++            srgb_version: snapshot
++                .srgb_version
++                .filter(|srgb_version| srgb_version.size == size),
++        }
++    }
++}
++
+ /// A version of [`Snapshot`] that can be sent across IPC channels.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++#[serde(from = "UncheckedSharedSnapshot")]
+ pub struct SharedSnapshot {
+     /// The physical size of this [`SharedSnapshot`].
+     size: Size2D<u32>,
+@@ -619,3 +662,45 @@ impl SharedSnapshot {
+         (*self.data).clone()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn receive(size: Size2D<u32>, data_length: usize, byte_range: Range<usize>) -> SharedSnapshot {
++        UncheckedSharedSnapshot {
++            size,
++            data: Arc::new(GenericSharedMemory::from_byte(7, data_length)),
++            byte_range,
++            format: SnapshotPixelFormat::RGBA,
++            alpha_mode: SnapshotAlphaMode::Opaque,
++            color_space: PixelColorSpace::Srgb,
++            srgb_version: None,
++        }
++        .into()
++    }
++
++    #[test]
++    fn received_snapshot_has_the_data_of_its_size() {
++        let size = Size2D::new(3, 2);
++        assert_eq!(receive(size, 24, 0..24).data(), [7; 24]);
++        assert_eq!(receive(size, 100, 48..72).data(), [7; 24]);
++        assert_eq!(receive(Size2D::zero(), 0, 0..0).size(), Size2D::zero());
++
++        #[expect(clippy::reversed_empty_ranges)]
++        for (size, data_length, byte_range) in [
++            (size, 23, 0..24),
++            (size, 24, 0..23),
++            (size, 100, 80..104),
++            (size, 100, 24..0),
++            (size, 0, 0..0),
++            (Size2D::new(u32::MAX, u32::MAX), 24, 0..24),
++            // Four times this area is zero in 64 bits.
++            (Size2D::new(1 << 31, 1 << 31), 0, 0..0),
++        ] {
++            let snapshot = receive(size, data_length, byte_range);
++            assert_eq!(snapshot.size(), Size2D::new(1, 1));
++            assert_eq!(snapshot.data(), [0; 4]);
++        }
++    }
++}
+diff --git a/components/shared/base/generic_channel/shared_memory.rs b/components/shared/base/generic_channel/shared_memory.rs
+index 73baa67d9c3040b090dad38aeb1f02deb656544f..36d0e40c93ea26dcdb1b20d37b6646fbc5068fbb 100644
+--- a/components/shared/base/generic_channel/shared_memory.rs
++++ b/components/shared/base/generic_channel/shared_memory.rs
+@@ -114,6 +114,24 @@ impl GenericSharedMemory {
+         }
+     }
+ 
++    /// Like [`Self::into_arc_vec`], but returns `None` if a copy would be longer than `limit` or
++    /// does not fit in memory. Another process chose the size of its memory, which can be huge
++    /// without using any.
++    pub fn into_arc_vec_within(self, limit: usize) -> Option<Arc<Vec<u8>>> {
++        match self.0 {
++            GenericSharedMemoryVariant::Ipc(ipc_shared_memory) => {
++                if ipc_shared_memory.len() > limit {
++                    return None;
++                }
++                let mut bytes = Vec::new();
++                bytes.try_reserve_exact(ipc_shared_memory.len()).ok()?;
++                bytes.extend_from_slice(&ipc_shared_memory);
++                Some(Arc::new(bytes))
++            },
++            GenericSharedMemoryVariant::InProcess(arc) => Some(arc),
++        }
++    }
++
+     pub fn from_bytes_with_mutator(bytes: &[u8], mutator: impl FnOnce(&mut [u8])) -> Self {
+         let mut shared_memory = Self::from_bytes(bytes);
+         match &mut shared_memory.0 {
+@@ -259,6 +277,17 @@ mod single_process_shared_memory_test {
+         assert_eq!(recv.recv().unwrap().to_vec(), bytes_copy);
+     }
+ 
++    #[test]
++    fn test_ipc_copy_within_limit() {
++        let bytes = vec![0xba; 10];
++        let shared_memory = GenericSharedMemory(super::GenericSharedMemoryVariant::Ipc(
++            IpcSharedMemory::from_bytes(&bytes),
++        ));
++
++        assert!(shared_memory.clone().into_arc_vec_within(9).is_none());
++        assert_eq!(*shared_memory.into_arc_vec_within(10).unwrap(), bytes);
++    }
++
+     #[test]
+     fn test_inprocess() {
+         let bytes = vec![0xba; 10];
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index 73f5a80d547f6c4f98d1fbda8ff2b4c8f421ed93..8806a59baf473588845abe8c37ca0b68a81be871 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -43,8 +43,8 @@ use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
+ use webrender_api::{
+     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
+     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
+-    FontKey, ImageData, ImageDescriptor, ImageKey, NativeFontHandle,
+-    PipelineId as WebRenderPipelineId, SnapshotImageKey,
++    FontKey, ImageData, ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey,
++    NativeFontHandle, PipelineId as WebRenderPipelineId, SnapshotImageKey,
+ };
+ 
+ use crate::viewport_description::ViewportDescription;
+@@ -835,17 +835,61 @@ pub enum SerializableImageData {
+     External(ExternalImageData),
+ }
+ 
+-impl From<SerializableImageData> for ImageData {
+-    fn from(value: SerializableImageData) -> Self {
+-        match value {
++/// The largest image data that is copied from another process. A frame has up to 2 GiB, and starts
++/// within the first 2 GiB of the data, since [`ImageDescriptor::offset`] is an `i32`.
++const MAX_IMAGE_DATA_SIZE: usize = u32::MAX as usize;
++
++impl SerializableImageData {
++    /// The image for WebRender. It becomes a transparent pixel if its data is too large to copy or
++    /// too short for `descriptor`, as both may come from another process and WebRender relies on
++    /// them.
++    pub fn into_image(self, descriptor: ImageDescriptor) -> (ImageDescriptor, ImageData) {
++        match self {
+             SerializableImageData::Raw(shared_memory) => {
+-                ImageData::Raw(shared_memory.into_arc_vec())
++                match shared_memory.into_arc_vec_within(MAX_IMAGE_DATA_SIZE) {
++                    Some(data) if image_data_covers_descriptor(&data, &descriptor) => {
++                        (descriptor, ImageData::Raw(data))
++                    },
++                    _ => {
++                        warn!("Received the wrong amount of data for {descriptor:?}");
++                        (
++                            ImageDescriptor::new(
++                                1,
++                                1,
++                                ImageFormat::BGRA8,
++                                ImageDescriptorFlags::empty(),
++                            ),
++                            ImageData::new(vec![0; 4]),
++                        )
++                    },
++                }
+             },
+-            SerializableImageData::External(image) => ImageData::External(image),
++            SerializableImageData::External(image) => (descriptor, ImageData::External(image)),
+         }
+     }
+ }
+ 
++/// Whether `data` has all of the rows that `descriptor` describes.
++pub fn image_data_covers_descriptor(data: &[u8], descriptor: &ImageDescriptor) -> bool {
++    let (width, height) = (
++        i64::from(descriptor.size.width),
++        i64::from(descriptor.size.height),
++    );
++    let row_length = width * i64::from(descriptor.format.bytes_per_pixel());
++    let stride = descriptor.stride.map_or(row_length, i64::from);
++    if width < 0 || height < 0 || descriptor.offset < 0 || stride < row_length {
++        return false;
++    }
++    if width == 0 || height == 0 {
++        return true;
++    }
++    // The last row can end before its stride does.
++    stride
++        .checked_mul(height - 1)
++        .and_then(|length| length.checked_add(row_length + i64::from(descriptor.offset)))
++        .is_some_and(|end| end <= data.len() as i64)
++}
++
+ /// A trait that exposes the embedding layer's `WebView` to the Servo renderer.
+ /// This is to prevent a dependency cycle between the renderer and the embedding
+ /// layer.
+diff --git a/components/shared/paint/tests/image_data.rs b/components/shared/paint/tests/image_data.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e975af6b89719063af4fbc7969a2d0f1b11210c9
+--- /dev/null
++++ b/components/shared/paint/tests/image_data.rs
+@@ -0,0 +1,73 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use paint_api::{SerializableImageData, image_data_covers_descriptor};
++use servo_base::generic_channel::GenericSharedMemory;
++use webrender_api::{ImageData, ImageDescriptor, ImageDescriptorFlags, ImageFormat};
++
++fn descriptor(width: i32, height: i32, stride: Option<i32>, offset: i32) -> ImageDescriptor {
++    ImageDescriptor {
++        stride,
++        offset,
++        ..ImageDescriptor::new(
++            width,
++            height,
++            ImageFormat::BGRA8,
++            ImageDescriptorFlags::empty(),
++        )
++    }
++}
++
++#[test]
++fn image_data_has_every_row() {
++    let data = [0; 24];
++    for (width, height, stride, offset) in [
++        (3, 2, None, 0),
++        (3, 1, None, 12),
++        (2, 2, Some(16), 0),
++        (0, 5, None, 0),
++        (5, 0, None, 0),
++    ] {
++        let descriptor = descriptor(width, height, stride, offset);
++        assert!(image_data_covers_descriptor(&data, &descriptor));
++    }
++    for (width, height, stride, offset) in [
++        (3, 3, None, 0),
++        (3, 2, None, 1),
++        (3, 2, None, -1),
++        (3, 2, Some(0), 0),
++        (3, 2, Some(-12), 0),
++        (-3, -2, None, 0),
++        (i32::MAX, i32::MAX, None, i32::MAX),
++        // The product of these is zero in 32 bits.
++        (1 << 15, 1 << 15, None, 0),
++        (i32::MAX, i32::MAX, Some(i32::MAX), 0),
++    ] {
++        let descriptor = descriptor(width, height, stride, offset);
++        assert!(!image_data_covers_descriptor(&data, &descriptor));
++    }
++}
++
++#[test]
++fn image_with_too_little_data_becomes_a_pixel() {
++    let image = |height| {
++        SerializableImageData::Raw(GenericSharedMemory::from_byte(7, 24))
++            .into_image(descriptor(3, height, None, 0))
++    };
++    let (received, ImageData::Raw(data)) = image(2) else {
++        panic!("Expected raw data");
++    };
++    assert_eq!(
++        (received, data.as_slice()),
++        (descriptor(3, 2, None, 0), &[7; 24][..])
++    );
++
++    let (received, ImageData::Raw(data)) = image(3) else {
++        panic!("Expected raw data");
++    };
++    assert_eq!(
++        (received, data.as_slice()),
++        (descriptor(1, 1, None, 0), &[0; 4][..])
++    );
++}

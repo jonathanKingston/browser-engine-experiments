@@ -7,6 +7,7 @@ With separate processes, pages send images, fonts, canvases and messages to the 
 | Entry | What went wrong | What happens now |
 |---|---|---|
 | `unmappablememory` | The browser's thread for incoming messages panicked on memory that is larger than its address space. | That memory counts as empty. |
+| `receivedmemorylimits` | The browser copied memory of any size, and took it for granted that it fits the image. | Sizes are checked before the copy. |
 
 ## Memory that can't be mapped
 
@@ -16,6 +17,17 @@ The memory now arrives empty, as it does without a seal. An error would stop the
 
 Copying the handle to such memory maps it again, so the copy can be empty too, if there is no room for a second mapping.
 
+## Memory of the wrong size
+
+Memory that can be mapped can still be far too large to copy. Memory of 64 TiB ended the browser, as it had no room for the copy. Image data with too few bytes stopped the thread that draws the canvases of all pages. The browser now checks these sizes first:
+
+| Data | What is accepted | Otherwise |
+|---|---|---|
+| Images to paint | At least what their size and format need, and at most 4 GiB | A transparent pixel takes the place of the image. |
+| Pictures for a canvas, such as image data | Exactly what their size needs | A transparent pixel takes the place of the picture. `putImageData` then draws nothing. |
+| Fonts | Up to 2 GiB, and not empty | The font isn't added, and its text isn't painted. |
+| Pieces of an upload | Up to 16 GiB | The upload fails. |
+
 ## Checks
 
 Before is `sealedmemory` on the series through `blankframecanvas`.
@@ -23,5 +35,7 @@ Before is `sealedmemory` on the series through `blankframecanvas`.
 | Check | Entry | Result |
 |---|---|---|
 | Tests of `ipc-channel` | `unmappablememory` | All pass. Two are new, and fail with the old assertion. None covers a size that can't be read. |
+| Tests of Servo | `receivedmemorylimits` | All pass. The new ones cover the sizes of images, among them sizes whose product overflows, of pictures for a canvas, and the limit itself. The parts for fonts, uploads and `putImageData` were only tried in the browser. |
 | WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | `unmappablememory` | Five differ once. All of them vary on both builds or pass in every repeat. |
-| `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | `unmappablememory` | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. |
+| The same | `receivedmemorylimits` | One differs once, `moveBefore-range-iframe-crash.html`. It varies on both builds. |
+| `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | Both | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. |
