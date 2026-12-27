@@ -1,0 +1,165 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index df305a5..b40d4a1 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -833,6 +833,8 @@ pub struct Preferences {
+     pub layout_stacking_context_reuse_enabled: bool,
+     /// Read computed properties that do not need a box from the element's current style.
+     pub layout_direct_computed_style_enabled: bool,
++    /// Read an unfragmented border box size without computing its offset parent.
++    pub layout_direct_offset_size_enabled: bool,
+     pub layout_style_sharing_cache_enabled: bool,
+     pub layout_threads: u64,
+     /// The minimum number of parallelizable jobs required before turning on parallelism
+@@ -1210,6 +1212,7 @@ impl Preferences {
+             layout_skip_hidden_contexts_enabled: true,
+             layout_stacking_context_reuse_enabled: true,
+             layout_direct_computed_style_enabled: false,
++            layout_direct_offset_size_enabled: false,
+             layout_style_sharing_cache_enabled: true,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 06cc013..a09b370 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -924,6 +924,20 @@ impl Layout for LayoutThread {
+             get_the_text_steps(node)
+         })
+     }
++
++    #[servo_tracing::instrument(skip_all)]
++    fn query_single_box_size(&self, node: TrustedNodeAddress) -> Option<Size2D<Au, CSSPixel>> {
++        with_layout_state(|| {
++            let node = unsafe { ServoLayoutNode::new(&node) };
++            node.with_fragments(|fragments| {
++                let [fragment] = fragments else {
++                    return None;
++                };
++                Some(fragment.retrieve_box_fragment()?.border_rect().size)
++            })
++        })
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
+         with_layout_state(|| {
+@@ -4112,6 +4126,7 @@ impl ReflowPhases {
+                 QueryMsg::TextIndexOrSegmentQuery |
+                 QueryMsg::ViewTransitionElementsQuery => Self::StackingContextTreeConstruction,
+                 QueryMsg::ClientRectQuery |
++                QueryMsg::OffsetSizeQuery |
+                 QueryMsg::CurrentCSSZoomQuery |
+                 QueryMsg::EffectiveOverflow |
+                 QueryMsg::ElementInnerOuterTextQuery |
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index fb21ae6..fc112b7 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -1854,20 +1854,18 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth>
+     fn OffsetWidth(&self, cx: &mut JSContext) -> i32 {
+-        let node = self.upcast::<Node>();
+-        let window = self.owner_window();
+-        let (_, rect) = window.offset_parent_query(cx, node);
+-
+-        rect.size.width.to_nearest_px()
++        self.owner_window()
++            .offset_size_query(cx, &self.element)
++            .width
++            .to_nearest_px()
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight>
+     fn OffsetHeight(&self, cx: &mut JSContext) -> i32 {
+-        let node = self.upcast::<Node>();
+-        let window = self.owner_window();
+-        let (_, rect) = window.offset_parent_query(cx, node);
+-
+-        rect.size.height.to_nearest_px()
++        self.owner_window()
++            .offset_size_query(cx, &self.element)
++            .height
++            .to_nearest_px()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#the-innertext-idl-attribute>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 6566900..20f0123 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -4418,6 +4418,52 @@ impl Window {
+             .viewport_details(browsing_context_id)
+     }
+ 
++    /// Translations, including sticky offsets, do not change the size of a
++    /// single border box. Only offsets need its position in the stacking tree.
++    pub(crate) fn offset_size_query(
++        &self,
++        cx: &mut JSContext,
++        element: &Element,
++    ) -> Size2D<Au, CSSPixel> {
++        let node = element.upcast::<Node>();
++        if pref!(layout_direct_offset_size_enabled) &&
++            node.is_in_flat_tree(cx.no_gc()) &&
++            self.document_unrooted(cx.no_gc()).is_fully_active()
++        {
++            self.layout_reflow_for_node(cx, QueryMsg::OffsetSizeQuery, node);
++
++            // Columns keep the original fragment on the layout box. Only the
++            // stacking tree knows the pieces that replace it. Check the current
++            // flat tree every time, including slots and shadow hosts.
++            let may_have_pieces = node
++                .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
++                .any(|ancestor| {
++                    ancestor.downcast::<Element>().is_some_and(|ancestor| {
++                        ancestor
++                            .style_without_reflow()
++                            .is_none_or(|style| style.get_column().is_multicol())
++                    })
++                });
++            if !may_have_pieces &&
++                let Some(size) = self
++                    .layout
++                    .borrow()
++                    .query_single_box_size(node.to_trusted_node_address())
++            {
++                let zoom = element.effective_zoom_without_reflow();
++                if zoom.is_one() {
++                    return size;
++                }
++                return size
++                    .to_vector()
++                    .map(|length| Au::from_f32_px(zoom.unzoom(length.to_f32_px())))
++                    .to_size();
++            }
++        }
++
++        self.offset_parent_query(cx, node).1.size
++    }
++
+     #[expect(unsafe_code)]
+     pub(crate) fn offset_parent_query(
+         &self,
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 81aaf3c..454c332 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -752,6 +752,8 @@ pub trait Layout {
+     /// Makes the next layout include the skipped contents of these elements.
+     fn lay_out_skipped_contents(&mut self, nodes: Vec<OpaqueNode>);
+     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
++    /// The border box size if the node has a single box. The caller excludes columns.
++    fn query_single_box_size(&self, node: TrustedNodeAddress) -> Option<Size2D<Au, CSSPixel>>;
+     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+     /// Query the scroll container for the given node. If node is `None`, the scroll container for
+     /// the viewport is returned.
+@@ -1180,6 +1182,7 @@ pub enum QueryMsg {
+     InnerWindowDimensionsQuery,
+     NodesFromPointQuery,
+     OffsetParentQuery,
++    OffsetSizeQuery,
+     ScrollParentQuery,
+     ResolvedFontStyleQuery,
+     /// A style query, with an optional [`PropertyId`], used to limit the phases

@@ -38,7 +38,7 @@ from setup import ROOT, git
 
 # The timing harness already knows how to start each browser for a measurement.
 sys.path.insert(0, str(DATA / "bench" / "compare"))
-from perfrun import BROWSERS, FIREFOX_PREFS, H, W, browser_env, browser_path  # noqa: E402
+from perfrun import BROWSERS, FIREFOX_PREFS, H, W, browser_env, browser_path, browser_prefs, pref_args  # noqa: E402
 
 LIST = DATA / "pageload.json"
 SAVED = RESULTS / "pageload" / "run.json"
@@ -311,11 +311,11 @@ def firefox_prefs():
     return {name: json.loads(value) for name, value in found}
 
 
-def servo_command(binary, port, profile, proxy, certificate):
+def servo_command(binary, port, profile, proxy, certificate, extra=()):
     """Servo trusts the replay's certificate authority, for this process only, and checks as usual."""
     return [str(binary), "--headless", f"--window-size={W}x{H}", "--temporary-storage", f"--config-dir={profile}",
             "--enable-experimental-web-platform-features", f"--webdriver={port}",
-            f"--certificate-path={certificate}",
+            f"--certificate-path={certificate}", *extra,
             "--pref", f"network_http_proxy_uri=http://{proxy}", "--pref", f"network_https_proxy_uri=http://{proxy}",
             # Servo only reports largest contentful paint with this preference.
             "--pref", "largest_contentful_paint_enabled", "about:blank"]
@@ -331,7 +331,8 @@ def capabilities(name, binary, proxy):
         # Chrome refuses to run its sandbox as root.
         root = ["--no-sandbox"] if hasattr(os, "geteuid") and os.geteuid() == 0 else []
         return {**shared, "goog:chromeOptions": {
-            "binary": str(binary), "args": ["--headless=new", f"--window-size={W},{H}", *root]}}
+            "binary": str(binary), "args": ["--headless=new", f"--window-size={W},{H}",
+                                             "--use-mock-keychain", "--password-store=basic", *root]}}
     return {**shared, "moz:firefoxOptions": {
         "binary": str(binary), "args": ["-headless", "--window-size", f"{W},{H}"], "prefs": firefox_prefs()}}
 
@@ -352,12 +353,12 @@ def same_page(first, second):
     return (one.scheme, one.netloc, one.path or "/", one.query) == (two.scheme, two.netloc, two.path or "/", two.query)
 
 
-def sample(name, binary, driver, url, playback, timeout, settle, screenshot=None):
+def sample(name, binary, driver, url, playback, timeout, settle, screenshot=None, extra=()):
     """Load one page in a new browser with a new profile, and return what it reports."""
     profile = Path(tempfile.mkdtemp(prefix="pageload-"))
     port = free_port()
     if name == "servo":
-        command = servo_command(binary, port, profile, playback.proxy, playback.certificate)
+        command = servo_command(binary, port, profile, playback.proxy, playback.certificate, extra)
     else:
         command = [str(driver), f"--port={port}"]
     result = {"status": "ok"}
@@ -443,7 +444,7 @@ def machine():
             "memory_gb": round(memory / 2 ** 30)}
 
 
-def run(pins, sites, browsers, drivers, tools, rounds, timeout, settle, cache, screenshots=None):
+def run(pins, sites, browsers, drivers, tools, rounds, timeout, settle, cache, screenshots=None, trial_args=()):
     """Replay each site in turn and load it in every browser, several times."""
     script = fetch(SOURCE + pins["firefox"] + "/" + PLAYBACK, pins["playback"], cache)
     for number in sorted({site["mitmproxy"] for site in sites} - tools.keys()):
@@ -460,8 +461,9 @@ def run(pins, sites, browsers, drivers, tools, rounds, timeout, settle, cache, s
                     # the order shares that between the browsers.
                     for name in names[index % len(names):] + names[:index % len(names)]:
                         shot = screenshots / f"{site['name']}-{name}.png" if screenshots and not index else None
-                        result = sample(name, browsers[name], drivers.get(name), site["url"], playback,
-                                        timeout, settle, shot)
+                        product = "servo" if name == "trial" else name
+                        result = sample(product, browsers[name], drivers.get(name), site["url"], playback,
+                                        timeout, settle, shot, trial_args if name == "trial" else ())
                         samples.append({"site": site["name"], "browser": name, "round": index, **result})
                         times = " ".join(f"{key}={result[key]:.0f}" for key in METRICS if key in result)
                         print(f"{site['name']:14} {name:8} #{index} {result['status']:14} {times} "
@@ -592,6 +594,9 @@ def main():
     action.add_argument("--table", type=Path, metavar="FILE", nargs="?", const=SAVED,
                         help="print the medians of a run, by default the saved one")
     parser.add_argument("--servo", help="a Servo build as replay_servo.py --build leaves it, named after its stage")
+    parser.add_argument("--trial", help="time another Servo build in the same rounds, outside the default results")
+    parser.add_argument("--trial-pref", action="append", default=[], metavar="KEY=VALUE",
+                        help="override a preference only in --trial")
     parser.add_argument("--chrome", type=Path, default=BROWSERS["chrome"])
     parser.add_argument("--firefox", type=Path, default=BROWSERS["firefox"])
     parser.add_argument("--chromedriver", default="chromedriver")
@@ -640,6 +645,17 @@ def main():
             parser.error("--servo PATH names the Servo build to time")
         paths = {"servo": args.servo and browser_path("servo", args.servo), "chrome": args.chrome.resolve(),
                  "firefox": args.firefox.resolve()}
+        if args.trial_pref and not args.trial:
+            parser.error("--trial-pref needs --trial")
+        if args.trial:
+            if "servo" not in names:
+                parser.error("--trial needs a Servo control")
+            names.insert(names.index("servo") + 1, "trial")
+            paths["trial"] = browser_path("trial", args.trial)
+        try:
+            prefs = browser_prefs(["trial=" + setting for setting in args.trial_pref], names)
+        except ValueError as error:
+            parser.error(str(error))
         drivers = {name: shutil.which(getattr(args, DRIVERS[name])) for name in names if name in DRIVERS}
         for name in names:
             if not os.access(paths[name], os.X_OK):
@@ -655,11 +671,13 @@ def main():
             stage, _, kind = paths["servo"].name.partition("-")
             result["servo"] = {"revision": PINS["servo"], "stage": stage, "optimized": kind == "optimized",
                                "version": version(paths["servo"])}
+        if args.trial:
+            result["trial"] = {"build": paths["trial"].name, "prefs": prefs.get("trial", {})}
         result["versions"] = {name: version(paths[name]) for name in names if name != "servo"}
         result["versions"].update({DRIVERS[name]: version(drivers[name]) for name in drivers})
         result["versions"]["mitmproxy"] = sorted({site["mitmproxy"] for site in sites})
         result["samples"] = run(pins, sites, {name: paths[name] for name in names}, drivers, tools,
-                                args.rounds, args.timeout, args.settle, cache, args.screenshots)
+                                args.rounds, args.timeout, args.settle, cache, args.screenshots, pref_args(prefs, "trial"))
         args.run.parent.mkdir(parents=True, exist_ok=True)
         args.run.write_text(encode(result))
         print(table(result))

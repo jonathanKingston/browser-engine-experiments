@@ -1,0 +1,223 @@
+diff --git a/components/canvas/backend.rs b/components/canvas/backend.rs
+index 273ccd6..e3ed169 100644
+--- a/components/canvas/backend.rs
++++ b/components/canvas/backend.rs
+@@ -121,6 +121,8 @@ pub(crate) trait GenericDrawTarget {
+         &mut self,
+     ) -> (ImageDescriptor, SerializableImageData);
+     fn snapshot(&mut self) -> Snapshot;
++    /// An immutable copy of the whole canvas, which several draws may share.
++    fn snapshot_surface(&mut self) -> Self::SourceSurface;
+     /// The pixels of `rect`, which must lie inside the canvas. This is the same as
+     /// `snapshot().get_rect(rect)` without the copy of the whole canvas.
+     fn snapshot_rect(&mut self, rect: Rect<u32>) -> Snapshot;
+diff --git a/components/canvas/canvas_data.rs b/components/canvas/canvas_data.rs
+index c9d82a3..82456b3 100644
+--- a/components/canvas/canvas_data.rs
++++ b/components/canvas/canvas_data.rs
+@@ -203,6 +203,22 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             .collect()
+     }
+ 
++    pub(crate) fn color_space(&self) -> PixelColorSpace {
++        self.color_space
++    }
++
++    /// Cropping and color conversion need their own pixels.
++    pub(crate) fn snapshot_surface(
++        &mut self,
++        rect: Rect<f64>,
++        destination_space: PixelColorSpace,
++    ) -> Option<DrawTarget::SourceSurface> {
++        (!rect.is_empty() &&
++            self.color_space == destination_space &&
++            rect == Rect::from_size(self.draw_target.get_size().to_f64()))
++        .then(|| self.draw_target.snapshot_surface())
++    }
++
+     #[expect(clippy::too_many_arguments)]
+     pub(crate) fn draw_image(
+         &mut self,
+@@ -233,6 +249,28 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             .draw_target
+             .create_source_surface_from_data(snapshot)
+             .unwrap();
++        self.draw_surface(
++            surface,
++            dest_rect,
++            image_rect,
++            smoothing_enabled,
++            shadow_options,
++            composition_options,
++            transform,
++        );
++    }
++
++    #[expect(clippy::too_many_arguments)]
++    pub(crate) fn draw_surface(
++        &mut self,
++        surface: DrawTarget::SourceSurface,
++        dest_rect: Rect<f64>,
++        image_rect: Rect<f64>,
++        smoothing_enabled: bool,
++        shadow_options: ShadowOptions,
++        composition_options: CompositionOptions,
++        transform: Transform2D<f64>,
++    ) {
+         // <https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage>
+         // Use nearest-neighbor interpolation when image smoothing is disabled.
+         let filter = if smoothing_enabled {
+diff --git a/components/canvas/canvas_paint_thread.rs b/components/canvas/canvas_paint_thread.rs
+index e828d0a..b7a9152 100644
+--- a/components/canvas/canvas_paint_thread.rs
++++ b/components/canvas/canvas_paint_thread.rs
+@@ -293,6 +293,26 @@ impl CanvasPaintThread {
+                 composition_options,
+                 transform,
+             ) => {
++                if servo_config::pref!(dom_canvas_shared_source_enabled) {
++                    let Canvas::VelloCPU(destination) = self.canvas(other_canvas_id);
++                    let color_space = destination.color_space();
++                    // The source and destination can be the same canvas. Take the snapshot
++                    // before adding any drawing commands to the destination.
++                    let Canvas::VelloCPU(source) = self.canvas(canvas_id);
++                    if let Some(surface) = source.snapshot_surface(source_rect, color_space) {
++                        let Canvas::VelloCPU(destination) = self.canvas(other_canvas_id);
++                        destination.draw_surface(
++                            surface,
++                            dest_rect,
++                            source_rect,
++                            smoothing,
++                            shadow_options,
++                            composition_options,
++                            transform,
++                        );
++                        return;
++                    }
++                }
+                 let snapshot = self
+                     .canvas(canvas_id)
+                     .read_pixels(Some(source_rect.to_u32()));
+diff --git a/components/canvas/vello_cpu_backend.rs b/components/canvas/vello_cpu_backend.rs
+index dd44d14..411626c 100644
+--- a/components/canvas/vello_cpu_backend.rs
++++ b/components/canvas/vello_cpu_backend.rs
+@@ -5,7 +5,7 @@
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::f32::consts::TAU;
+-use std::sync::Arc;
++use std::sync::{Arc, Weak};
+ 
+ use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+ use fonts::FontIdentifier;
+@@ -98,6 +98,8 @@ pub(crate) struct VelloCPUDrawTarget {
+     ctx: vello_cpu::RenderContext,
+     resources: vello_cpu::Resources,
+     pixmap: vello_cpu::Pixmap,
++    /// A queued draw owns this copy. Don't keep it alive after the draw finishes.
++    shared_snapshot: Weak<vello_cpu::Pixmap>,
+     clips: Vec<(Path, kurbo::Affine, peniko::Fill)>,
+     /// Upper bound on the filter pixmaps needed to render the pending scene.
+     pending_filter_bytes: u64,
+@@ -204,6 +206,7 @@ impl VelloCPUDrawTarget {
+         self.ignore_clips(|target| {
+             if target.state == State::Drawing {
+                 target.ctx.flush();
++                target.shared_snapshot = Weak::new();
+                 target.ctx.render(&mut target.pixmap, &mut target.resources);
+                 target.state = State::Rendered;
+             }
+@@ -229,6 +232,12 @@ impl VelloCPUDrawTarget {
+         self.pixmap.data_as_u8_slice()
+     }
+ 
++    fn pixels_mut(&mut self) -> &mut [u8] {
++        self.pixmap();
++        self.shared_snapshot = Weak::new();
++        self.pixmap.data_as_u8_slice_mut()
++    }
++
+     fn prepare_shadow_blur(&mut self, blur: f64, bounds: &Rect<f64>) -> f32 {
+         // Vello CPU 0.4 uses 4×4 tiles and u16 coordinates. It pads the
+         // viewport on both sides by 3σ, then further expands the layer's
+@@ -383,6 +392,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+             ctx,
+             resources: vello_cpu::Resources::new(),
+             pixmap: vello_cpu::Pixmap::new(size.width, size.height),
++            shared_snapshot: Weak::new(),
+             clips: Vec::new(),
+             pending_filter_bytes: 0,
+             state: State::Rendered,
+@@ -450,14 +460,13 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+             return;
+         };
+         let source_origin = source.origin + (dest.origin - destination);
+-        self.pixmap(); // sync pixmap
+         pixels::copy_rgba8_image(
+             Size2D::new(surface.width(), surface.height()).cast(),
+             Rect::new(source_origin, dest.size).to_u32(),
+             surface.data_as_u8_slice(),
+             self.size(),
+             dest.to_u32(),
+-            self.pixmap.data_as_u8_slice_mut(),
++            self.pixels_mut(),
+         );
+     }
+ 
+@@ -811,6 +820,18 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         )
+     }
+ 
++    fn snapshot_surface(&mut self) -> Self::SourceSurface {
++        // Finish pending drawing before looking for a snapshot. Rendering and direct
++        // pixel writes both invalidate it, even if a destination still holds a copy.
++        self.pixmap();
++        if let Some(surface) = self.shared_snapshot.upgrade() {
++            return surface;
++        }
++        let surface = Arc::new(self.pixmap.clone());
++        self.shared_snapshot = Arc::downgrade(&surface);
++        surface
++    }
++
+     fn snapshot_rect(&mut self, rect: Rect<u32>) -> pixels::Snapshot {
+         let size = self.size();
+         Snapshot::from_vec(
+@@ -845,14 +866,13 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+             return;
+         };
+         let source_origin = (dest.origin - destination).to_point();
+-        self.pixmap(); // sync pixmap
+         pixels::copy_rgba8_image_premultiplied(
+             size.to_u32(),
+             Rect::new(source_origin, dest.size).to_u32(),
+             data.as_raw_bytes(),
+             self.size(),
+             dest.to_u32(),
+-            self.pixmap.data_as_u8_slice_mut(),
++            self.pixels_mut(),
+         );
+     }
+ }
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9d66cae..9253803 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -441,6 +441,8 @@ pub struct Preferences {
+     pub dom_allow_scripts_to_close_windows: bool,
+     // feature: Media Capture and Streams API | #26861 | Web/API/Media_Capture_and_Streams_API
+     pub dom_canvas_capture_enabled: bool,
++    /// Share a snapshot between draws of an unchanged canvas.
++    pub dom_canvas_shared_source_enabled: bool,
+     pub dom_canvas_text_enabled: bool,
+     /// Selects the canvas backend.
+     ///
+@@ -960,6 +962,7 @@ impl Preferences {
+             dom_bluetooth_enabled: false,
+             dom_bluetooth_testing_enabled: false,
+             dom_canvas_capture_enabled: false,
++            dom_canvas_shared_source_enabled: false,
+             dom_canvas_text_enabled: true,
+             dom_canvas_backend: String::new(),
+             dom_canvas_msg_buffer_size: 16,

@@ -1,0 +1,199 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index c711a27..a2d8bc0 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -474,6 +474,8 @@ pub struct Preferences {
+     /// Whether `DeviceMotionEvent` and `DeviceOrientationEvent` are available. Servo does not read
+     /// any sensors, so only script creates these events.
+     pub dom_device_orientation_enabled: bool,
++    /// Index repeated exact queries on a custom data attribute.
++    pub dom_data_attribute_index_enabled: bool,
+     pub dom_document_dblclick_timeout: u64,
+     pub dom_document_dblclick_dist: u64,
+     // feature: File and Directory Entries API | #45653 | Web/API/File_and_Directory_Entries_API
+@@ -987,6 +989,7 @@ impl Preferences {
+             dom_direct_html_children_enabled: false,
+             dom_skip_unconstrained_input_validation_enabled: true,
+             dom_device_orientation_enabled: false,
++            dom_data_attribute_index_enabled: false,
+             dom_document_dblclick_dist: 1,
+             dom_document_dblclick_timeout: 300,
+             dom_entries_api_enabled: false,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 2904358..9da64b4 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -603,6 +603,18 @@ pub(crate) enum LeaveEvent {
+     Queue,
+ }
+ 
++/// At most one root and one attribute per document. Do not keep removed nodes
++/// alive or allocate the map for a single query.
++#[derive(MallocSizeOf)]
++struct DataAttributeIndex {
++    /// None stands for the document.
++    root: Option<WeakRef<Element>>,
++    version: u64,
++    name: LocalName,
++    first: Option<HashMap<String, WeakRef<Element>>>,
++    truncated: bool,
++}
++
+ /// <https://dom.spec.whatwg.org/#document>
+ #[dom_struct]
+ pub(crate) struct Document {
+@@ -1211,6 +1223,9 @@ pub(crate) struct Document {
+     /// Versions of the attribute changes that live collections depend on.
+     attribute_versions: AttributeVersions,
+ 
++    #[no_trace]
++    data_attribute_index: DomRefCell<Option<Box<DataAttributeIndex>>>,
++
+     /// Weak references to iterators whose root belongs to this document.
+     node_iterators: DOMTracker<NodeIterator>,
+ 
+@@ -7157,6 +7172,107 @@ impl Document {
+         computed_objects
+     }
+ 
++    pub(crate) fn attribute_changed(&self, name: &LocalName) {
++        self.attribute_versions.attribute_changed(name);
++        // Unrelated mutations, such as toggling a class, cannot change a match.
++        self.data_attribute_index
++            .borrow_mut()
++            .take_if(|index| index.name == *name);
++    }
++
++    /// Return None to use the normal selector engine, Some(None) for a known miss.
++    pub(crate) fn data_attribute_match(
++        &self,
++        no_gc: &NoGC,
++        scope: &Node,
++        text: &str,
++    ) -> Option<Option<DomRoot<Element>>> {
++        use selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
++        use selectors::parser::Component;
++        use style::stylesheets::UrlExtraData;
++
++        use crate::dom::element::parse_a_selector;
++
++        const MAX_BYTES: usize = 128;
++        if !scope.is_connected() || scope.is_in_a_shadow_tree() || text.len() > 512 {
++            return None;
++        }
++        let selectors = parse_a_selector(text, &UrlExtraData(self.url().get_arc()))?;
++        let [selector] = selectors.slice() else {
++            return None;
++        };
++        let [
++            Component::AttributeInNoNamespace {
++                operator: AttrSelectorOperator::Equal,
++                case_sensitivity:
++                    ParsedCaseSensitivity::CaseSensitive | ParsedCaseSensitivity::ExplicitCaseSensitive,
++                local_name,
++                value,
++            },
++        ] = selector.iter_raw_match_order().as_slice()
++        else {
++            return None;
++        };
++        let name = &local_name.0;
++        let value: &str = &value.0;
++        if !name.starts_with("data-") || value.len() > MAX_BYTES {
++            return None;
++        }
++        let root = if scope.is::<Document>() {
++            None
++        } else {
++            Some(WeakRef::new(scope.downcast::<Element>()?))
++        };
++        let version = scope.inclusive_descendants_version();
++        let mut current = self.data_attribute_index.borrow_mut();
++        let Some(index) = current
++            .as_mut()
++            .filter(|index| index.root == root && index.version == version && index.name == *name)
++        else {
++            *current = Some(Box::new(DataAttributeIndex {
++                root,
++                version,
++                name: name.clone(),
++                first: None,
++                truncated: false,
++            }));
++            return None;
++        };
++
++        if index.first.is_none() {
++            let mut first = HashMap::new();
++            // Exclude the scope itself and keep the first duplicate in tree order.
++            for (i, node) in scope
++                .traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
++                .skip(1)
++                .enumerate()
++            {
++                if i == 65536 || first.len() == 8192 {
++                    index.truncated = true;
++                    break;
++                }
++                let Some(element) = node.downcast::<Element>() else {
++                    continue;
++                };
++                if let Some(attr) = element.attribute_str_ref(&ns!(), name) {
++                    let attr = attr.value();
++                    let text = attr.as_ref();
++                    if text.len() <= MAX_BYTES {
++                        first
++                            .entry(text.to_owned())
++                            .or_insert_with(|| WeakRef::new(element));
++                    }
++                }
++            }
++            index.first = Some(first);
++        }
++        match index.first.as_ref()?.get(value) {
++            Some(element) => element.root().map(Some),
++            None if index.truncated => None,
++            None => Some(None),
++        }
++    }
++
+     /// Versions of the attribute changes that live collections depend on.
+     pub(crate) fn attribute_versions(&self) -> &AttributeVersions {
+         &self.attribute_versions
+@@ -7640,6 +7756,7 @@ impl Document {
+             is_unloading_for_removal: Default::default(),
+             live_ranges: Default::default(),
+             attribute_versions: Default::default(),
++            data_attribute_index: Default::default(),
+             node_iterators: DOMTracker::new(),
+             module_map: Default::default(),
+         }
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index a9f23b2..935840c 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -1116,9 +1116,7 @@ impl Node {
+     /// reads the attribute. SVG elements still rev the tree version for any
+     /// enclosing SVG image.
+     pub(crate) fn rev_attribute_version(&self, no_gc: &NoGC, name: &LocalName) {
+-        self.owner_doc_unrooted(no_gc)
+-            .attribute_versions()
+-            .attribute_changed(name);
++        self.owner_doc_unrooted(no_gc).attribute_changed(name);
+         if self.is_connected() && self.is::<SVGElement>() {
+             self.rev_version_after_mutation(no_gc);
+         }
+@@ -2074,6 +2072,13 @@ impl Node {
+         // > The querySelector(selectors) method steps are to return the first result of running scope-match
+         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
+         let document = self.owner_document();
++        if selectors.as_str(no_gc).starts_with("[data-") &&
++            servo_config::pref!(dom_data_attribute_index_enabled) &&
++            let Some(result) =
++                document.data_attribute_match(no_gc, self, selectors.as_str(no_gc))
++        {
++            return Ok(result);
++        }
+         let document_url = document.url().get_arc();
+ 
+         // If there are any duplicate ids, their targets may need to be updated in the id map before

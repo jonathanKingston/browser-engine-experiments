@@ -401,7 +401,8 @@ def lint(out, sources, jobs, pins=PINS, media_stack="dummy", webrtc="rtc"):
 
 
 def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sanitizer=None, webrtc=None,
-          gstreamer=None):
+          gstreamer=None, rustflags=(), target=None):
+    """Build a prepared stage. rustflags change every crate, so give them a target directory of their own."""
     engine = out / "servo"
     webrtc = webrtc or default_webrtc(name, pins, sanitizer)
     active = source_pins(pins)[name]
@@ -417,11 +418,15 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
         quick.update(sanitizer_compilers(out, triple))
     # A sanitizer also has to see the code of SpiderMonkey, so mach compiles it.
     env = dict(os.environ, **quick, **({} if sanitizer else engine_variables(out, crates)))
+    if rustflags:
+        env["RUSTFLAGS"] = " ".join([os.environ.get("RUSTFLAGS", ""), *rustflags]).strip()
+    if target:
+        env["CARGO_TARGET_DIR"] = str(target)
     with local_sources(out, crates, pins) as config, local_gstreamer(engine, gstreamer):
         subprocess.run(["./mach", "build", "-r", *([f"--with-{sanitizer}"] if sanitizer else []),
                         "--media-stack", media_stack, *webrtc_features(webrtc), "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
-    target = engine / "target/release"
+    target = (target or engine / "target") / "release"
     built = target
     if sanitizer:
         # mach names the target for a sanitizer build, so Cargo gives it a directory of its own.
@@ -429,6 +434,7 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", optimized=False, sani
     binary = target / binary_name(name, webrtc, pins, optimized, sanitizer, media_stack)
     shutil.copy2(built / "servoshell", binary)
     print(binary)
+    return binary
 
 
 def main():

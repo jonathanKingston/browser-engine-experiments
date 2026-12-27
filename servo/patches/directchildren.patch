@@ -1,0 +1,253 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9294ad4..7ff6e80 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -463,6 +463,8 @@ pub struct Preferences {
+     pub dom_crypto_subtle_enabled: bool,
+     /// Wait for layout to create the inner elements of connected inputs.
+     pub dom_defer_input_shadow_tree_enabled: bool,
++    /// Build simple innerHTML children without inserting them into a temporary fragment.
++    pub dom_direct_html_children_enabled: bool,
+     /// Skip built-in validity checks for input types without applicable constraints.
+     pub dom_skip_unconstrained_input_validation_enabled: bool,
+     /// Whether `DeviceMotionEvent` and `DeviceOrientationEvent` are available. Servo does not read
+@@ -974,6 +976,7 @@ impl Preferences {
+             dom_credential_management_enabled: false,
+             dom_crypto_subtle_enabled: true,
+             dom_defer_input_shadow_tree_enabled: true,
++            dom_direct_html_children_enabled: false,
+             dom_skip_unconstrained_input_validation_enabled: true,
+             dom_device_orientation_enabled: false,
+             dom_document_dblclick_dist: 1,
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 47d71ce..6c40460 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5546,6 +5546,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+ 
+         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
+         // with context and compliantString.
++        // Keep the full fragment for sanitization, templates and scoped registries.
++        // The simple scanner rejects any markup that can run script during parsing.
++        let compliant_string = if servo_config::pref!(dom_direct_html_children_enabled) &&
++            servo_config::pref!(dom_servoparser_simple_html_enabled) &&
++            compliant_options.sanitizer().is_none() &&
++            !compliant_options.run_scripts() &&
++            !self.is::<HTMLTemplateElement>() &&
++            self.owner_document().is_html_document() &&
++            self.custom_element_registry() ==
++                self.owner_document()
++                    .effective_global_custom_element_registry()
++        {
++            let markup = String::from(compliant_string);
++            if ServoParser::replace_simple_html(cx, self, &markup) {
++                return Ok(());
++            }
++            DOMString::from(markup)
++        } else {
++            compliant_string
++        };
+         let frag = self.parse_fragment(compliant_string, &compliant_options, cx)?;
+ 
+         // Step 5: Replace all with fragment within context.
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 0bf0ed1..a9f23b2 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -3534,10 +3534,32 @@ impl Node {
+             MutationObserver::queue_a_mutation_record(cx, node, mutation);
+         }
+ 
++        Self::insert_nodes(
++            cx,
++            new_nodes,
++            parent,
++            &parent_document,
++            child,
++            suppress_observers,
++        );
++
++        parent_document.remove_script_and_layout_blocker(cx);
++        from_document.remove_script_and_layout_blocker(cx);
++    }
++
++    /// Finish insertion once the nodes are detached and the documents are blocked.
++    fn insert_nodes(
++        cx: &mut JSContext,
++        new_nodes: &[&Node],
++        parent: &Node,
++        parent_document: &Document,
++        child: Option<&Node>,
++        suppress_observers: SuppressObserver,
++    ) {
+         // Step 5. If child is non-null:
+         if let Some(child) = child {
+             // Step 5.1. The live range insert steps.
+-            let count = count.try_into().unwrap();
++            let count = new_nodes.len().try_into().unwrap();
+             if let Some(selection) = parent_document.selection() {
+                 selection.insert_steps(parent, child, count);
+             }
+@@ -3567,7 +3589,7 @@ impl Node {
+         // Step 7. For each node in nodes, in tree order:
+         for kid in new_nodes {
+             // Step 7.1. Adopt node into parent’s node document.
+-            Node::adopt(cx, kid, &parent_document);
++            Node::adopt(cx, kid, parent_document);
+ 
+             // Step 7.2. If child is null, then append node to parent’s children.
+             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
+@@ -3731,9 +3753,6 @@ impl Node {
+                 }),
+             );
+         }
+-
+-        parent_document.remove_script_and_layout_blocker(cx);
+-        from_document.remove_script_and_layout_blocker(cx);
+     }
+ 
+     /// If insertion of any of the given nodes happened within an existing visible
+@@ -3762,12 +3781,6 @@ impl Node {
+ 
+     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
+     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
+-        let document = parent.owner_document();
+-        document.add_script_and_layout_blocker();
+-
+-        // Step 1. Let removedNodes be parent’s children.
+-        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
+-
+         // Step 2. Let addedNodes be the empty set.
+         // Step 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
+         // Step 4. Otherwise, if node is non-null, set addedNodes to « node ».
+@@ -3783,6 +3796,32 @@ impl Node {
+             &[] as &[&Node]
+         };
+ 
++        Self::replace_all_nodes(cx, parent, node, added_nodes);
++    }
++
++    /// Replace the children with newly parsed nodes that have never had a parent.
++    pub(crate) fn replace_all_with_new_children(
++        cx: &mut JSContext,
++        parent: &Node,
++        children: &[&Node],
++    ) {
++        debug_assert!(children.iter().all(|node| node.GetParentNode().is_none() &&
++            node.owner_document() == parent.owner_document()));
++        Self::replace_all_nodes(cx, parent, None, children);
++    }
++
++    fn replace_all_nodes(
++        cx: &mut JSContext,
++        parent: &Node,
++        node: Option<&Node>,
++        added_nodes: &[&Node],
++    ) {
++        let document = parent.owner_document();
++        document.add_script_and_layout_blocker();
++
++        // Step 1. Let removedNodes be parent’s children.
++        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
++
+         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
+         for child in &*removed_nodes {
+             Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+@@ -3791,6 +3830,16 @@ impl Node {
+         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
+         if let Some(node) = node {
+             Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
++        } else if !added_nodes.is_empty() {
++            // The children came straight from the parser. There is no fragment to empty.
++            Self::insert_nodes(
++                cx,
++                added_nodes,
++                parent,
++                &document,
++                None,
++                SuppressObserver::Suppressed,
++            );
+         }
+ 
+         // The children changed steps only run for nodes that are inserted or removed.
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 9f66535..3cebabb 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -289,6 +289,25 @@ impl ServoParser {
+         }
+     }
+ 
++    /// For innerHTML the temporary fragment never escapes. Its children can be
++    /// built as detached trees and inserted together by the usual replace-all steps.
++    pub(crate) fn replace_simple_html(cx: &mut JSContext, context: &Element, input: &str) -> bool {
++        let Some(simple_html) = SimpleHtml::scan_fragment(context, input) else {
++            return false;
++        };
++        rooted_vec!(let mut children);
++        simple_html.build(
++            cx,
++            context.upcast(),
++            ParsingAlgorithm::Fragment,
++            |_, node| {
++                children.push(Dom::from_ref(node));
++            },
++        );
++        Node::replace_all_with_new_children(cx, context.upcast(), children.as_ref_slice());
++        true
++    }
++
+     /// Parse simple markup directly into a new fragment, without the document that the fragment
+     /// parsing algorithm creates. Return `None` if the markup needs that algorithm.
+     pub(crate) fn parse_simple_html_fragment(
+diff --git a/components/script/dom/servoparser/simple_html.rs b/components/script/dom/servoparser/simple_html.rs
+index 6159d86..50cee62 100644
+--- a/components/script/dom/servoparser/simple_html.rs
++++ b/components/script/dom/servoparser/simple_html.rs
+@@ -268,10 +268,29 @@ impl<'a> SimpleHtml<'a> {
+         parent: &Node,
+         parsing_algorithm: ParsingAlgorithm,
+     ) {
+-        let document = parent.owner_document();
++        self.build(cx, parent, parsing_algorithm, |cx, node| {
++            parent.append_new_child(cx, node)
++        });
++    }
++
++    pub(super) fn build(
++        self,
++        cx: &mut JSContext,
++        context: &Node,
++        parsing_algorithm: ParsingAlgorithm,
++        mut append_root: impl FnMut(&mut JSContext, &Node),
++    ) {
++        let document = context.owner_document();
+         let custom_element_reaction_stack = document.custom_element_reaction_stack();
+         let mut attributes = self.attributes.into_iter();
+-        let mut open = vec![DomRoot::from_ref(parent)];
++        let mut open = Vec::<DomRoot<Node>>::new();
++        let mut append = |cx: &mut JSContext, open: &[DomRoot<Node>], node: &Node| {
++            if let Some(parent) = open.last() {
++                parent.append_new_child(cx, node);
++            } else {
++                append_root(cx, node);
++            }
++        };
+         for token in self.tokens {
+             match token {
+                 Token::Start(name, range) => {
+@@ -298,12 +317,12 @@ impl<'a> SimpleHtml<'a> {
+                         None,
+                     );
+                     let node = DomRoot::upcast::<Node>(element);
+-                    open.last().unwrap().append_new_child(cx, &node);
++                    append(cx, &open, &node);
+                     open.push(node);
+                 },
+                 Token::Text(text) => {
+                     let text = Text::new(cx, DOMString::from(text.into_owned()), &document);
+-                    open.last().unwrap().append_new_child(cx, text.upcast());
++                    append(cx, &open, text.upcast());
+                 },
+                 Token::End => {
+                     open.pop();
