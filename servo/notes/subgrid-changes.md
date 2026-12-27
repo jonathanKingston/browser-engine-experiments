@@ -37,11 +37,9 @@ A change of tracks now marks the subgrid's cached sizes and layout as stale and 
 
 The pin passes because a subgrid is an ordinary grid there, both before and after each change. The four that `subgridrelease` fixes are former subgrids. The two it leaves are the measured ones.
 
-### The items inside it: not fixed
+### The items inside it
 
-`subgridmeasure` keeps the box of the subgrid, but not the boxes of its items. `justify-items` on the block around the outer grid can change what that grid is measured for. Measuring lays out the items of the subgrid with provisional tracks, and that layout replaces the fragments that scripts read. If the layout of the outer grid then comes from the cache, the items stay with fragments that aren't on the page. `getBoundingClientRect()` returns an empty box at the origin for them, until something else lays them out again. They are still painted in the right place, also after a change of color, and `elementFromPoint()` finds them.
-
-[`subgrid-measured-items.html`](../bench/subgrid-measured-items.html) fails 1 of 12 checks on the series through `popupopener`. It needs text on more than one line, and doesn't happen with an ordinary nested grid. The pin passes, but has no subgrid. This was the rest of the failures on the page for [formatting contexts](in-flow-formatting-contexts.md). The explanation comes from reading the code and hasn't been tested with a fix.
+`subgridmeasure` keeps the box of the subgrid, but not the boxes of its items. Measuring lays out the items with provisional tracks, and that layout replaces the fragments that scripts read. If the layout of the outer grid, or of a box around it, then came from the cache, `getBoundingClientRect()` returned an empty box at the origin for the items. This can also happen without a subgrid. [`measuredlayouts`](measured-layouts.md) fixes it.
 
 ## Computed alignment keywords
 
