@@ -113,6 +113,12 @@ Labels and shapes are now laid out and drawn on the page's own thread, inside th
 
 A warning that usvg logged for each label took another 3 to 4%; [`svgkeptdrawings`](svg-direct-drawing.md#animated-opacity-and-transforms-svgkeptdrawings) fixes it. Most of what remains used to happen after the timed part. We did not move the drawing to another thread, because a scroll frame could then show a chart blank until its images arrive.
 
+On top of `svgkeptdrawings`, the two entries of this change together take observable-plot from 171 to 128 ms and React-Stockcharts from 249 to 235 ms.
+
+### Why unpatched Servo is faster here
+
+Servo without our patches takes 98 ms for observable-plot and 171 ms for React-Stockcharts, against 135 and 235 ms with them in the same run. On the Mac, at stage 3,192, we take 1.21 and 1.32 times as long. That isn't a slowdown to fix: unpatched Servo draws no text in inline SVG and ignores the page's style sheets there, so the charts have no labels. In one step of observable-plot it spends 0.8 ms on layout, where we spend 12.7 ms, mostly on styling, laying out and drawing the labels and shapes. Firefox and Safari draw them too, so compare these two suites with those.
+
 ## Changes that only repaint (`paintonlystyles`)
 
 Stylo asked for a new layout when a `border-*-color`, `box-shadow`, `transition-*` or `animation-*` value changed. None of them moves anything, so a repaint is enough. Borders of collapsed tables are the exception, and Stylo already handles those separately. Ticking a checkbox also threw its box away, although only its style changes.
@@ -162,6 +168,5 @@ Smaller ones that were found but not changed:
 * The page's thread waits for other threads and processes in 3.6% of the scored time, and loses its core to them in another 0.9%. The largest single wait is for a message from another process, 1.1%.
 * `canvascurves` splits curves into lines in a way that takes a quarter of the canvas thread in chartjs. A simpler formula with the same precision saves 30% of the thread's time, but the suite takes as long as before, because the page doesn't wait for that thread.
 * Text labels in SVG are still copied, written out as markup and parsed again after each change.
-* observable-plot and React-Stockcharts are slower than in Servo without our patches, on a Mac at stage 3,192 by 1.21 and 1.32 times. The cause is older than stage 2,030 and not known.
 
 Only the time inside the `-sync` and `-async` measures counts for the score. A profile of the whole run mostly shows the preparation of each suite. Use release settings with one codegen unit and without incremental compilation, or calls between units that are normally inlined take over the profile.
