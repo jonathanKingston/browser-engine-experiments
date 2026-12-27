@@ -1,6 +1,6 @@
 # Shared memory that a page can't shrink
 
-Pages send images, canvases and fonts to the browser's own process in shared memory. On Linux that memory is a file without a name, and the sender keeps a handle to it. `ipc-channel` maps the memory at the size that it has on arrival. If the sender then makes the file shorter, reading the part that was cut off ends the reader with a `SIGBUS`. So a page process that has been taken over could end the whole browser. The pending entry `sealedmemory` prevents that. The next entry for [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139) [sends long display lists the same way](shared-display-lists.md), for every frame, so this one goes first.
+Pages send images, canvases and fonts to the browser's own process in shared memory. On Linux that memory is a file without a name, and the sender keeps a handle to it. `ipc-channel` maps the memory at the size that it has on arrival. If the sender then makes the file shorter, reading the part that was cut off ends the reader with a `SIGBUS`. So a page process that has been taken over could end the whole browser. The pending entry `sealedmemory` closes that way. [Other broken data](broken-data-from-pages.md) could end it too, and some still can. A later entry for [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139) [sends long display lists the same way](shared-display-lists.md), for every frame, so this one goes first.
 
 ## What changes
 

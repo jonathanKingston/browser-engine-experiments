@@ -2,7 +2,7 @@
 
 A small change on a large page still sends the whole display list to the browser's own process, for every frame. This is part of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139). With 8,000 sections and one text changed per frame, building the list took 31% of the time and handing it over about 33%: the page writes it to a socket in pieces, and the browser reads them.
 
-The pending entry `shareddisplaylists` puts display list data of 4 MiB and more in shared memory. The message then only holds a handle to it. Smaller data goes in the message, as before. It builds on [`sealedmemory`](sealed-shared-memory.md).
+The pending entry `shareddisplaylists` puts display list data of 4 MiB and more in shared memory. The message then only holds a handle to it. Smaller data goes in the message, as before. It builds on [`sealedmemory`](sealed-shared-memory.md), and on three entries that make [broken data from a page](broken-data-from-pages.md) harmless.
 
 ## What it depends on
 
@@ -20,8 +20,8 @@ Nothing is kept from one frame to the next, so there is nothing to invalidate. T
 
 - **Changing the list while it is read.** The page can still write to the memory after sending it. So the browser always copies the list first, and WebRender only reads the copy. This is the same on Linux and macOS.
 - **Making the memory shorter.** The seal prevents that on Linux. On macOS the browser gets its own copy of the memory, judging from the code. It wasn't tested there.
-- **Wrong sizes.** The page sends no size or offset. The size comes from the kernel, and always covers the whole memory. Memory without the seal counts as empty.
-- **Broken lists.** [`broken-display-lists.patch`](../bench/broken-display-lists.patch) makes a page send them. It goes on top of the entry and is not part of it. Each was sent in both ways, with the same result:
+- **Wrong sizes.** The page sends no size or offset. The size comes from the kernel, and always covers the whole memory. Memory without the seal, or that can't be mapped, counts as empty. So do lists of more than 2 GiB, which would be almost a million bordered paragraphs. The page then isn't painted.
+- **Broken lists.** A local build made a page send them. Each was sent in both ways, with the same result:
 
 | List | Result, in shared memory and in a message |
 |---|---|
@@ -61,15 +61,18 @@ A copy of the old build stayed at 8.93 ms with 1,000 sections. In a message, the
 
 ## Checks
 
-Before is the series through `blankframecanvas`, or that with `sealedmemory`. The WPT pages are the 14,356 of `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`.
+Before is the series through `blankframecanvas`, or that with `sealedmemory`. The rows that say so ran again on top of the three entries for broken data. The WPT pages are the 14,356 of `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`.
 
 | Check | Limit | Result |
 |---|---|---|
 | WPT, one process | 4 MiB | Two pages differ once: `scroll-marker-in-display-none-column-crash.html` and `insertBefore-iframe-crash.html`. Both pass in 12 more runs on each build. |
+| WPT, one process, on top of the three entries | 4 MiB | Four differ once. They vary on both builds or pass in every one of 12 repeats. |
+| WPT, separate processes, on top of the three entries | 4 MiB | Four differ once. All of them vary on both builds or pass in every repeat. |
 | WPT, separate processes | 1 MiB | Five differ once. |
 | WPT, separate processes | 1 byte | Three differ once. |
 | `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | 4 MiB, 1 MiB | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. `mixed-24085` also ran into the limit of 15 seconds with 4 MiB. It does so now and then on both builds, and passes 10 of 10 times on each with a longer limit, in about 16 seconds. |
-| The same | 1 byte | The same five, and `dom-24291` once. It passes 40 more times on each build. |
+| The same, on top of the three entries | 4 MiB | The same five fail. |
+| The same, without the three entries | 1 byte | The same five, and `dom-24291` once. It passes 40 more times on each build. |
 | [`long-display-lists.html`](../bench/long-display-lists.html), seven cases | 4 MiB, and 1 byte | Changed and fresh pages give the same picture as before, with separate processes, with one, and with `--force-ipc`. |
 | `webdriver-tabs.py` | 4 MiB | All 52 runs give the expected result. |
 | `servo_modes.py` | 4 MiB | 404 pages have no difference between one process and several, in two runs each. |

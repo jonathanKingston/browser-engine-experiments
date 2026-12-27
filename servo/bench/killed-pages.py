@@ -1,4 +1,4 @@
-"""Close and kill the processes of pages while they send long display lists, and watch the browser."""
+"""Close and kill the processes of pages while they send a lot, and watch the browser."""
 import argparse
 import http.server
 import os
@@ -25,7 +25,8 @@ function next() {
 next();
 setInterval(next, 700);
 </script>"""
-INNER = """<!doctype html><div id=root></div><script>
+INNER = {
+    "lists": """<!doctype html><div id=root></div><script>
 root.innerHTML = Array.from({length: 4000}, (_, i) =>
   `<p>Section ${i}${" lorem ipsum dolor sit amet".repeat(4)}</p>`).join("");
 let i = 0;
@@ -33,15 +34,24 @@ let i = 0;
   root.firstChild.textContent = `frame ${i++}`;
   requestAnimationFrame(change);
 })();
-</script>"""
+</script>""",
+    "messages": """<!doctype html><script>
+const text = "x".repeat(20e6);
+setInterval(() => parent.postMessage(text, "*"));
+</script>""",
+}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     inner = 0
+    latest = 0.0
+    send = "lists"
 
     def do_GET(self):
-        page = INNER if self.path == "/inner" else OUTER
-        Handler.inner += self.path == "/inner"
+        page = INNER[Handler.send] if self.path == "/inner" else OUTER
+        if self.path == "/inner":
+            Handler.inner += 1
+            Handler.latest = time.monotonic()
         body = page.replace("PORT", str(self.server.server_port)).replace("HOSTS", str(HOSTS)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -72,10 +82,12 @@ def resident(pid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--send", choices=INNER, default="lists")
     parser.add_argument("--seconds", type=int, default=75)
     parser.add_argument("--seed", type=int, default=4)
     args = parser.parse_args()
     random.seed(args.seed)
+    Handler.send = args.send
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as directory:
@@ -107,18 +119,20 @@ def main():
                 except ProcessLookupError:
                     pass
         alive = browser.poll() is None
+        # The outer page asks for a new frame every 0.7 seconds.
+        goes_on = alive and time.monotonic() - Handler.latest < 10
         files = len(os.listdir(f"/proc/{browser.pid}/fd")) if alive else 0
         if alive:
             os.killpg(browser.pid, signal.SIGKILL)
         browser.wait()
         time.sleep(1)
-        print(f"{'alive' if alive else 'ENDED'} after {Handler.inner} frames and {kills} killed processes. "
+        print(f"{'alive' if goes_on else 'STOPPED' if alive else 'ENDED'} after {Handler.inner} frames and {kills} killed processes. "
               f"The browser had {files} open files. All processes had up to {peak} MB. "
               f"{megabytes('/proc/meminfo', 'Shmem') - shared} MB more shared memory is left.")
         for line in log.read_text(errors="replace").splitlines():
-            if "panicked" in line:
+            if "panicked" in line or "panic_hook" in line:
                 print(line)
-        return not alive
+        return not goes_on
 
 
 if __name__ == "__main__":
