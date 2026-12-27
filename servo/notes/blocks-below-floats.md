@@ -314,6 +314,67 @@ Pages without floats, and those with floats that end inside their section, diffe
 
 Speedometer 3 over five rounds has a geometric mean of 1.003 for before/after across 32 suites. `TodoMVC-Preact-Complex-DOM` (0.923) and `TodoMVC-Lit-Complex-DOM` (0.951) were the lowest. In 24 more rounds they are at 0.954 (0.92–0.998) and 0.984 (0.962–1.01), but the copy of the first build is too: 0.957 (0.912–1) and 0.981 (0.964–1.01).
 
+## Blocks with floats beside earlier floats: `stackedfloats`
+
+A block with floats inside was only kept if all earlier floats end above it. With a float in each section that is taller than the section, the floats stack up beside each other and every section was laid out after every change. Now such a block is also kept if it finds the same floats around it as before.
+
+| What it depends on | How a change to it is noticed |
+|---|---|
+| The room beside earlier floats, from where the first own float could go down to where the last one fits | The bands of floats in that range are compared. They are the ones from before the block, without its own floats. Those are compared by their positions, as before. |
+| The start of earlier floats, as no float may start above an earlier one | The block is only kept if every earlier float starts above the area it searches, both when it was laid out and now. An earlier float that was itself pushed down can start lower. |
+| All earlier floats, if an own float has `clear`, or if it fits nowhere | The range then has no end, so the block is only kept if all earlier floats end above it, as before. The same goes for `clear` on a block inside. |
+| The width and the edges of the containing block | Compared, as before. |
+| `shape-outside` on an earlier float, floats without a width, many bands and huge positions | Not kept, as before. |
+
+What follows the block sees the same floats as after a layout: the own floats are added again at the moved position. The blocks around it note the whole range that it searched.
+
+### Checks
+
+Before is the series through `blankframecanvas` with `clearedblocks` and `pushedblocks`.
+
+| Check | Result |
+|---|---|
+| `blocks-below-floats.html`, with 29 more kinds of page | All 55,938 comparisons are equal, before and after. |
+| The same page in the checking build, three seeds | 1,178,037 skipped layouts compared. None differ, and the page passes. |
+| `servo_fuzz.py --relayout`, 3,600 pages from seed 24000 | The same four fail before and after: `edit-24116`, `canvas-24270`, `layout-24297` and `canvas-24396`. `svg-24329` also failed after. It takes about as long as the limit of 15 seconds on every build. |
+| The same pages in the checking build | 7,255 skipped layouts compared. None differ. `layout-24282` was killed once while a canvas page beside it used up the memory. It passes three more times on each build. |
+| Other pages that compare layouts | `append-children.html` and `block-changes.html` pass. `moved-overflow.html` and `in-flow-formatting-contexts.html` have the same failures before and after as above. |
+| WPT, the 14,356 pages above | Two differ once: `scroll-marker-in-display-none-column-crash.html` and `moveBefore-legend-input-crash.html`. Both pass in 12 more runs on each build. |
+
+Five parts were left out one at a time, to see whether the check page would notice. It fails without comparing where earlier floats start, without noting where the search for an own float ends, and if the block's own floats are among the bands that are compared. It still passes if an own float with `clear`, or one that fits nowhere, doesn't make the range endless. From reading the code, neither can lead to a wrong layout, as the bands down to the float's position are compared anyway. They stay as a precaution, and cost little: such blocks are laid out as before.
+
+### Timings
+
+Medians in ms over 12 rounds, for 8,000 sections that each have a float taller than the section, without `clear`. The third build is a copy of the first, to show what differs by chance. The [results](../bench/compare/stackedfloats) have every round. The machine was slower and less steady than for the timings above, so the two can't be compared.
+
+| Change | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Append a section | 83.4 | 20.5 | 4.08 (3.96–4.26) | 1.01 |
+| Change the first text | 75.7 | 11.5 | 6.64 (6.26–6.91) | 1.03 |
+| Change the last text | 76.4 | 11.1 | 7.21 (5.98–8.39) | 1.01 |
+| Change a padding | 77.4 | 15.6 | 4.59 (4.44–5.19) | 0.987 |
+
+This page takes about 1% more memory (513 MB instead of 507).
+
+Pages without floats, and one with a float beside all sections, looked up to 9% slower in these rounds, some of them also with the copy. In 24 more rounds they are at 0.96 to 1.07, and the copy at 0.964 to 1.06. The lowest are changes that take 3 to 6 ms on pages without floats:
+
+| Page | Change | Before | After | Before/after (95% interval) | Before/copy |
+|---|---|---:|---:|---|---:|
+| No floats | Change the first text | 2.81 | 2.99 | 0.967 (0.945–1) | 0.975 |
+| No floats | Change a padding | 5.95 | 6.08 | 0.961 (0.922–1.07) | 1.03 |
+| No floats, each section with `flow-root` | Change a padding | 5.76 | 6.08 | 0.96 (0.929–0.999) | 1.02 |
+
+A cost of a few percent there can't be ruled out. Pages where floats end inside their section, or that clear them, are no slower. Building all boxes of 2,000 sections again takes the same time, within 4%.
+
+Speedometer 3 over five rounds has a geometric mean of 1.001 for before/after across 32 suites. Four of the lowest ran for 24 more rounds:
+
+| Suite | Five rounds | 24 rounds (95% interval) | Copy, 24 rounds |
+|---|---:|---|---|
+| `TodoMVC-Svelte` | 0.925 | 0.971 (0.859–1.06) | 0.977 (0.928–1.03) |
+| `TodoMVC-JavaScript-ES6-Webpack-Complex-DOM` | 0.946 | 1 (0.959–1.07) | 1.02 (0.957–1.07) |
+| `TodoMVC-JavaScript-ES5` | 0.956 | 0.982 (0.956–1.01) | 1.01 (0.976–1.03) |
+| `React-Stockcharts-SVG` | 0.966 | 1.01 (0.978–1.04) | 1.03 (1–1.05) |
+
 ## What is left
 
-Blocks that have floats next to earlier floats are still laid out each time. So are list items whose first child has a margin of its own.
+List items whose first child has a margin of its own are still laid out each time.
