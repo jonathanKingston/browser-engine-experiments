@@ -250,6 +250,23 @@ class PageLoadTests(unittest.TestCase):
                 addon.request(request)
                 self.assertEqual(request.request.path, expected)
 
+    def test_trial_is_a_separate_servo_in_the_same_rounds(self):
+        pins = {"firefox": "revision", "playback": {}}
+        sites = [{"name": "site", "url": "https://site.example/", "mitmproxy": "11", "digest": "x"}]
+        browsers = {"servo": "control", "trial": "experiment", "firefox": "firefox"}
+        sample_result = {"status": "ok", "replayed": 1, "missed": 0}
+        flags = ["--pref", "enabled=true"]
+        with patch.object(servo_pageload, "Playback"), patch.object(servo_pageload, "recording"), \
+                patch.object(servo_pageload, "fetch"), patch.object(servo_pageload, "sample", return_value=sample_result) as one, \
+                patch("sys.stdout", new_callable=StringIO):
+            samples = servo_pageload.run(pins, sites, browsers, {}, {"11": "mitmdump"}, 2, 5, 0,
+                                         self.directory, trial_args=flags)
+        self.assertEqual([row["browser"] for row in samples], ["servo", "trial", "firefox", "trial", "firefox", "servo"])
+        for call in one.call_args_list:
+            product, binary = call.args[:2]
+            self.assertEqual(product, "firefox" if binary == "firefox" else "servo")
+            self.assertEqual(call.args[-1], flags if binary == "experiment" else ())
+
     def test_firefox_gets_every_preference_of_the_timing_harness(self):
         prefs = firefox_prefs()
         self.assertEqual(len(prefs), servo_pageload.FIREFOX_PREFS.read_text().count("user_pref("))

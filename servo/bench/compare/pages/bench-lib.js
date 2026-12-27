@@ -15,12 +15,25 @@
     flush: function () { sink += document.documentElement.offsetHeight; return sink; },
     use: function (x) { sink += +x || 0; },
     measure: function (name, n, fn, setup) {
-      var t = [];
+      // Some browsers round performance.now() to whole milliseconds. Group
+      // short operations, keeping setup (such as repopulating a tree) untimed.
+      var repeats = Math.min(64, Math.max(1, parseInt(params.get("repeat_" + name), 10) || 1));
+      var t = [], step = 0;
       for (var i = 0; i < n; i++) {
-        if (setup) setup(i);
-        var s = performance.now();
-        fn(i);
-        t.push(performance.now() - s);
+        var elapsed = 0;
+        if (setup) {
+          for (var j = 0; j < repeats; j++) {
+            setup(step);
+            var s = performance.now();
+            fn(step++);
+            elapsed += performance.now() - s;
+          }
+        } else {
+          var start = performance.now();
+          for (var k = 0; k < repeats; k++) fn(step++);
+          elapsed = performance.now() - start;
+        }
+        t.push(elapsed / repeats);
       }
       results[name + "_first"] = round(t.shift());
       results[name] = round(median(t));

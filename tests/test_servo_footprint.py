@@ -98,7 +98,7 @@ class FootprintTest(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "memory comes from /proc")
+    @unittest.skipUnless(sys.platform.startswith("linux") or sys.platform == "darwin", "no memory sampler")
     def test_run_measures_and_stops_a_browser(self):
         with patch.dict(servo_footprint.perfrun.BROWSERS, servo=self.browser(), base=self.browser("crash")), \
                 patch.object(servo_footprint, "SETTLE", 0.1), patch.object(servo_footprint, "PAGES", ("blank",)), \
@@ -109,13 +109,35 @@ class FootprintTest(unittest.TestCase):
         self.assertEqual(rows["start", "base"]["status"], "exit 3")
         blank, start = rows["blank", "servo"], rows["start", "servo"]
         self.assertEqual((blank["status"], start["status"]), ("ok", "ok"))
-        self.assertGreater(blank["peak_mb"], 1)
+        peak = "peak_footprint_mb" if sys.platform == "darwin" else "peak_mb"
+        self.assertGreater(blank[peak], 1)
         self.assertEqual(blank["processes"], 2)
         self.assertAlmostEqual(start["paint_ms"] - start["navigation_ms"], 10, delta=0.2)
         self.assertGreater(start["navigation_ms"], 0)
         left = [path for path in Path("/proc").glob("[0-9]*/cmdline")
                 if str(self.directory).encode() in self.read(path)]
         self.assertEqual(left, [])
+
+    def test_darwin_footprint_and_trials_stay_out_of_linux_figures(self):
+        mac = result()
+        mac["samples"][0] = {"page": "blank", "browser": "servo", "round": 0, "status": "ok",
+                             "peak_footprint_mb": 85.0, "settled_footprint_mb": 75.0}
+        self.assertEqual(figures(mac)["blank", "peak_footprint_mb"]["servo"]["median"], 85)
+        self.assertNotIn("servo", figures(mac)["blank", "peak_mb"])
+        with self.assertRaisesRegex(ValueError, "Linux PSS"):
+            check(mac)
+        for sample in (result(prefs={"servo": {"feature": "true"}}), result(servo_args=["-y"]),
+                       result(browsers=["base", "servo", "chrome", "trial"])):
+            with self.assertRaisesRegex(ValueError, "experimental"):
+                check(sample)
+
+    def test_only_the_named_servo_gets_the_preference(self):
+        with patch.object(servo_footprint.perfrun, "serve"), patch.object(servo_footprint, "write_pages"), \
+                patch.object(servo_footprint, "PAGES", ()), patch("builtins.print"), \
+                patch.object(servo_footprint, "sample", return_value={"status": "ok"}) as sample:
+            run(["servo", "trial", "chrome"], 1, 1, 5, ["-y"], {"trial": {"feature": "true"}})
+        self.assertEqual([call.args[-1] for call in sample.call_args_list[-3:]],
+                         [["-y"], ["-y", "--pref", "feature=true"], []])
 
     @staticmethod
     def read(path):

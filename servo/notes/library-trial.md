@@ -1,6 +1,6 @@
 # Current web libraries in patched Servo
 
-This trial asks whether current web libraries work in patched Servo, and whether they show gaps that the WPT lists miss. The [first patches](#first-patches) for what it found are in `servo/pending`. Its results are not part of the WPT score or the dashboard.
+This trial asks whether current web libraries work in patched Servo, and whether they show gaps that the WPT lists miss. The [first patches](#first-patches) for what it found are in `servo/pending`. Its results are not part of the WPT score. The dashboard shows the historical app summary separately in its coverage map.
 
 We ran the end of the series at `9d52e8c99d` (1,143 stages) and unpatched Servo at `875075355c`, both headless on Linux x86-64 with experimental features on. Chromium 159 ran the same steps. A failure counts only if Chromium passes and Servo fails all three tries. Later stages have not been run.
 

@@ -5,7 +5,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_benchmarks import HISTORIES, SAVED, SOURCES, add_run, ended, geomean, job, read, reduce, save, shared, skipped, summarize, table
+from servo_benchmarks import (
+    HISTORIES, SAVED, SOURCES, add_run, browser_prefs, browsers, ended, geomean, job, pref_args, read, reduce,
+    save, save_trial, shared, skipped, summarize, table,
+)
 
 
 def result(status, *events):
@@ -28,6 +31,61 @@ SETUP = {"suite": "jetstream", "date": "2026-12-23", "source": "abc", "machine":
 
 
 class Benchmarks(unittest.TestCase):
+    def test_trial_preferences_are_local_to_the_named_browser(self):
+        names = ["series", "trial", "chrome"]
+        prefs = browser_prefs(["trial=enabled=true", "trial=limit=0"], names)
+        self.assertEqual(pref_args(prefs, "trial"), ["--pref", "enabled=true", "--pref", "limit=0"])
+        self.assertFalse(pref_args(prefs, "series"))
+        self.assertFalse(pref_args(prefs, "chrome"))
+        for spec in ("other=x=true", "chrome=x=true", "trial==true", "trial=limit", "trial=limit=3"):
+            with self.subTest(spec), self.assertRaises(ValueError):
+                browser_prefs(["trial=limit=0", spec], names)
+
+    def test_control_runs_cannot_replace_the_default_results(self):
+        setup = dict(SETUP, source=SOURCES["jetstream"], browsers={"trial": "Servo"})
+        with tempfile.TemporaryDirectory() as folder:
+            path, other = [Path(folder) / name for name in ("trial", "default")]
+            other.write_text(json.dumps(setup))
+            path.write_text(json.dumps(dict(setup, prefs={"trial": {"enabled": "true"}})))
+            with self.assertRaisesRegex(ValueError, "prefs"):
+                read([path, other])
+            with self.assertRaisesRegex(ValueError, "preferences"):
+                add_run(read([path])["jetstream"], "builtin", other)
+            with self.assertRaisesRegex(ValueError, "preferences"):
+                save([path], "builtin", other)
+            # A profile-guided build can have no runtime flags at all.
+            with self.assertRaisesRegex(ValueError, "trials"):
+                add_run(read([other])["jetstream"], "builtin", path)
+            with self.assertRaisesRegex(ValueError, "trials"):
+                save([other], "builtin", path)
+            self.assertEqual(json.loads(other.read_text()), setup)
+
+    def test_trial_keeps_rounds_and_flags_separate_from_history(self):
+        prefs = {"trial": {"option": "true"}}
+        builds = {"series": "control-optimized", "trial": "spike-profiled"}
+        setup = dict(SETUP, source=SOURCES["jetstream"], browsers={"trial": "Servo", "series": "Servo"},
+                     prefs=prefs, builds=builds)
+        records = [sample(name, index, {"A": 50}, score=50) for index in range(3) for name in setup["browsers"]]
+        records[2]["status"] = "failed"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "run.jsonl"
+            trial = Path(folder) / "trial.json"
+            path.write_text("\n".join(json.dumps(row) for row in [setup, *records]))
+            save_trial(path, "builtin", trial)
+            result = json.loads(trial.read_text())
+            self.assertEqual(result["prefs"], prefs)
+            self.assertEqual(result["builds"], builds)
+            self.assertEqual(result["results"]["trial"]["ms"]["A"], [100, None, 100])
+            self.assertEqual(result["results"]["series"]["scores"], [50, 50, 50])
+            records[0]["skipped"] = ["B"]
+            path.write_text("\n".join(json.dumps(row) for row in [setup, *records]))
+            with self.assertRaises(ValueError):
+                save_trial(path, "builtin", trial.with_suffix(".bad"))
+
+    def test_duplicate_browser_names_would_mix_the_control_and_trial(self):
+        with self.assertRaisesRegex(ValueError, "unique"):
+            browsers(["series=" + sys.executable] * 2, Path.cwd())
+
     def test_finished_run_keeps_the_score_of_the_page(self):
         found = reduce(result("ok", {"kind": "tests", "tests": ["A", "B"]}, start("A"), score("A", 4, ms=10.6),
                               start("B"), score("B", 9), {"kind": "done", "data": {"score": 6}}))
@@ -92,8 +150,9 @@ class Benchmarks(unittest.TestCase):
 
     def test_saved_histories_have_the_browsers_they_need(self):
         for run in [run for path in HISTORIES.values() if path.exists() for run in json.loads(path.read_text())["runs"]]:
-            self.assertLessEqual({"series", "base"}, set(run["results"]))
-            self.assertLessEqual(set(run["results"]), {"series", "base", "safari", "chrome", "firefox"})
+            self.assertIn("series", run["results"])
+            self.assertTrue({"base", "safari"} & run["results"].keys())
+            self.assertLessEqual(set(run["results"]), {"series", "profiled", "base", "safari", "chrome", "firefox"})
             for result in run["results"].values():
                 self.assertTrue(any(result["scores"]))
                 self.assertEqual({len(times) for times in result["ms"].values()}, {len(result["scores"])})

@@ -15,6 +15,9 @@ says where. Scores come from the benchmark's own code. Higher is better.
 
 --alone gives every test a browser of its own, which finds all the failures when the
 whole page stops at the first. --only picks tests by name and --skip leaves them out.
+--pref trial=NAME=true changes only the Servo build named trial. These control runs
+stay separate from the default benchmark results. To keep their scores and per-test
+times together use --trial FILE --stage STAGE --out JSON for Speedometer or JetStream.
 
 Speedometer and JetStream can have a history with one entry for each stage, which the dashboard
 charts. --history saves to it. Give the browsers the names it expects:
@@ -50,6 +53,7 @@ from setup import ROOT, git
 
 sys.path.insert(0, str(DATA / "bench" / "compare"))
 import perfrun  # noqa: E402
+from perfrun import browser_prefs, pref_args  # noqa: E402
 
 SAVED = RESULTS / "benchmarks.json"
 # The benchmarks with a history. Scores from different versions of one can't share a chart.
@@ -331,7 +335,7 @@ def read(paths):
         lines = [json.loads(line) for line in Path(path).read_text().splitlines()]
         setup = lines[0]
         entry = suites.setdefault(setup["suite"], {"setup": setup, "records": []})
-        for key in ("source", "machine", "fps"):
+        for key in ("source", "machine", "fps", "prefs", "servo_args", "builds"):
             if entry["setup"].get(key) != setup.get(key):
                 raise ValueError(f"{path} has another {key}")
         entry["setup"] = {**entry["setup"], "browsers": {**entry["setup"]["browsers"], **setup["browsers"]}}
@@ -339,19 +343,15 @@ def read(paths):
     return suites
 
 
-def add_run(entry, stage, path=None):
-    """Add a run to its benchmark's history, in place of an earlier one of the same stage.
+def whole_run(entry, stage):
+    """Keep every browser's score and times in each round so they can be compared in pairs.
 
-    Every browser keeps its score and its times in each round, so that rounds can be compared in pairs.
     A round that failed is null. JetStream only gives scores, so its times are worked out from them.
     Unpatched Servo can't finish JetStream, so a browser may leave tests out there, and the run says which."""
     setup = entry["setup"]
     suite = setup["suite"]
-    path = path or HISTORIES[suite]
-    if setup["source"] != SOURCES[suite]:
-        raise ValueError(f"The history is of {SUITES[suite]['name']} at {SOURCES[suite]}")
-    history = json.loads(path.read_text())["runs"] if path.exists() else []
-    names = [patch["name"] for patch in PINS["patches"]]
+    if suite not in SOURCES or setup["source"] != SOURCES[suite]:
+        raise ValueError("Expected a pinned Speedometer or JetStream run")
     rounds = sorted({(record["report"], record["round"]) for record in entry["records"]})
     results = {}
     for browser in setup["browsers"]:
@@ -366,13 +366,43 @@ def add_run(entry, stage, path=None):
                  {test: round(JETSTREAM_SCALE / score, 3) for test, score in record["scores"].items()}
                  for key, record in found.items()}
         tests = sorted(set().union(*times.values()))
+        if any(set(sample) != set(tests) for sample in times.values()):
+            raise ValueError(f"{browser} ran different tests across rounds")
         results[browser] = {
             "scores": [found[key]["score"] and round(found[key]["score"], 3) if key in found else None for key in rounds],
             "ms": {test: [times[key][test] if key in found else None for key in rounds] for test in tests}}
         if skipped := left_out.pop():
             results[browser]["skipped"] = list(skipped)
-    run = {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
-           "results": results}
+    return {"stage": stage, "date": setup["date"], "machine": setup["machine"], "browsers": setup["browsers"],
+            "results": results}
+
+
+def save_trial(report, stage, path):
+    """Save a comparison separately from the default score history."""
+    entry, = read([report]).values()
+    setup = entry["setup"]
+    run = whole_run(entry, stage)
+    if not {"series", "trial"} <= run["results"].keys():
+        raise ValueError("Name the control series and the experimental build trial")
+    tests = run["results"]["series"]["ms"].keys()
+    if not tests or any(result.get("skipped") or result["ms"].keys() != tests for result in run["results"].values()):
+        raise ValueError("The comparison needs every test")
+    trials = {key: setup[key] for key in ("suite", "source", "prefs", "servo_args", "builds") if key in setup}
+    with path.open("x") as out:
+        json.dump({**trials, **run}, out, allow_nan=False)
+        out.write("\n")
+
+
+def add_run(entry, stage, path=None):
+    """Add a run to its benchmark's history, in place of an earlier one of the same stage."""
+    setup = entry["setup"]
+    if setup.get("prefs") or setup.get("servo_args") or "trial" in setup["browsers"]:
+        raise ValueError("Keep trials, extra preferences and flags out of the benchmark history")
+    run = whole_run(entry, stage)
+    suite = setup["suite"]
+    path = path or HISTORIES[suite]
+    history = json.loads(path.read_text())["runs"] if path.exists() else []
+    names = [patch["name"] for patch in PINS["patches"]]
     runs = [old for old in history if old["stage"] != stage] + [run]
     runs.sort(key=lambda run: names.index(run["stage"]))
     # One line for each run keeps the file readable and its changes small.
@@ -384,6 +414,9 @@ def save(paths, stage, path=SAVED):
     """Replace the saved results of each suite in these reports. The stage is the last patch in the Servo build."""
     data = json.loads(path.read_text()) if path.exists() else {}
     for suite, entry in read(paths).items():
+        setup = entry["setup"]
+        if setup.get("prefs") or setup.get("servo_args") or "trial" in setup["browsers"]:
+            raise ValueError("Keep trials, extra preferences and flags out of the default results")
         summary = summarize(entry["records"])
         for browser in summary.values():
             for key in ("score", "spread"):
@@ -394,6 +427,27 @@ def save(paths, stage, path=SAVED):
         setup = {key: value for key, value in entry["setup"].items() if key != "suite"}
         data[suite] = {"date": setup.pop("date"), "stage": stage, **setup, "results": summary}
     path.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def browsers(specs, folder):
+    names = []
+    for spec in specs:
+        name, _, path = spec.partition("=")
+        if not name or not path or name in names or "@" in name:
+            raise ValueError(f"Expected a unique NAME=PATH, got {spec!r}")
+        if spec == "safari=webkit":
+            path = build_webkit(folder)
+        binary = perfrun.browser_path(name, path)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ValueError(f"{name}: {binary} is not an executable")
+        perfrun.BROWSERS[name] = binary
+        names.append(name)
+    return names
+
+
+def build_names(names):
+    """The version string is often identical for different stages and compiler profiles."""
+    return {name: perfrun.BROWSERS[name].name for name in names if name not in perfrun.OTHERS}
 
 
 def run(args):
@@ -407,15 +461,8 @@ def run(args):
     perfrun.group_rss_mb = lambda pgid: 0
     if args.suite in SOURCES and git(source, "rev-parse", "HEAD") != SOURCES[args.suite]:
         raise SystemExit(f"Check out {SOURCES[args.suite]} in {source}")
-    names = []
-    for spec in args.browser:
-        name, _, path = spec.partition("=")
-        if spec == "safari=webkit":
-            path = build_webkit(args.out.resolve().parent)
-        perfrun.BROWSERS[name] = perfrun.browser_path(name, path)
-        if not os.access(perfrun.BROWSERS[name], os.X_OK):
-            raise SystemExit(f"{name}: {perfrun.BROWSERS[name]} is not an executable")
-        names.append(name)
+    names = browsers(args.browser, args.out.resolve().parent)
+    prefs = browser_prefs(args.pref, names)
     server = perfrun.serve(0)
     port = server.server_address[1]
     every = test_names(args.suite, names[-1], port)
@@ -423,13 +470,18 @@ def run(args):
     skips = {name: skipped(args.skip, name) for name in names}
     if unknown := set().union(*skips.values()) - set(every):
         raise SystemExit(f"No test {', '.join(sorted(unknown))}")
+    if not picked:
+        raise ValueError("No test matches --only")
     with args.out.open("x") as out:
         def write(record):
             out.write(json.dumps(record) + "\n")
             out.flush()
 
         fps = {"fps": args.fps} if args.suite == "motionmark" else {}
-        write({"suite": args.suite, **fps, "date": date.today().isoformat(), "source": git(source, "rev-parse", "HEAD"),
+        write({"suite": args.suite, **fps, **({"prefs": prefs} if prefs else {}),
+               **({"builds": build_names(names)} if "trial" in names else {}),
+               **({"servo_args": args.servo_arg} if args.servo_arg else {}),
+               "date": date.today().isoformat(), "source": git(source, "rev-parse", "HEAD"),
                "machine": machine(), "browsers": {name: browser_version(name) for name in names}})
         for index in range(args.rounds):
             # Drift on the machine should not fall on the same browser every round.
@@ -441,7 +493,7 @@ def run(args):
                 loads = [[test] for test in chosen] if args.alone else [chosen if chosen != every else []]
                 for tests in loads:
                     task = job(args.suite, tests, args.fps)
-                    extra = args.servo_arg if name not in perfrun.OTHERS else []
+                    extra = args.servo_arg + pref_args(prefs, name) if name not in perfrun.OTHERS else []
                     result = perfrun.run_one(name, task, port, index, extra)
                     sample = {"browser": name, "round": index, "test": tests[0] if args.alone else "all",
                               "alone": args.alone, **reduce(result)}
@@ -508,14 +560,24 @@ def main():
     parser.add_argument("--alone", action="store_true", help="start a browser for every test")
     parser.add_argument("--busy", action="store_true", help="don't wait for other work on the machine to finish")
     parser.add_argument("--servo-arg", action="append", default=[])
+    parser.add_argument("--pref", action="append", default=[], metavar="BROWSER=KEY=VALUE",
+                        help="override a preference in just one named Servo build")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--trial", type=Path, metavar="FILE", help="write a whole-run experiment to --out")
     parser.add_argument("--summary", nargs="+", type=Path, metavar="FILE")
     parser.add_argument("--save", nargs="+", type=Path, metavar="FILE")
     parser.add_argument("--history", nargs="+", type=Path, metavar="FILE", help="save to the benchmark's history")
     parser.add_argument("--stage", help="last patch in the timed build of the series, needed with --save and --history")
     parser.add_argument("--table", action="store_true", help="print the saved results")
     args = parser.parse_args()
-    if args.summary:
+    if args.trial:
+        if not args.out or not args.stage:
+            parser.error("--trial needs --out and --stage")
+        try:
+            save_trial(args.trial, args.stage, args.out)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.summary:
         for suite, entry in read(args.summary).items():
             print(table(suite, summarize(entry["records"])))
     elif args.save or args.history:
@@ -529,7 +591,10 @@ def main():
         for suite, entry in json.loads(SAVED.read_text()).items():
             print(table(suite, entry["results"]))
     elif args.suite and args.browser and args.out:
-        run(args)
+        try:
+            run(args)
+        except ValueError as error:
+            parser.error(str(error))
     else:
         parser.error("name a --suite, a --browser and an --out file, or a report to read")
 

@@ -55,6 +55,23 @@ def browser_path(name, value):
     return path.resolve()
 
 
+def browser_prefs(specs, names):
+    """Resolve each override once, before starting the first round."""
+    prefs = {}
+    for spec in specs:
+        name, _, setting = spec.partition("=")
+        key, separator, value = setting.partition("=")
+        if (name not in names or name in OTHERS or not key or not separator or not value
+                or key in prefs.get(name, {})):
+            raise ValueError(f"Expected a Servo name and a unique preference, got {spec!r}")
+        prefs.setdefault(name, {})[key] = value
+    return prefs
+
+
+def pref_args(prefs, name):
+    return [arg for key, value in prefs.get(name, {}).items() for arg in ("--pref", f"{key}={value}")]
+
+
 def command(name, url, tmp, extra):
     exe = str(BROWSERS[name.split("@")[0]])
     if name not in OTHERS:
@@ -72,7 +89,9 @@ def command(name, url, tmp, extra):
                 f"--window-size={W},{H}", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-component-update",
                 "--disable-sync", "--disable-features=Translate,OptimizationHints,MediaRouter",
-                "--metrics-recording-only", "--mute-audio", *extra, url]
+                "--metrics-recording-only", "--mute-audio",
+                # Without these, Chrome asks for the user's keychain on macOS and waits for an answer.
+                "--use-mock-keychain", "--password-store=basic", *extra, url]
     if name == "firefox":
         # The prefs turn off telemetry, updates and timer coarsening.
         shutil.copy(FIREFOX_PREFS, Path(tmp) / "user.js")
@@ -116,7 +135,7 @@ def group_cpu_seconds(pgid):
 
 def browser_env():
     """Only what a browser needs: no proxies (pages are local) and no credentials."""
-    keep = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
+    keep = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LLVM_PROFILE_FILE") if k in os.environ}
     return dict(keep, LANG="C.UTF-8", LIBGL_ALWAYS_SOFTWARE="1", **EXTRA_ENV)
 
 

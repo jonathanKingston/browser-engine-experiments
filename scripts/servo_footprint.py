@@ -19,10 +19,14 @@ tarball of it all.
   servo_footprint.py --table
 
 A Servo package is the tarball `./mach package -r` writes. Any other is a directory.
-Needs Linux: memory comes from /proc.
+Only Linux runs can replace the saved PSS measurements. On macOS use the browser
+executables directly. The samples give physical footprint in MB, from libproc.
+Use --pref trial=KEY=VALUE to compare a second Servo build called trial.
 """
 import argparse
+import ctypes
 from datetime import date
+import errno
 import gzip
 import hashlib
 import json
@@ -50,6 +54,7 @@ import perfrun  # noqa: E402
 SAVED = RESULTS / "footprint" / "run.json"
 PAGES = ("blank", "text", "images", "script")
 MEMORY = ("peak_mb", "peak_private_mb", "settled_mb")
+FOOTPRINT = ("peak_footprint_mb", "settled_footprint_mb")
 SETTLE = 5
 INTERVAL = 0.05
 # A figure is steady when this share of repeated medians lands this close to the full one.
@@ -158,10 +163,54 @@ def write_pages(directory, pictures=48):
     return digest.hexdigest()
 
 
+class MacUsage(ctypes.Structure):
+    # struct rusage_info_v0 in sys/resource.h, through ri_proc_exit_abstime.
+    _fields_ = [("uuid", ctypes.c_uint8 * 16), ("through_resident_size", ctypes.c_uint64 * 7),
+                ("phys_footprint", ctypes.c_uint64), ("start", ctypes.c_uint64), ("exit", ctypes.c_uint64)]
+
+
+if sys.platform == "darwin":
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+
+def mac_processes(leader):
+    """The fresh process group and its children, including children that started their own group."""
+    def members(function, pid):
+        capacity = 32
+        while True:
+            pids = (ctypes.c_int * capacity)()
+            count = function(pid, pids, ctypes.sizeof(pids))
+            if count < capacity:
+                return set(pids[:max(0, count)]) - {0}
+            capacity *= 2
+
+    found = set()
+    waiting = members(libproc.proc_listpgrppids, leader)
+    while waiting:
+        pid = waiting.pop()
+        found.add(pid)
+        waiting.update(members(libproc.proc_listchildpids, pid) - found)
+    return found
+
+
+def mac_footprint(pids):
+    """Sum ri_phys_footprint in MB. A vanishing process is normal during start-up."""
+    total = 0
+    for pid in pids:
+        usage = MacUsage()
+        if libproc.proc_pid_rusage(pid, 0, ctypes.byref(usage)) == 0:
+            total += usage.phys_footprint
+        elif ctypes.get_errno() != errno.ESRCH:
+            raise OSError(ctypes.get_errno(), f"Cannot measure process {pid}")
+    return total / 1e6
+
+
 def processes(leader, mark=None, proc=Path("/proc")):
     """Every process the browser started: its descendants, and whatever shares its group or session.
 
     Chrome's crash handlers leave all three, but keep the environment they were given."""
+    if sys.platform == "darwin" and proc == Path("/proc"):
+        return mac_processes(leader)
     table = {}
     for stat in proc.glob("[0-9]*/stat"):
         try:
@@ -200,6 +249,8 @@ def memory(pids, proc=Path("/proc")):
 
 def started(process, launch, limit=5):
     """The clock when the browser itself began, after any shell or perl launcher in front of it."""
+    if sys.platform == "darwin":
+        return launch
     while time.time() - launch < limit and process.poll() is None:
         try:
             if Path(os.readlink(f"/proc/{process.pid}/exe")).name not in SHELLS:
@@ -216,6 +267,8 @@ def stop(process, mark=None):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    if process.poll() is None:
+        process.kill()
     process.wait()
 
 
@@ -239,7 +292,7 @@ def sample(name, page, port, timeout, extra=()):
     launch = time.time()
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                start_new_session=True, env=env)
-    peak = [0, 0]
+    peak = now = [0, 0]
     most = 0
     try:
         begun = started(process, launch) if timing else launch
@@ -261,13 +314,17 @@ def sample(name, page, port, timeout, extra=()):
                     break
             else:
                 pids = processes(process.pid, mark)
-                now = memory(pids)
+                now = [mac_footprint(pids)] if sys.platform == "darwin" else memory(pids)
                 peak = [max(pair) for pair in zip(peak, now)]
                 most = max(most, len(pids))
                 if end is None and reported(run, "load"):
                     end = time.monotonic() + SETTLE
             time.sleep(INTERVAL)
-        if not timing:
+        if not timing and sys.platform == "darwin":
+            if result["status"] == "ok" and not now[0]:
+                result["status"] = "no memory sample"
+            result.update(peak_footprint_mb=round(peak[0], 1), settled_footprint_mb=round(now[0], 1), processes=most)
+        elif not timing:
             result.update(peak_mb=round(peak[0], 1), peak_private_mb=round(peak[1], 1),
                           settled_mb=round(now[0], 1), processes=most)
     finally:
@@ -278,7 +335,7 @@ def sample(name, page, port, timeout, extra=()):
     return result
 
 
-def run(names, rounds, starts, timeout, extra=()):
+def run(names, rounds, starts, timeout, extra=(), prefs=None):
     samples = []
     with tempfile.TemporaryDirectory(prefix="footprint-pages-") as directory:
         digest = write_pages(Path(directory))
@@ -292,7 +349,8 @@ def run(names, rounds, starts, timeout, extra=()):
                     # Rotating the order gives every browser each place.
                     turn = index % len(names)
                     for name in names[turn:] + names[:turn]:
-                        result = sample(name, page, port, timeout, () if name in ("chrome", "firefox") else extra)
+                        flags = [] if name in perfrun.OTHERS else list(extra) + perfrun.pref_args(prefs or {}, name)
+                        result = sample(name, page, port, timeout, flags)
                         if index < 0:
                             continue
                         samples.append({"page": page, "browser": name, "round": index, **result})
@@ -362,7 +420,7 @@ def figures(result):
     """For each page, metric and browser: the median, the spread of the middle 90% and the runs needed."""
     rows = {}
     for item in result["samples"]:
-        keys = ("paint_ms", "frame_ms", "navigation_ms") if item["page"] == "start" else MEMORY
+        keys = ("paint_ms", "frame_ms", "navigation_ms") if item["page"] == "start" else MEMORY + FOOTPRINT
         for key in keys:
             if item["status"] == "ok" and key in item:
                 rows.setdefault((item["page"], key), {}).setdefault(item["browser"], []).append(item[key])
@@ -397,6 +455,10 @@ def table(result):
 
 def check(result):
     """A saved run compares optimized builds of the series and the pin with Chrome, with nothing missing."""
+    if result.get("prefs") or result.get("servo_args") or "trial" in result["browsers"]:
+        raise ValueError("Keep experimental builds and preferences out of the saved run")
+    if any("peak_footprint_mb" in sample for sample in result["samples"]):
+        raise ValueError("The saved memory figures use Linux PSS")
     servo = result["servo"]
     if servo["revision"] != PINS["servo"] or servo["stage"] not in [stage["name"] for stage in PINS["patches"]]:
         raise ValueError("A saved run measures a landed stage at the current pin")
@@ -446,6 +508,7 @@ def main():
     parser.add_argument("--starts", type=int, default=30, help="samples of the start-up time")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--servo-arg", action="append", default=[])
+    parser.add_argument("--pref", action="append", default=[], metavar="BROWSER=KEY=VALUE")
     args = parser.parse_args()
     if args.save:
         result = json.loads(args.save.read_text())
@@ -455,12 +518,20 @@ def main():
     elif args.run:
         perfrun.BROWSERS.update(named(args.browser, parser, "--browser"))
         names = args.browsers.split(",")
+        try:
+            prefs = perfrun.browser_prefs(args.pref, names)
+        except ValueError as error:
+            parser.error(str(error))
         for name in names:
             if not os.access(perfrun.BROWSERS.get(name, ""), os.X_OK):
                 parser.error(f"Name an executable with --browser {name}=PATH")
         packages = named(args.package, parser, "--package")
         result = {"date": date.today().isoformat(), "machine": machine(), "browsers": names,
                   "rounds": args.rounds, "starts": args.starts, "settle": SETTLE, "servo_args": args.servo_arg}
+        if prefs:
+            result["prefs"] = prefs
+        if "trial" in names:
+            result["builds"] = {name: perfrun.BROWSERS[name].name for name in names if name not in perfrun.OTHERS}
         if "servo" in names:
             # replay_servo.py names a build after its stage, and says when it has release settings.
             stage, _, kind = perfrun.BROWSERS["servo"].name.partition("-")
@@ -468,7 +539,7 @@ def main():
             result["servo"] = {"revision": PINS["servo"], "stage": stage,
                                "optimized": kind == "optimized" and others in ([], ["base-optimized"])}
         result["versions"] = {name: version(perfrun.BROWSERS[name]) for name in names}
-        result["pages"], result["samples"] = run(names, args.rounds, args.starts, args.timeout, args.servo_arg)
+        result["pages"], result["samples"] = run(names, args.rounds, args.starts, args.timeout, args.servo_arg, prefs)
         result["sizes"] = {name: sizes(path) for name, path in packages.items()}
         args.run.parent.mkdir(parents=True, exist_ok=True)
         args.run.write_text(encode(result))
