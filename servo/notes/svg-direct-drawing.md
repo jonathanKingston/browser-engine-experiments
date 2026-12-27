@@ -103,3 +103,24 @@ These are rare on real pages, and still draw as they did before, so we left them
 
 - The first image of a page waits for a key from the painting thread, once for 237 ms while the page loaded.
 - We did not measure the speed on macOS or in an optimized build. It has no unit tests of its own.
+
+## Huge radii (`svghugearcs`)
+
+A circle, an ellipse, a rounded corner or an arc becomes a few cubic curves. The curves for the renderer were always within 0.1 of the exact shape, so a larger radius needs more of them: over two million for `r="1e38"`. Direct drawing builds and compares these paths on the page's own thread, and one such circle blocked the page for 3 seconds. Before direct drawing, and without our patches, a worker thread did this.
+
+`svghugearcs` allows an error as large as the rounding of a float of that size. Single-precision points can't hold more anyway. The limit starts to matter for a radius above about 840,000. Script's `geometry.rs` and `usvg` both have it, because a shape with a gradient, for example, goes through `usvg` on the same thread.
+
+| Shape (one run each, first frame) | Before | After |
+|---|---:|---:|
+| `<circle r="1e38" stroke="red" stroke-dasharray="5"/>` | 7,428 ms | 88 ms |
+| `<circle r="1e38" stroke="red"/>` | 3,143 ms | 5 ms |
+| `<rect width="1e38" height="1e38" rx="1e38"/>` | 2,821 ms | 5 ms |
+| `<ellipse rx="1e38" ry="5"/>` | 2,387 ms | 10 ms |
+| The same circle with a gradient | 242 ms | 5 ms |
+| `<circle r="1e30">` with a gradient | 20 ms | 12 ms |
+
+[svg-huge-arcs.html](../bench/svg-huge-arcs.html) shows edges of such shapes, and exact polylines with `?reference`. Screenshots before and after are the same for radii up to 1,000,000. From 2,000,000 to 10,000,000 they differ by up to 26 pixels of area in a square of 1,600. Both are 160 to 290 pixels away from the polylines there, as the points no longer fit in a float, and 805 for rounded rectangles at 10,000,000.
+
+`servo_fuzz.py` found this. `svg` seeds 27091, 27518 and 28701 timed out and now pass. The other failures in 1,000 pages from seed 28000 are the same five with and without the fix. Two are for `svgeffectregions`, two for `hiddenforeignobjects`, and seed 28672 has a stale layout that isn't explained yet. 6,244 WPT pages for SVG, masks, filters and images give the same results. The new test in `usvg` fails without the fix, and all of its tests pass with it.
+
+A `<path>` with an arc of radius 1e38 is still slow if `usvg` draws it, as it is without our patches. The `svgtypes` crate, which reads the path, has the same limit of 0.1, and removes each curve from the front of a list. With a gradient, a radius of 1e30 takes 0.7 seconds on the page's own thread, and 1e38 didn't finish in 9 seconds.
