@@ -1,0 +1,56 @@
+# Broken data from a page's process
+
+With separate processes, pages send images, fonts, canvases and messages to the browser's own process. A page's process can end at any moment. It can also be taken over, and then it can send anything. Neither should end the browser or stop the other pages. This is a side path of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139): its next part sends long display lists through shared memory, so receiving it has to be safe first.
+
+[`sealedmemory`](sealed-shared-memory.md) comes first. It keeps a page from making shared memory shorter while the browser reads it. These pending entries follow, in this order:
+
+| Entry | What went wrong | What happens now |
+|---|---|---|
+| `unmappablememory` | The browser's thread for incoming messages panicked on memory that is larger than its address space. | That memory counts as empty. |
+
+## Memory that can't be mapped
+
+The seal keeps memory from getting shorter, but the sender can still make it longer, up to 8 EiB. The memory doesn't have to exist for that. `ipc-channel` maps what it receives in the thread that receives messages for all pages, and an assertion there ended that thread when the mapping failed.
+
+The memory now arrives empty, as it does without a seal. An error would stop the router along with all of its other channels. The same goes if the size can't be read.
+
+Copying the handle to such memory maps it again, so the copy can be empty too, if there is no room for a second mapping.
+
+## Checks
+
+Before is `sealedmemory` on the series through `blankframecanvas`.
+
+| Check | Entry | Result |
+|---|---|---|
+| Tests of `ipc-channel` | `unmappablememory` | All pass. Two are new, and fail with the old assertion. None covers a size that can't be read. |
+| WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | `unmappablememory` | Five differ once. All of them vary on both builds or pass in every repeat. |
+| `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | `unmappablememory` | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. |
+
+## Timings
+
+Medians over 12 rounds on a 4-core Linux container. All builds ran in the same rounds. The last column compares the build with `sealedmemory` to a copy of itself, to show what differs by chance.
+
+Speedometer 3 ran for five rounds, over 32 suites. The copy has a geometric mean of 1.03 there.
+
+### `unmappablememory`
+
+Before has `sealedmemory`. The [results](../bench/compare/unmappablememory) have every round.
+
+| Page | Measure | Before | After | Before/after (95% interval) | Before/copy |
+|---|---|---:|---:|---|---:|
+| Canvas, 800px | 2,000 images | 42.8 ms | 47.2 ms | 0.923 (0.886–0.989) | 0.967 |
+| Canvas, 800px | 5,000 rectangles | 7.88 ms | 7.81 ms | 0.979 (0.903–1.06) | 1.01 |
+| Canvas, 800px | 100 rectangles with shadows | 12.1 ms | 12.3 ms | 0.977 (0.9–1.03) | 0.98 |
+| Canvas, 1600px | 2,000 images | 47.5 ms | 48.5 ms | 1 (0.914–1.06) | 0.968 |
+| Canvas, 1600px | 5,000 rectangles | 9.34 ms | 9.84 ms | 0.94 (0.864–0.995) | 0.993 |
+| Canvas, 1600px | 100 rectangles with shadows | 15.8 ms | 16.2 ms | 0.963 (0.917–1) | 0.941 |
+| 1,000 sections | Frame after a change of text | 12.3 ms | 12.1 ms | 0.989 (0.891–1.15) | 1.04 |
+| 1,000 sections | Frame after a change of color | 15.1 ms | 15.2 ms | 0.995 (0.966–1.04) | 1.03 |
+| 2,000 sections | Frame after a change of text | 20.4 ms | 20.2 ms | 0.998 (0.972–1.02) | 1 |
+| 2,000 sections | Frame after a change of color | 28 ms | 28 ms | 0.999 (0.994–1.02) | 1.01 |
+| 8,000 sections | Frame after a change of text | 98 ms | 97.9 ms | 0.997 (0.957–1.02) | 0.985 |
+| 8,000 sections | Frame after a change of color | 113 ms | 113 ms | 1 (0.974–1.01) | 1.01 |
+
+Two of the canvas rows have an interval below 1. In an earlier run of 12 rounds they were at 1.03 (0.891–1.09) and 1.02 (0.975–1.06), so nothing here was slower in both.
+
+Speedometer 3 has a geometric mean of 1.00 for before/after. No suite has an interval below 1.
