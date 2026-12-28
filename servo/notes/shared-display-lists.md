@@ -66,8 +66,8 @@ Before is the series through `blankframecanvas`, or that with `sealedmemory`. Th
 | Check | Limit | Result |
 |---|---|---|
 | WPT, one process | 4 MiB | Two pages differ once: `scroll-marker-in-display-none-column-crash.html` and `insertBefore-iframe-crash.html`. Both pass in 12 more runs on each build. |
-| WPT, one process, on top of the three entries | 4 MiB | Four differ once. They vary on both builds or pass in every one of 12 repeats. |
-| WPT, separate processes, on top of the three entries | 4 MiB | Four differ once. All of them vary on both builds or pass in every repeat. |
+| WPT, one process, on top of the three entries | 4 MiB | Five differ once. They vary on both builds or pass in every one of 12 repeats. |
+| WPT, separate processes, on top of the three entries | 4 MiB | Three differ once. All of them vary on both builds or pass in every repeat. |
 | WPT, separate processes | 1 MiB | Five differ once. |
 | WPT, separate processes | 1 byte | Three differ once. |
 | `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | 4 MiB, 1 MiB | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. `mixed-24085` also ran into the limit of 15 seconds with 4 MiB. It does so now and then on both builds, and passes 10 of 10 times on each with a longer limit, in about 16 seconds. |
