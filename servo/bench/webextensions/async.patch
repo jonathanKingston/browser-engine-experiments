@@ -1,0 +1,315 @@
+diff --git a/components/script/dom/serviceworker/fixture-background.js b/components/script/dom/serviceworker/fixture-background.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..21d159fd2f0980898e380879a39bf9fc299653a1
+--- /dev/null
++++ b/components/script/dom/serviceworker/fixture-background.js
+@@ -0,0 +1,32 @@
++const boot = crypto.randomUUID();
++let installed;
++let installs = 0;
++let messages = 0;
++
++browser.runtime.onInstalled.addListener(async details => {
++  if (details.reason !== "install" || ++installs !== 1) throw Error("install");
++  installed = crypto.randomUUID();
++  if (useCache) {
++    const cache = await caches.open("synthetic-install");
++    await cache.put(self.location.href, new Response(installed));
++  }
++});
++
++browser.runtime.onMessage.addListener(async (message, sender) => {
++  if (sender.id !== browser.runtime.id || ++messages !== 1) throw Error("sender");
++  await new Promise(resolve => setTimeout(resolve, 10));
++  let value = installed;
++  if (useCache) {
++    const cache = await caches.open("synthetic-install");
++    value = await (await cache.match(self.location.href)).text();
++  }
++  return {nonce: message.nonce, boot, value: value ?? "missing", installs};
++});
++
++// Ordinary client messages can only observe execution identity and counts.
++self.addEventListener("message", event => {
++  if (event.origin === self.location.origin && event.ports.length === 1 &&
++      event.data?.type === "echo") {
++    event.ports[0].postMessage({boot, installs, messages});
++  }
++});
+diff --git a/components/script/dom/serviceworker/fixture-runtime.js b/components/script/dom/serviceworker/fixture-runtime.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4a22928a874d84effd0cf1b864ae3d2d6bf404d
+--- /dev/null
++++ b/components/script/dom/serviceworker/fixture-runtime.js
+@@ -0,0 +1,30 @@
++"use strict";
++
++// Test host for one fixed package. No page message is an extension event.
++const deliverPinnedEvent = (() => {
++  const single = () => {
++    let callback;
++    return {
++      event: Object.freeze({
++        addListener(fn) {
++          if (callback || typeof fn !== "function") throw Error("listener");
++          callback = fn;
++        }
++      }),
++      invoke: (...args) => callback(...args)
++    };
++  };
++  const installed = single();
++  const message = single();
++  const id = "worker-lifecycle-fixture";
++  const runtime = Object.freeze({id, onInstalled: installed.event, onMessage: message.event});
++  Object.defineProperty(self, "browser", {value: Object.freeze({runtime})});
++  return async (nonce, install) => {
++    if (install) await installed.invoke({reason: "install"});
++    const response = message.invoke({nonce}, {id});
++    if (!(response instanceof Promise)) throw Error("expected asynchronous reply");
++    const reply = await response;
++    if (reply.nonce !== nonce) throw Error("nonce");
++    return [nonce, reply.boot, reply.value, reply.installs].join(" ");
++  };
++})();
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 6a8b1f5b2697331914bd1b48c1e2f86f4e766a7b..c7275355b991bfb50a6cb7938b53fffb2dd62428 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -64,7 +64,7 @@ use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePor
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::structuredclone;
+ use crate::dom::bindings::trace::CustomTraceable;
+@@ -80,6 +80,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::htmlscriptelement::Script;
+ use crate::dom::installevent::{InstallEvent, ROUTER_CONDITION_LIMIT};
+ use crate::dom::promise::Promise;
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::serviceworker::ServiceWorker;
+ use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
+ #[cfg(feature = "webgpu")]
+@@ -113,6 +114,40 @@ pub(crate) struct FixtureDelivery {
+     pub(crate) nonce: [u8; 16],
+ }
+ 
++// Keep the event active through promise settlement on the worker thread.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct FixtureReply {
++    scope: Dom<ServiceWorkerGlobalScope>,
++    nonce: String,
++    rejected: bool,
++}
++
++impl Callback for FixtureReply {
++    fn callback(&self, cx: &mut CurrentRealm, value: js::rust::HandleValue) {
++        use crate::dom::bindings::conversions::{
++            ConversionResult, FromJSValConvertible, StringificationBehavior,
++        };
++        let ok = if !self.rejected &&
++            value.get().is_string() &&
++            let Ok(ConversionResult::Success(reply)) =
++                DOMString::from_jsval(cx, value, StringificationBehavior::Default) &&
++            reply
++                .to_string()
++                .split_once(' ')
++                .is_some_and(|(nonce, _)| nonce == self.nonce)
++        {
++            eprintln!("ECHO_FIXTURE async {reply}");
++            true
++        } else {
++            eprintln!("ECHO_FIXTURE rejected {}", self.nonce);
++            false
++        };
++        self.scope
++            .extendable_event_done(ExtendableEventKind::Other, ok);
++    }
++}
++
+ /// Messages used to control service worker event loop
+ #[derive(MallocSizeOf)]
+ pub(crate) enum ServiceWorkerScriptMsg {
+@@ -218,6 +253,8 @@ pub(crate) enum MixedMessage {
+ /// <https://w3c.github.io/ServiceWorker/#dfn-script-resource-map>
+ #[derive(Default)]
+ pub(crate) struct ScriptResourceMap {
++    pinned_runtime: OnceLock<()>,
++    install_sent: OnceLock<()>,
+     /// The bytes of the main script, set once it has been loaded.
+     main: OnceLock<Box<[u8]>>,
+     // Only the explicitly selected loopback fixture retains its classic response.
+@@ -786,7 +823,12 @@ impl ServiceWorkerGlobalScope {
+             )
+     }
+ 
+-    fn dispatch_fixture(&self, cx: &mut JSContext, delivery: FixtureDelivery) -> bool {
++    pub(crate) fn pinned_runtime(&self) -> bool {
++        self.fixture_enabled() && self.scripts.own.pinned_runtime.get().is_some()
++    }
++
++    // An asynchronous reply handler owns completion once attached.
++    fn dispatch_fixture(&self, cx: &mut JSContext, delivery: FixtureDelivery) -> Option<bool> {
+         if !self.fixture_enabled() ||
+             delivery.worker != self.worker_id ||
+             !self
+@@ -798,13 +840,47 @@ impl ServiceWorkerGlobalScope {
+                 .execution
+                 .swap(false, std::sync::atomic::Ordering::SeqCst)
+         {
+-            return false;
++            return Some(false);
+         }
+         // Only a host-generated fixed-width hex value enters this script.
+         let nonce = format!("{:032x}", u128::from_be_bytes(delivery.nonce));
+         let mut realm = enter_auto_realm(cx, self.upcast::<WorkerGlobalScope>());
+         let cx = &mut realm.current_realm();
+         rooted!(&in(cx) let mut reply = UndefinedValue());
++        if self.pinned_runtime() {
++            let install = self.scripts.own.install_sent.set(()).is_ok();
++            let global = self.upcast::<GlobalScope>();
++            if global
++                .evaluate_js_on_global(
++                    cx,
++                    format!("deliverPinnedEvent('{nonce}', {install})").into(),
++                    "fixture-dispatch",
++                    None,
++                    Some(reply.handle_mut()),
++                )
++                .is_err()
++            {
++                return Some(false);
++            }
++            let promise = Promise::new_resolved(cx, global, reply.handle());
++            let handler = PromiseNativeHandler::new(
++                cx,
++                global,
++                Some(Box::new(FixtureReply {
++                    scope: Dom::from_ref(self),
++                    nonce: nonce.clone(),
++                    rejected: false,
++                })),
++                Some(Box::new(FixtureReply {
++                    scope: Dom::from_ref(self),
++                    nonce: nonce.clone(),
++                    rejected: true,
++                })),
++            );
++            eprintln!("ECHO_FIXTURE pending {nonce} {install}");
++            promise.append_native_handler(cx, &handler);
++            return None;
++        }
+         if self
+             .upcast::<GlobalScope>()
+             .evaluate_js_on_global(
+@@ -818,7 +894,7 @@ impl ServiceWorkerGlobalScope {
+             !reply.get().is_string()
+         {
+             eprintln!("ECHO_FIXTURE failed {nonce}");
+-            return false;
++            return Some(false);
+         }
+         use crate::dom::bindings::conversions::{
+             ConversionResult, FromJSValConvertible, StringificationBehavior,
+@@ -826,13 +902,13 @@ impl ServiceWorkerGlobalScope {
+         let Ok(ConversionResult::Success(boot)) =
+             DOMString::from_jsval(cx, reply.handle(), StringificationBehavior::Default)
+         else {
+-            return false;
++            return Some(false);
+         };
+         eprintln!(
+             "ECHO_FIXTURE ack {:?} {:?} {nonce} {boot}",
+             delivery.registration, self.worker_id
+         );
+-        true
++        Some(true)
+     }
+ 
+     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
+@@ -840,8 +916,9 @@ impl ServiceWorkerGlobalScope {
+ 
+         match msg {
+             FixtureMessage(delivery) => {
+-                let ok = self.dispatch_fixture(cx, delivery);
+-                self.extendable_event_done(ExtendableEventKind::Other, ok);
++                if let Some(ok) = self.dispatch_fixture(cx, delivery) {
++                    self.extendable_event_done(ExtendableEventKind::Other, ok);
++                }
+             },
+             PostMessage { message, source } => {
+                 let scope = self.upcast::<WorkerGlobalScope>();
+@@ -986,9 +1063,6 @@ impl ServiceWorkerGlobalScope {
+     }
+ 
+     pub(crate) fn remember_echo_response(&self, metadata: &Metadata, bytes: &[u8]) {
+-        if bytes != include_bytes!("echo-fixture.js") {
+-            return;
+-        }
+         let Some(port) = std::env::var("SERVO_TEST_ECHO_PORT")
+             .ok()
+             .and_then(|p| p.parse::<u16>().ok())
+@@ -997,6 +1071,27 @@ impl ServiceWorkerGlobalScope {
+         };
+         if metadata.final_url.as_str() == format!("http://one.localhost:{port}/background/echo.js")
+         {
++            if bytes != include_bytes!("echo-fixture.js") {
++                let prefix: &[u8] = match std::env::var("SERVO_TEST_PINNED_PACKAGE").as_deref() {
++                    Ok("cache") => b"const useCache = true;\n",
++                    Ok("global") => b"const useCache = false;\n",
++                    _ => return,
++                };
++                if bytes.strip_prefix(prefix) !=
++                    Some(include_bytes!("fixture-background.js").as_slice()) ||
++                    !self
++                        .service_worker
++                        .get()
++                        .is_some_and(|sw| sw.script_url() == metadata.final_url) ||
++                    !self.registration.get().is_some_and(|reg| {
++                        reg.scope_url().as_str() ==
++                            format!("http://one.localhost:{port}/background/")
++                    })
++                {
++                    return;
++                }
++                let _ = self.scripts.own.pinned_runtime.set(());
++            }
+             let _ = self
+                 .scripts
+                 .own
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index d565976f5a903a4de43c9b986a4a6f531a53293c..102104d194ee6ad15f0ab5ad378415b3e87cf519 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -1675,6 +1675,27 @@ impl WorkerGlobalScope {
+     pub(crate) fn run_classic_response(&self, cx: &mut JSContext, bytes: &[u8]) {
+         let global = self.upcast::<GlobalScope>();
+         let (mut source, _) = UTF_8.decode_with_bom_removal(bytes);
++        if self
++            .downcast::<ServiceWorkerGlobalScope>()
++            .is_some_and(|scope| scope.pinned_runtime())
++        {
++            // Install the fixture binding separately, before the unmodified
++            // package registers its listeners at top level on each execution.
++            let result = {
++                let mut realm = enter_auto_realm(cx, self);
++                global.evaluate_js_on_global(
++                    &mut realm.current_realm(),
++                    include_str!("../serviceworker/fixture-runtime.js").into(),
++                    "fixture-runtime",
++                    None,
++                    None,
++                )
++            };
++            if result.is_err() {
++                self.on_complete(cx, None);
++                return;
++            }
++        }
+         if self
+             .downcast::<ServiceWorkerGlobalScope>()
+             .is_some_and(|scope| scope.fixture_enabled()) &&
