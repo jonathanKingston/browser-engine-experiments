@@ -208,6 +208,10 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         raise ValueError("Use a new directory for an earlier stage")
     for name in repos:
         verify(out / name, pins[name], trees[name])
+    if start:
+        # A failed check leaves the patch staged. Recheck it before accepting this stage on resume.
+        for name in stages[start - 1]["files"]:
+            check_added_lines(out / name, expected[start - 1][name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
         # apply --index updates only the named repositories. Check the lines that
         # this patch adds and the complete set of tree IDs at every step, without
