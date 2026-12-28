@@ -114,7 +114,7 @@ Some of the pages that differed ran more often, on the build before these entrie
 | `moveBefore-range-iframe-crash.html` | 10 | 10 | 10 | 10 |
 | `scroll-marker-in-display-none-column-crash.html` | 10 | 10 | 10 | 10 |
 
-The last two hang depending on the page before them in the same browser. The ten runs had the same order and one browser. In other orders both pass every time. With several browsers at once, the order is up to chance, which is why they come and go in the long runs. `moveBefore-iframe-crash.html` does the same.
+The last two hang depending on the page before them in the same browser. The ten runs had the same order and one browser. In some other orders both pass every time. With several browsers at once, the order is up to chance, which is why they come and go in the long runs. `moveBefore-iframe-crash.html` does the same.
 
 ## Timings
 
