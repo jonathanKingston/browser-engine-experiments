@@ -36,6 +36,8 @@ CASES = {
               "loaded blocked upgrade:1 v2:saved draft done"),
     "worker": "loaded ready blocked worker-version:2 " + RESULT,
     "restore": "loaded ready loaded restored visible:version:2 blocked " + RESULT,
+    "recache": ("loaded ready loaded restored visible:version:2 blocked " + RESULT +
+                " loaded restored same-window"),
     "active": "loaded ready visible:version:2 / loaded blocked " + RESULT,
     "close-first": "loaded ready visible:version:2 close loaded / loaded blocked " + RESULT + " / restored",
     "navigate-first": "loaded ready visible:version:2 loaded / loaded blocked " + RESULT + " / loaded",
@@ -99,13 +101,22 @@ def run(browser, server, case):
         return wait("done")
     browser.run("openDraft()")
     wait("ready")
-    if case == "restore":
+    if case in ("restore", "recache"):
         browser.run("restoreUpgrade = true; location.assign('/away')")
         wait("ready loaded")
         browser.call("POST", "/back", {})
         wait("blocked")
         browser.run("owner.close()")
-        return wait("done")
+        if case == "restore":
+            return wait("done")
+        # Confirm the same JS heap survives a second trip after the v1 close.
+        wait("done")
+        browser.run("restoreUpgrade = false; window.marker = 'same-window'; location.assign('/away')")
+        wait("done loaded")
+        browser.call("POST", "/back", {})
+        wait("done loaded restored")
+        browser.run("record(window.marker)")
+        return trace()
 
     if case == "mixed":
         browser.run("cacheTwo()")

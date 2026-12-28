@@ -1,20 +1,38 @@
 Subject: [PATCH] servo: Evict cached windows that block an IndexedDB upgrade
 
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
-index 5e441dc15290bff1f60ba9af6499aa6e02713399..a356a40d45604a034e3cd62b20b07ce0659b0eab 100644
+index 5e441dc15290bff1f60ba9af6499aa6e02713399..720d9b71756d9c58b1226dcfa9659e7e8dafcd78 100644
 --- a/components/constellation/constellation.rs
 +++ b/components/constellation/constellation.rs
-@@ -2283,6 +2283,9 @@ where
+@@ -142,6 +142,7 @@ use paint_api::{
+     WebRenderExternalImageIdManager,
+ };
+ use pixels::{ImageCodec, PixelColorSpace};
++use profile_traits::generic_callback::GenericCallback as StorageCallback;
+ use profile_traits::mem::ProfilerMsg;
+ use profile_traits::{mem, time};
+ use rand::rngs::SmallRng;
+@@ -2283,6 +2284,19 @@ where
              ScriptToConstellationMessage::PipelineExited => {
                  self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
              },
-+            ScriptToConstellationMessage::EvictInactiveDocument => {
-+                self.evict_inactive_document(source_pipeline_id);
++            ScriptToConstellationMessage::CheckUpgradeWait {
++                storage_key,
++                connections,
++            } => self.check_upgrade_wait(source_pipeline_id, storage_key, connections),
++            ScriptToConstellationMessage::EvictInactiveDocument(generation) => {
++                if self
++                    .pipelines
++                    .get(&source_pipeline_id)
++                    .is_some_and(|pipeline| pipeline.suspension.accepts(generation))
++                {
++                    self.evict_inactive_document(source_pipeline_id);
++                }
 +            },
              ScriptToConstellationMessage::DiscardDocument => {
                  self.handle_discard_document(webview_id, source_pipeline_id);
              },
-@@ -4364,7 +4367,7 @@ where
+@@ -4364,7 +4378,7 @@ where
          storage_key: &StorageKey,
          client_id: ServiceWorkerClientId,
      ) {
@@ -23,11 +41,45 @@ index 5e441dc15290bff1f60ba9af6499aa6e02713399..a356a40d45604a034e3cd62b20b07ce0
              .pipelines_of_service_worker_clients(storage_key)
              .find(|pipeline| {
                  pipeline
-@@ -4384,6 +4387,13 @@ where
+@@ -4384,6 +4398,47 @@ where
          else {
              return;
          };
 +        self.evict_inactive_document(pipeline.id);
++    }
++
++    fn check_upgrade_wait(
++        &self,
++        pipeline_id: PipelineId,
++        storage_key: StorageKey,
++        connections: HashMap<String, HashSet<Uuid>>,
++    ) {
++        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
++            return;
++        };
++        let Some(generation) = pipeline.suspension.current() else {
++            return;
++        };
++        let sender = self.script_sender.clone();
++        let webview_id = pipeline.webview_id;
++        let Ok(reply) = StorageCallback::new(move |result| {
++            if let Ok(true) = result {
++                let message = ScriptToConstellationMessage::EvictInactiveDocument(generation);
++                let _ = sender.send((webview_id, pipeline_id, message));
++            }
++        }) else {
++            return;
++        };
++        let storage = if pipeline.event_loop.is_private() {
++            &self.private_storage_threads
++        } else {
++            &self.public_storage_threads
++        };
++        let _ = storage.send(IndexedDBThreadMsg::Sync(SyncOperation::CheckUpgradeWait {
++            storage_key,
++            connections,
++            reply,
++        }));
 +    }
 +
 +    fn evict_inactive_document(&mut self, pipeline_id: PipelineId) {
@@ -37,7 +89,7 @@ index 5e441dc15290bff1f60ba9af6499aa6e02713399..a356a40d45604a034e3cd62b20b07ce0
          // Find the document that is in the session history. It can be an ancestor.
          loop {
              let Some(browsing_context) = self.browsing_contexts.get(&pipeline.browsing_context_id)
-@@ -4401,7 +4411,7 @@ where
+@@ -4401,7 +4456,7 @@ where
                  .parent_pipeline_id
                  .and_then(|parent_id| self.pipelines.get(&parent_id))
              else {
@@ -46,20 +98,112 @@ index 5e441dc15290bff1f60ba9af6499aa6e02713399..a356a40d45604a034e3cd62b20b07ce0
                  return;
              };
              pipeline = parent;
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+index d1349d8ae0e85a66426d0d36e4fd3afb30122eb8..dcf824dee96b83d5df791a0870fe9dfe5a52b624 100644
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -28,12 +28,16 @@ use crate::Constellation;
+ use crate::constellation::BrowsingContextGroup;
+ use crate::event_loop::EventLoop;
+ 
++mod suspension;
++
+ /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
+ /// (executed by a script thread). A script thread may be responsible for many pipelines.
+ pub struct Pipeline {
+     /// The ID of the pipeline.
+     pub id: PipelineId,
+ 
++    pub(crate) suspension: suspension::Suspension,
++
+     /// The ID of the browsing context that contains this Pipeline.
+     pub browsing_context_id: BrowsingContextId,
+ 
+@@ -189,6 +193,7 @@ impl Pipeline {
+         load_data.restored_user_state = None;
+         let history_state_id = load_data.restored_entry.and_then(|entry| entry.state_id);
+         let pipeline = Self {
++            suspension: Default::default(),
+             id,
+             browsing_context_id,
+             webview_id,
+@@ -259,6 +264,8 @@ impl Pipeline {
+         activity: DocumentActivity,
+         reactivation: Option<HistoryReactivation>,
+     ) {
++        self.suspension
++            .set_active(activity == DocumentActivity::FullyActive);
+         let msg = ScriptThreadMessage::SetDocumentActivity(self.id, activity, reactivation);
+         if let Err(e) = self.event_loop.send(msg) {
+             warn!("Sending activity message failed ({}).", e);
+diff --git a/components/constellation/pipeline/suspension.rs b/components/constellation/pipeline/suspension.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4878170325c58d4d25b4a4b7a55e86819b5bbc1d
+--- /dev/null
++++ b/components/constellation/pipeline/suspension.rs
+@@ -0,0 +1,47 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++/// A pipeline can be restored and cached again while a storage reply is in flight.
++/// Keep the generation on the constellation thread, including for child pipelines.
++#[derive(Default)]
++pub(crate) struct Suspension {
++    generation: Cell<u64>,
++    suspended: Cell<bool>,
++}
++
++impl Suspension {
++    pub(crate) fn set_active(&self, active: bool) {
++        if self.suspended.replace(!active) && active {
++            self.generation.set(self.generation.get().wrapping_add(1));
++        }
++    }
++
++    pub(crate) fn current(&self) -> Option<u64> {
++        self.suspended.get().then(|| self.generation.get())
++    }
++
++    pub(crate) fn accepts(&self, generation: u64) -> bool {
++        self.current() == Some(generation)
++    }
++}
++
++#[test]
++fn delayed_upgrade_reply_after_restore_and_second_navigation() {
++    let page = Suspension::default();
++    page.set_active(false);
++    let first = page.current().unwrap();
++    // Hold a positive storage reply until the same document is cached again.
++    let delayed_reply = || page.accepts(first);
++    page.set_active(true);
++    assert!(!delayed_reply());
++    // The restored page closes its connection before navigating away again.
++    page.set_active(false);
++    let current = page.current().unwrap();
++    assert!(!delayed_reply());
++    // A repeated notification while still suspended must not lose a valid reply.
++    page.set_active(false);
++    assert!(page.accepts(current));
++}
 diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
-index 48b5cfa45268ba0d484c79f6a86011fa2ecce51a..74925eb0566e6c05ffdc1419dc2610fd152a7768 100644
+index 48b5cfa45268ba0d484c79f6a86011fa2ecce51a..30749849839e079cea03a61bba82e2f061698383 100644
 --- a/components/constellation/tracing.rs
 +++ b/components/constellation/tracing.rs
-@@ -228,6 +228,7 @@ mod from_script {
+@@ -228,6 +228,8 @@ mod from_script {
                  Self::SetFinalUrl(..) => target!("SetFinalUrl"),
                  Self::SetIsPopup => target!("SetIsPopup"),
                  Self::LogEntry(..) => target!("LogEntry"),
-+                Self::EvictInactiveDocument => target!("EvictInactiveDocument"),
++                Self::CheckUpgradeWait { .. } => target!("CheckUpgradeWait"),
++                Self::EvictInactiveDocument(_) => target!("EvictInactiveDocument"),
                  Self::DiscardDocument => target!("DiscardDocument"),
                  Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
                  Self::SaveNavigationEntries(..) => target!("SaveNavigationEntries"),
 diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
-index 5ce73934d55cd47d9cc26f07ce25d3f8864d3e36..461aa73fb8d8d2af2215983fb1ce47a3bfab73b2 100644
+index 5ce73934d55cd47d9cc26f07ce25d3f8864d3e36..ae9875e0afc4e42b9919064f005d4c5c4337e062 100644
 --- a/components/script/dom/indexeddb/idbfactory.rs
 +++ b/components/script/dom/indexeddb/idbfactory.rs
 @@ -1,7 +1,7 @@
@@ -88,37 +232,43 @@ index 5ce73934d55cd47d9cc26f07ce25d3f8864d3e36..461aa73fb8d8d2af2215983fb1ce47a3
  
  /// A non-jstraceable string wrapper for use in `HashMapTracedValues`.
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
-@@ -137,6 +138,9 @@ impl IDBFactory {
+@@ -137,6 +138,12 @@ impl IDBFactory {
  
          let global = self.global();
          let response_listener = Trusted::new(self);
-+        let window_channel = global
-+            .is::<Window>()
-+            .then(|| global.script_to_constellation_chan());
++        let window_channel = global.is::<Window>().then(|| {
++            (
++                global.script_to_constellation_chan(),
++                storage_key_of(&global),
++            )
++        });
  
          let task_source = global
              .task_manager()
-@@ -148,6 +152,19 @@ impl IDBFactory {
+@@ -148,6 +155,22 @@ impl IDBFactory {
                  Ok(inner) => inner,
                  Err(err) => return error!("Error in IndexedDB factory callback {:?}.", err),
              };
 +            // A cached document cannot run the versionchange task, so the upgrade
 +            // would wait for it indefinitely. Ask the constellation to check the
 +            // history entry before evicting it. Active windows still receive the event.
-+            if matches!(
-+                response,
-+                ConnectionMsg::VersionChange {
-+                    version: Some(_),
-+                    ..
-+                }
-+            ) && let Some(channel) = &window_channel
++            if let ConnectionMsg::VersionChange {
++                version: Some(_),
++                name,
++                id,
++                ..
++            } = &response &&
++                let Some((channel, storage_key)) = &window_channel
 +            {
-+                let _ = channel.send(ScriptToConstellationMessage::EvictInactiveDocument);
++                let _ = channel.send(ScriptToConstellationMessage::CheckUpgradeWait {
++                    storage_key: storage_key.clone(),
++                    connections: HashMap::from([(name.clone(), HashSet::from([*id]))]),
++                });
 +            }
              // Step 5.3: Queue a database task to run these steps:
              task_source.queue(task!(set_request_result_to_database: move |cx| {
                  let factory = response_listener.root();
-@@ -420,19 +437,51 @@ impl IDBFactory {
+@@ -420,19 +443,41 @@ impl IDBFactory {
          Ok(())
      }
  
@@ -151,22 +301,12 @@ index 5ce73934d55cd47d9cc26f07ce25d3f8864d3e36..461aa73fb8d8d2af2215983fb1ce47a3
 +            return;
 +        }
 +        let global = self.global();
-+        let channel = global.script_to_constellation_chan();
-+        let Ok(reply) = GenericCallback::new(move |result| {
-+            if let Ok(true) = result {
-+                let _ = channel.send(ScriptToConstellationMessage::EvictInactiveDocument);
-+            }
-+        }) else {
-+            return;
-+        };
-+        let operation = SyncOperation::CheckUpgradeWait {
-+            storage_key: storage_key_of(&global),
-+            connections,
-+            reply,
-+        };
-+        let _ = global
-+            .storage_threads()
-+            .send(IndexedDBThreadMsg::Sync(operation));
++        let _ = global.script_to_constellation_chan().send(
++            ScriptToConstellationMessage::CheckUpgradeWait {
++                storage_key: storage_key_of(&global),
++                connections,
++            },
++        );
 +    }
 +
 +    pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
@@ -195,15 +335,46 @@ index 2ab288cf639505f5268f921867634646f4a929eb..974fac706e5a1862863ddd2bf33804f7
          // fully active, since an ancestor navigated, keeps its window proxy. So does the last
          // document of a browsing context that was discarded for one in another group.
 diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
-index c82012f99549332bc0f8f8c003a902aa249f5db7..c7d8ac13c337e106c4b7403f79c5ff5a555e7151 100644
+index c82012f99549332bc0f8f8c003a902aa249f5db7..6e479b3fdb40ba32d57bef6fa18ac31c7c0b8970 100644
 --- a/components/shared/constellation/from_script_message.rs
 +++ b/components/shared/constellation/from_script_message.rs
-@@ -1573,6 +1573,8 @@ pub enum ScriptToConstellationMessage {
+@@ -4,7 +4,7 @@
+ 
+ //! Messages send from the ScriptThread to the Constellation.
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::fmt;
+ use std::sync::Arc;
+ use std::thread::JoinHandle;
+@@ -37,7 +37,7 @@ use net_traits::service_workers::{
+     NavigationPreloadState, RegistrationPublisher, RouterRule, ServiceWorkerController,
+     ServiceWorkerNetMsg,
+ };
+-use net_traits::storage_key::AncestorSites;
++use net_traits::storage_key::{AncestorSites, StorageKey};
+ use net_traits::{
+     FetchMetadata, FetchResponseMsg, ReferrerPolicy, ResourceFetchTiming, ResourceThreads,
+ };
+@@ -66,6 +66,7 @@ use storage_traits::client_storage::connection::ToClient;
+ use storage_traits::weblocks::WebLocksConnector;
+ use storage_traits::webstorage_thread::WebStorageType;
+ use strum::IntoStaticStr;
++use uuid::Uuid;
+ #[cfg(feature = "webgpu")]
+ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
+ 
+@@ -1573,6 +1574,13 @@ pub enum ScriptToConstellationMessage {
      SetIsPopup,
      /// A log entry, with the top-level browsing context id and thread name
      LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
-+    /// Evict this document or its ancestor only if it is in the back/forward cache.
-+    EvictInactiveDocument,
++    /// Check whether a cached document holds connections blocking an upgrade.
++    CheckUpgradeWait {
++        storage_key: StorageKey,
++        connections: HashMap<String, HashSet<Uuid>>,
++    },
++    /// Storage confirmed the wait for this suspension.
++    EvictInactiveDocument(u64),
      /// Discard the document.
      DiscardDocument,
      /// Discard the browsing context.
