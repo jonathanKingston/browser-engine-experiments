@@ -42,6 +42,55 @@ class ServoResultsTests(unittest.TestCase):
         self.assertEqual(list(changes(pair["before"], pair["changed"])),
                          [("case?x", "one", 2, "PASS", "")])
 
+    def test_compare_effective_browser_settings(self):
+        rows = [{"test": "/page", "status": "PASS"}]
+        stages = ["base", "multiprocessdefault"]
+        old = self.report("base", rows, isolated=False, process_mode="single-process", process_flag=None)
+        new = self.report(stages[1], rows, isolated=False, process_mode="single-process",
+                          process_flag="--single-process", multiprocess=False)
+        host = save_pair(old, new, stages)["platform"]
+        self.assertIs(host["multiprocess"], False)
+        self.assertIs(host["isolated"], False)
+        self.assertNotIn("process_flag", host)
+        for settings in (dict(isolated=True, multiprocess=False), dict(isolated=False, multiprocess=True),
+                         dict(isolated=False), dict(multiprocess=False)):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "platforms"):
+                save_pair(old, self.report(stages[1], rows, **settings), stages)
+
+        a = self.report("base", rows, isolated=True, multiprocess=True)
+        b = self.report(stages[1], rows, isolated=True, multiprocess=True,
+                        process_mode="process-per-site", process_flag="--multiprocess")
+        self.assertTrue(save_pair(a, b, stages)["platform"]["isolated"])
+        legacy = save_pair(self.report("base", rows), self.report(stages[1], rows), stages)
+        self.assertNotIn("isolated", legacy["platform"])
+        self.assertNotIn("multiprocess", legacy["platform"])
+
+    def test_read_checks_each_report_without_a_requested_mode(self):
+        rows = [{"test": "/one", "status": "PASS"}]
+        a = self.report("base", rows, isolated=False, multiprocess=False)
+        for settings in (dict(process_mode="single-process", process_flag="--single-process"),
+                         dict(process_mode="single-process", process_flag=None, multiprocess=True),
+                         dict(process_mode="process-per-site", process_flag="--multiprocess"),
+                         dict(process_mode="single-process"), dict(process_flag=None),
+                         dict(process_mode="other", process_flag=None), dict(isolated=1), dict(multiprocess=0)):
+            with self.subTest(settings=settings):
+                bad = self.report("selectors", rows, **settings)
+                with self.assertRaises(ValueError):
+                    read([bad], "selectors")
+                with self.assertRaises(ValueError):
+                    save_pair(a, bad, ["base", "selectors"])
+        second = self.directory / "second.json"
+        for isolate in (False, True):
+            data = json.loads(a.read_text())
+            data["run_info"]["isolated"] = isolate
+            data["results"][0]["test"] = "/two"
+            second.write_text(json.dumps(data))
+            if isolate:
+                with self.assertRaisesRegex(ValueError, "platforms"):
+                    read([a, second], "base")
+            else:
+                self.assertEqual(len(read([a, second], "base")[0]), 2)
+
     def test_reject_mismatches(self):
         rows = [{"test": "/case?x", "status": "PASS"}]
         a = self.report("a", rows)

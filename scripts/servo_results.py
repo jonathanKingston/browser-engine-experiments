@@ -40,17 +40,28 @@ def read(paths, stage, process_mode=None, *, isolated=False):
         if (info["product"], info["browser_version"], info["revision"]) != (
                 "servo", stage, PINS["wpt"]):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
-        if process_mode:
-            multiprocess = process_mode == "process-per-site"
-            if (info.get("process_mode") != process_mode or info.get("multiprocess", False) is not multiprocess or
-                    "process_flag" not in info or info["process_flag"] != process_flag(stage, process_mode)):
-                raise ValueError(f"Expected {process_mode} and its Servo flag in {path}")
+        mode = info.get("process_mode")
+        if process_mode and mode != process_mode:
+            raise ValueError(f"Expected {process_mode} and its Servo flag in {path}")
+        for key in ("isolated", "multiprocess"):
+            if key in info and not isinstance(info[key], bool):
+                raise ValueError(f"Invalid {key} in {path}")
+        if "process_mode" in info or "process_flag" in info:
+            # A verified single-process run before the default changed has a null flag.
+            # Older reports only wrote multiprocess when it was true.
+            if (mode not in PROCESS_MODES or "process_flag" not in info or
+                    info.get("multiprocess", False) != (mode == "process-per-site") or
+                    info["process_flag"] != process_flag(stage, mode)):
+                raise ValueError(f"Expected {mode} and its Servo flag in {path}")
+            info["multiprocess"] = mode == "process-per-site"
         if isolated and info.get("isolated") is not True:
             raise ValueError(f"Expected a fresh browser per URL in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
         # So can running pages in content processes, in a sanitizer build or with another WebRTC or media backend.
-        for key in ("harness", "multiprocess", "sanitizer", "webrtc", "media"):
+        # Compare effective settings, not the stage-specific flag spelling.
+        # Absent legacy settings stay unknown, distinct from explicit False.
+        for key in ("harness", "multiprocess", "isolated", "sanitizer", "webrtc", "media"):
             if key in info:
                 host[key] = info[key]
         if platform and host != platform:

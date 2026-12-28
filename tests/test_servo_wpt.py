@@ -44,7 +44,7 @@ def main():
     if "--log-raw" in sys.argv:
         open(sys.argv[sys.argv.index("--log-raw") + 1], "w").close()
     info = wpttest.get_run_info("metadata", product="servo")
-    if "process_mode" in info or "multiprocess" in info:
+    if "process_mode" in info or info.get("multiprocess"):
         with open(sys.argv[sys.argv.index("--log-wptreport") + 1], "w") as report:
             json.dump({"run_info": info}, report)
         time.sleep(0.4)
@@ -128,8 +128,9 @@ class RunInfoTest(unittest.TestCase):
             return json.loads(done.stdout)
 
     def test_reports_record_the_wpt_pin_and_harness(self):
-        expected = {"product": "servo", "revision": PINS["wpt"]}
+        expected = {"product": "servo", "revision": PINS["wpt"], "isolated": False, "multiprocess": False}
         self.assertEqual(self.start()[0], expected)
+        self.assertEqual(self.start("--shard", "1")[0], expected)
         for harness in ("h2flow", "reftestactions"):
             self.assertEqual(self.start("--harness", harness)[0], {**expected, "harness": harness})
 
