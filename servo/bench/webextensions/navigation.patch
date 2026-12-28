@@ -1,0 +1,734 @@
+diff --git a/components/script/dom_free_fixture.rs b/components/script/dom_free_fixture.rs
+new file mode 100644
+index 000000000..009c57b3b
+--- /dev/null
++++ b/components/script/dom_free_fixture.rs
+@@ -0,0 +1,289 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! One test-only, non-DOM runtime. Only primitive replies cross threads.
++#![allow(unsafe_code)]
++#![deny(unsafe_op_in_unsafe_fn)]
++use crate::engine::handle::try_current_js_engine_handle;
++use js::{
++    gc::{RootedTraceableBox, StackGCVector},
++    glue::{CreateRustJSPrincipals, DestroyRustJSPrincipals, JSPrincipalsCallbacks},
++    jsapi::{
++        CompartmentSpecifier, CompilationType, GCContext, GCReason, GetObjectRealmOrNull,
++        GetRealmPrincipals, GetRealmZone, Handle, HandleString, HandleValue, Heap, IsSystemRealm,
++        IsSystemZone, JS_ClearPendingException, JS_DropPrincipals, JS_GC, JS_HoldPrincipals,
++        JS_InitDestroyPrincipalsCallback, JS_SetSecurityCallbacks, JSContext, JSObject,
++        JSPrincipals, JSSecurityCallbacks, JSString, OnNewGlobalHookOption, Realm, RuntimeCode,
++        SetDestroyRealmCallback,
++    },
++    jsval::{JSVal, UndefinedValue},
++    rooted,
++    rust::{
++        CompileOptionsWrapper, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS, evaluate_script,
++        wrappers2::JS_NewGlobalObject,
++    },
++};
++use std::sync::mpsc::{Receiver, Sender, channel};
++use std::thread::{Builder, JoinHandle};
++use std::{cell::Cell, cell::RefCell, rc::Rc};
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++// Count attempts even if teardown or revocation suppresses the reply.
++static STARTS: AtomicUsize = AtomicUsize::new(0);
++static PROBES: AtomicUsize = AtomicUsize::new(0);
++pub fn attempts() -> (usize, usize) {
++    (STARTS.load(Ordering::SeqCst), PROBES.load(Ordering::SeqCst))
++}
++
++pub const START: &str = include_str!("dom_free_fixture/start.js");
++pub const MANIFEST: &[u8] = include_bytes!("dom_free_fixture/manifest.json");
++thread_local! {
++    static RELEASED: Cell<bool> = const { Cell::new(false) };
++    static COLLECTED: Cell<bool> = const { Cell::new(false) };
++}
++unsafe extern "C" fn unprivileged(_: *mut JSPrincipals) -> bool {
++    false
++}
++unsafe extern "C" fn same(a: *mut JSPrincipals, b: *mut JSPrincipals) -> bool {
++    !a.is_null() && a == b
++}
++unsafe extern "C" fn release(p: *mut JSPrincipals) {
++    // Created with no private allocation. The engine calls once at refcount zero.
++    unsafe { DestroyRustJSPrincipals(p) };
++    RELEASED.set(true);
++}
++unsafe extern "C" fn collected(_: *mut GCContext, _: *mut Realm) {
++    COLLECTED.set(true);
++}
++unsafe extern "C" fn deny_dynamic(
++    _: *mut JSContext,
++    _: RuntimeCode,
++    _: HandleString,
++    _: CompilationType,
++    _: Handle<StackGCVector<*mut JSString>>,
++    _: HandleString,
++    _: Handle<StackGCVector<JSVal>>,
++    _: HandleValue,
++    allowed: *mut bool,
++) -> bool {
++    if allowed.is_null() {
++        return false;
++    }
++    unsafe { *allowed = false };
++
++    true
++}
++static SECURITY: JSSecurityCallbacks = JSSecurityCallbacks {
++    contentSecurityPolicyAllows: Some(deny_dynamic),
++    codeForEvalGets: None,
++    subsumes: Some(same),
++};
++static PRINCIPALS: JSPrincipalsCallbacks = JSPrincipalsCallbacks {
++    write: None,
++    isSystemPrincipal: Some(unprivileged),
++    isAddonPrincipal: Some(unprivileged),
++};
++type Host = Rc<RefCell<Runtime>>;
++struct World {
++    // Drop the GC root before releasing the runtime reference.
++    global: RootedTraceableBox<Heap<*mut JSObject>>,
++    host: Host,
++}
++
++impl World {
++    fn new(host: &Host) -> Option<Rc<Self>> {
++        let mut rt = host.borrow_mut();
++        let cx = rt.cx();
++        let mut options = RealmOptions::default();
++        options.creationOptions_.compSpec_ = CompartmentSpecifier::NewCompartmentAndZone;
++        options.creationOptions_.sharedMemoryAndAtomics_ = false;
++        options.creationOptions_.defineSharedArrayBufferConstructor_ = false;
++        // A unique non-system principal per realm. No shared origins, DOM or wrappers.
++        unsafe {
++            let p = CreateRustJSPrincipals(&PRINCIPALS, std::ptr::null_mut());
++            if p.is_null() {
++                return None;
++            }
++            JS_HoldPrincipals(p);
++            rooted!(&in(cx) let obj=JS_NewGlobalObject(cx,&SIMPLE_GLOBAL_CLASS,p,
++                OnNewGlobalHookOption::FireOnNewGlobalHook,&*options));
++            if obj.get().is_null() {
++                JS_DropPrincipals(cx.raw_cx(), p);
++                JS_ClearPendingException(cx.raw_cx());
++                return None;
++            }
++            let realm = GetObjectRealmOrNull(obj.get());
++            let ok = !realm.is_null()
++                && GetRealmPrincipals(realm) == p
++                && !IsSystemRealm(realm)
++                && !IsSystemZone(GetRealmZone(realm));
++            JS_DropPrincipals(cx.raw_cx(), p);
++            if !ok {
++                return None;
++            }
++            let global = RootedTraceableBox::new(Heap::default());
++            global.set(obj.get());
++            Some(Rc::new(Self {
++                global,
++                host: host.clone(),
++            }))
++        }
++    }
++    fn integer(&self, script: &'static str) -> Result<i32, ()> {
++        let mut rt = self.host.try_borrow_mut().map_err(|_| ())?;
++        let cx = rt.cx();
++        rooted!(&in(cx) let mut value=UndefinedValue());
++        let options = CompileOptionsWrapper::new(cx, c"bundled.js".to_owned(), 1);
++        if evaluate_script(
++            cx,
++            self.global.handle(),
++            script,
++            value.handle_mut(),
++            options,
++        )
++        .is_err()
++        {
++            unsafe { JS_ClearPendingException(cx.raw_cx()) };
++            return Err(());
++        }
++        if !value.get().is_int32() {
++            return Err(());
++        }
++        Ok(value.get().to_int32())
++    }
++}
++
++// No source, page URL, host functions or JS pointers in the command protocol.
++pub struct Session {
++    requests: Option<Sender<()>>,
++    replies: Receiver<i32>,
++    worker: Option<JoinHandle<bool>>,
++}
++
++impl Session {
++    pub fn start() -> Option<(Self, i32)> {
++        let handle = try_current_js_engine_handle()?;
++        let (request, incoming) = channel();
++        let (reply, replies) = channel();
++        let worker = Builder::new()
++            .name("DOM-free fixture".into())
++            .spawn(move || {
++                let host = Rc::new(RefCell::new(Runtime::new(handle)));
++                // SAFETY: Only this thread owns this new runtime. Never replace
++                // callbacks on a Servo script context or use its DOM global.
++                unsafe {
++                    let mut rt = host.borrow_mut();
++                    let cx = rt.cx().raw_cx();
++                    JS_InitDestroyPrincipalsCallback(cx, Some(release));
++                    JS_SetSecurityCallbacks(cx, &SECURITY);
++                    SetDestroyRealmCallback(cx, Some(collected));
++                }
++                let Some(world) = World::new(&host) else {
++                    return false;
++                };
++                STARTS.fetch_add(1, Ordering::SeqCst);
++                let Ok(start) = world.integer(START) else {
++                    return false;
++                };
++                if start != 42 || reply.send(start).is_err() {
++                    return false;
++                }
++                while incoming.recv().is_ok() {
++                    PROBES.fetch_add(1, Ordering::SeqCst);
++                    let Ok(n) = world.integer("onProbe()") else {
++                        return false;
++                    };
++                    if reply.send(n).is_err() {
++                        return false;
++                    }
++                }
++                drop(world);
++                // SAFETY: The sole global root was released on its owning thread.
++                unsafe { JS_GC(host.borrow_mut().cx().raw_cx(), GCReason::API) };
++                drop(host);
++                COLLECTED.get() && RELEASED.get()
++            })
++            .ok()?;
++        let session = Self {
++            requests: Some(request),
++            replies,
++            worker: Some(worker),
++        };
++        let start = session.replies.recv().ok()?;
++        Some((session, start))
++    }
++
++    pub fn probe(&self) -> Option<i32> {
++        self.requests.as_ref()?.send(()).ok()?;
++        self.replies.recv().ok()
++    }
++
++    pub fn finish(&mut self) -> bool {
++        self.requests.take();
++        self.worker
++            .take()
++            .is_some_and(|worker| worker.join().unwrap_or(false))
++    }
++}
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        self.finish();
++    }
++}
++
++// One outstanding navigation across this test process. Only scalar results
++// cross the boundary. No JS root or page reference escapes its owner.
++use servo_base::id::WebViewId;
++use std::sync::{Arc, Mutex, Weak};
++#[derive(Default)]
++struct State {
++    revoked: bool,
++    result: Option<i32>,
++}
++static NEXT: Mutex<Option<(WebViewId, Weak<Mutex<State>>)>> = Mutex::new(None);
++pub struct Lease(Arc<Mutex<State>>);
++impl Lease {
++    pub fn arm(view: WebViewId) -> Option<Self> {
++        let mut next = NEXT.lock().ok()?;
++        if next.as_ref().is_some_and(|(_, w)| w.upgrade().is_some()) {
++            return None;
++        }
++        let state = Arc::new(Mutex::new(State::default()));
++        *next = Some((view, Arc::downgrade(&state)));
++        Some(Self(state))
++    }
++    pub fn result(&self) -> Option<i32> {
++        self.0.lock().ok()?.result
++    }
++}
++impl Drop for Lease {
++    fn drop(&mut self) {
++        if let Ok(mut state) = self.0.lock() {
++            state.revoked = true;
++            state.result = None;
++        }
++    }
++}
++pub(crate) fn before_parser(view: WebViewId, permitted: bool) {
++    let Some(state) = NEXT.lock().ok().and_then(|mut next| {
++        if next.as_ref()?.0 != view {
++            return None;
++        }
++        next.take()?.1.upgrade()
++    }) else {
++        return;
++    };
++    let Ok(mut state) = state.lock() else { return };
++    if !permitted || state.revoked {
++        return;
++    }
++    if let Some((mut session, 42)) = Session::start() {
++        let value = session.probe();
++        if session.finish() && value == Some(1) {
++            state.result = value;
++        }
++    }
++}
+diff --git a/components/script/dom_free_fixture/manifest.json b/components/script/dom_free_fixture/manifest.json
+new file mode 100644
+index 000000000..0127dd7a1
+--- /dev/null
++++ b/components/script/dom_free_fixture/manifest.json
+@@ -0,0 +1,16 @@
++{
++  "manifest_version": 3,
++  "name": "DOM-free realm check",
++  "version": "1.0",
++  "content_scripts": [
++    {
++      "matches": [
++        "http://127.0.0.1:43197/fixture/match.html"
++      ],
++      "run_at": "document_start",
++      "js": [
++        "start.js"
++      ]
++    }
++  ]
++}
+diff --git a/components/script/dom_free_fixture/start.js b/components/script/dom_free_fixture/start.js
+new file mode 100644
+index 000000000..465ff056b
+--- /dev/null
++++ b/components/script/dom_free_fixture/start.js
+@@ -0,0 +1,15 @@
++(() => {
++    "use strict";
++    if (typeof document !== "undefined" || typeof window !== "undefined" ||
++        typeof fetch !== "undefined" || typeof browser !== "undefined" ||
++        typeof chrome !== "undefined" || typeof SharedArrayBuffer !== "undefined" ||
++        typeof pageMarker !== "undefined" || "pageExpando" in Object.prototype ||
++        "realmMarker" in globalThis) {
++        throw new Error("unexpected binding or stale state");
++    }
++    globalThis.realmMarker = 37;
++    Object.prototype.fixtureExpando = 5;
++    let count = 0;
++    globalThis.onProbe = () => ++count;
++    return globalThis.realmMarker + ({}).fixtureExpando;
++})();
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index fe8844f90..340795076 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4636,6 +4636,8 @@ impl ScriptThread {
+             self.script_to_constellation_chan(webview_id, incomplete.pipeline_id);
+ 
+         let mut final_url = metadata.final_url.clone();
++        #[cfg(feature = "testbinding")]
++        let fixture_request = incomplete.load_data.url == final_url;
+         // A response from a service worker can have a directive of its own.
+         let fragment_directive = final_url
+             .take_fragment_directive()
+@@ -5101,6 +5103,26 @@ impl ScriptThread {
+         }
+ 
+         if !incomplete.load_data.is_initial_about_blank {
++            #[cfg(feature = "testbinding")]
++            if BrowsingContextId::from(webview_id) == incomplete.browsing_context_id {
++                // Consume even a denied navigation. Only the fixed local package can run.
++                // At this point response policy may not yet be installed on the
++                // Document. Require the fixture response and reject either CSP header.
++                let local_response = metadata.headers.as_deref().is_some_and(|headers| {
++                    headers.get("x-servo-test-fixture").is_some_and(|v| v.as_bytes() == b"dom-free") &&
++                        !headers.contains_key("content-security-policy") &&
++                        !headers.contains_key("content-security-policy-report-only")
++                });
++                let allowed = local_response && fixture_request &&
++                    final_url.as_str() == "http://127.0.0.1:43197/fixture/match.html" &&
++                    is_html_document == IsHTMLDocument::HTMLDocument &&
++                    document.url() == final_url &&
++                    document.origin().immutable() == &final_url.origin() &&
++                    document.scripting_enabled() &&
++                    document.is_fully_active() &&
++                    document.get_csp_list().as_ref().is_none_or(|list| list.0.is_empty());
++                crate::dom_free_fixture::before_parser(webview_id, allowed);
++            }
+             if is_html_document == IsHTMLDocument::NonHTMLDocument {
+                 ServoParser::parse_xml_document(
+                     cx,
+diff --git a/components/script/lib.rs b/components/script/lib.rs
+index a90bd0c3a..a0ef3d349 100644
+--- a/components/script/lib.rs
++++ b/components/script/lib.rs
+@@ -33,6 +33,8 @@ mod fetch;
+ #[macro_use]
+ mod dom;
+ pub(crate) use dom::canvas_context;
++#[cfg(feature = "testbinding")]
++pub mod dom_free_fixture;
+ mod drag;
+ mod engine;
+ mod event_loop;
+diff --git a/components/servo/lib.rs b/components/servo/lib.rs
+index 5a7e04271..f21622a2e 100644
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -54,6 +54,8 @@ mod geolocation_delegate;
+ ))]
+ mod gstreamer_plugins;
+ mod javascript_evaluator;
++#[cfg(feature = "testbinding")]
++mod loopback_fixture;
+ mod network_manager;
+ mod proxies;
+ mod responders;
+@@ -118,6 +120,8 @@ pub use crate::gamepad_delegate::{
+     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,
+ };
+ pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, PositionWatch};
++#[cfg(feature = "testbinding")]
++pub use crate::loopback_fixture::{FixtureError, FixtureState, LoopbackGrant};
+ pub use crate::network_manager::{CacheEntry, NetworkManager};
+ #[cfg(feature = "multiprocess")]
+ pub use crate::servo::{ContentProcessParameters, run_content_process};
+diff --git a/components/servo/loopback_fixture.rs b/components/servo/loopback_fixture.rs
+new file mode 100644
+index 000000000..77506bcac
+--- /dev/null
++++ b/components/servo/loopback_fixture.rs
+@@ -0,0 +1,101 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Narrow, per-view registration for the bundled loopback-only fixture.
++//! Never route these bytes to Window evaluation or the user script manager.
++
++use script::dom_free_fixture::{self, Lease};
++use servo_base::id::WebViewId;
++
++/// Exact origin previously authorized by the trusted embedder.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct LoopbackGrant(());
++
++impl LoopbackGrant {
++    pub fn from_origin(origin: &str) -> Option<Self> {
++        (origin == "http://127.0.0.1:43197").then_some(Self(()))
++    }
++}
++
++/// A grant alone cannot result in a running extension.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum FixtureState {
++    Absent,
++    Registered,
++    GrantedAwaitingWorld,
++    Disabled,
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum FixtureError {
++    PackageMismatch,
++    AlreadyRegistered,
++    Missing,
++    Disabled,
++}
++
++/// A single registration per view. Dropping a lease revokes its pending start.
++#[derive(Default)]
++pub(crate) struct FixtureSlot {
++    state: Option<FixtureState>,
++    navigation: Option<Lease>,
++}
++
++impl FixtureSlot {
++    pub(crate) fn register(&mut self, manifest: &[u8], script: &[u8]) -> Result<(), FixtureError> {
++        if self.state.is_some() {
++            return Err(FixtureError::AlreadyRegistered);
++        }
++        if manifest != dom_free_fixture::MANIFEST || script != dom_free_fixture::START.as_bytes() {
++            return Err(FixtureError::PackageMismatch);
++        }
++        self.state = Some(FixtureState::Registered);
++        Ok(())
++    }
++
++    pub(crate) fn grant(&mut self, _grant: LoopbackGrant) -> Result<(), FixtureError> {
++        match self.state() {
++            FixtureState::Absent => Err(FixtureError::Missing),
++            FixtureState::Disabled => Err(FixtureError::Disabled),
++            _ => {
++                self.state = Some(FixtureState::GrantedAwaitingWorld);
++                Ok(())
++            }
++        }
++    }
++
++    pub(crate) fn arm(&mut self, view: WebViewId) -> bool {
++        if self.state() != FixtureState::GrantedAwaitingWorld || self.navigation.is_some() {
++            return false;
++        }
++        self.navigation = Lease::arm(view);
++        self.navigation.is_some()
++    }
++
++    pub(crate) fn take_result(&mut self) -> Option<i32> {
++        self.navigation.take()?.result()
++    }
++
++    pub(crate) fn revoke(&mut self) {
++        self.navigation = None;
++        if self.state() == FixtureState::GrantedAwaitingWorld {
++            self.state = Some(FixtureState::Registered);
++        }
++    }
++
++    pub(crate) fn disable(&mut self) {
++        self.navigation = None;
++        if self.state.is_some() {
++            self.state = Some(FixtureState::Disabled);
++        }
++    }
++
++    pub(crate) fn remove(&mut self) {
++        *self = Self::default();
++    }
++
++    pub(crate) fn state(&self) -> FixtureState {
++        self.state.unwrap_or(FixtureState::Absent)
++    }
++}
+diff --git a/components/servo/tests/loopback_fixture.rs b/components/servo/tests/loopback_fixture.rs
+new file mode 100644
+index 000000000..6d8d2ac97
+--- /dev/null
++++ b/components/servo/tests/loopback_fixture.rs
+@@ -0,0 +1,137 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++#![cfg(feature = "testbinding")]
++mod common;
++
++use common::{ServoTest, evaluate_javascript};
++use servo::{FixtureError, FixtureState, JSValue, LoopbackGrant, WebView, WebViewBuilder};
++use url::Url;
++
++fn check_unmodified_page(test: &ServoTest, view: &WebView) {
++    assert!(view.user_content_manager().is_none());
++    assert_eq!(
++        evaluate_javascript(test, view.clone(), "document.body.textContent"),
++        Ok(JSValue::String("control".into()))
++    );
++    for expression in [
++        "globalThis.realmMarker",
++        "globalThis.fixtureScript",
++        "Object.prototype.fixtureExpando",
++        "globalThis.browser?.runtime?.getManifest",
++        "globalThis.chrome?.runtime?.getManifest",
++    ] {
++        assert_eq!(
++            evaluate_javascript(test, view.clone(), expression),
++            Ok(JSValue::Undefined),
++            "{expression}"
++        );
++    }
++}
++
++#[test]
++fn granted_navigation_starts_once() {
++    rustls::crypto::aws_lc_rs::default_provider()
++        .install_default()
++        .unwrap();
++    let test = ServoTest::new();
++    let test = &test;
++    let grant = LoopbackGrant::from_origin("http://127.0.0.1:43197").unwrap();
++    assert!(LoopbackGrant::from_origin("http://127.0.0.1:43198").is_none());
++    use std::rc::Rc;
++    let observer = Rc::new(common::WebViewDelegateImpl::default());
++    let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
++        .delegate(observer.clone())
++        .url(Url::parse("data:text/html,<!doctype html><body>control</body>").unwrap())
++        .build();
++    check_unmodified_page(test, &view);
++    let load = |path: &str, csp: bool| {
++        observer.load_status_changed.set(false);
++        let url = if path == "other-origin" {
++            Url::parse("http://127.0.0.1:43198/fixture/match.html").unwrap()
++        } else {
++            Url::parse(&format!("http://127.0.0.1:43197/fixture/{path}.html")).unwrap()
++        };
++        let before = script::dom_free_fixture::attempts();
++        view.load(url.clone());
++        test.spin(|| !observer.load_status_changed.get());
++        assert_eq!(view.url(), Some(url));
++        check_unmodified_page(test, &view);
++        let observation =
++            evaluate_javascript(test, view.clone(), "globalThis.firstObservation").unwrap();
++        if csp {
++            assert_eq!(observation, JSValue::Undefined);
++        } else {
++            assert_eq!(
++                observation,
++                JSValue::String("undefined,undefined,undefined".into())
++            );
++        }
++        let result = view.take_loopback_result_for_test();
++        let ran = usize::from(result.is_some());
++        assert_eq!(
++            script::dom_free_fixture::attempts(),
++            (before.0 + ran, before.1 + ran)
++        );
++        println!("navigation {path} CSP={csp} page={observation:?} result={result:?}");
++        result
++    };
++    let dir = std::path::Path::new("components/script/dom_free_fixture");
++    let dir = if dir.is_dir() {
++        dir
++    } else {
++        std::path::Path::new("../script/dom_free_fixture")
++    };
++    let m = std::fs::read(dir.join("manifest.json")).unwrap();
++    let s = std::fs::read(dir.join("start.js")).unwrap();
++    assert_eq!(
++        view.grant_loopback_fixture(grant),
++        Err(FixtureError::Missing)
++    );
++    assert_eq!(
++        view.register_loopback_fixture(&m, b""),
++        Err(FixtureError::PackageMismatch)
++    );
++    view.register_loopback_fixture(&m, &s).unwrap();
++    assert_eq!(view.loopback_fixture_state(), FixtureState::Registered);
++    assert_eq!(
++        view.register_loopback_fixture(&m, &s),
++        Err(FixtureError::AlreadyRegistered)
++    );
++    assert!(!view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), None);
++    view.grant_loopback_fixture(grant).unwrap();
++    assert!(view.arm_loopback_navigation_for_test());
++    assert!(!view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), Some(1));
++    assert_eq!(view.take_loopback_result_for_test(), None);
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("denied", false), None);
++    assert_eq!(load("match", false), None);
++    assert!(view.arm_loopback_navigation_for_test());
++    view.revoke_loopback_fixture();
++    assert_eq!(load("match", false), None);
++    view.grant_loopback_fixture(grant).unwrap();
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("other-origin", false), None);
++    for mode in ["omit", "report"] {
++        assert_eq!(load(mode, false), None);
++        assert!(view.arm_loopback_navigation_for_test());
++        assert_eq!(load("match", false), None);
++    }
++    assert_eq!(load("restrict", false), None);
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", true), None);
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), Some(1));
++    assert!(view.arm_loopback_navigation_for_test());
++    view.disable_loopback_fixture();
++    assert_eq!(load("match", false), None);
++    assert_eq!(
++        view.grant_loopback_fixture(grant),
++        Err(FixtureError::Disabled)
++    );
++    view.remove_loopback_fixture();
++    assert_eq!(view.loopback_fixture_state(), FixtureState::Absent);
++}
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+index 55e717ea7..fe46f40f5 100644
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -130,6 +130,8 @@ pub(crate) struct WebViewInner {
+     /// [`WebView::note_accessibility_viewport_changed()`].
+     accessibility_viewport_changed: Cell<bool>,
+     rendering_context: Rc<dyn RenderingContext>,
++    #[cfg(feature = "testbinding")]
++    fixture: crate::loopback_fixture::FixtureSlot,
+     user_content_manager: Option<Rc<UserContentManager>>,
+     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
+     load_status: LoadStatus,
+@@ -163,6 +165,48 @@ impl Drop for WebViewInner {
+     }
+ }
+ 
++#[cfg(feature = "testbinding")]
++impl WebView {
++    /// Register the reviewed document-start package on this view only.
++    pub fn register_loopback_fixture(
++        &self,
++        manifest: &[u8],
++        start_js: &[u8],
++    ) -> Result<(), crate::FixtureError> {
++        self.inner_mut().fixture.register(manifest, start_js)
++    }
++    /// Record explicit consent. There is no page-global execution fallback.
++    pub fn grant_loopback_fixture(
++        &self,
++        grant: crate::LoopbackGrant,
++    ) -> Result<(), crate::FixtureError> {
++        self.inner_mut().fixture.grant(grant)
++    }
++    /// Arm one approved navigation. No scripts are accepted from the page.
++    pub fn arm_loopback_navigation_for_test(&self) -> bool {
++        let id = self.id();
++        self.inner_mut().fixture.arm(id)
++    }
++
++    /// Consume the primitive result or cancel an unconsumed lease.
++    pub fn take_loopback_result_for_test(&self) -> Option<i32> {
++        self.inner_mut().fixture.take_result()
++    }
++
++    pub fn revoke_loopback_fixture(&self) {
++        self.inner_mut().fixture.revoke();
++    }
++    pub fn disable_loopback_fixture(&self) {
++        self.inner_mut().fixture.disable();
++    }
++    pub fn remove_loopback_fixture(&self) {
++        self.inner_mut().fixture.remove();
++    }
++    pub fn loopback_fixture_state(&self) -> crate::FixtureState {
++        self.inner().fixture.state()
++    }
++}
++
+ impl WebView {
+     pub(crate) fn new(mut builder: WebViewBuilder) -> Self {
+         let servo = builder.servo;
+@@ -202,6 +246,8 @@ impl WebView {
+             cursor_registry: Default::default(),
+             back_forward_list: Default::default(),
+             back_forward_list_index: 0,
++            #[cfg(feature = "testbinding")]
++            fixture: Default::default(),
+             user_content_manager: builder.user_content_manager.clone(),
+             open_context_menu: Default::default(),
+         })));
