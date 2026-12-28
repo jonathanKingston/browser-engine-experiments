@@ -7,7 +7,7 @@ With separate processes, pages send images, fonts, canvases and messages to the 
 | Entry | What went wrong | What happens now |
 |---|---|---|
 | `unmappablememory` | The browser's thread for incoming messages panicked on memory that is larger than its address space. | That memory counts as empty. |
-| `receivedmemorylimits` | The browser copied memory of any size, and took it for granted that it fits the image. | Sizes are checked before the copy. |
+| `receivedmemorylimits` | The browser copied memory of any size, and took it for granted that it fits the image. | Sizes are checked before the copy, and updates of missing images are skipped. |
 
 ## Memory that can't be mapped
 
@@ -28,6 +28,8 @@ Memory that can be mapped can still be far too large to copy. Memory of 64 TiB e
 | Fonts | Up to 2 GiB, and not empty | The font isn't added, and its text isn't painted. |
 | Pieces of an upload | Up to 16 GiB | The upload fails. |
 
+A page can also ask to update an image that the browser doesn't have, or no longer has. WebRender panicked then, which ended the browser. The browser now remembers the images that it added, and skips such an update.
+
 ## Checks
 
 Before is `sealedmemory` on the series through `blankframecanvas`.
@@ -35,7 +37,7 @@ Before is `sealedmemory` on the series through `blankframecanvas`.
 | Check | Entry | Result |
 |---|---|---|
 | Tests of `ipc-channel` | `unmappablememory` | All pass. Two are new, and fail with the old assertion. None covers a size that can't be read. |
-| Tests of Servo | `receivedmemorylimits` | All pass. The new ones cover the sizes of images, among them sizes whose product overflows, of pictures for a canvas, and the limit itself. The parts for fonts, uploads and `putImageData` were only tried in the browser. |
+| Tests of Servo | `receivedmemorylimits` | All pass. The new ones cover the sizes of images, among them sizes whose product overflows, of pictures for a canvas, and the limit itself. The parts for fonts, uploads, `putImageData` and missing images were only tried in the browser. |
 | WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | `unmappablememory` | Five differ once. All of them vary on both builds or pass in every repeat. |
-| The same | `receivedmemorylimits` | One differs once, `moveBefore-range-iframe-crash.html`. It varies on both builds. |
+| The same | `receivedmemorylimits` | Two differ once. `moveBefore-iframe-crash.html` varies on both builds, and `scroll-marker-focus-scroll-crash.html` passes in every repeat. |
 | `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | Both | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. |
