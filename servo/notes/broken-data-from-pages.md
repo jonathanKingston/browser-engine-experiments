@@ -65,7 +65,7 @@ A local build changed what page processes send, for a frame beside a page on ano
 | What the frame sent | Cases | Before the three entries | After |
 |---|---:|---|---|
 | Shared memory grown to 1 TiB, 64 TiB, 128 TiB or 8 EiB after it was filled, for a canvas, image data, an image, a font, an upload and a display list, and a page without any | 28 | 18 stop the other page or end the browser | All go on |
-| Half of the data, for image data, an image, a font, an upload, a display list, WebGL textures and buffers, and WebGPU | 10 | Image data stops the canvas thread of all pages | See WebGL below. The others go on. |
+| Half of the data, for image data, an image, a font, an upload, a display list, WebGL textures and buffers, and WebGPU | 10 | Image data stops the canvas thread of all pages | WebGL needs [`webgldatasizes`](webgl-data-from-pages.md). The others go on. |
 | A font or an image with its contents overwritten, all of them or from byte 300 or 20,000 | 6 | All go on | All go on |
 | A message with a size that is too large or too small, without its channel, or that ends or stays halfway | 5 | All stop the other page | All go on |
 | A message whose contents can't be read | 1 | Goes on | Goes on |
@@ -75,7 +75,6 @@ A local build changed what page processes send, for a frame beside a page on ano
 
 **What can still end the browser, or stop something for all pages:**
 
-- **WebGL data of the wrong size.** That needs an entry of its own.
 - **Broken display lists.** WebRender's thread that builds scenes panics on [some of them](shared-display-lists.md).
 - **Commands for a canvas that doesn't exist.** The canvas thread panics, judging from the code. It draws the canvases of all pages.
 - **Upload messages whose contents can't be read.** The browser's code for request bodies panics on them, judging from the code, in the thread that receives messages for all pages.
