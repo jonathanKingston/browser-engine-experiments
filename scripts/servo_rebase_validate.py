@@ -50,6 +50,9 @@ def measure(directory, checkout, data, wpt, stage, pages, repeat):
                     "--stage", stage, "--webrtc", "rtc", "--urls", urls, "--report", report,
                     *(["--isolate"] if repeat else [])], check=True)
     rows, host = read([report], stage, isolated=repeat)
+    # Check the intended policy per pass before comparing first runs with repeats.
+    if host.pop("isolated", None) is not repeat:
+        raise ValueError(f"Unexpected browser restart policy in {report}")
     same_urls(dict.fromkeys(pages), rows)
     if host.get("harness") != "h2flow" or host["debug"] is not False:
         raise ValueError(f"Unexpected WPT harness or build in {report}")

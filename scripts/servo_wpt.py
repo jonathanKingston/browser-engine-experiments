@@ -290,13 +290,11 @@ def main():
         info["revision"] = PINS["wpt"]
         if args.harness:
             info["harness"] = args.harness
-        if args.multiprocess:
-            info["multiprocess"] = True
+        info["multiprocess"] = args.multiprocess
+        info["isolated"] = args.isolate
         if args.process_mode:
             info["process_mode"] = args.process_mode
             info["process_flag"] = flag
-        if args.isolate:
-            info["isolated"] = True
         if args.sanitizer:
             info["sanitizer"] = args.sanitizer
         if webrtc != "rtc":
