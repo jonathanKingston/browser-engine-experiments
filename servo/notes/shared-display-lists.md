@@ -37,13 +37,13 @@ So a page can already stop painting in the whole browser by sending a broken lis
 
 | | Before | After |
 |---|---:|---:|
-| Processes killed | 56 | 53 |
+| Processes killed | 58 | 49 |
 | Browser still running | yes | yes |
 | Shared memory left | 0 MB | 0 MB |
-| Most memory of all processes together | 534 MB | 545 MB |
-| Open files of the browser at the end | 158 | 154 |
+| Most memory of all processes together | 586 MB | 566 MB |
+| Open files of the browser at the end | 163 | 158 |
 
-The peak varies from run to run: 532 to 534 MB before, and 524 to 552 MB on builds with the entry. The open files grow with each process that ends, before and after. Nobody has looked into that yet.
+Before has the three entries for broken data. The peak varies from run to run, by up to 28 MB on the same kind of build. The open files grow with each process that ends, before and after. Nobody has looked into that yet.
 
 In 40 seconds of changes on one page, open files and memory stay level.
 
@@ -61,18 +61,19 @@ A copy of the old build stayed at 8.93 ms with 1,000 sections. In a message, the
 
 ## Checks
 
-Before is the series through `blankframecanvas`, or that with `sealedmemory`. The rows that say so ran again on top of the three entries for broken data. The WPT pages are the 14,356 of `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`.
+Before is the series through `blankframecanvas`, or that with `sealedmemory`. The rows that say so ran again on top of the three entries for broken data, and compare with the last of them. The WPT pages are the 14,356 of `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`.
 
 | Check | Limit | Result |
 |---|---|---|
 | WPT, one process | 4 MiB | Two pages differ once: `scroll-marker-in-display-none-column-crash.html` and `insertBefore-iframe-crash.html`. Both pass in 12 more runs on each build. |
-| WPT, one process, on top of the three entries | 4 MiB | Five differ once. They vary on both builds or pass in every one of 12 repeats. |
-| WPT, separate processes, on top of the three entries | 4 MiB | Three differ once. All of them vary on both builds or pass in every repeat. |
+| WPT, one process, on top of the three entries | 4 MiB | Four differ once. They vary on both builds or pass in every one of 12 repeats. |
+| WPT, separate processes, on top of the three entries | 4 MiB | Seven differ once. All of them vary on both builds or pass in every repeat. |
 | WPT, separate processes | 1 MiB | Five differ once. |
 | WPT, separate processes | 1 byte | Three differ once. |
 | `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | 4 MiB, 1 MiB | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. `mixed-24085` also ran into the limit of 15 seconds with 4 MiB. It does so now and then on both builds, and passes 10 of 10 times on each with a longer limit, in about 16 seconds. |
 | The same, on top of the three entries | 4 MiB | The same five fail. |
 | The same, without the three entries | 1 byte | The same five, and `dom-24291` once. It passes 40 more times on each build. |
+| WPT for images, canvases, fonts and requests, 4,065 pages with separate processes, on top of the three entries | 4 MiB | Two differ. `at-font-face-font-matching.html` fails 12 of 12 times on each build, and `initial_color_alpha_false.html` passes in every repeat. |
 | [`long-display-lists.html`](../bench/long-display-lists.html), seven cases | 4 MiB, and 1 byte | Changed and fresh pages give the same picture as before, with separate processes, with one, and with `--force-ipc`. |
 | `webdriver-tabs.py` | 4 MiB | All 52 runs give the expected result. |
 | `servo_modes.py` | 4 MiB | 404 pages have no difference between one process and several, in two runs each. |
@@ -89,31 +90,40 @@ The pages that differed with separate processes ran 12 more times on each build:
 | `scroll-marker-focus-scroll-crash.html` | 0 | 0 | 0 |
 | `flexbox-align-self-baseline-horiz-001b.xhtml` | 0 | 0 | 0 |
 
-`moveBefore-range-iframe-crash.html` then ran 36 more times alone, and passed each time on both builds.
+`moveBefore-range-iframe-crash.html` then ran 36 more times alone, and passed each time on both builds. It and `scroll-marker-in-display-none-column-crash.html` hang depending on [the page before them](broken-data-from-pages.md#checks). In one order that is 10 of 10 times on every build, also before these entries.
 
 **The sandbox can't be tested.** With `--sandbox` no page loads on Linux, before or after. See [site isolation](site-isolation.md).
 
 ## Timings
 
-Medians over 12 rounds on a 4-core Linux container, with [`inv-frame.html`](../bench/compare/pages/inv-frame.html). Before has `sealedmemory`. The third build is a copy of the first, to show what differs by chance. The [results](../bench/compare/shareddisplaylists) have every round. The machine was slower than for the table above.
+Medians over 12 rounds on a 4-core Linux container, with [`inv-frame.html`](../bench/compare/pages/inv-frame.html). Before has the three entries for broken data. The last column compares the build with `sealedmemory` to a copy of itself, to show what differs by chance. The [results](../bench/compare/shareddisplaylists) have every round.
 
 | Sections | Change in each frame | Before | After | Before/after (95% interval) | Before/copy |
 |---:|---|---:|---:|---|---:|
-| 100 | Text | 9.3 ms | 9.28 ms | 1 (0.962–1.05) | 1.02 |
-| 1,000 | Text | 13.7 ms | 13.9 ms | 0.96 (0.905–0.988) | 0.968 |
-| 1,400 | Text | 18.1 ms | 18.4 ms | 1.01 (0.954–1.03) | 0.998 |
-| 2,000 | Text | 23.7 ms | 20.7 ms | 1.16 (1.1–1.17) | 1.01 |
-| 2,000 | Color | 35.7 ms | 33.8 ms | 1.04 (1.01–1.09) | 0.999 |
-| 3,000 | Text | 48.4 ms | 36.9 ms | 1.38 (1.16–1.43) | 1.14 |
-| 3,000 | Color | 62.6 ms | 56.5 ms | 1.13 (0.968–1.27) | 0.993 |
-| 4,000 | Text | 62.5 ms | 44.9 ms | 1.36 (1.29–1.65) | 1.05 |
-| 4,000 | Color | 82.9 ms | 47.8 ms | 1.31 (1.16–1.62) | 1.03 |
-| 8,000 | Text | 133 ms | 103 ms | 1.26 (1.24–1.35) | 1.02 |
-| 8,000 | Color | 129 ms | 98.8 ms | 1.28 (1.24–1.32) | 0.996 |
+| 100 | Text | 8.73 ms | 9 ms | 0.976 (0.944–0.999) | 0.959 |
+| 100 | Color | 8.42 ms | 8.43 ms | 0.996 (0.991–1.01) | 1 |
+| 500 | Text | 10.7 ms | 10.5 ms | 1.05 (0.937–1.11) | 1 |
+| 500 | Color | 9.12 ms | 9.21 ms | 0.997 (0.98–1.01) | 1.01 |
+| 1,000 | Text | 13 ms | 11.8 ms | 1.04 (0.953–1.14) | 1.04 |
+| 1,000 | Color | 15.5 ms | 14.9 ms | 1.04 (0.99–1.07) | 1.03 |
+| 2,000 | Text | 19.8 ms | 17 ms | 1.18 (1.09–1.27) | 1 |
+| 2,000 | Color | 27.8 ms | 26.6 ms | 1.04 (1–1.07) | 1.01 |
+| 8,000 | Text | 97.8 ms | 69.7 ms | 1.44 (1.39–1.52) | 0.985 |
+| 8,000 | Color | 111 ms | 87.5 ms | 1.27 (1.25–1.28) | 1.01 |
 
-No size is clearly slower. Below the limit nothing changes but a comparison, so 1,000 sections at 0.96 should be chance, as for the copy. Memory is within 2% of the copy's.
+An earlier run, on top of `sealedmemory` alone and on a slower machine, also has 4,000 sections. A change of text took 44.9 ms there instead of 62.5, and one of color 47.8 instead of 82.9.
 
-Speedometer 3 over five rounds has a geometric mean of 0.987 for before/after across 32 suites, and 0.988 for the copy.
+Text with 100 sections is at 0.976, with an interval that ends at 0.999. The copy is at 0.959 there, and nothing changes for such a list but a comparison, so this should be chance. Memory is within 2%.
+
+Speedometer 3 over five rounds has a geometric mean of 1.00 for before/after across 32 suites, and 1.03 for the copy. Four suites had an interval below 1, so they ran for 24 more rounds. `TodoMVC-Lit` stayed at 0.962 (0.95–0.986), and the others were at 0.976 to 0.99. Three of them ran for another 24 rounds, with two fresh copies of each build:
+
+| Suite | Before/after, both copies together (95% interval) |
+|---|---|
+| `TodoMVC-Lit` | 0.987 (0.968–1) |
+| `Editor-TipTap` | 0.991 (0.955–1.02) |
+| `TodoMVC-React-Redux-Complex-DOM` | 1 (0.964–1.03) |
+
+So most of the difference came with the one file of the build, and not with the change. A cost of about 1% can't be ruled out by these runs.
 
 ## What is left
 
