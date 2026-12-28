@@ -57,10 +57,19 @@ Before is the series through `blankframecanvas`, with `legacytexels` and `texsub
 |---|---|
 | Unit tests of `servo-webgl` | All 8 pass. The new ones cover the lengths, also of sizes whose product overflows, data that is a byte short, other types, and flipped 3D textures. |
 | WebGL pages in WPT, 31 pages | No differences |
-| WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | Five differ once. They are being repeated. |
-| The same, with separate processes | Four differ once. They are being repeated. |
-| Khronos WebGL pages, without most of `deqp` | Still running |
+| WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | Five differ once. In 12 repeats on each build, four give the same results. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 8 failures before and 9 after. |
+| The same, with separate processes | Four differ once. In 12 repeats, three give the same results. `event-listener-not-fully-active-navigated.html` varies on both, with 5 failures before and 3 after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ once. In 12 repeats, both give the same results on both builds. |
+| 97 large `deqp` pages for textures | 94 give the same results. Three ran out of time once, after only. |
 | `servo_fuzz.py --relayout`, 300 pages of each of the nine kinds from seed 26000 | The same six fail on both builds: `idb-26025`, `layout-26083`, `svg-26104`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+The three `deqp` pages have over a million subtests each, and take 45 to 57 seconds of the 60 they get. With more time they pass four times out of four on each build:
+
+| Page | Before | After |
+|---|---:|---:|
+| `basic_teximage3d_2d_array_02.html` | 53.9–57 s | 54.8–57.1 s |
+| `teximage2d_pbo_cube_01.html` | 44.7–48.6 s | 45–46.7 s |
+| `texstorage2d_format_cube_01.html` | 51.8–56.6 s | 51.8–53.1 s |
 
 ## Timings
 
