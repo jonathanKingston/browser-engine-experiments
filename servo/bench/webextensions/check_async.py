@@ -118,10 +118,29 @@ def probe(browser, server, variant, revoke, control):
                 requests=server.requests, cold=None if control else reply)
 
 
+def check_scheduled_start(browser, result):
+    # Read only fixture transitions. The task must run once on the cold
+    # execution, between the manager's wake request and evaluation receipt.
+    lines = (browser.profile / "log").read_text(errors="replace").splitlines()
+    observed = []
+    for line in lines:
+        if "PINNED_START " in line:
+            observed.append(line.split("PINNED_START ", 1)[1])
+        elif "ECHO_FIXTURE " in line:
+            observed.append(line.split("ECHO_FIXTURE ", 1)[1])
+    expected = list(result["markers"])
+    if not result["control"]:
+        worker = expected[0].split()[2]
+        expected.insert(6, f"task {worker}")
+    require(observed == expected, f"wrong startup ordering {observed}")
+    result["startup_tasks"] = int(not result["control"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--install-test-package", required=True, choices=sorted(SCRIPTS))
+    parser.add_argument("--expect-scheduled-start", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--revoke", action="store_true")
     mode.add_argument("--ordinary-control", action="store_true")
@@ -142,6 +161,8 @@ def main():
             browser = browser_class(str(args.binary.absolute()), "multi", server.server_port)
             try:
                 result = probe(browser, server, variant, args.revoke, args.ordinary_control)
+                if args.expect_scheduled_start:
+                    check_scheduled_start(browser, result)
             finally:
                 server.enabled.clear()
                 panics = browser.close()
