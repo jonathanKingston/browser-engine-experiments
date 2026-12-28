@@ -1,7 +1,7 @@
 Subject: [PATCH] ipc-channel: go on after broken and unfinished messages
 
 diff --git a/src/platform/unix/mod.rs b/src/platform/unix/mod.rs
-index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9bcf1222a9 100644
+index ca89214f96b3f64f971f4cc29353bcba0c6672bc..d61e2303c7560348cda7d6d7e83cc7c474aab8bb 100644
 --- a/src/platform/unix/mod.rs
 +++ b/src/platform/unix/mod.rs
 @@ -35,7 +35,7 @@ use std::slice;
@@ -13,27 +13,47 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
  use tempfile::{Builder, TempDir};
  use thiserror::Error;
  
-@@ -506,6 +506,9 @@ pub struct OsIpcReceiverSet {
+@@ -506,9 +506,17 @@ pub struct OsIpcReceiverSet {
      incrementor: RangeFrom<u64>,
      poll: Poll,
      pollfds: HashMap<Token, PollEntry, BuildHasherDefault<FxHasher>>,
 +    // Messages that are still missing fragments, by the token of their dedicated channel, along
 +    // with the token of the channel that they came from.
 +    unfinished_messages: HashMap<Token, (Token, PartialMessage), BuildHasherDefault<FxHasher>>,
++    // Watches the dedicated channels of the unfinished messages. `poll` watches this in turn.
++    unfinished_poll: Poll,
      events: Events,
  }
  
-@@ -524,7 +527,8 @@ impl OsIpcReceiverSet {
++/// Stands for all unfinished messages. The other tokens are file descriptors.
++const UNFINISHED_MESSAGES_TOKEN: Token = Token(usize::MAX);
++
+ impl Drop for OsIpcReceiverSet {
+     fn drop(&mut self) {
+         for &PollEntry { id: _, fd } in self.pollfds.values() {
+@@ -521,10 +529,19 @@ impl Drop for OsIpcReceiverSet {
+ impl OsIpcReceiverSet {
+     pub fn new() -> Result<OsIpcReceiverSet, UnixError> {
+         let fx = BuildHasherDefault::<FxHasher>::default();
++        let poll = Poll::new()?;
++        let unfinished_poll = Poll::new()?;
++        poll.registry().register(
++            &mut SourceFd(&unfinished_poll.as_raw_fd()),
++            UNFINISHED_MESSAGES_TOKEN,
++            Interest::READABLE,
++        )?;
          Ok(OsIpcReceiverSet {
              incrementor: 0..,
-             poll: Poll::new()?,
+-            poll: Poll::new()?,
 -            pollfds: HashMap::with_hasher(fx),
++            poll,
 +            pollfds: HashMap::with_hasher(fx.clone()),
 +            unfinished_messages: HashMap::with_hasher(fx),
++            unfinished_poll,
              events: Events::with_capacity(10),
          })
      }
-@@ -545,26 +549,18 @@ impl OsIpcReceiverSet {
+@@ -545,26 +562,18 @@ impl OsIpcReceiverSet {
      pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
          // Poll until we receive at least one event.
          loop {
@@ -68,7 +88,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
      }
  
      pub fn try_select(&mut self) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
-@@ -576,68 +572,156 @@ impl OsIpcReceiverSet {
+@@ -576,71 +585,183 @@ impl OsIpcReceiverSet {
          &mut self,
          duration: Duration,
      ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
@@ -160,8 +180,8 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +            })
 +            .collect();
 +        for token in tokens {
-+            if self.unfinished_messages.contains_key(&token) {
-+                self.continue_message(token, &mut selection_results);
++            if token == UNFINISHED_MESSAGES_TOKEN {
++                self.continue_unfinished_messages(&mut selection_results);
 +            } else {
 +                self.receive_messages(token, &mut selection_results);
 +            }
@@ -195,9 +215,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +            // A sender only sends another message, or closes, after all the fragments of the one
 +            // before. So a message that is still unfinished now is from another sender, and there
 +            // is no order to keep.
-+            for token in self.unfinished_messages_of(channel_token) {
-+                self.continue_message(token, selection_results);
-+            }
++            self.continue_unfinished_messages(selection_results);
 +
 +            match result {
 +                Ok(mut message) => {
@@ -210,7 +228,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +                        continue;
 +                    };
 +                    // The rest of the message is yet to come.
-+                    let registered = self.poll.registry().register(
++                    let registered = self.unfinished_poll.registry().register(
 +                        &mut SourceFd(&(token.0 as c_int)),
 +                        token,
 +                        Interest::READABLE,
@@ -218,17 +236,20 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +                    if registered.is_ok() {
 +                        self.unfinished_messages
 +                            .insert(token, (channel_token, message));
++                        // The rest may have arrived in the meantime. Then this message should not
++                        // wait behind a later one on another channel.
++                        self.continue_message(token, selection_results);
 +                    }
 +                },
 +                // A malformed message.
 +                Err(UnixError::IoError(_)) => {},
 +                Err(_) => {
 +                    for token in self.unfinished_messages_of(channel_token) {
-+                        self.deregister(token);
++                        deregister(&self.unfinished_poll, token);
 +                        self.unfinished_messages.remove(&token);
 +                    }
 +                    self.pollfds.remove(&channel_token).unwrap();
-+                    self.deregister(channel_token);
++                    deregister(&self.poll, channel_token);
 +                    unsafe {
 +                        libc::close(fd);
 +                    }
@@ -236,11 +257,10 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +                    selection_results.push(OsIpcSelectionResult::ChannelClosed(id));
 +                    break;
 +                },
-             }
-         }
++            }
++        }
 +    }
- 
--        Ok(selection_results)
++
 +    /// The tokens of the unfinished messages that came from this channel.
 +    fn unfinished_messages_of(&self, channel_token: Token) -> Vec<Token> {
 +        self.unfinished_messages
@@ -250,36 +270,63 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +            .collect()
 +    }
 +
++    /// Receive the pending fragments of all unfinished messages. This only looks at those that have
++    /// some, as there can be thousands without.
++    fn continue_unfinished_messages(&mut self, selection_results: &mut Vec<OsIpcSelectionResult>) {
++        while !self.unfinished_messages.is_empty() {
++            match self
++                .unfinished_poll
++                .poll(&mut self.events, Some(Duration::ZERO))
++            {
++                Ok(()) => {},
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                Err(_) => return,
++            }
++            let tokens: Vec<_> = self.events.iter().map(|event| event.token()).collect();
++            if tokens.is_empty() {
++                return;
++            }
++            for token in tokens {
++                self.continue_message(token, selection_results);
+             }
+         }
++    }
+ 
+-        Ok(selection_results)
 +    /// Receive the pending fragments of the unfinished message with this token.
 +    fn continue_message(
 +        &mut self,
 +        token: Token,
 +        selection_results: &mut Vec<OsIpcSelectionResult>,
 +    ) {
-+        let (_, message) = self.unfinished_messages.get_mut(&token).unwrap();
++        let Some((_, message)) = self.unfinished_messages.get_mut(&token) else {
++            return;
++        };
 +        let result = message.recv_followup_fragments(libc::MSG_DONTWAIT);
 +        if result.is_ok() && message.missing_fragments_token().is_some() {
 +            return;
 +        }
 +        let (channel_token, message) = self.unfinished_messages.remove(&token).unwrap();
-+        self.deregister(token);
++        deregister(&self.unfinished_poll, token);
 +        if result.is_ok() {
 +            selection_results.push(OsIpcSelectionResult::DataReceived(
 +                self.pollfds[&channel_token].id,
 +                message.into(),
 +            ));
 +        }
-+    }
-+
-+    fn deregister(&self, token: Token) {
-+        self.poll
-+            .registry()
-+            .deregister(&mut SourceFd(&(token.0 as c_int)))
-+            .unwrap();
      }
  }
  
-@@ -1065,8 +1149,94 @@ enum BlockingMode {
++fn deregister(poll: &Poll, token: Token) {
++    poll.registry()
++        .deregister(&mut SourceFd(&(token.0 as c_int)))
++        .unwrap();
++}
++
+ pub enum OsIpcSelectionResult {
+     DataReceived(u64, IpcMessage),
+     ChannelClosed(u64),
+@@ -1065,8 +1186,106 @@ enum BlockingMode {
      Timeout(Duration),
  }
  
@@ -291,6 +338,11 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +        "malformed message",
 +    ))
 +}
++
++/// The memory to reserve at first for a message of several fragments, unless it is shorter. The
++/// buffer then grows with the fragments that arrive. The sender may claim any size, and many
++/// unfinished messages must not use up the address space.
++const MIN_FRAGMENTED_MESSAGE_CAPACITY: usize = 4 * 1024 * 1024;
 +
 +/// A message that may still be missing fragments.
 +struct PartialMessage {
@@ -325,6 +377,13 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +                write_pos + OsIpcSender::fragment_size(*SYSTEM_SENDBUF_SIZE),
 +                self.total_size,
 +            );
++            if end_pos > self.data.capacity() {
++                let capacity = cmp::max(2 * write_pos, MIN_FRAGMENTED_MESSAGE_CAPACITY)
++                    .clamp(end_pos, self.total_size);
++                self.data
++                    .try_reserve_exact(capacity - write_pos)
++                    .map_err(|_| malformed_message())?;
++            }
 +            let result = unsafe {
 +                assert!(end_pos <= self.data.capacity());
 +                self.data.set_len(end_pos);
@@ -375,7 +434,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
      let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
  
      // First fragments begins with a header recording the total data length.
-@@ -1082,6 +1252,8 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
+@@ -1082,6 +1301,8 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
  
          let mut fragment_size: usize = 0;
  
@@ -384,7 +443,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
          let mut bytes_read: usize = 0;
  
          let mut blocking_mode = blocking_mode;
-@@ -1118,9 +1290,7 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
+@@ -1118,9 +1339,7 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
  
              let mut cmsg = UnixCmsg::new(iovec)?;
  
@@ -395,7 +454,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
  
              let cmsg_fds = CMSG_DATA(cmsg.cmsg_buffer) as *const c_int;
              let cmsg_length = cmsg.msghdr.msg_controllen;
-@@ -1144,76 +1314,58 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
+@@ -1144,76 +1363,55 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
                  shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
              }
  
@@ -467,29 +526,26 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 -            main_data_buffer.set_len(write_pos + cmp::max(result, 0) as usize);
 -            result
 -        };
-+        None
-+    } else {
-+        // Extend the buffer to hold the entire message, without initialising the memory.
-+        let missing_size = total_size
-+            .checked_sub(main_data_buffer.len())
-+            .ok_or_else(malformed_message)?;
-+        main_data_buffer
-+            .try_reserve_exact(missing_size)
-+            .map_err(|_| malformed_message())?;
- 
+-
 -        match result.cmp(&0) {
 -            cmp::Ordering::Greater => continue,
 -            cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
 -            cmp::Ordering::Less => return Err(UnixError::last()),
--        }
++        None
++    } else {
++        // A buffer cannot be longer than `isize::MAX`.
++        if total_size < main_data_buffer.len() || total_size > isize::MAX as usize {
++            return Err(malformed_message());
+         }
 -    }
+ 
+-    Ok(IpcMessage::new(
+-        main_data_buffer,
 +        // The initial fragment carries the receive end of a dedicated channel
 +        // through which all the remaining fragments will be coming in.
 +        Some(channels.pop().ok_or_else(malformed_message)?.to_receiver())
 +    };
- 
--    Ok(IpcMessage::new(
--        main_data_buffer,
++
 +    Ok(PartialMessage {
 +        data: main_data_buffer,
 +        total_size,
@@ -510,7 +566,7 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
  }
  
  // https://github.com/servo/ipc-channel/issues/192
-@@ -1443,3 +1595,393 @@ fn excess_descriptors_fail_without_sending_or_retaining_channels() {
+@@ -1443,3 +1641,422 @@ fn excess_descriptors_fail_without_sending_or_retaining_channels() {
      sender.send(b"still open", vec![], vec![]).unwrap();
      assert_eq!(receiver.recv().unwrap().data, b"still open");
  }
@@ -690,6 +746,35 @@ index ca89214f96b3f64f971f4cc29353bcba0c6672bc..caa6ece488274f514a91d043b9edda9b
 +            received(set.select().unwrap()),
 +            [(id, b"12345678".to_vec())]
 +        );
++    }
++
++    #[test]
++    fn a_claimed_size_is_not_reserved() {
++        let (sender, receiver) = channel().unwrap();
++        let mut set = OsIpcReceiverSet::new().unwrap();
++        let id = set.add(receiver).unwrap();
++        // The address space has no room for all of these.
++        let dedicated_senders: Vec<_> = (0..100)
++            .map(|_| {
++                let dedicated_tx = send_first_fragment(&sender, isize::MAX as usize / 2);
++                assert!(matches!(set.try_select(), Err(OsTrySelectError::Empty)));
++                dedicated_tx
++            })
++            .collect();
++        send_bytes(&dedicated_senders[0], &mut [0; 50], None);
++        assert!(matches!(set.try_select(), Err(OsTrySelectError::Empty)));
++        assert_eq!(set.unfinished_messages.len(), 100);
++        for (_, message) in set.unfinished_messages.values() {
++            assert!(message.data.capacity() <= MIN_FRAGMENTED_MESSAGE_CAPACITY);
++        }
++
++        let data: Vec<u8> = (0..20_000_000).map(|i| (i % 251) as u8).collect();
++        let expected = data.clone();
++        let thread = thread::spawn(move || sender.send(&data, vec![], vec![]).unwrap());
++        // The channel may close in time for the same result.
++        let first = set.select().unwrap().into_iter().take(1).collect();
++        assert!(received(first) == [(id, expected)]);
++        thread.join().unwrap();
 +    }
 +
 +    #[test]
