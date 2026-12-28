@@ -1,0 +1,1 @@
+**Unblock IndexedDB upgrades waiting on a cached page.** Check the history entry when an upgrade requests a version change. If the window suspends later, ask the storage queue whether it still needs one of that window’s connections to close. Only discard a document still in the back/forward cache. Active windows and workers keep their normal versionchange and blocked events.

@@ -1,0 +1,264 @@
+Subject: [PATCH] servo: Evict cached windows that block an IndexedDB upgrade
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 5e441dc15290bff1f60ba9af6499aa6e02713399..a356a40d45604a034e3cd62b20b07ce0659b0eab 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2283,6 +2283,9 @@ where
+             ScriptToConstellationMessage::PipelineExited => {
+                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
+             },
++            ScriptToConstellationMessage::EvictInactiveDocument => {
++                self.evict_inactive_document(source_pipeline_id);
++            },
+             ScriptToConstellationMessage::DiscardDocument => {
+                 self.handle_discard_document(webview_id, source_pipeline_id);
+             },
+@@ -4364,7 +4367,7 @@ where
+         storage_key: &StorageKey,
+         client_id: ServiceWorkerClientId,
+     ) {
+-        let Some(mut pipeline) = self
++        let Some(pipeline) = self
+             .pipelines_of_service_worker_clients(storage_key)
+             .find(|pipeline| {
+                 pipeline
+@@ -4384,6 +4387,13 @@ where
+         else {
+             return;
+         };
++        self.evict_inactive_document(pipeline.id);
++    }
++
++    fn evict_inactive_document(&mut self, pipeline_id: PipelineId) {
++        let Some(mut pipeline) = self.pipelines.get(&pipeline_id) else {
++            return;
++        };
+         // Find the document that is in the session history. It can be an ancestor.
+         loop {
+             let Some(browsing_context) = self.browsing_contexts.get(&pipeline.browsing_context_id)
+@@ -4401,7 +4411,7 @@ where
+                 .parent_pipeline_id
+                 .and_then(|parent_id| self.pipelines.get(&parent_id))
+             else {
+-                // The client is fully active.
++                // The document is fully active.
+                 return;
+             };
+             pipeline = parent;
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 48b5cfa45268ba0d484c79f6a86011fa2ecce51a..74925eb0566e6c05ffdc1419dc2610fd152a7768 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -228,6 +228,7 @@ mod from_script {
+                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+                 Self::SetIsPopup => target!("SetIsPopup"),
+                 Self::LogEntry(..) => target!("LogEntry"),
++                Self::EvictInactiveDocument => target!("EvictInactiveDocument"),
+                 Self::DiscardDocument => target!("DiscardDocument"),
+                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
+                 Self::SaveNavigationEntries(..) => target!("SaveNavigationEntries"),
+diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
+index 5ce73934d55cd47d9cc26f07ce25d3f8864d3e36..461aa73fb8d8d2af2215983fb1ce47a3bfab73b2 100644
+--- a/components/script/dom/indexeddb/idbfactory.rs
++++ b/components/script/dom/indexeddb/idbfactory.rs
+@@ -1,7 +1,7 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -12,6 +12,7 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::inheritance::Castable;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::GenericSend;
++use servo_constellation_traits::ScriptToConstellationMessage;
+ use storage_traits::client_storage::{StorageIdentifier, StorageKey, StorageProxyMap, StorageType};
+ use storage_traits::indexeddb::{
+     BackendResult, ConnectionMsg, DatabaseInfo, IndexedDBThreadMsg, SyncOperation,
+@@ -36,7 +37,7 @@ use crate::dom::indexeddb::idbopendbrequest::IDBOpenDBRequest;
+ use crate::dom::indexeddb::key::{convert_value_to_key, map_backend_error_to_dom_error};
+ use crate::dom::indexeddb::{obtain_a_storage_key, storage_key_of};
+ use crate::dom::promise::Promise;
+-use crate::dom::types::IDBTransaction;
++use crate::dom::types::{IDBTransaction, Window};
+ 
+ /// A non-jstraceable string wrapper for use in `HashMapTracedValues`.
+ #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+@@ -137,6 +138,9 @@ impl IDBFactory {
+ 
+         let global = self.global();
+         let response_listener = Trusted::new(self);
++        let window_channel = global
++            .is::<Window>()
++            .then(|| global.script_to_constellation_chan());
+ 
+         let task_source = global
+             .task_manager()
+@@ -148,6 +152,19 @@ impl IDBFactory {
+                 Ok(inner) => inner,
+                 Err(err) => return error!("Error in IndexedDB factory callback {:?}.", err),
+             };
++            // A cached document cannot run the versionchange task, so the upgrade
++            // would wait for it indefinitely. Ask the constellation to check the
++            // history entry before evicting it. Active windows still receive the event.
++            if matches!(
++                response,
++                ConnectionMsg::VersionChange {
++                    version: Some(_),
++                    ..
++                }
++            ) && let Some(channel) = &window_channel
++            {
++                let _ = channel.send(ScriptToConstellationMessage::EvictInactiveDocument);
++            }
+             // Step 5.3: Queue a database task to run these steps:
+             task_source.queue(task!(set_request_result_to_database: move |cx| {
+                 let factory = response_listener.root();
+@@ -420,19 +437,51 @@ impl IDBFactory {
+         Ok(())
+     }
+ 
+-    pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
+-        let global = self.global();
+-        let connections = self.connections.borrow();
+-        if connections.is_empty() {
+-            return;
+-        }
+-        let pending_upgrades = connections
++    fn connection_ids(&self) -> HashMap<String, HashSet<Uuid>> {
++        self.connections
++            .borrow()
+             .iter()
+             .map(|(key, val)| {
+-                let ids: HashSet<Uuid> = val.iter().map(|(k, _v)| *k).collect();
++                let ids = val.iter().map(|(k, _v)| *k).collect();
+                 (key.0.clone(), ids)
+             })
+-            .collect();
++            .collect()
++    }
++
++    /// A window can suspend after receiving versionchange but before closing.
++    /// Ask storage without waiting on the script thread. The constellation
++    /// checks that the window is still cached when it receives the reply.
++    pub(crate) fn check_upgrade_wait(&self) {
++        let connections = self.connection_ids();
++        if connections.is_empty() {
++            return;
++        }
++        let global = self.global();
++        let channel = global.script_to_constellation_chan();
++        let Ok(reply) = GenericCallback::new(move |result| {
++            if let Ok(true) = result {
++                let _ = channel.send(ScriptToConstellationMessage::EvictInactiveDocument);
++            }
++        }) else {
++            return;
++        };
++        let operation = SyncOperation::CheckUpgradeWait {
++            storage_key: storage_key_of(&global),
++            connections,
++            reply,
++        };
++        let _ = global
++            .storage_threads()
++            .send(IndexedDBThreadMsg::Sync(operation));
++    }
++
++    pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
++        let global = self.global();
++        let pending_upgrades = self.connection_ids();
++        if pending_upgrades.is_empty() {
++            return;
++        }
++        let connections = self.connections.borrow();
+         let storage_key = storage_key_of(&global);
+         let Ok(proxy_map) = self.obtain_a_local_storage_bottle_map(&global, storage_key.clone())
+         else {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 2ab288cf639505f5268f921867634646f4a929eb..974fac706e5a1862863ddd2bf33804f791f9690f 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -5177,6 +5177,10 @@ impl Window {
+         // Suspend timer events.
+         self.as_global_scope().suspend();
+ 
++        if let Some(factory) = self.as_global_scope().indexeddb_factory() {
++            factory.check_upgrade_wait();
++        }
++
+         // Set the window proxy to be a cross-origin window. An active document that is no longer
+         // fully active, since an ancestor navigated, keeps its window proxy. So does the last
+         // document of a browsing context that was discarded for one in another group.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index c82012f99549332bc0f8f8c003a902aa249f5db7..c7d8ac13c337e106c4b7403f79c5ff5a555e7151 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1573,6 +1573,8 @@ pub enum ScriptToConstellationMessage {
+     SetIsPopup,
+     /// A log entry, with the top-level browsing context id and thread name
+     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
++    /// Evict this document or its ancestor only if it is in the back/forward cache.
++    EvictInactiveDocument,
+     /// Discard the document.
+     DiscardDocument,
+     /// Discard the browsing context.
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index f87ca4bb6e3103f05593e7aea947c5173f482266..596ad62b69696426dae355f8a26a2054f56c7b0b 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -725,6 +725,13 @@ pub enum SyncOperation {
+         String, // Database
+     ),
+ 
++    /// Does the front upgrade still need any of this suspended window's connections?
++    CheckUpgradeWait {
++        storage_key: StorageKey,
++        connections: HashMap<String, HashSet<Uuid>>,
++        reply: GenericCallback<bool>,
++    },
++
+     /// Abort pending database upgrades
+     AbortPendingUpgrades {
+         pending_upgrades: HashMap<String, HashSet<Uuid>>,
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 48283a68a04247bedd4cff684090a7c49af415ac..933d8bef7a306db1cb7e1e07f288926ce5af8ac0 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -2429,6 +2429,32 @@ impl IndexedDBManager {
+                     proxy_map,
+                 );
+             },
++            SyncOperation::CheckUpgradeWait {
++                storage_key,
++                connections,
++                reply,
++            } => {
++                // The queue owns the wait. A connection may have closed, or the
++                // requesting page may have gone away, since versionchange fired.
++                let blocked = connections.into_iter().any(|(name, ids)| {
++                    let key = IndexedDBDescription {
++                        name,
++                        storage_key: storage_key.clone(),
++                    };
++                    let Some(OpenRequest::Open { wait, .. }) =
++                        self.connection_queues.get(&key).and_then(|q| q.front())
++                    else {
++                        return false;
++                    };
++                    wait.close.intersection(&ids).any(|id| {
++                        self.connections
++                            .get(&key)
++                            .and_then(|open| open.get(id))
++                            .is_some_and(|connection| connection.close_pending.is_none())
++                    })
++                });
++                let _ = reply.send(blocked);
++            },
+             SyncOperation::AbortPendingUpgrades {
+                 pending_upgrades,
+                 storage_key,
