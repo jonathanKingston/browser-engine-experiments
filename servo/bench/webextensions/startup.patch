@@ -1,0 +1,281 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6db4ca9063d66c29770b270f23d9e62886c60681..0947a0d32fb49dd8dc8321aa2ccba531f6321c4c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9030,6 +9030,7 @@ dependencies = [
+  "libc",
+  "log",
+  "mozangle",
++ "mozjs",
+  "ohos-pasteboard",
+  "parking_lot",
+  "rustc-hash 2.1.4",
+@@ -9082,6 +9083,7 @@ dependencies = [
+  "tokio",
+  "tracing",
+  "url",
++ "uuid",
+  "vedro-sql",
+  "vedro-sqlite",
+  "webrender",
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index 7066714b02e02076349b049936198498bb181291..e8979adec3c20bfdb54657e0977ac9535405c981 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -160,6 +160,7 @@ fonts = { workspace = true }
+ http = { workspace = true }
+ image = { workspace = true }
+ ipc-channel = { workspace = true }
++js = { workspace = true }
+ keyboard-types = { workspace = true }
+ layout = { workspace = true }
+ layout_api = { workspace = true }
+@@ -200,6 +201,7 @@ surfman = { workspace = true }
+ tokio = { workspace = true, features = ["sync"] }
+ tracing = { workspace = true, optional = true }
+ url = { workspace = true }
++uuid = { workspace = true }
+ vedro-sql = { workspace = true, optional = true }
+ vedro-sqlite = { workspace = true, optional = true }
+ webgl = { workspace = true, default-features = false, optional = true }
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 26cdb2c89eda74ba234839228bbafa340e68d8f8..a8d9da6fe818d33537c48e894f8353be8e78d636 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1154,6 +1154,16 @@ type DevtoolsMessage = ();
+ pub struct Servo(Rc<ServoInner>);
+ 
+ impl Servo {
++    /// Standalone synthetic startup check. Must run before normal engine initialization.
++    #[doc(hidden)]
++    pub fn check_owned_startup() {
++        assert_eq!(
++            std::env::var("SERVO_TEST_WORKER_OWNER").as_deref(),
++            Ok("reviewed")
++        );
++        worker_owner::check_startup();
++    }
++
+     #[servo_tracing::instrument(name = "Servo::new", skip(builder))]
+     fn new(builder: ServoBuilder) -> Self {
+         // Global configuration options, parsed from the command line.
+diff --git a/components/servo/worker-owner/startup.js b/components/servo/worker-owner/startup.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a046e464daeebc3d6cb1270d7cd316bb8f67125
+--- /dev/null
++++ b/components/servo/worker-owner/startup.js
+@@ -0,0 +1,28 @@
++// Startup-only registration slots. No event injection or client transport.
++const self = globalThis;
++const crypto = Object.freeze({randomUUID: () => "BOOT_UUID"});
++const listeners = new Map();
++function slot(name) {
++  return Object.freeze({addListener(fn) {
++    if (typeof fn !== "function" || listeners.has(name)) throw Error(name);
++    listeners.set(name, fn);
++  }});
++}
++const browser = Object.freeze({runtime: Object.freeze({
++  id: "worker-lifecycle-fixture",
++  onInstalled: slot("install"),
++  onMessage: slot("runtime")
++})});
++self.addEventListener = (name, fn) => {
++  if (name !== "message") throw Error(name);
++  slot("client").addListener(fn);
++};
++
++function checkStartup() {
++  return boot === "BOOT_UUID" && installs === 0 && messages === 0 &&
++    listeners.size === 3 && ["install", "runtime", "client"].every(k => listeners.has(k)) &&
++    ["window", "document", "location", "navigator", "clients", "registration",
++     "fetch", "XMLHttpRequest", "WebSocket", "importScripts", "caches", "indexedDB",
++     "localStorage", "sessionStorage", "Worker", "SharedWorker", "postMessage",
++     "open", "FileReader"].every(k => !(k in self));
++}
+diff --git a/components/servo/worker_owner.rs b/components/servo/worker_owner.rs
+index 34aff6be3e3f223cedb858689592bf12929efb48..690eec77abb2b76f233cf04b95d2c6c207aa90ef 100644
+--- a/components/servo/worker_owner.rs
++++ b/components/servo/worker_owner.rs
+@@ -271,3 +271,7 @@ impl Drop for Owner {
+         eprintln!("OWNER_FIXTURE removed generation=3");
+     }
+ }
++
++#[path = "worker_startup.rs"]
++mod startup;
++pub(super) use startup::check_startup;
+diff --git a/components/servo/worker_startup.rs b/components/servo/worker_startup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..735b438cd1a5f68582bf3b1a42bb21a38665d7b2
+--- /dev/null
++++ b/components/servo/worker_startup.rs
+@@ -0,0 +1,139 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Standalone startup prerequisite. No DOM, resource loader or promise dispatch.
++use std::sync::mpsc::sync_channel;
++use std::thread;
++
++use js::jsapi::OnNewGlobalHookOption;
++use js::jsval::UndefinedValue;
++use js::rooted;
++use js::rust::wrappers2::JS_NewGlobalObject;
++use js::rust::{
++    CompileOptionsWrapper, JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS, evaluate_script,
++};
++use servo_url::ImmutableOrigin;
++use uuid::Uuid;
++
++use super::{PIN, Slot};
++
++struct Launch {
++    principal: ImmutableOrigin,
++    generation: u64,
++    script: &'static [u8],
++}
++
++enum Gate {
++    Allow,
++    Revoke,
++    Disable,
++    Replace,
++}
++
++fn cycle(engine: &JSEngine, slot: &mut Slot, gate: Gate) -> Option<Uuid> {
++    let ticket = slot.reserve().unwrap();
++    let (release, wait) = sync_channel::<Option<Launch>>(0);
++    let (ready, receipt) = sync_channel(0);
++    let (stop, stopped) = sync_channel(0);
++    let handle = engine.handle();
++    let worker = thread::Builder::new()
++        .name("OwnedStartup".into())
++        .stack_size(8 * 1024 * 1024)
++        .spawn(move || {
++            let Some(launch) = wait.recv().unwrap() else {
++                return false;
++            };
++            let mut runtime = Runtime::new(handle);
++            let cx = runtime.cx();
++            let options = RealmOptions::default();
++            // SAFETY: fresh context owned by this thread, static global class and live
++            // realm options. Root the result before any further JS allocation.
++            #[expect(unsafe_code)]
++            let object = unsafe {
++                JS_NewGlobalObject(
++                    cx,
++                    &SIMPLE_GLOBAL_CLASS,
++                    std::ptr::null_mut(),
++                    OnNewGlobalHookOption::FireOnNewGlobalHook,
++                    &*options,
++                )
++            };
++            rooted!(&in(cx) let global = object);
++            assert!(!global.get().is_null());
++            rooted!(&in(cx) let mut result = UndefinedValue());
++            let boot = Uuid::new_v4();
++            let host =
++                include_str!("worker-owner/startup.js").replace("BOOT_UUID", &boot.to_string());
++            for source in [
++                host.as_str(),
++                std::str::from_utf8(launch.script).unwrap(),
++                "checkStartup()",
++            ] {
++                let compile = CompileOptionsWrapper::new(cx, c"owned-startup".to_owned(), 1);
++                evaluate_script(cx, global.handle(), source, result.handle_mut(), compile).unwrap();
++            }
++            assert!(result.get().is_boolean() && result.get().to_boolean());
++            ready
++                .send((launch.principal, launch.generation, boot))
++                .unwrap();
++            stopped.recv().unwrap();
++            true
++        })
++        .unwrap();
++
++    // The owner is the sole mutator and remains synchronous through shutdown.
++    // No script or identity crosses the channel until the final claim succeeds.
++    match gate {
++        Gate::Allow => (),
++        Gate::Revoke => slot.revoke(),
++        Gate::Disable => slot.disable(),
++        Gate::Replace => {
++            slot.remove();
++            slot.install(PIN).unwrap();
++            slot.approve(slot.review().unwrap()).unwrap();
++        },
++    }
++    let launch = slot.claim(ticket).map(|r| Launch {
++        principal: r.principal.clone(),
++        generation: r.generation,
++        script: r.package.script,
++    });
++    assert_eq!(launch.is_some(), matches!(gate, Gate::Allow));
++    release.send(launch).unwrap();
++    if !matches!(gate, Gate::Allow) {
++        assert!(!worker.join().unwrap());
++        assert!(receipt.recv().is_err());
++        return None;
++    }
++    let (principal, generation, boot) = receipt.recv().unwrap();
++    let registration = slot.registration.as_ref().unwrap();
++    assert_eq!(principal, registration.principal);
++    assert_eq!(generation, registration.generation);
++    stop.send(()).unwrap();
++    assert!(worker.join().unwrap());
++    assert!(receipt.recv().is_err());
++    eprintln!("OWNED_START joined generation={generation} boot={boot}");
++    Some(boot)
++}
++
++pub(in crate::servo) fn check_startup() {
++    let engine = JSEngine::init().unwrap();
++    let mut slot = Slot::default();
++    slot.install(PIN).unwrap();
++    slot.approve(slot.review().unwrap()).unwrap();
++    let principal = slot.registration.as_ref().unwrap().principal.clone();
++    let first = cycle(&engine, &mut slot, Gate::Allow).unwrap();
++    let second = cycle(&engine, &mut slot, Gate::Allow).unwrap();
++    assert_ne!(first, second);
++    assert_eq!(slot.registration.as_ref().unwrap().principal, principal);
++    assert_eq!(slot.generation, 1);
++    assert!(cycle(&engine, &mut slot, Gate::Revoke).is_none());
++    assert!(slot.reserve().is_none());
++    slot.approve(slot.review().unwrap()).unwrap();
++    assert!(cycle(&engine, &mut slot, Gate::Replace).is_none());
++    assert!(cycle(&engine, &mut slot, Gate::Disable).is_none());
++    assert!(slot.reserve().is_none());
++    slot.remove();
++    eprintln!("OWNED_START refused revoked stale disabled");
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index 927061e7a4fc9d6b50f0fda546f94ab478f04172..8674716ce549e956dfa505d98504dbe918bc6ebe 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -40,6 +40,24 @@ pub mod platform {
+ 
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ pub fn main() {
++    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-owned-startup"))
++    {
++        if std::env::args_os().count() != 2 ||
++            std::env::var("SERVO_TEST_WORKER_OWNER").as_deref() != Ok("reviewed") ||
++            [
++                "SERVO_TEST_ECHO_PORT",
++                "SERVO_TEST_FIXTURE_ROUTE",
++                "SERVO_TEST_PINNED_PACKAGE",
++            ]
++            .iter()
++            .any(|key| std::env::var_os(key).is_some())
++        {
++            eprintln!("OWNED_START refused");
++            std::process::exit(2);
++        }
++        servo::Servo::check_owned_startup();
++        return;
++    }
+     desktop::cli::main()
+ }
+ 
