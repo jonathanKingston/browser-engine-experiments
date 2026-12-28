@@ -1,6 +1,6 @@
 # Broken data from a page's process
 
-With separate processes, pages send images, fonts, canvases and messages to the browser's own process. A page's process can end at any moment. It can also be taken over, and then it can send anything. Neither should end the browser or stop the other pages. This is a side path of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139): its next part sends long display lists through shared memory, so receiving it has to be safe first.
+With separate processes, pages send images, fonts, canvases and messages to the browser's own process. A page's process can end at any moment. It can also be taken over, and then it can send anything. Neither should end the browser or stop the other pages. This is a side path of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139): its next part [sends long display lists through shared memory](shared-display-lists.md), so receiving it has to be safe first.
 
 [`sealedmemory`](sealed-shared-memory.md) comes first. It keeps a page from making shared memory shorter while the browser reads it. These pending entries follow, in this order:
 
@@ -64,7 +64,7 @@ A local build changed what page processes send, for a frame beside a page on ano
 
 | What the frame sent | Cases | Before the three entries | After |
 |---|---:|---|---|
-| Shared memory grown to 1 TiB, 64 TiB, 128 TiB or 8 EiB after it was filled, for a canvas, image data, an image, a font, an upload, and a page without any | 24 | 14 stop the other page or end the browser | All go on |
+| Shared memory grown to 1 TiB, 64 TiB, 128 TiB or 8 EiB after it was filled, for a canvas, image data, an image, a font, an upload and a display list, and a page without any | 28 | 18 stop the other page or end the browser | All go on |
 | Half of the data, for image data, an image, a font, an upload, a display list, WebGL textures and buffers, and WebGPU | 10 | Image data stops the canvas thread of all pages | See WebGL below. The others go on. |
 | A font or an image with its contents overwritten, all of them or from byte 300 or 20,000 | 6 | All go on | All go on |
 | A message with a size that is too large or too small, without its channel, or that ends or stays halfway | 5 | All stop the other page | All go on |
@@ -76,7 +76,7 @@ A local build changed what page processes send, for a frame beside a page on ano
 **What can still end the browser, or stop something for all pages:**
 
 - **WebGL data of the wrong size.** That needs an entry of its own.
-- **Broken display lists.** WebRender's thread that builds scenes panics on some of them.
+- **Broken display lists.** WebRender's thread that builds scenes panics on [some of them](shared-display-lists.md).
 - **Commands for a canvas that doesn't exist.** The canvas thread panics, judging from the code. It draws the canvases of all pages.
 - **Upload messages whose contents can't be read.** The browser's code for request bodies panics on them, judging from the code, in the thread that receives messages for all pages.
 - **All of the browser's open files.** A page can use them up with handles, in finished or unfinished messages. Then other pages can't open new channels.
