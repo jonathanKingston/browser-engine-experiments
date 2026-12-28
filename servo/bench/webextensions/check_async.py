@@ -59,7 +59,12 @@ try {
 """
 
 
-def probe(browser, server, variant, revoke, control):
+def retained_markers(browser):
+    lines = (browser.profile / "log").read_text(errors="replace").splitlines()
+    return [line.split("RETAINED_START ", 1)[1] for line in lines if "RETAINED_START " in line]
+
+
+def probe(browser, server, variant, revoke, control, stale):
     tab = browser.tab(path="/client")
     require(browser.js(tab, ISOLATED), "page or dedicated worker binding")
     server.enabled.set()
@@ -68,7 +73,11 @@ def probe(browser, server, variant, revoke, control):
     server.enabled.clear()
     if not control:
         deadline = time.monotonic() + 12
-        while time.monotonic() < deadline and len(markers(browser)) < 9:
+        while time.monotonic() < deadline:
+            if stale and len(retained_markers(browser)) >= 2:
+                break
+            if not stale and len(markers(browser)) >= 9:
+                break
             time.sleep(.05)
     lines = markers(browser)
     require(browser.js(tab, """
@@ -80,7 +89,7 @@ def probe(browser, server, variant, revoke, control):
     if control:
         require(not lines and browser.js(tab, ECHO, "ordinary") is True, "ordinary binding")
     else:
-        require(len(lines) == 9, f"unexpected transitions {lines}")
+        require(len(lines) == (7 if stale else 9), f"unexpected transitions {lines}")
         _, registration, worker, warm = lines[0].split()
         cold = lines[4].split()[-1]
         require(all(re.fullmatch("[0-9a-f]{32}", n) for n in (warm, cold))
@@ -102,8 +111,11 @@ def probe(browser, server, variant, revoke, control):
         reply = browser.js(tab, ECHO, "counts")
         second = reply["boot"]
         require(uuid.UUID(second).version == 4 and first != second, "new execution")
-        require(reply == dict(boot=second, installs=0, messages=int(not revoke)), "counts")
-        if revoke:
+        require(reply == dict(boot=second, installs=0, messages=int(not (revoke or stale))), "counts")
+        if stale:
+            require(retained_markers(browser) == [f"response {worker}", f"stale {cold}"],
+                    "stale delivery was not refused")
+        elif revoke:
             transitions += [f"revoked {worker}", f"discarded {cold}"]
         else:
             recovered = value if variant == "cache" else "missing"
@@ -114,17 +126,19 @@ def probe(browser, server, variant, revoke, control):
     require(browser.js(tab, DENIED) and server.refused.is_set(), "disabled")
     require(browser.content_processes(), "no content process")
     require(markers(browser) == lines, "late callback")
-    return dict(package=variant, revoke=revoke, control=control, markers=lines,
+    return dict(package=variant, revoke=revoke, stale=stale, control=control, markers=lines,
                 requests=server.requests, cold=None if control else reply)
 
 
-def check_scheduled_start(browser, result):
+def check_scheduled_start(browser, result, retained):
     # Read only fixture transitions. The task must run once on the cold
     # execution, between the manager's wake request and evaluation receipt.
     lines = (browser.profile / "log").read_text(errors="replace").splitlines()
     observed = []
     for line in lines:
-        if "PINNED_START " in line:
+        if retained and "RETAINED_START " in line:
+            observed.append(line.split("RETAINED_START ", 1)[1])
+        elif "PINNED_START " in line:
             observed.append(line.split("PINNED_START ", 1)[1])
         elif "ECHO_FIXTURE " in line:
             observed.append(line.split("ECHO_FIXTURE ", 1)[1])
@@ -132,6 +146,10 @@ def check_scheduled_start(browser, result):
     if not result["control"]:
         worker = expected[0].split()[2]
         expected.insert(6, f"task {worker}")
+        if retained:
+            expected.insert(6, f"response {worker}")
+        if result["stale"]:
+            expected.append("stale " + result["markers"][4].split()[-1])
     require(observed == expected, f"wrong startup ordering {observed}")
     result["startup_tasks"] = int(not result["control"])
 
@@ -141,10 +159,16 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--install-test-package", required=True, choices=sorted(SCRIPTS))
     parser.add_argument("--expect-scheduled-start", action="store_true")
+    parser.add_argument("--expect-retained-response", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--revoke", action="store_true")
     mode.add_argument("--ordinary-control", action="store_true")
+    mode.add_argument("--stale", action="store_true")
     args = parser.parse_args()
+    os.environ.pop("SERVO_TEST_STALE_DELIVERY", None)
+    if args.stale:
+        os.environ["SERVO_TEST_STALE_DELIVERY"] = "1"
+        args.expect_retained_response = True
     variant = args.install_test_package
     source = package(variant)
     browser_class = runpy.run_path(str(HERE.parent / "webdriver-tabs.py"))["Browser"]
@@ -160,9 +184,9 @@ def main():
             os.environ["SERVO_TEST_PINNED_PACKAGE"] = variant
             browser = browser_class(str(args.binary.absolute()), "multi", server.server_port)
             try:
-                result = probe(browser, server, variant, args.revoke, args.ordinary_control)
-                if args.expect_scheduled_start:
-                    check_scheduled_start(browser, result)
+                result = probe(browser, server, variant, args.revoke, args.ordinary_control, args.stale)
+                if args.expect_scheduled_start or args.expect_retained_response:
+                    check_scheduled_start(browser, result, args.expect_retained_response)
             finally:
                 server.enabled.clear()
                 panics = browser.close()
