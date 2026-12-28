@@ -17,7 +17,12 @@ STAGE = "blankframecanvas"
 TEST_TREE = "22786c54270008ad85651af0e3508bbd7f383b41"
 
 
+ROOT_TREE = "38d38f69db1aa74590d0f93381bc6fb488a30064"
+
+
 class Page(BaseHTTPRequestHandler):
+    root_attribute = False
+
     def do_GET(self):
         if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
             return self.send_error(400)
@@ -25,11 +30,13 @@ class Page(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if self.path not in {f"/fixture/{p}.html" for p in ("match", "denied", "restrict", "omit", "report")}:
-            return self.send_error(404)
-        if self.path in ("/fixture/restrict.html", "/fixture/omit.html", "/fixture/report.html"):
+        controls = {"restrict", "omit", "report"}
+        if self.root_attribute:
+            controls.add("alternate")
+        if self.path in {f"/fixture/{p}.html" for p in controls}:
             self.server.mode = self.path
-        body = b"<!doctype html><html><head><script>globalThis.firstObservation=[typeof realmMarker,typeof Object.prototype.fixtureExpando,typeof onProbe].join(',')</script></head><body>control</body></html>"
+        elif self.path not in ("/fixture/match.html", "/fixture/denied.html"):
+            return self.send_error(404)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -37,8 +44,23 @@ class Page(BaseHTTPRequestHandler):
         if self.path == "/fixture/match.html":
             mode = getattr(self.server, "mode", None)
             self.server.mode = None
+        root = "<html>"
+        first = ""
+        if self.root_attribute:
+            seed = "other" if mode == "/fixture/alternate.html" else "page"
+            root = f"<html data-fixture='{seed}'>"
+            first = (
+                "globalThis.wrapperLeak=typeof document.documentElement.privateOnly;"
+                "document.documentElement.pageOnly=1;"
+                "globalThis.atFirstScript=document.documentElement.dataset.fixture;"
+            )
+        body = (
+            f"<!doctype html>{root}<head><script>{first}"
+            "globalThis.firstObservation=[typeof realmMarker,typeof Object.prototype.fixtureExpando,"
+            "typeof onProbe].join(',')</script></head><body>control</body></html>"
+        ).encode("ascii")
         if mode != "/fixture/omit.html":
-            self.send_header("X-Servo-Test-Fixture", "dom-free")
+            self.send_header("X-Servo-Test-Fixture", "live-root" if self.root_attribute else "dom-free")
         if mode == "/fixture/restrict.html":
             self.send_header("Content-Security-Policy", "script-src 'none'")
         if mode == "/fixture/report.html":
@@ -48,13 +70,17 @@ class Page(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def build(out):
+class RootPage(Page):
+    root_attribute = True
+
+
+def build(out, root_attribute=False):
     """Use the replay's normal lock and source overrides, including its verified JS archive."""
     engine = out / "servo"
     stage, = [s for s in replay.PINS["patches"] if s["name"] == STAGE]
     for name, tree in stage["trees"].items():
         repo = out / name
-        expected = TEST_TREE if name == "servo" else tree
+        expected = (ROOT_TREE if root_attribute else TEST_TREE) if name == "servo" else tree
         if (replay.git(repo, "write-tree") != expected
                 or replay.git(repo, "diff", "--name-only")
                 or replay.git(repo, "ls-files", "--others", "--exclude-standard")):
@@ -86,9 +112,10 @@ def build(out):
     return binary
 
 
-def run(out):
-    binary = build(out)
-    with HTTPServer(("127.0.0.1", 43197), Page) as main, HTTPServer(("127.0.0.1", 43198), Page) as other:
+def run(out, root_attribute=False):
+    binary = build(out, root_attribute)
+    handler = RootPage if root_attribute else Page
+    with HTTPServer(("127.0.0.1", 43197), handler) as main, HTTPServer(("127.0.0.1", 43198), handler) as other:
         for server in (main, other):
             Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -98,9 +125,10 @@ def run(out):
             )
             print(result.stdout)
             result.check_returncode()
-            if "1 passed" not in result.stdout or result.stdout.count("navigation ") != 14:
+            if "1 passed" not in result.stdout or result.stdout.count("navigation ") != (16 if root_attribute else 14):
                 raise RuntimeError("Missing navigation observations")
-            if result.stdout.count("result=Some(1)") != 2 or result.stdout.count("result=None") != 12:
+            counts = tuple(result.stdout.count(f"result={value}") for value in ("Some(1)", "Some(0)", "None"))
+            if counts != ((2, 1, 13) if root_attribute else (2, 0, 12)):
                 raise RuntimeError("Unexpected execution count")
         finally:
             main.shutdown()
@@ -110,4 +138,6 @@ def run(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="dedicated replay with navigation.patch applied")
-    run(parser.parse_args().out.resolve())
+    parser.add_argument("--root-attribute", action="store_true", help="also requires root-attribute.patch")
+    args = parser.parse_args()
+    run(args.out.resolve(), args.root_attribute)

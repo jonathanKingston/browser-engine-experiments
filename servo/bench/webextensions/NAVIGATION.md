@@ -37,3 +37,39 @@ are provided to that realm. The test covers denial, revocation and
 disablement before loading, plus a fresh start following denial. It does
 not establish cancellation of in-flight script, multiprocess behavior,
 browser installation, persistent worlds or WebExtensions API support.
+
+## Optional live root attribute regression
+
+Use a separate disposable replay with `navigation.patch` already applied
+and indexed. From the experiments root run
+
+```sh
+git -C "$out/servo" apply --index "$PWD/servo/bench/webextensions/root-attribute.patch"
+python3 servo/bench/webextensions/check_navigation.py --out "$out" --root-attribute
+```
+
+This changes the fixed package and response opt-in for this replay only.
+It moves the one-shot start to insertion of the document element, before
+the first inline page script. The top-level check binds a pending lease to
+the view and pipeline. The parser checks the active document, origin,
+URL, scripting state and CSP again and keeps the actual root on Servo's
+script thread.
+
+The isolated realm gets a fixture-specific JavaScript wrapper for
+`document.documentElement`. Its only operations read `data-fixture` and
+mark it as `seen`. Each call synchronously reaches the same rooted Servo
+element via an operation and an integer reply. The script thread accepts
+one mark after a read of `page`. Only three known values have codes. No
+JS object, page string, native node or general DOM interface crosses
+threads. The probe checks wrapper identity, an expando and a live reread.
+The first inline page script checks the changed attribute and the absence
+of the fixture expando, global and prototype property. Page code runs after
+the fixture realm has been torn down, so this cannot test a later page
+expando against a still-running fixture.
+
+Expect 16 loads. Two read, mark and read back the attribute. One reads
+`other` twice without changing it. Thirteen have no start or probe attempts,
+including wrong port, disabled, revoked, missing opt-in and CSP cases.
+The test is synchronous and limited to the bundled bytes. It demonstrates
+one shared DOM operation, with no general WebIDL wrapper support or
+cancellation of a script already running.

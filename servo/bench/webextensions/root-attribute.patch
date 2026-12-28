@@ -1,0 +1,481 @@
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 893511554..15a22e216 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -2376,6 +2376,32 @@ fn insert_an_element_at_the_adjusted_insertion_location(
+     if element_in_non_fragment {
+         custom_element_reaction_stack.pop_current_element_queue(cx);
+     }
++
++    #[cfg(feature = "testbinding")]
++    if element_in_non_fragment &&
++        let Some(doc) = adjusted_insertion_location_parent.downcast::<Document>() &&
++        let Some(root) = doc.GetDocumentElement() &&
++        std::ptr::eq(root.upcast::<Node>(), &*node_to_insert) &&
++        doc.url().as_str() == "http://127.0.0.1:43197/fixture/match.html" &&
++        doc.window().is_top_level() && doc.is_fully_active() && doc.scripting_enabled() &&
++        doc.origin().immutable() == &doc.url().origin() &&
++        doc.get_csp_list().as_ref().is_none_or(|list| list.0.is_empty())
++    {
++        use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
++        use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as Value;
++        crate::dom_free_fixture::root_action(doc.window().webview_id(), doc.window().pipeline_id(), |write| {
++            let name = DOMString::from("data-fixture");
++            if write && root.SetAttribute(cx, name.clone(), Value::String(DOMString::from("seen"))).is_err() {
++                return -1;
++            }
++            match root.GetAttribute(name) {
++                Some(value) if value == "page" => 1,
++                Some(value) if value == "other" => 0,
++                Some(value) if value == "seen" => 2,
++                _ => -1,
++            }
++        });
++    }
+ }
+ 
+ /// Insert a node immediately before `sibling`, for foster parenting.
+diff --git a/components/script/dom_free_fixture.rs b/components/script/dom_free_fixture.rs
+index 009c57b3b..0ac843abe 100644
+--- a/components/script/dom_free_fixture.rs
++++ b/components/script/dom_free_fixture.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! One test-only, non-DOM runtime. Only primitive replies cross threads.
++//! One test-only, single-attribute runtime. Only primitive replies cross threads.
+ #![allow(unsafe_code)]
+ #![deny(unsafe_op_in_unsafe_fn)]
+ use crate::engine::handle::try_current_js_engine_handle;
+@@ -24,8 +24,8 @@ use js::{
+         wrappers2::JS_NewGlobalObject,
+     },
+ };
+-use std::sync::mpsc::{Receiver, Sender, channel};
+-use std::thread::{Builder, JoinHandle};
++use std::sync::mpsc::{Sender, channel};
++use std::thread::Builder;
+ use std::{cell::Cell, cell::RefCell, rc::Rc};
+ 
+ use std::sync::atomic::{AtomicUsize, Ordering};
+@@ -123,6 +123,18 @@ impl World {
+             if !ok {
+                 return None;
+             }
++            // The native functions belong only to this non-system realm.
++            {
++                use js::rust::wrappers2::JS_DefineFunction;
++                let mut realm = js::realm::AutoRealm::new_from_handle(cx, obj.handle());
++                let (g, ctx) = realm.global_and_reborrow();
++                if JS_DefineFunction(ctx, g, c"readFixture".as_ptr(), Some(read), 0, 0).is_null()
++                    || JS_DefineFunction(ctx, g, c"markFixture".as_ptr(), Some(mark), 0, 0)
++                        .is_null()
++                {
++                    return None;
++                }
++            }
+             let global = RootedTraceableBox::new(Heap::default());
+             global.set(obj.get());
+             Some(Rc::new(Self {
+@@ -155,104 +167,132 @@ impl World {
+     }
+ }
+ 
+-// No source, page URL, host functions or JS pointers in the command protocol.
+-pub struct Session {
+-    requests: Option<Sender<()>>,
+-    replies: Receiver<i32>,
+-    worker: Option<JoinHandle<bool>>,
++// No JS values, strings or DOM references cross threads. Each request
++// targets one script-thread root during one synchronous parser insertion.
++enum Operation {
++    Read,
++    Mark,
++}
++thread_local! {
++    static PORT: RefCell<Option<Sender<(Operation, Sender<i32>)>>> = const { RefCell::new(None) };
++}
++fn request(op: Operation) -> i32 {
++    let (send, receive) = channel();
++    PORT.with(|slot| {
++        slot.try_borrow().ok()?.as_ref()?.send((op, send)).ok()?;
++        receive.recv().ok()
++    })
++    .unwrap_or(-1)
+ }
++unsafe extern "C" fn read(_: *mut JSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: SpiderMonkey supplies the call frame. Only set an integer return value.
++    unsafe {
++        js::jsapi::CallArgs::from_vp(vp, argc)
++            .rval()
++            .set(js::jsval::Int32Value(request(Operation::Read)))
++    };
++    true
++}
++unsafe extern "C" fn mark(_: *mut JSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: Same call-frame contract as read. No JS argument is inspected.
++    unsafe {
++        js::jsapi::CallArgs::from_vp(vp, argc)
++            .rval()
++            .set(js::jsval::Int32Value(request(Operation::Mark)))
++    };
++    true
++}
++
++fn run_root(mut access: impl FnMut(bool) -> i32) -> Option<i32> {
++    let handle = try_current_js_engine_handle()?;
++    let (send, receive) = channel();
++    let worker = Builder::new()
++        .name("Root attribute fixture".into())
++        .spawn(move || {
++            let host = Rc::new(RefCell::new(Runtime::new(handle)));
++            // SAFETY: Only this thread owns this new runtime. Never replace
++            // callbacks on a Servo script context or use its DOM global.
++            unsafe {
++                let mut rt = host.borrow_mut();
++                let cx = rt.cx().raw_cx();
++                JS_InitDestroyPrincipalsCallback(cx, Some(release));
++                JS_SetSecurityCallbacks(cx, &SECURITY);
++                SetDestroyRealmCallback(cx, Some(collected));
++            }
++            let Some(world) = World::new(&host) else {
++                return None;
++            };
+ 
+-impl Session {
+-    pub fn start() -> Option<(Self, i32)> {
+-        let handle = try_current_js_engine_handle()?;
+-        let (request, incoming) = channel();
+-        let (reply, replies) = channel();
+-        let worker = Builder::new()
+-            .name("DOM-free fixture".into())
+-            .spawn(move || {
+-                let host = Rc::new(RefCell::new(Runtime::new(handle)));
+-                // SAFETY: Only this thread owns this new runtime. Never replace
+-                // callbacks on a Servo script context or use its DOM global.
+-                unsafe {
+-                    let mut rt = host.borrow_mut();
+-                    let cx = rt.cx().raw_cx();
+-                    JS_InitDestroyPrincipalsCallback(cx, Some(release));
+-                    JS_SetSecurityCallbacks(cx, &SECURITY);
+-                    SetDestroyRealmCallback(cx, Some(collected));
++            PORT.with(|p| *p.borrow_mut() = Some(send));
++            let result = (|| {
++                if world.integer(include_str!("dom_free_fixture/wrapper.js")) != Ok(1) {
++                    return None;
+                 }
+-                let Some(world) = World::new(&host) else {
+-                    return false;
+-                };
+                 STARTS.fetch_add(1, Ordering::SeqCst);
+-                let Ok(start) = world.integer(START) else {
+-                    return false;
+-                };
+-                if start != 42 || reply.send(start).is_err() {
+-                    return false;
+-                }
+-                while incoming.recv().is_ok() {
+-                    PROBES.fetch_add(1, Ordering::SeqCst);
+-                    let Ok(n) = world.integer("onProbe()") else {
+-                        return false;
+-                    };
+-                    if reply.send(n).is_err() {
+-                        return false;
+-                    }
++                if world.integer(START) != Ok(42) {
++                    return None;
+                 }
+-                drop(world);
+-                // SAFETY: The sole global root was released on its owning thread.
+-                unsafe { JS_GC(host.borrow_mut().cx().raw_cx(), GCReason::API) };
+-                drop(host);
+-                COLLECTED.get() && RELEASED.get()
+-            })
+-            .ok()?;
+-        let session = Self {
+-            requests: Some(request),
+-            replies,
+-            worker: Some(worker),
++                PROBES.fetch_add(1, Ordering::SeqCst);
++                world.integer("onProbe()").ok()
++            })();
++            PORT.with(|p| p.borrow_mut().take());
++            drop(world);
++            // SAFETY: The global root was released on its owning thread.
++            unsafe { JS_GC(host.borrow_mut().cx().raw_cx(), GCReason::API) };
++            drop(host);
++            if COLLECTED.get() && RELEASED.get() {
++                result
++            } else {
++                None
++            }
++        })
++        .ok()?;
++    // The fixed script reads, optionally marks once, then reads back.
++    let mut transcript = Vec::new();
++    for (op, reply) in receive {
++        let write = matches!(op, Operation::Mark);
++        let code = if write && transcript.as_slice() != [(false, 1)] {
++            -1
++        } else {
++            access(write)
+         };
+-        let start = session.replies.recv().ok()?;
+-        Some((session, start))
++        transcript.push((write, code));
++        let _ = reply.send(code);
+     }
+-
+-    pub fn probe(&self) -> Option<i32> {
+-        self.requests.as_ref()?.send(()).ok()?;
+-        self.replies.recv().ok()
+-    }
+-
+-    pub fn finish(&mut self) -> bool {
+-        self.requests.take();
+-        self.worker
+-            .take()
+-            .is_some_and(|worker| worker.join().unwrap_or(false))
+-    }
+-}
+-
+-impl Drop for Session {
+-    fn drop(&mut self) {
+-        self.finish();
++    match (worker.join().ok()??, transcript.as_slice()) {
++        (1, [(false, 1), (true, 2), (false, 2)]) => Some(1),
++        (0, [(false, 0), (false, 0)]) => Some(0),
++        _ => None,
+     }
+ }
+-
+ // One outstanding navigation across this test process. Only scalar results
+ // cross the boundary. No JS root or page reference escapes its owner.
+-use servo_base::id::WebViewId;
++use servo_base::id::{PipelineId, WebViewId};
+ use std::sync::{Arc, Mutex, Weak};
+ #[derive(Default)]
+ struct State {
+     revoked: bool,
+     result: Option<i32>,
+ }
+-static NEXT: Mutex<Option<(WebViewId, Weak<Mutex<State>>)>> = Mutex::new(None);
++struct Pending {
++    view: WebViewId,
++    pipeline: Option<PipelineId>,
++    state: Weak<Mutex<State>>,
++}
++static NEXT: Mutex<Option<Pending>> = Mutex::new(None);
+ pub struct Lease(Arc<Mutex<State>>);
+ impl Lease {
+     pub fn arm(view: WebViewId) -> Option<Self> {
+         let mut next = NEXT.lock().ok()?;
+-        if next.as_ref().is_some_and(|(_, w)| w.upgrade().is_some()) {
++        if next.as_ref().is_some_and(|p| p.state.upgrade().is_some()) {
+             return None;
+         }
+         let state = Arc::new(Mutex::new(State::default()));
+-        *next = Some((view, Arc::downgrade(&state)));
++        *next = Some(Pending {
++            view,
++            pipeline: None,
++            state: Arc::downgrade(&state),
++        });
+         Some(Self(state))
+     }
+     pub fn result(&self) -> Option<i32> {
+@@ -267,23 +307,34 @@ impl Drop for Lease {
+         }
+     }
+ }
+-pub(crate) fn before_parser(view: WebViewId, permitted: bool) {
++pub(crate) fn before_parser(view: WebViewId, pipeline: PipelineId, permitted: bool) {
++    let Ok(mut next) = NEXT.lock() else { return };
++    let Some(p) = next.as_mut() else { return };
++    if p.view != view {
++        return;
++    }
++    if !permitted || p.pipeline.is_some() {
++        next.take();
++        return;
++    }
++    p.pipeline = Some(pipeline);
++}
++
++// At most one root per navigation. Keep the document and rooted element
++// exclusively on the script thread, and hold the one-shot lease until teardown.
++pub(crate) fn root_action(view: WebViewId, pipeline: PipelineId, access: impl FnMut(bool) -> i32) {
+     let Some(state) = NEXT.lock().ok().and_then(|mut next| {
+-        if next.as_ref()?.0 != view {
++        let pending = next.as_ref()?;
++        if pending.view != view || pending.pipeline != Some(pipeline) {
+             return None;
+         }
+-        next.take()?.1.upgrade()
++        next.take()?.state.upgrade()
+     }) else {
+         return;
+     };
+     let Ok(mut state) = state.lock() else { return };
+-    if !permitted || state.revoked {
++    if state.revoked {
+         return;
+     }
+-    if let Some((mut session, 42)) = Session::start() {
+-        let value = session.probe();
+-        if session.finish() && value == Some(1) {
+-            state.result = value;
+-        }
+-    }
++    state.result = run_root(access);
+ }
+diff --git a/components/script/dom_free_fixture/manifest.json b/components/script/dom_free_fixture/manifest.json
+index 0127dd7a1..af433b9ef 100644
+--- a/components/script/dom_free_fixture/manifest.json
++++ b/components/script/dom_free_fixture/manifest.json
+@@ -1,6 +1,6 @@
+ {
+   "manifest_version": 3,
+-  "name": "DOM-free realm check",
++  "name": "Live root attribute check",
+   "version": "1.0",
+   "content_scripts": [
+     {
+diff --git a/components/script/dom_free_fixture/start.js b/components/script/dom_free_fixture/start.js
+index 465ff056b..638f7fc75 100644
+--- a/components/script/dom_free_fixture/start.js
++++ b/components/script/dom_free_fixture/start.js
+@@ -1,15 +1,21 @@
+ (() => {
+     "use strict";
+-    if (typeof document !== "undefined" || typeof window !== "undefined" ||
+-        typeof fetch !== "undefined" || typeof browser !== "undefined" ||
+-        typeof chrome !== "undefined" || typeof SharedArrayBuffer !== "undefined" ||
+-        typeof pageMarker !== "undefined" || "pageExpando" in Object.prototype ||
+-        "realmMarker" in globalThis) {
++    const root = document.documentElement;
++    if (typeof window !== "undefined" || typeof fetch !== "undefined" ||
++        typeof browser !== "undefined" || typeof chrome !== "undefined" ||
++        typeof SharedArrayBuffer !== "undefined" || "realmMarker" in globalThis ||
++        "pageOnly" in root || "privateOnly" in root || "pageExpando" in Object.prototype)
+         throw new Error("unexpected binding or stale state");
+-    }
++    root.privateOnly = 37;
+     globalThis.realmMarker = 37;
+     Object.prototype.fixtureExpando = 5;
+-    let count = 0;
+-    globalThis.onProbe = () => ++count;
++    const initial = root.getAttribute("data-fixture");
++    if (initial === "page") root.setAttribute("data-fixture", "seen");
++    else if (initial !== "other") throw new Error("unexpected initial value");
++    globalThis.onProbe = () => {
++        const again = document.documentElement;
++        if (again !== root || again.privateOnly !== 37) throw new Error("wrapper lost");
++        return again.getAttribute("data-fixture") === "seen" ? 1 : 0;
++    };
+     return globalThis.realmMarker + ({}).fixtureExpando;
+ })();
+diff --git a/components/script/dom_free_fixture/wrapper.js b/components/script/dom_free_fixture/wrapper.js
+new file mode 100644
+index 000000000..720fb0a31
+--- /dev/null
++++ b/components/script/dom_free_fixture/wrapper.js
+@@ -0,0 +1,24 @@
++// Test only. Bind one wrapper to the parser's current document element.
++// Neither the page nor the fixture receives a raw native object.
++((read, mark) => {
++    "use strict";
++    delete globalThis.readFixture;
++    delete globalThis.markFixture;
++    const root = {
++        getAttribute(name) {
++            if (this !== root || name !== "data-fixture") throw new TypeError();
++            const value = ["other", "page", "seen"][read()];
++            if (!value) throw new Error("unrecognized fixture state");
++            return value;
++        },
++        setAttribute(name, value) {
++            if (this !== root || name !== "data-fixture" || value !== "seen")
++                throw new TypeError();
++            if (mark() !== 2) throw new Error("write denied");
++        },
++    };
++    Object.defineProperty(globalThis, "document", {
++        value: Object.freeze({documentElement: root}),
++    });
++    return 1;
++})(readFixture, markFixture);
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 340795076..672eb6c6d 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -5109,7 +5109,7 @@ impl ScriptThread {
+                 // At this point response policy may not yet be installed on the
+                 // Document. Require the fixture response and reject either CSP header.
+                 let local_response = metadata.headers.as_deref().is_some_and(|headers| {
+-                    headers.get("x-servo-test-fixture").is_some_and(|v| v.as_bytes() == b"dom-free") &&
++                    headers.get("x-servo-test-fixture").is_some_and(|v| v.as_bytes() == b"live-root") &&
+                         !headers.contains_key("content-security-policy") &&
+                         !headers.contains_key("content-security-policy-report-only")
+                 });
+@@ -5121,7 +5121,7 @@ impl ScriptThread {
+                     document.scripting_enabled() &&
+                     document.is_fully_active() &&
+                     document.get_csp_list().as_ref().is_none_or(|list| list.0.is_empty());
+-                crate::dom_free_fixture::before_parser(webview_id, allowed);
++                crate::dom_free_fixture::before_parser(webview_id, incomplete.pipeline_id, allowed);
+             }
+             if is_html_document == IsHTMLDocument::NonHTMLDocument {
+                 ServoParser::parse_xml_document(
+diff --git a/components/servo/tests/loopback_fixture.rs b/components/servo/tests/loopback_fixture.rs
+index 6d8d2ac97..1ae85497d 100644
+--- a/components/servo/tests/loopback_fixture.rs
++++ b/components/servo/tests/loopback_fixture.rs
+@@ -69,6 +69,36 @@ fn granted_navigation_starts_once() {
+             );
+         }
+         let result = view.take_loopback_result_for_test();
++        let expected = match result {
++            Some(1) => "seen",
++            Some(0) => "other",
++            _ => "page",
++        };
++        let value = evaluate_javascript(
++            test,
++            view.clone(),
++            "document.documentElement.dataset.fixture",
++        );
++        assert_eq!(value, Ok(JSValue::String(expected.into())));
++        if !csp {
++            assert_eq!(
++                evaluate_javascript(test, view.clone(), "globalThis.wrapperLeak"),
++                Ok(JSValue::String("undefined".into()))
++            );
++            assert_eq!(
++                evaluate_javascript(test, view.clone(), "typeof document.documentElement.pageOnly"),
++                Ok(JSValue::String("number".into()))
++            );
++            // Captured by the very first inline page script, before load completion.
++            assert_eq!(
++                evaluate_javascript(test, view.clone(), "globalThis.atFirstScript"),
++                Ok(JSValue::String(expected.into()))
++            );
++        }
++        assert_eq!(
++            evaluate_javascript(test, view.clone(), "document.documentElement.privateOnly"),
++            Ok(JSValue::Undefined)
++        );
+         let ran = usize::from(result.is_some());
+         assert_eq!(
+             script::dom_free_fixture::attempts(),
+@@ -120,6 +150,9 @@ fn granted_navigation_starts_once() {
+         assert!(view.arm_loopback_navigation_for_test());
+         assert_eq!(load("match", false), None);
+     }
++    assert_eq!(load("alternate", false), None);
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), Some(0));
+     assert_eq!(load("restrict", false), None);
+     assert!(view.arm_loopback_navigation_for_test());
+     assert_eq!(load("match", true), None);
