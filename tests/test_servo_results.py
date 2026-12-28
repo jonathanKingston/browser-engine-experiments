@@ -375,9 +375,13 @@ class ServoResultsTests(unittest.TestCase):
             stages.append(dict(name=name, trees=trees, files={"servo": diff}))
         out = self.directory / "out"
         out.mkdir()
-        with patch.dict(PINS, patches=stages, **pins), \
-                self.assertRaisesRegex(ValueError, "file:1: leftover conflict marker"):
-            prepare(out, sources)
+        with patch.dict(PINS, patches=stages, **pins):
+            # Retry both at the rejected stage and through the patch that removes the markers.
+            for through in (None, "marked", "resolved"):
+                with self.subTest(through=through):
+                    with self.assertRaisesRegex(ValueError, "file:1: leftover conflict marker"):
+                        prepare(out, sources, through)
+                    self.assertEqual(git(out / "servo", "write-tree"), stages[0]["trees"]["servo"])
 
     def test_resume_with_new_dependency(self):
         repo = self.directory / "sources"
