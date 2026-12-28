@@ -1,0 +1,307 @@
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 58b696db4a8d01b4f0f44e46f56c122e83200cf9..6603240415c70c4efb9a5f18c403fb16ebe6f4f5 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+ use content_security_policy::Violation;
+-use crossbeam_channel::{Sender, at, never, select, unbounded};
++use crossbeam_channel::{Receiver, Sender, at, never, select, unbounded};
+ use fonts::{FontContext, SystemFontServiceProxy};
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+ use net_traits::service_workers::{
+@@ -280,6 +280,50 @@ enum JobStatus {
+     Waiting,
+ }
+ 
++// These are the actual per-execution channels. Preparing them needs no
++// page, registration publisher, origin, pipeline namespace or JS runtime.
++// Until the host is bound, dropping this value closes both ends of each
++// channel. No sender is installed in a global or in the workers map.
++struct PendingExecution {
++    sender: Sender<ServiceWorkerScriptMsg>,
++    receiver: Receiver<ServiceWorkerScriptMsg>,
++    control_sender: Sender<ServiceWorkerControlMsg>,
++    control_receiver: Receiver<ServiceWorkerControlMsg>,
++    context_sender: Sender<ThreadSafeJSContext>,
++    context_receiver: Receiver<ThreadSafeJSContext>,
++    closing: Arc<AtomicBool>,
++}
++
++impl PendingExecution {
++    fn new() -> Self {
++        let (sender, receiver) = unbounded();
++        let (control_sender, control_receiver) = unbounded();
++        let (context_sender, context_receiver) = unbounded();
++        Self {
++            sender,
++            receiver,
++            control_sender,
++            control_receiver,
++            context_sender,
++            context_receiver,
++            closing: Arc::new(AtomicBool::new(false)),
++        }
++    }
++
++    fn cancel(self) {
++        self.closing.store(true, Ordering::SeqCst);
++    }
++}
++
++// Only a web registration can supply this bundle. Keep the manager's
++// storage connectors and view-bound cache creation on this side of the split.
++struct WebWorkerHost {
++    scope: ScopeThings,
++    own_sender: GenericSender<ServiceWorkerMsg>,
++    font_context: Arc<FontContext>,
++    image_cache: Arc<dyn ImageCache>,
++}
++
+ /// A structure managing all registrations and workers for a given origin.
+ pub struct ServiceWorkerManager {
+     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
+@@ -609,6 +653,45 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
++    fn web_worker_host(&self, scope: ScopeThings) -> WebWorkerHost {
++        let image_cache = self.image_cache_factory.create(
++            scope.webview_id,
++            scope.init.pipeline_id,
++            &self.paint_api,
++            Arc::new(SvgFontResolver::new(self.font_context.clone())),
++        );
++        WebWorkerHost {
++            scope,
++            own_sender: self.own_sender.clone(),
++            font_context: self.font_context.clone(),
++            image_cache,
++        }
++    }
++
++    /// Exercise pre-spawn cancellation with no web host. This test-only
++    /// entry point cannot accept a script, return a sender or launch a worker.
++    #[doc(hidden)]
++    pub fn check_unbound_execution() {
++        assert_eq!(
++            std::env::var("SERVO_TEST_WORKER_OWNER").as_deref(),
++            Ok("reviewed")
++        );
++        let pending = PendingExecution::new();
++        let closing = pending.closing.clone();
++        let sender = pending.sender.clone();
++        let control = pending.control_sender.clone();
++        let context = pending.context_receiver.clone();
++        assert!(!closing.load(Ordering::SeqCst));
++        pending.cancel();
++        assert!(closing.load(Ordering::SeqCst));
++        assert!(sender.send(ServiceWorkerScriptMsg::WakeUp).is_err());
++        assert!(control.send(ServiceWorkerControlMsg::Exit).is_err());
++        assert!(matches!(
++            context.try_recv(),
++            Err(crossbeam_channel::TryRecvError::Disconnected)
++        ));
++    }
++
+     fn wake_echo(&mut self, id: ServiceWorkerId, messages: Vec<ServiceWorkerScriptMsg>) {
+         let worker = &self.workers[&id];
+         let Some(registration) = self.registrations.get(&worker.info.scope_url) else {
+@@ -619,13 +702,8 @@ impl ServiceWorkerManager {
+         {
+             return;
+         }
+-        let scope = worker.scope_things.clone();
+-        let cache = self.image_cache_factory.create(
+-            scope.webview_id,
+-            scope.init.pipeline_id,
+-            &self.paint_api,
+-            Arc::new(SvgFontResolver::new(self.font_context.clone())),
+-        );
++        let pending = PendingExecution::new();
++        let host = self.web_worker_host(worker.scope_things.clone());
+         let mut messages = messages;
+         let generation = Arc::new(AtomicBool::new(false));
+         if worker.fixture_registration == Some(registration.id) {
+@@ -645,10 +723,8 @@ impl ServiceWorkerManager {
+         let mut next = update_serviceworker(
+             self.registration_info(registration),
+             worker.worker_type,
+-            self.own_sender.clone(),
+-            scope,
+-            self.font_context.clone(),
+-            cache,
++            pending,
++            host,
+             None,
+             Some((worker.info.clone(), worker.scripts.clone(), generation)),
+         );
+@@ -2087,12 +2163,8 @@ impl ServiceWorkerManager {
+             .storage_threads
+             .set_cache_storage_connector(self.cache_storage_connector.clone());
+ 
+-        let image_cache = self.image_cache_factory.create(
+-            scope_things.webview_id,
+-            scope_things.init.pipeline_id,
+-            &self.paint_api,
+-            Arc::new(SvgFontResolver::new(self.font_context.clone())),
+-        );
++        let pending = PendingExecution::new();
++        let host = self.web_worker_host(scope_things);
+ 
+         // Very roughly steps 5 to 15.
+         // TODO: implement all steps precisely.
+@@ -2100,16 +2172,7 @@ impl ServiceWorkerManager {
+         // only gets it once they have been.
+         let mut info = self.registration_info(registration);
+         info.update_via_cache = job.update_via_cache.unwrap_or(info.update_via_cache);
+-        let worker = update_serviceworker(
+-            info,
+-            worker_type,
+-            self.own_sender.clone(),
+-            scope_things,
+-            self.font_context.clone(),
+-            image_cache,
+-            previous_scripts,
+-            None,
+-        );
++        let worker = update_serviceworker(info, worker_type, pending, host, previous_scripts, None);
+         let worker_id = worker.info.id;
+         self.workers.insert(worker_id, worker);
+ 
+@@ -2263,19 +2326,30 @@ fn send_to_client(client: &ServiceWorkerClient, result: ServiceWorkerAlgorithmRe
+ }
+ 
+ /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
+-#[expect(clippy::too_many_arguments)]
+ fn update_serviceworker(
+     registration: ServiceWorkerRegistrationInfo,
+     worker_type: ServiceWorkerType,
+-    own_sender: GenericSender<ServiceWorkerMsg>,
+-    mut scope_things: ScopeThings,
+-    font_context: Arc<FontContext>,
+-    image_cache: Arc<dyn ImageCache>,
++    pending: PendingExecution,
++    host: WebWorkerHost,
+     previous_scripts: Option<Arc<ScriptResourceMap>>,
+     installed: Option<(ServiceWorkerInfo, Arc<ScriptResourceMap>, Arc<AtomicBool>)>,
+ ) -> ServiceWorker {
++    let WebWorkerHost {
++        scope: mut scope_things,
++        own_sender,
++        font_context,
++        image_cache,
++    } = host;
++    let PendingExecution {
++        sender,
++        receiver,
++        control_sender,
++        control_receiver,
++        context_sender,
++        context_receiver,
++        closing,
++    } = pending;
+     let scope_things_for_update = scope_things.clone();
+-    let (sender, receiver) = unbounded();
+     #[cfg(feature = "devtools")]
+     let devtools_receiver = {
+         use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg};
+@@ -2328,10 +2402,6 @@ fn update_serviceworker(
+             )
+         });
+ 
+-    let (control_sender, control_receiver) = unbounded();
+-    let (context_sender, context_receiver) = unbounded();
+-    let closing = Arc::new(AtomicBool::new(false));
+-
+     let execution = generation.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+     let join_handle = ServiceWorkerGlobalScope::run_serviceworker_scope(
+         registration,
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index a8d9da6fe818d33537c48e894f8353be8e78d636..b6e06a008b1c89c1f380abfcf08f43f29c5d93e0 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1154,6 +1154,16 @@ type DevtoolsMessage = ();
+ pub struct Servo(Rc<ServoInner>);
+ 
+ impl Servo {
++    /// Standalone pre-spawn cancellation check. No engine or JS initialization.
++    #[doc(hidden)]
++    pub fn check_worker_manager_boundary() {
++        assert_eq!(
++            std::env::var("SERVO_TEST_WORKER_OWNER").as_deref(),
++            Ok("reviewed")
++        );
++        worker_owner::check_manager_boundary();
++    }
++
+     /// Standalone synthetic startup check. Must run before normal engine initialization.
+     #[doc(hidden)]
+     pub fn check_owned_startup() {
+diff --git a/components/servo/worker_owner.rs b/components/servo/worker_owner.rs
+index 690eec77abb2b76f233cf04b95d2c6c207aa90ef..fdfb6a7ed12c9d0c98c2d5b5d0e87308dac43f41 100644
+--- a/components/servo/worker_owner.rs
++++ b/components/servo/worker_owner.rs
+@@ -275,3 +275,32 @@ impl Drop for Owner {
+ #[path = "worker_startup.rs"]
+ mod startup;
+ pub(super) use startup::check_startup;
++
++// The owner can reserve and cancel before a global exists. Even the
++// authorized case must stop here: the only spawn function takes WebWorkerHost.
++pub(super) fn check_manager_boundary() {
++    let mut slot = Slot::default();
++    slot.install(PIN).unwrap();
++    assert!(slot.reserve().is_none());
++    slot.approve(slot.review().unwrap()).unwrap();
++    let revoked = slot.reserve().unwrap();
++    slot.revoke();
++    assert!(slot.claim(revoked).is_none());
++    slot.approve(slot.review().unwrap()).unwrap();
++    let stale = slot.reserve().unwrap();
++    slot.remove();
++    slot.install(PIN).unwrap();
++    slot.approve(slot.review().unwrap()).unwrap();
++    let current = slot.reserve().unwrap();
++    assert!(slot.claim(stale).is_none());
++    let registration = slot.claim(current).unwrap();
++    assert!(registration.package == PIN && registration.generation == 2);
++    assert!(StorageKey::new(registration.principal.clone()).is_none());
++    script::ServiceWorkerManager::check_unbound_execution();
++    slot.disable();
++    assert!(slot.reserve().is_none());
++    slot.remove();
++    assert!(slot.review().is_none());
++    eprintln!("OWNER_MANAGER denied=unapproved,revoked,stale,disabled removed=true");
++    eprintln!("OWNER_MANAGER authorized=cancelled-before-spawn channels=closed");
++}
+diff --git a/ports/servoshell/lib.rs b/ports/servoshell/lib.rs
+index 8674716ce549e956dfa505d98504dbe918bc6ebe..44f0ed697dffd82a8091bea0aecd2a7373a63082 100644
+--- a/ports/servoshell/lib.rs
++++ b/ports/servoshell/lib.rs
+@@ -40,8 +40,9 @@ pub mod platform {
+ 
+ #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+ pub fn main() {
+-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-owned-startup"))
+-    {
++    let command = std::env::args_os().nth(1);
++    let manager_check = command.as_deref() == Some(std::ffi::OsStr::new("--check-owner-manager"));
++    if manager_check || command.as_deref() == Some(std::ffi::OsStr::new("--check-owned-startup")) {
+         if std::env::args_os().count() != 2 ||
+             std::env::var("SERVO_TEST_WORKER_OWNER").as_deref() != Ok("reviewed") ||
+             [
+@@ -55,7 +56,11 @@ pub fn main() {
+             eprintln!("OWNED_START refused");
+             std::process::exit(2);
+         }
+-        servo::Servo::check_owned_startup();
++        if manager_check {
++            servo::Servo::check_worker_manager_boundary();
++        } else {
++            servo::Servo::check_owned_startup();
++        }
+         return;
+     }
+     desktop::cli::main()

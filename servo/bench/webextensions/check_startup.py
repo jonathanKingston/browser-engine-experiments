@@ -25,7 +25,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--reviewed-binary-sha256", required=True)
+    parser.add_argument("--manager-only", action="store_true",
+                        help="Check pre-spawn cancellation without launching JS or a WebView")
     args = parser.parse_args()
+    command = "--check-owner-manager" if args.manager_only else "--check-owned-startup"
     binary = args.binary.resolve(strict=True)
     require(digest(binary) == args.reviewed_binary_sha256, "unexpected executable")
     fixture = binary.parents[2] / "components/servo/worker-owner"
@@ -42,12 +45,18 @@ def main():
             if conflict:
                 env[conflict] = "1"
             result = subprocess.run(
-                [binary, "--check-owned-startup", *extra], env=env, cwd=home,
+                [binary, command, *extra], env=env, cwd=home,
                 capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
         lines = result.stderr.splitlines()
         if mode != "reviewed" or conflict or extra:
             require(result.returncode == 2 and lines == ["OWNED_START refused"], "gate")
             return
+        if args.manager_only:
+            require(result.returncode == 0 and not result.stdout and lines == [
+                "OWNER_MANAGER denied=unapproved,revoked,stale,disabled removed=true",
+                "OWNER_MANAGER authorized=cancelled-before-spawn channels=closed",
+            ], "manager cancellation")
+            return lines
         require(result.returncode == 0 and len(lines) == 3, f"startup exit {result.returncode}")
         require(lines[-1] == "OWNED_START refused revoked stale disabled", "held starts")
         boots = []
@@ -63,6 +72,10 @@ def main():
     for key in ("SERVO_TEST_ECHO_PORT", "SERVO_TEST_FIXTURE_ROUTE", "SERVO_TEST_PINNED_PACKAGE"):
         run("reviewed", conflict=key)
     runs = [run("reviewed") for _ in range(3)]
+    if args.manager_only:
+        print(json.dumps(dict(sha256=args.reviewed_binary_sha256, gate_refusals=6,
+                              cancellations=len(runs), checks=runs[0])))
+        return
     require(len({boot for pair in runs for boot in pair}) == 6, "repeated execution")
     print(json.dumps(dict(sha256=args.reviewed_binary_sha256, gate_refusals=6,
                           generation=1, joined=runs, denied=["revoked", "stale", "disabled"])))
