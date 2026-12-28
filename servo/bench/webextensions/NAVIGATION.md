@@ -73,3 +73,33 @@ including wrong port, disabled, revoked, missing opt-in and CSP cases.
 The test is synchronous and limited to the bundled bytes. It demonstrates
 one shared DOM operation, with no general WebIDL wrapper support or
 cancellation of a script already running.
+
+## Optional manifest API regression
+
+Use a dedicated stage 3211 replay with only `navigation.patch` applied
+and indexed. The manifest and root-attribute patches are alternative
+experiments. From the experiments root run
+
+```sh
+git -C "$out/servo" apply --index "$PWD/servo/bench/webextensions/manifest.patch"
+python3 servo/bench/webextensions/check_navigation.py --out "$out" --manifest
+```
+
+The test WebView accepts two byte-exact manifests with different names
+and versions and one shared script. Registration copies the selected
+manifest. An authorized one-shot lease carries that snapshot into a fresh
+isolated realm on its own thread. Each call to `chrome.runtime.getManifest()`
+parses the snapshot into a new object in that realm. There is no lookup by
+caller-provided extension ID. The test checks nested content script fields,
+mutates the returned name and match list, then checks a second read.
+The first inline page script and the host's post-load page checks both
+require the binding to be absent. The enforced CSP control blocks inline
+script and checks absence after load.
+
+Expect 17 navigations. Four authorized loads return package markers
+1, 1, 2, 1 with eight native reads. The other 13 have no starts, probes
+or reads, including a replacement before fresh consent. The markers
+identify the observed name and version in this test only. They are not
+extension IDs. This covers a synchronous content-script method on two
+fixed packages. It does not test workers, concurrent extensions, a
+general manifest parser, localization or a browser installation flow.

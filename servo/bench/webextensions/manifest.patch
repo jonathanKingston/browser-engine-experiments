@@ -1,0 +1,291 @@
+diff --git a/components/script/dom_free_fixture.rs b/components/script/dom_free_fixture.rs
+index 009c57b3b..5bb11afe7 100644
+--- a/components/script/dom_free_fixture.rs
++++ b/components/script/dom_free_fixture.rs
+@@ -37,6 +37,37 @@ pub fn attempts() -> (usize, usize) {
+     (STARTS.load(Ordering::SeqCst), PROBES.load(Ordering::SeqCst))
+ }
+ 
++pub const ALTERNATE: &[u8] = include_bytes!("dom_free_fixture/alternate.json");
++
++// Each new runtime owns one fixture realm on one fresh thread. The immutable
++// registration is dropped with the thread. No page runtime installs this binding.
++thread_local! {
++    static REGISTERED: std::cell::OnceCell<Arc<[u16]>> = const { std::cell::OnceCell::new() };
++}
++static READS: AtomicUsize = AtomicUsize::new(0);
++pub fn manifest_reads() -> usize {
++    READS.load(Ordering::SeqCst)
++}
++
++unsafe extern "C" fn get_manifest(cx: *mut JSContext, argc: u32, vp: *mut JSVal) -> bool {
++    REGISTERED
++        .try_with(|slot| {
++            let Some(json) = slot.get() else { return false };
++            let Ok(len) = u32::try_from(json.len()) else {
++                return false;
++            };
++            READS.fetch_add(1, Ordering::SeqCst);
++            // SAFETY: SpiderMonkey provides the rooted return slot on this thread.
++            // The UTF-16 buffer stays live through parsing. Every call creates a
++            // new object in the caller's isolated realm without evaluating source.
++            unsafe {
++                let args = js::jsapi::CallArgs::from_vp(vp, argc);
++                js::jsapi::JS_ParseJSON(cx, json.as_ptr(), len, args.rval())
++            }
++        })
++        .unwrap_or(false)
++}
++
+ pub const START: &str = include_str!("dom_free_fixture/start.js");
+ pub const MANIFEST: &[u8] = include_bytes!("dom_free_fixture/manifest.json");
+ thread_local! {
+@@ -123,6 +154,22 @@ impl World {
+             if !ok {
+                 return None;
+             }
++            {
++                let mut realm = js::realm::AutoRealm::new_from_handle(cx, obj.handle());
++                let (g, ctx) = realm.global_and_reborrow();
++                if js::rust::wrappers2::JS_DefineFunction(
++                    ctx,
++                    g,
++                    c"getManifest".as_ptr(),
++                    Some(get_manifest),
++                    0,
++                    0,
++                )
++                .is_null()
++                {
++                    return None;
++                }
++            }
+             let global = RootedTraceableBox::new(Heap::default());
+             global.set(obj.get());
+             Some(Rc::new(Self {
+@@ -163,7 +210,7 @@ pub struct Session {
+ }
+ 
+ impl Session {
+-    pub fn start() -> Option<(Self, i32)> {
++    fn start(manifest: Arc<[u16]>) -> Option<(Self, i32)> {
+         let handle = try_current_js_engine_handle()?;
+         let (request, incoming) = channel();
+         let (reply, replies) = channel();
+@@ -183,6 +230,9 @@ impl Session {
+                 let Some(world) = World::new(&host) else {
+                     return false;
+                 };
++                if REGISTERED.with(|slot| slot.set(manifest)).is_err() ||
++                    world.integer("globalThis.chrome = {runtime: {getManifest}}; delete globalThis.getManifest; 1") != Ok(1)
++                { return false; }
+                 STARTS.fetch_add(1, Ordering::SeqCst);
+                 let Ok(start) = world.integer(START) else {
+                     return false;
+@@ -238,20 +288,24 @@ impl Drop for Session {
+ // cross the boundary. No JS root or page reference escapes its owner.
+ use servo_base::id::WebViewId;
+ use std::sync::{Arc, Mutex, Weak};
+-#[derive(Default)]
+ struct State {
++    manifest: Arc<[u16]>,
+     revoked: bool,
+     result: Option<i32>,
+ }
+ static NEXT: Mutex<Option<(WebViewId, Weak<Mutex<State>>)>> = Mutex::new(None);
+ pub struct Lease(Arc<Mutex<State>>);
+ impl Lease {
+-    pub fn arm(view: WebViewId) -> Option<Self> {
++    pub fn arm(view: WebViewId, manifest: Arc<[u16]>) -> Option<Self> {
+         let mut next = NEXT.lock().ok()?;
+         if next.as_ref().is_some_and(|(_, w)| w.upgrade().is_some()) {
+             return None;
+         }
+-        let state = Arc::new(Mutex::new(State::default()));
++        let state = Arc::new(Mutex::new(State {
++            manifest,
++            revoked: false,
++            result: None,
++        }));
+         *next = Some((view, Arc::downgrade(&state)));
+         Some(Self(state))
+     }
+@@ -280,9 +334,9 @@ pub(crate) fn before_parser(view: WebViewId, permitted: bool) {
+     if !permitted || state.revoked {
+         return;
+     }
+-    if let Some((mut session, 42)) = Session::start() {
++    if let Some((mut session, 42)) = Session::start(state.manifest.clone()) {
+         let value = session.probe();
+-        if session.finish() && value == Some(1) {
++        if session.finish() && matches!(value, Some(1 | 2)) {
+             state.result = value;
+         }
+     }
+diff --git a/components/script/dom_free_fixture/alternate.json b/components/script/dom_free_fixture/alternate.json
+new file mode 100644
+index 000000000..7288ec801
+--- /dev/null
++++ b/components/script/dom_free_fixture/alternate.json
+@@ -0,0 +1,16 @@
++{
++  "manifest_version": 3,
++  "name": "Alternate registration",
++  "version": "2.0",
++  "content_scripts": [
++    {
++      "matches": [
++        "http://127.0.0.1:43197/fixture/match.html"
++      ],
++      "run_at": "document_start",
++      "js": [
++        "start.js"
++      ]
++    }
++  ]
++}
+diff --git a/components/script/dom_free_fixture/start.js b/components/script/dom_free_fixture/start.js
+index 465ff056b..08a4c8797 100644
+--- a/components/script/dom_free_fixture/start.js
++++ b/components/script/dom_free_fixture/start.js
+@@ -2,14 +2,29 @@
+     "use strict";
+     if (typeof document !== "undefined" || typeof window !== "undefined" ||
+         typeof fetch !== "undefined" || typeof browser !== "undefined" ||
+-        typeof chrome !== "undefined" || typeof SharedArrayBuffer !== "undefined" ||
++        typeof chrome.runtime.getManifest !== "function" || typeof getManifest !== "undefined" || typeof SharedArrayBuffer !== "undefined" ||
+         typeof pageMarker !== "undefined" || "pageExpando" in Object.prototype ||
+         "realmMarker" in globalThis) {
+         throw new Error("unexpected binding or stale state");
+     }
+     globalThis.realmMarker = 37;
+     Object.prototype.fixtureExpando = 5;
+-    let count = 0;
+-    globalThis.onProbe = () => ++count;
++    const first = chrome.runtime.getManifest();
++    const identity = first.name === "DOM-free realm check" && first.version === "1.0" ? 1 :
++        first.name === "Alternate registration" && first.version === "2.0" ? 2 : 0;
++    const match = "http://127.0.0.1:43197/fixture/match.html";
++    if (!identity || first.manifest_version !== 3 ||
++        first.content_scripts[0].run_at !== "document_start" ||
++        first.content_scripts[0].matches[0] !== match || first.content_scripts[0].js[0] !== "start.js")
++        throw new Error("unexpected package");
++    const name = first.name;
++    first.name = "local change";
++    first.content_scripts[0].matches[0] = "local change";
++    globalThis.onProbe = () => {
++        const again = chrome.runtime.getManifest();
++        if (again === first || again.name !== name || again.content_scripts[0].matches[0] !== match)
++            throw new Error("manifest mutation escaped the caller");
++        return identity;
++    };
+     return globalThis.realmMarker + ({}).fixtureExpando;
+ })();
+diff --git a/components/servo/loopback_fixture.rs b/components/servo/loopback_fixture.rs
+index 77506bcac..b5fc1e25f 100644
+--- a/components/servo/loopback_fixture.rs
++++ b/components/servo/loopback_fixture.rs
+@@ -40,6 +40,7 @@ pub enum FixtureError {
+ pub(crate) struct FixtureSlot {
+     state: Option<FixtureState>,
+     navigation: Option<Lease>,
++    manifest: Option<std::sync::Arc<[u16]>>,
+ }
+ 
+ impl FixtureSlot {
+@@ -47,9 +48,13 @@ impl FixtureSlot {
+         if self.state.is_some() {
+             return Err(FixtureError::AlreadyRegistered);
+         }
+-        if manifest != dom_free_fixture::MANIFEST || script != dom_free_fixture::START.as_bytes() {
++        if (manifest != dom_free_fixture::MANIFEST && manifest != dom_free_fixture::ALTERNATE)
++            || script != dom_free_fixture::START.as_bytes()
++        {
+             return Err(FixtureError::PackageMismatch);
+         }
++        let text = std::str::from_utf8(manifest).map_err(|_| FixtureError::PackageMismatch)?;
++        self.manifest = Some(text.encode_utf16().collect());
+         self.state = Some(FixtureState::Registered);
+         Ok(())
+     }
+@@ -61,7 +66,7 @@ impl FixtureSlot {
+             _ => {
+                 self.state = Some(FixtureState::GrantedAwaitingWorld);
+                 Ok(())
+-            }
++            },
+         }
+     }
+ 
+@@ -69,7 +74,10 @@ impl FixtureSlot {
+         if self.state() != FixtureState::GrantedAwaitingWorld || self.navigation.is_some() {
+             return false;
+         }
+-        self.navigation = Lease::arm(view);
++        let Some(manifest) = self.manifest.clone() else {
++            return false;
++        };
++        self.navigation = Lease::arm(view, manifest);
+         self.navigation.is_some()
+     }
+ 
+diff --git a/components/servo/tests/loopback_fixture.rs b/components/servo/tests/loopback_fixture.rs
+index 6d8d2ac97..adaa67484 100644
+--- a/components/servo/tests/loopback_fixture.rs
++++ b/components/servo/tests/loopback_fixture.rs
+@@ -16,6 +16,7 @@ fn check_unmodified_page(test: &ServoTest, view: &WebView) {
+         Ok(JSValue::String("control".into()))
+     );
+     for expression in [
++        "globalThis.getManifest",
+         "globalThis.realmMarker",
+         "globalThis.fixtureScript",
+         "Object.prototype.fixtureExpando",
+@@ -53,6 +54,7 @@ fn granted_navigation_starts_once() {
+         } else {
+             Url::parse(&format!("http://127.0.0.1:43197/fixture/{path}.html")).unwrap()
+         };
++        let reads = script::dom_free_fixture::manifest_reads();
+         let before = script::dom_free_fixture::attempts();
+         view.load(url.clone());
+         test.spin(|| !observer.load_status_changed.get());
+@@ -74,6 +76,7 @@ fn granted_navigation_starts_once() {
+             script::dom_free_fixture::attempts(),
+             (before.0 + ran, before.1 + ran)
+         );
++        assert_eq!(script::dom_free_fixture::manifest_reads(), reads + 2 * ran);
+         println!("navigation {path} CSP={csp} page={observation:?} result={result:?}");
+         result
+     };
+@@ -93,6 +96,10 @@ fn granted_navigation_starts_once() {
+         view.register_loopback_fixture(&m, b""),
+         Err(FixtureError::PackageMismatch)
+     );
++    assert_eq!(
++        view.register_loopback_fixture(b"{}", &s),
++        Err(FixtureError::PackageMismatch)
++    );
+     view.register_loopback_fixture(&m, &s).unwrap();
+     assert_eq!(view.loopback_fixture_state(), FixtureState::Registered);
+     assert_eq!(
+@@ -134,4 +141,20 @@ fn granted_navigation_starts_once() {
+     );
+     view.remove_loopback_fixture();
+     assert_eq!(view.loopback_fixture_state(), FixtureState::Absent);
++
++    let mut other = std::fs::read(dir.join("alternate.json")).unwrap();
++    view.register_loopback_fixture(&other, &s).unwrap();
++    other.fill(0);
++    assert!(!view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), None);
++    view.grant_loopback_fixture(grant).unwrap();
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), Some(2));
++    view.remove_loopback_fixture();
++    view.register_loopback_fixture(&m, &s).unwrap();
++    view.grant_loopback_fixture(grant).unwrap();
++    assert!(view.arm_loopback_navigation_for_test());
++    assert_eq!(load("match", false), Some(1));
++    view.remove_loopback_fixture();
++    assert_eq!(script::dom_free_fixture::manifest_reads(), 8);
+ }

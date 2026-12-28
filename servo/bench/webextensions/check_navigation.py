@@ -20,8 +20,12 @@ TEST_TREE = "22786c54270008ad85651af0e3508bbd7f383b41"
 ROOT_TREE = "38d38f69db1aa74590d0f93381bc6fb488a30064"
 
 
+MANIFEST_TREE = "f7fda0a8c96e4304c4737d735dbc2c75573639c7"
+
+
 class Page(BaseHTTPRequestHandler):
     root_attribute = False
+    manifest = False
 
     def do_GET(self):
         if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
@@ -54,6 +58,12 @@ class Page(BaseHTTPRequestHandler):
                 "document.documentElement.pageOnly=1;"
                 "globalThis.atFirstScript=document.documentElement.dataset.fixture;"
             )
+        if self.manifest:
+            first = (
+                "if (typeof globalThis.chrome?.runtime?.getManifest !== 'undefined' || "
+                "typeof globalThis.browser?.runtime?.getManifest !== 'undefined' || "
+                "typeof globalThis.getManifest !== 'undefined') throw new Error('page binding');"
+            )
         body = (
             f"<!doctype html>{root}<head><script>{first}"
             "globalThis.firstObservation=[typeof realmMarker,typeof Object.prototype.fixtureExpando,"
@@ -74,13 +84,20 @@ class RootPage(Page):
     root_attribute = True
 
 
-def build(out, root_attribute=False):
+class ManifestPage(Page):
+    manifest = True
+
+
+def build(out, root_attribute=False, manifest=False):
     """Use the replay's normal lock and source overrides, including its verified JS archive."""
+    if root_attribute and manifest:
+        raise ValueError("The two overlays require separate replays")
+    test_tree = MANIFEST_TREE if manifest else ROOT_TREE if root_attribute else TEST_TREE
     engine = out / "servo"
     stage, = [s for s in replay.PINS["patches"] if s["name"] == STAGE]
     for name, tree in stage["trees"].items():
         repo = out / name
-        expected = (ROOT_TREE if root_attribute else TEST_TREE) if name == "servo" else tree
+        expected = test_tree if name == "servo" else tree
         if (replay.git(repo, "write-tree") != expected
                 or replay.git(repo, "diff", "--name-only")
                 or replay.git(repo, "ls-files", "--others", "--exclude-standard")):
@@ -112,9 +129,9 @@ def build(out, root_attribute=False):
     return binary
 
 
-def run(out, root_attribute=False):
-    binary = build(out, root_attribute)
-    handler = RootPage if root_attribute else Page
+def run(out, root_attribute=False, manifest=False):
+    binary = build(out, root_attribute, manifest)
+    handler = ManifestPage if manifest else RootPage if root_attribute else Page
     with HTTPServer(("127.0.0.1", 43197), handler) as main, HTTPServer(("127.0.0.1", 43198), handler) as other:
         for server in (main, other):
             Thread(target=server.serve_forever, daemon=True).start()
@@ -125,10 +142,11 @@ def run(out, root_attribute=False):
             )
             print(result.stdout)
             result.check_returncode()
-            if "1 passed" not in result.stdout or result.stdout.count("navigation ") != (16 if root_attribute else 14):
+            expected = (3, 0, 1, 13) if manifest else (2, 1, 0, 13) if root_attribute else (2, 0, 0, 12)
+            if "1 passed" not in result.stdout or result.stdout.count("navigation ") != sum(expected):
                 raise RuntimeError("Missing navigation observations")
-            counts = tuple(result.stdout.count(f"result={value}") for value in ("Some(1)", "Some(0)", "None"))
-            if counts != ((2, 1, 13) if root_attribute else (2, 0, 12)):
+            counts = tuple(result.stdout.count(f"result={value}") for value in ("Some(1)", "Some(0)", "Some(2)", "None"))
+            if counts != expected:
                 raise RuntimeError("Unexpected execution count")
         finally:
             main.shutdown()
@@ -138,6 +156,8 @@ def run(out, root_attribute=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="dedicated replay with navigation.patch applied")
-    parser.add_argument("--root-attribute", action="store_true", help="also requires root-attribute.patch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--manifest", action="store_true", help="also requires manifest.patch")
+    mode.add_argument("--root-attribute", action="store_true", help="also requires root-attribute.patch")
     args = parser.parse_args()
-    run(args.out.resolve(), args.root_attribute)
+    run(args.out.resolve(), args.root_attribute, args.manifest)
