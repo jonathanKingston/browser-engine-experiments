@@ -77,6 +77,7 @@ A local build changed what page processes send, for a frame beside a page on ano
 
 - **Broken display lists.** WebRender's thread that builds scenes panics on [some of them](shared-display-lists.md).
 - **Commands for a canvas that doesn't exist.** The canvas thread panics, judging from the code. It draws the canvases of all pages.
+- **WebGL commands.** Not all of them are checked yet. [`webgldatasizes`](webgl-data-from-pages.md) checks those that pass data with a size.
 - **Upload messages whose contents can't be read.** The browser's code for request bodies panics on them, judging from the code, in the thread that receives messages for all pages.
 - **All of the browser's open files.** A page can use them up with handles, in finished or unfinished messages. Then other pages can't open new channels.
 

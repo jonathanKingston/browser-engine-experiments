@@ -39,6 +39,18 @@ let i = 0;
 const text = "x".repeat(20e6);
 setInterval(() => parent.postMessage(text, "*"));
 </script>""",
+    "webgl": """<!doctype html><canvas id=c width=2000 height=2000></canvas><script>
+const gl = c.getContext("webgl2"), pixels = new Uint8Array(16e6);
+let told = false;
+(function read() {
+  gl.clearColor(0, 1, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  // The page waits for an answer nearly all of the time.
+  for (let i = 0; i < 10; i++) gl.readPixels(0, 0, 2000, 2000, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  if (!told && pixels[1] === 255) told = true, fetch("/drawn");
+  setTimeout(read);
+})();
+</script>""",
 }
 
 
@@ -51,6 +63,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         page = INNER[Handler.send] if self.path == "/inner" else OUTER
         if self.path == "/inner":
             Handler.inner += 1
+        # WebGL has one thread for all pages, so only a frame that reads its pixels back counts.
+        if self.path == ("/drawn" if Handler.send == "webgl" else "/inner"):
             Handler.latest = time.monotonic()
         body = page.replace("PORT", str(self.server.server_port)).replace("HOSTS", str(HOSTS)).encode()
         self.send_response(200)
@@ -100,18 +114,22 @@ def main():
         log = Path(directory) / "log"
         with log.open("wb") as output:
             browser = subprocess.Popen(
-                [args.binary, "--headless", f"http://outer.localhost:{server.server_port}/"],
+                [args.binary, "--headless", "--pref=dom_webgl2_enabled", f"http://outer.localhost:{server.server_port}/"],
                 stdout=output, stderr=output, env=env, start_new_session=True)
         time.sleep(1.2)
         outer = min(children(browser.pid))
         kills = peak = 0
+        known = set()
         end = time.monotonic() + args.seconds
         while time.monotonic() < end and browser.poll() is None:
             time.sleep(random.uniform(0.2, 0.9))
             sizes = {pid: resident(pid) for pid in [browser.pid, *children(browser.pid)]}
             peak = max(peak, sum(sizes.values()))
-            # A frame's process is over 110 MB once it has built its sections.
-            frames = [pid for pid, size in sizes.items() if pid not in (browser.pid, outer) and size > 110]
+            # A frame's process is over 110 MB once it has built its sections. With WebGL, one from the
+            # last round has started. The browser waits for ever for one that ends before it connects.
+            frames = [pid for pid, size in sizes.items() if pid not in (browser.pid, outer) and (
+                pid in known if args.send == "webgl" else size > 110)]
+            known = set(sizes)
             if frames and random.random() < 0.5:
                 try:
                     os.kill(random.choice(frames), signal.SIGKILL)

@@ -93,3 +93,49 @@ Medians over 16 rounds on a 4-core Linux container, with [`inv-webgl.html`](../b
 An earlier run of 12 rounds had `readPixels` of 300 × 200 pixels 4% slower. That didn't show up again.
 
 Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.007, and 0.988 with the copy.
+
+## When a page ends before its answer
+
+This is the pending entry `webglanswers`, after `webgldatasizes`. It needs no attacker.
+
+A page waits for the answer to calls such as `readPixels`, `getError` or `getParameter`. If its process ended in the meantime, for example because the system was out of memory, the answer couldn't be sent. The WebGL thread took that for a fault of its own and panicked. From then on no page had WebGL, and a page that asked for it lost its script thread.
+
+The thread now drops an answer that nobody waits for. That goes for all 77 places that send one. Nothing else reads these answers, so nothing depends on whether they arrived.
+
+[`killed-pages.py --send webgl`](../bench/killed-pages.py) replaces a frame on another site every 0.7 seconds, while the frame reads back a canvas of 2,000 × 2,000 pixels. It also kills the processes of frames at random times. Four runs of 60 seconds each, with seeds 4 to 7:
+
+| | Before | After |
+|---|---|---|
+| Runs in which WebGL stopped for all pages | 4 of 4 | 0 of 4 |
+| Processes killed in the whole run | 7 to 15 | 25 to 30 |
+| Most memory of all processes | 602 to 751 MB | 2,977 to 3,335 MB |
+
+**What stays.** The browser needs more memory after than before, as WebGL goes on. It seems to keep the canvases of killed processes, because only the page itself asks to remove them, judging from the code.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process | Four differ once. In 12 repeats on each build they give the same results. |
+| The same, with separate processes | Five differ once. In 12 repeats, three give the same results. `inline-block-baseline-with-block-in-inline-001.html` fails 11 times before and 12 after. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 5 failures before and 9 after. In the 12 repeats for `webgldatasizes`, the build that is before here had 9 failures with it in one process. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | No differences |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. `idb-26025` and `svg-26104` failed before and passed after. In five smaller runs on each build, `idb-26025` failed once before and never after, and `svg-26104` twice before and once after, so both vary. |
+
+Medians over 12 rounds. Before has `webgldatasizes`. The [results](../bench/compare/webglanswers) have every round.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 16.9 ms | 16.8 ms | 1.01 (0.977–1.06) | 1.01 |
+| The same, RGB | 17.9 ms | 17.6 ms | 1.03 (0.993–1.07) | 1.02 |
+| The same, 4 bits each | 7.95 ms | 7.91 ms | 1.03 (0.936–1.07) | 1.04 |
+| The same, RGBA, rows flipped | 26.5 ms | 26.9 ms | 0.99 (0.974–1.03) | 0.983 |
+| Also multiplied by alpha | 42 ms | 41.8 ms | 1.01 (0.981–1.01) | 0.996 |
+| 5,000 updates of 4 × 4 pixels | 136 ms | 134 ms | 1.01 (0.994–1.04) | 1.01 |
+| 3D texture, 128 × 128 × 128 | 8.98 ms | 8.93 ms | 1 (0.959–1.02) | 0.983 |
+| Buffer, 16 MB | 17.4 ms | 17.4 ms | 1.02 (0.974–1.05) | 0.999 |
+| 5,000 buffer updates of 64 bytes | 153 ms | 154 ms | 0.973 (0.951–0.995) | 0.984 |
+| `getBufferSubData`, 16 MB | 16.2 ms | 16.4 ms | 0.988 (0.943–1.03) | 0.989 |
+| 100 × `readPixels`, 300 × 200 | 50.9 ms | 52.5 ms | 1.01 (0.905–1.1) | 1.01 |
+| 1,000 × `readPixels`, one pixel | 94.7 ms | 93.9 ms | 1.01 (0.901–1.05) | 0.951 |
+
+5,000 buffer updates look about 3% slower here. Over 12 more rounds, with fresh copies of both builds, they are at 0.998 (0.959–1.07). The first run also had 18 MB more memory after. With the fresh copies it is 322 MB, against 329 before, so that was chance too.
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.002, and 0.991 with the copy.
