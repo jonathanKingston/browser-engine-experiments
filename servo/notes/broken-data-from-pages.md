@@ -41,3 +41,32 @@ Before is `sealedmemory` on the series through `blankframecanvas`.
 | WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | `unmappablememory` | Five differ once. All of them vary on both builds or pass in every repeat. |
 | The same | `receivedmemorylimits` | Two differ once. `moveBefore-iframe-crash.html` varies on both builds, and `scroll-marker-focus-scroll-crash.html` passes in every repeat. |
 | `servo_fuzz.py --relayout` with separate processes, 3,600 pages from seed 24000 | Both | The same five fail as before: `edit-24116`, `canvas-24270`, `layout-24297`, `svg-24329` and `canvas-24396`. |
+
+## Timings
+
+Medians over 12 rounds on a 4-core Linux container. All builds ran in the same rounds. The last column compares the build with `sealedmemory` to a copy of itself, to show what differs by chance.
+
+Speedometer 3 ran for five rounds, over 32 suites. The copy has a geometric mean of 1.03 there.
+
+### `unmappablememory`
+
+Before has `sealedmemory`. The [results](../bench/compare/unmappablememory) have every round.
+
+| Page | Measure | Before | After | Before/after (95% interval) | Before/copy |
+|---|---|---:|---:|---|---:|
+| Canvas, 800px | 2,000 images | 42.8 ms | 47.2 ms | 0.923 (0.886–0.989) | 0.967 |
+| Canvas, 800px | 5,000 rectangles | 7.88 ms | 7.81 ms | 0.979 (0.903–1.06) | 1.01 |
+| Canvas, 800px | 100 rectangles with shadows | 12.1 ms | 12.3 ms | 0.977 (0.9–1.03) | 0.98 |
+| Canvas, 1600px | 2,000 images | 47.5 ms | 48.5 ms | 1 (0.914–1.06) | 0.968 |
+| Canvas, 1600px | 5,000 rectangles | 9.34 ms | 9.84 ms | 0.94 (0.864–0.995) | 0.993 |
+| Canvas, 1600px | 100 rectangles with shadows | 15.8 ms | 16.2 ms | 0.963 (0.917–1) | 0.941 |
+| 1,000 sections | Frame after a change of text | 12.3 ms | 12.1 ms | 0.989 (0.891–1.15) | 1.04 |
+| 1,000 sections | Frame after a change of color | 15.1 ms | 15.2 ms | 0.995 (0.966–1.04) | 1.03 |
+| 2,000 sections | Frame after a change of text | 20.4 ms | 20.2 ms | 0.998 (0.972–1.02) | 1 |
+| 2,000 sections | Frame after a change of color | 28 ms | 28 ms | 0.999 (0.994–1.02) | 1.01 |
+| 8,000 sections | Frame after a change of text | 98 ms | 97.9 ms | 0.997 (0.957–1.02) | 0.985 |
+| 8,000 sections | Frame after a change of color | 113 ms | 113 ms | 1 (0.974–1.01) | 1.01 |
+
+Two of the canvas rows have an interval below 1. In an earlier run of 12 rounds they were at 1.03 (0.891–1.09) and 1.02 (0.975–1.06), so nothing here was slower in both.
+
+Speedometer 3 has a geometric mean of 1.00 for before/after. No suite has an interval below 1.
