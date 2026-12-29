@@ -3820,6 +3820,27 @@ python3 scripts/servo_index.py --expected > .runs/expected.tsv
 
 Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
 
+## Prefer an upstream Servo fix
+
+Before opening or carrying a local patch, find the commit that landed the fix in Servo. Check the current pin and the candidate in a Servo checkout with the relevant history.
+
+```sh
+git merge-base --is-ancestor "$fix" "$pin"
+git merge-base --is-ancestor "$fix" "$target"
+```
+
+Exit status 0 confirms ancestry. Fetch missing history before relying on a negative result from a shallow checkout. Run the same regression on both revisions. If the pin already contains the fix, investigate any remaining failure there.
+
+When the candidate includes the fix, [refresh the series](#refresh-the-series) and move the pin. Replay every stage on clean sources. Build both revisions with and without the series, compare affected URLs and rerun the saved focused pairs for resolved stages. Compare [all six WPT shards](#record-full-runs) on matching setups and investigate losses before landing. The `servo-full` label compares stages on one pin, so it cannot establish a cross-revision result.
+
+Keep a short record in the PR.
+
+* Link the upstream fix and name the current and candidate revisions. Give the ancestry result or show equivalent behaviour with the regression test.
+* Identify the first failing stage, if any. Distinguish a failure to build the preceding stages from a patch that will not apply or a test that fails after the build.
+* Only for a temporary backport, explain the urgent user impact and the specific blocker that prevents moving the pin in time. Show the test failing before the patch and passing after it. State exactly when to remove the patch.
+
+A difficult rebase alone does not justify a backport. Use one only as a last resort, keep it minimal and preserve upstream credits and license notices. Continue the rebase and drop the backport once the verified pin covers it.
+
 ## Check drift from upstream
 
 ```sh
@@ -3842,7 +3863,7 @@ The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check 
 
 ### Refresh the series
 
-The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for crates outside the replay are copied.
 
 The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
 
@@ -3857,6 +3878,19 @@ python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt RE
 ```
 
 A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+A replacement for a crate still on its pinned revision also needs its source checkout. The survey checks the lock entry, replays the replacement and records the resulting trees only in the refreshed series. A moved crate still needs a verified target.
+
+For example, Taffy 0.17.0 at `c74da34971` discards a failed node write when built without `content_size`. The warning stops the baseline check. To carry [the writer fix](notes/taffy-write.patch) on the next rebase from Servo `158dd1a988`, keep the original stage 51 patch and its license, and append the fix in a new directory.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/patches"
+cat servo/patches/0051-revtrack-taffy.patch servo/notes/taffy-write.patch > "$work/patches/0051-revtrack-taffy.patch"
+python3 scripts/servo_drift.py --out "$work/drift" --servo REVISION --wpt REVISION --resolved "$work/patches"
+```
+
+Check that `revtrack` is listed as resolved. Use a fresh checkout for the changed series. Keep the `lanepack` to `revtrack` comparison in validation, and drop this example once the pin carries the fix.
 
 ### Rebase in progress
 
@@ -3945,6 +3979,8 @@ A failure goes back to the command with the brief, up to `--attempts` times. Wor
 Run `python3 scripts/servo_rebase.py` directly to stop after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and open pull requests, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
 
 The job keeps its target, accepted patches, notes and `trials.jsonl` in `.runs/servo-rebase`. See `drift/affected.txt` for the selection and `validation/reports-*/` for the measurements and any `losses.json`. A retry uses the same target while the pins are unchanged. It can finish opening a tested PR without rebuilding. To set aside a blocked attempt, move that directory elsewhere while the job is idle. Check for an existing PR before starting another attempt.
+
+If the series fails its type check before a conflict is applied, the log and `.runs/servo-rebase/baseline-failures.jsonl` record the target, stage and zero attempts for that stage. The `error` field gives the first Rust error code in the diagnostic tail when available. For the compiler output, see the nightly log. Fix the baseline before retrying.
 
 Give it a clean clone on main that nothing else uses. On a Mac:
 

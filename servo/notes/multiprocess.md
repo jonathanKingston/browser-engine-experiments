@@ -57,6 +57,43 @@ The operating system or a crash can end a content process. The constellation use
 
 The tab test kills processes to check each of these, except the last one and WebGPU.
 
+### When a process ends as it starts
+
+A new content process connects to the browser, which then sends it what to run. The constellation waited for that connection, and can't handle anything else meanwhile. If the process ended first, the wait never did. If the system couldn't start it at all, the constellation panicked. Either way, no page could load a document that needs a new process after that.
+
+With the pending entry `failedstarts`, the browser also watches the process while it waits, and gives up once the process has ended. The wait only ends when a message arrives, so the browser then sends itself one in place of the process. If that fails, as when too many files are open, it tries again every 20 ms. What the process was to run is then dropped. That includes the channel whose end tells the constellation about a process that ends later, so all of the above applies: the page gets a crash page, and a manager of workers starts again with the next worker. If the process of the crash page doesn't start either, the tab or frame stays empty, and the browser doesn't try again by itself.
+
+The constellation now also keeps the document that a process was to load, even if the process can no longer take it. Without that, there would be nothing to replace with a crash page.
+
+[`failed-starts.py`](../bench/failed-starts.py) adds a frame on another site every 0.7 seconds, half of them through a redirect, and makes the new processes fail for five seconds. It counts the frames whose script ran:
+
+| How processes fail | Before the entry: frames before, during, after | With the entry | Crash pages |
+|---|---|---|---:|
+| The browser's program is gone | 5, 0, 0 | 5, 0, 7 | 7, which fail too |
+| The process ends at once | 5, 0, 0 | 5, 0, 7 | 7, which fail too |
+| Every other process is killed within milliseconds | 5, 0, 0 | 5, 2, 7 | 5 |
+
+Shared and service workers run again afterwards. If the first process of a tab is killed, the tab shows the crash page.
+
+An empty page takes as long to open as before: 162 ms against 164 ms. The median ratio of 60 pairs is 0.99.
+
+| Check, against a build with `webglnames` | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes | Three differ once. `flexbox-align-self-horiz-001-table.xhtml` is the only one that fails just after, and it passes in all of 12 repeats. |
+| The same in each process mode, earlier build | Three differ once in each. In 12 repeats on each build, none is clearly worse: `caption-orthogonal-margin-in-table-block-axis.html` fails 10 times before and 12 after, `inline-block-baseline-with-block-in-inline-001.html` 9 and 10. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, earlier build | Four differ once. In 12 repeats all four pass on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000, earlier build | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+| WebGL timings, 12 rounds, and Speedometer 3, five rounds, earlier build | No clear difference: the geometric mean of Speedometer before/after is 0.996, and 1.005 with a copy of the old build. The [results](../bench/compare/failedstarts) have every round. |
+
+The checks marked as earlier ran on a build before a review. The final one only changes how the wait ends when a process has ended. It ran `failed-starts.py`, the empty page, two new unit tests and WPT with separate processes. The tests of `servo-constellation` need `--features multiprocess`, and the `derive` feature of `zeroize`, which a build of the whole browser turns on.
+
+On macOS, the code for this was only read and not run.
+
+What stays:
+
+* With `--sandbox`, the browser still waits for ever for a process that ends before it connects. No page loads in that mode anyway.
+* A process that stays alive without connecting still holds up the constellation.
+
 ## The first full run
 
 The first full run with `--multiprocess` was on macOS at stage 2978, `avifsignature`. It passed 114,672 pages, against 114,683 with one process on the same build. 46 pages crashed, against one. The pending batch that ends in `quietprocessexit` fixes these causes:
