@@ -1,0 +1,1 @@
+**Close the select picker on blur.** Adapt [Ankur Sethi’s change](https://github.com/servo/servo/pull/50649) to wait for the embedder’s reply before removing a visible control, so that a hidden select stops matching `:open`. Keep the file manager’s show and hide requests in order as in `pickerhide`. Drop this patch when the Servo pin includes that change.
