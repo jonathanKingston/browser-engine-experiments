@@ -12,7 +12,7 @@ We also test [Blitz patches](blitz/results/parity/README.md) in a separate exper
 
 The [Servo patch order](servo/pins.json) includes changes to Stylo and Taffy. [Park new Servo stages](servo/README.md#park-and-land-stages) before opening a pull request.
 
-Run the same tests before and after each patch. Check for lost assertions even in files that still fail. Shrink or drop a patch when upstream covers its behavior.
+Run the same tests before and after each patch. Check for lost assertions even in files that still fail. [Prefer an upstream Servo fix](servo/README.md#prefer-an-upstream-servo-fix) and shrink or drop a patch when upstream covers its behavior.
 
 Format changed Rust files with Servo’s rustfmt configuration before generating each patch. Run the [formatting check](scripts/check_patch_format.py) from the repository root.
 

@@ -3820,6 +3820,27 @@ python3 scripts/servo_index.py --expected > .runs/expected.tsv
 
 Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
 
+## Prefer an upstream Servo fix
+
+Before opening or carrying a local patch, find the commit that landed the fix in Servo. Check the current pin and the candidate in a Servo checkout with the relevant history.
+
+```sh
+git merge-base --is-ancestor "$fix" "$pin"
+git merge-base --is-ancestor "$fix" "$target"
+```
+
+Exit status 0 confirms ancestry. Fetch missing history before relying on a negative result from a shallow checkout. Run the same regression on both revisions. If the pin already contains the fix, investigate any remaining failure there.
+
+When the candidate includes the fix, [refresh the series](#refresh-the-series) and move the pin. Replay every stage on clean sources. Build both revisions with and without the series, compare affected URLs and rerun the saved focused pairs for resolved stages. Compare [all six WPT shards](#record-full-runs) on matching setups and investigate losses before landing. The `servo-full` label compares stages on one pin, so it cannot establish a cross-revision result.
+
+Keep a short record in the PR.
+
+* Link the upstream fix and name the current and candidate revisions. Give the ancestry result or show equivalent behaviour with the regression test.
+* Identify the first failing stage, if any. Distinguish a failure to build the preceding stages from a patch that will not apply or a test that fails after the build.
+* Only for a temporary backport, explain the urgent user impact and the specific blocker that prevents moving the pin in time. Show the test failing before the patch and passing after it. State exactly when to remove the patch.
+
+A difficult rebase alone does not justify a backport. Use one only as a last resort, keep it minimal and preserve upstream credits and license notices. Continue the rebase and drop the backport once the verified pin covers it.
+
 ## Check drift from upstream
 
 ```sh
