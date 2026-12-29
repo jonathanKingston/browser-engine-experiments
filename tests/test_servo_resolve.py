@@ -209,6 +209,40 @@ class ResolveTests(Fixture):
             self.assertEqual(self.complete(mock.Mock())[1], ["/5.html"])
             self.assertEqual(model.call_count, 4)
 
+    def test_nightly_reports_a_broken_baseline_before_the_first_attempt(self):
+        self.pins["wpt"] = "a" * 40
+        start, output = mock.Mock(), io.StringIO()
+        with self.nightly(iter([])) as (_, model, check), redirect_stdout(output):
+            check.return_value = "error[E0123]: example\n  --> example.rs:7:8"
+            with self.assertRaisesRegex(ValueError, "fails before same") as caught:
+                self.complete(start)
+        self.assertNotIn("--no-check", str(caught.exception))
+        self.assertIn("example.rs:7:8", str(caught.exception))
+        start.assert_not_called()
+        model.assert_not_called()
+        self.assertFalse((self.directory / "trials.jsonl").exists())
+        event, = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+        saved = self.directory / "baseline-failures.jsonl"
+        self.assertEqual(json.loads(saved.read_text()), event)
+        self.assertRegex(event.pop("when"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(event, {"event": "servo-rebase-blocked", "phase": "baseline",
+                                 "servo": self.head["servo"], "wpt": self.pins["wpt"],
+                                 "position": 4, "stage": "same", "attempts": 0, "error": "E0123"})
+
+    def test_unwritable_baseline_report_preserves_the_diagnostic(self):
+        (self.directory / "baseline-failures.jsonl").mkdir()
+        start, output = mock.Mock(), io.StringIO()
+        with self.nightly(iter([])) as (_, model, check), redirect_stdout(output), \
+                mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            check.return_value = "A compiler warning counts as a failure."
+            with self.assertRaisesRegex(ValueError, "A compiler warning counts as a failure"):
+                self.complete(start)
+        self.assertIn("Could not save the baseline failure", stderr.getvalue())
+        event, = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+        self.assertIsNone(event["error"])
+        start.assert_not_called()
+        model.assert_not_called()
+
     def test_nightly_drops_only_exact_upstream_matches_without_a_model(self):
         start = mock.Mock()
         with self.nightly(iter([])) as (_, _, check):

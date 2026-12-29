@@ -3946,6 +3946,8 @@ Run `python3 scripts/servo_rebase.py` directly to stop after the local commit. T
 
 The job keeps its target, accepted patches, notes and `trials.jsonl` in `.runs/servo-rebase`. See `drift/affected.txt` for the selection and `validation/reports-*/` for the measurements and any `losses.json`. A retry uses the same target while the pins are unchanged. It can finish opening a tested PR without rebuilding. To set aside a blocked attempt, move that directory elsewhere while the job is idle. Check for an existing PR before starting another attempt.
 
+If the series fails its type check before a conflict is applied, the log and `.runs/servo-rebase/baseline-failures.jsonl` record the target, stage and zero attempts for that stage. The `error` field gives the first Rust error code in the diagnostic tail when available. For the compiler output, see the nightly log. Fix the baseline before retrying.
+
 Give it a clean clone on main that nothing else uses. On a Mac:
 
 * Keep the clone on the internal disk. A launchd job cannot read an external disk until the user allows it in Privacy settings.
