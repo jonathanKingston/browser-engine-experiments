@@ -3842,7 +3842,7 @@ The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check 
 
 ### Refresh the series
 
-The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for crates outside the replay are copied.
 
 The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
 
@@ -3857,6 +3857,19 @@ python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt RE
 ```
 
 A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+A replacement for a crate still on its pinned revision also needs its source checkout. The survey checks the lock entry, replays the replacement and records the resulting trees only in the refreshed series. A moved crate still needs a verified target.
+
+For example, Taffy 0.17.0 at `c74da34971` discards a failed node write when built without `content_size`. The warning stops the baseline check. To carry [the writer fix](notes/taffy-write.patch) on the next rebase from Servo `158dd1a988`, keep the original stage 51 patch and its license, and append the fix in a new directory.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/patches"
+cat servo/patches/0051-revtrack-taffy.patch servo/notes/taffy-write.patch > "$work/patches/0051-revtrack-taffy.patch"
+python3 scripts/servo_drift.py --out "$work/drift" --servo REVISION --wpt REVISION --resolved "$work/patches"
+```
+
+Check that `revtrack` is listed as resolved. Use a fresh checkout for the changed series. Keep the `lanepack` to `revtrack` comparison in validation, and drop this example once the pin carries the fix.
 
 ### Rebase in progress
 
