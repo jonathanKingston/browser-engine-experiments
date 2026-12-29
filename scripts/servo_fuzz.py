@@ -430,7 +430,8 @@ class Gen:
 # After the last step, lay the page out again from nothing. A box that moves was
 # left stale by incremental layout. Scrolling and remembered sizes are excluded
 # because they legitimately survive in one case and not the other.
-RELAYOUT = """
+RELAYOUT_MARKER = "/* FUZZ-RELAYOUT */"
+RELAYOUT = RELAYOUT_MARKER + """
 {
   const all=[...document.querySelectorAll('*')].filter(e=>!e.closest('head'));
   const snap=()=>all.map(e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]});
@@ -620,10 +621,12 @@ def run(binary, html, timeout):
 
 def parse(html):
     """Return the lines of a page that render() wrote, so a saved page reduces as it was saved."""
-    relayout = RELAYOUT in html
     script, rest = html[len(PAGE):].split("\n</script>\n<style>\n", 1)
     css, body = rest.split("\n</style>\n<body>\n", 1)
-    script = script[len("<script type=module>\nawait F();\n"):script.rindex("\nL();await F();await F();")]
+    script, check = script.rsplit("\nL();await F();await F();", 1)
+    # Before the marker, only relayout pages logged FUZZ-DIFF here.
+    relayout = check.startswith(RELAYOUT_MARKER) or f"console.log('{DIFF} '" in check
+    script = script[len("<script type=module>\nawait F();\n"):]
     steps = []
     for line in filter(None, script.replace("<\\/script", "</script").split("\n")):
         if line.startswith("const D=[];"):
