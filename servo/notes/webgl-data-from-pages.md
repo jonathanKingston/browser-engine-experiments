@@ -323,3 +323,41 @@ Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](.
 | Three attributes set for each draw | 671.6 ms | 676.7 ms | 0.982 (0.968–1) | 0.994 |
 
 Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webglbuffersizes) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 0.988 with a copy of the old build.
+
+## Robust contexts
+
+This is the pending entry `robustwebgl`, after `webglbuffersizes`. A graphics driver can offer robust buffer access. A draw in such a context never reads memory outside the buffers it uses. Servo never asked for it.
+
+- **surfman:** the patch adds a flag for the attributes of a context. With it, surfman asks the driver for a robust context. If the driver refuses, it makes the same context without.
+- **Reading it back:** a driver can take the request and still not give robust access. So surfman asks the new context, and its attributes only have the flag if it says so.
+- **Servo:** all WebGL contexts ask for it, and nothing else in Servo does. If one doesn't get it, Servo logs a warning, once per process.
+
+A robust context can report a reset of the GPU in another way. surfman asks for none of these reports, so a lost context works as before.
+
+The patch is for surfman 0.14.0, which is the first patched source from that repository. Its own tests give the same results with and without the patch: 13 pass, and 13 need a Wayland display that this machine doesn't have.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the build for `webglbuffersizes` | Four differ once. In 12 repeats on each build, none fails more often after. |
+| The same, with separate processes | Six differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures and none before. In 24 further runs it fails 5 times before and 6 after. It has no canvas, and varied on older builds too. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. That crash moves between a few pages on earlier builds too. |
+| Servo's own WebGL pages | The same results |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
+
+These ran with Mesa's software renderer, which gives robust access when it is asked for. What it costs on a GPU isn't measured here.
+
+Medians for 20,000 small draws over 16 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html), and for single draws with indices over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 112.4 ms | 111.9 ms | 0.999 (0.968–1.03) | 1 |
+| `drawElements` | 108.2 ms | 109.9 ms | 0.964 (0.938–1.01) | 0.98 |
+| Another vertex array for each draw | 209.9 ms | 202.9 ms | 1.02 (0.975–1.07) | 0.973 |
+| Three attributes set for each draw | 697.6 ms | 670 ms | 1.03 (0.998–1.08) | 1.02 |
+| 600 indices, the same each time | 0.0071 ms | 0.0073 ms | 0.98 (0.969–0.991) | 1 |
+| 60,000 indices, the same each time | 0.298 ms | 0.298 ms | 0.999 (0.994–1) | 0.996 |
+| 60,000 indices, all changed | 0.365 ms | 0.365 ms | 1 (0.983–1.02) | 1.03 |
+| 3,000,000 indices, the same each time | 14.7 ms | 14.7 ms | 1.02 (0.99–1.06) | 1 |
+| 3,000,000 indices, all changed | 17.4 ms | 17.4 ms | 1.02 (0.996–1.03) | 1 |
+
+A draw with 600 indices costs about 2% more. Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/robustwebgl) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and so is the one with a copy of the old build.
