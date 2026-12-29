@@ -139,3 +139,42 @@ Medians over 12 rounds. Before has `webgldatasizes`. The [results](../bench/comp
 5,000 buffer updates look about 3% slower here. Over 12 more rounds, with fresh copies of both builds, they are at 0.998 (0.959–1.07). The first run also had 18 MB more memory after. With the fresh copies it is 322 MB, against 329 before, so that was chance too.
 
 Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.002, and 0.991 with the copy.
+
+## Names with a NUL
+
+This is the pending entry `webglnames`, after `webglanswers`. Any page could do this, where WebGL 2 is on. It is off by default in Servo, and on with the experimental features.
+
+OpenGL takes names as C strings, which end at the first NUL character. The library for the calls panics on a name with a NUL inside. The page's own process rejected such names for six calls, but not for `transformFeedbackVaryings`. One call then stopped the thread that draws WebGL for all pages.
+
+`transformFeedbackVaryings` now gives an `INVALID_VALUE` error if a name has a character that GLSL doesn't have. That is the check that the other calls use, but for its limit on the length and on the start of the name. The thread also cuts all names at the first NUL, as a page that has been taken over skips the first check.
+
+The patch adds `transform-feedback-varying-names.html` to Servo's own tests, and a unit test for the thread. The page fails before and passes after. `bindAttribLocation`, `getAttribLocation`, `getUniformLocation`, `getUniformIndices`, `getUniformBlockIndex` and `getFragDataLocation` already gave the error, and a NUL in the source of a shader did no harm.
+
+| Check | Result |
+|---|---|
+| Unit tests of `servo-webgl` | All 9 pass |
+| WPT on the same 14,356 pages, in one process | Three differ once. In 12 repeats on each build they give the same results. |
+| The same, with separate processes | Three differ once. In 12 repeats, two give the same results. `caption-orthogonal-margin-in-table-block-axis.html` fails once before and never after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Four differ once. In 12 repeats all four pass on both builds. One ran right after `too-small-buffers.html`, whose last draw has over four billion points and keeps the WebGL thread busy for minutes. With `context-lost-restored.html` the browser ended, in code that this entry doesn't touch. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+Medians over 12 rounds. Before has `webglanswers`. The [results](../bench/compare/webglnames) have every round.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 17.6 ms | 16.9 ms | 1.03 (1.01–1.04) | 0.993 |
+| The same, RGB | 18.5 ms | 18 ms | 1.04 (0.983–1.07) | 1.02 |
+| The same, 4 bits each | 8.07 ms | 8 ms | 1 (0.968–1.02) | 0.971 |
+| The same, RGBA, rows flipped | 27.8 ms | 27.4 ms | 1.02 (1.01–1.04) | 1.02 |
+| Also multiplied by alpha | 43.5 ms | 43.5 ms | 1 (0.981–1.05) | 1 |
+| 5,000 updates of 4 × 4 pixels | 136 ms | 135 ms | 1.01 (0.984–1.02) | 1 |
+| 3D texture, 128 × 128 × 128 | 9.03 ms | 8.95 ms | 1.02 (0.956–1.05) | 0.988 |
+| Buffer, 16 MB | 18 ms | 17.7 ms | 1.03 (0.984–1.06) | 0.977 |
+| 5,000 buffer updates of 64 bytes | 155 ms | 159 ms | 0.988 (0.98–0.997) | 0.988 |
+| `getBufferSubData`, 16 MB | 16.9 ms | 17 ms | 0.989 (0.965–1.04) | 0.982 |
+| 100 × `readPixels`, 300 × 200 | 51.8 ms | 51.1 ms | 1.02 (0.923–1.06) | 1.07 |
+| 1,000 × `readPixels`, one pixel | 94.5 ms | 94 ms | 1.02 (0.968–1.06) | 1 |
+
+5,000 buffer updates look about 1% slower here, and the build seemed to use 13 MB more memory. Over 12 more rounds, with fresh copies of both builds, the updates are at 1.00 (0.985–1.03), and both builds use 324 MB. In those rounds the texture with 4 bits each is at 0.961 (0.936–0.989), and the copy of the old build at 0.978. It was at 1.00 in the first ones.
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.004, and 1.012 with the copy.
