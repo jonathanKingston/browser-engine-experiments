@@ -227,3 +227,60 @@ Medians over 12 rounds. The [results](../bench/compare/busycanvases) have every 
 | 1,000 × `readPixels`, one pixel | 86.2 ms | 86.5 ms | 0.992 (0.979–1.04) | 1.02 |
 
 Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.998, and 0.996 with a copy of the old build.
+
+## Draws and uniforms
+
+This is the pending entry `webgldraws`, after `busycanvases`. Scripts can't do any of this, as the page's own process checks it. A process that has been taken over skips those checks.
+
+| Command | Check | Otherwise |
+|---|---|---|
+| All draws | Every attribute that is enabled has a buffer. Without one, OpenGL takes the offset for a pointer. | Nothing is drawn. |
+| Draws with indices | The indices are in the bound buffer. Without one, OpenGL takes the offset for a pointer. | Nothing is drawn. |
+| Reads of a uniform | There is always room for 16 values, the most that a type has. OpenGL writes all values of the uniform, but the page says how many it wants. | The page gets as many as it asked for. |
+| Binding a vertex array | It exists | The command is dropped. |
+
+WebGL has the same rule for attributes: a draw with one that is enabled and has no buffer is an error, also if the program doesn't use it.
+
+**What it depends on.** Asking OpenGL about every attribute for each draw would be slow. The thread keeps a bit for each attribute of each vertex array, which says that it is enabled without a buffer. These are all the commands that can change it:
+
+- Enabling or disabling an attribute, and the three commands that set its buffer. The thread asks OpenGL about that attribute again.
+- Deleting a buffer. The bound vertex array loses it, so the thread asks about all of its attributes. Other vertex arrays keep a deleted buffer, and OpenGL keeps its data for them.
+- Creating, binding and deleting a vertex array. Each has its own bits. Deleting the bound one leaves the one that OpenGL has from the start.
+
+Whether the indices fit is asked for each draw, as any command that binds or fills a buffer can change it.
+
+A local build sent the wrong commands from a frame, beside a page on another site that kept drawing. The change to the sender isn't in this repository. Each ran with WebGL 1 and WebGL 2, with the same results:
+
+| Wrong command | Before | After |
+|---|---|---|
+| Draw with an attribute that has no buffer | The browser ends | Goes on |
+| The same with a vertex array that was deleted and bound again | The browser ends | Goes on |
+| Draw with indices and no buffer for them | The browser ends | Goes on |
+| Draw with indices far behind the end of the buffer | Goes on | Goes on |
+| Read one value of a 4 × 4 matrix | Goes on | Goes on |
+
+The last two had no effect that showed here. The last one did write past the end of the value.
+
+The patch adds `vertex-attributes-without-buffers.html` to Servo's own tests. It draws after each of the changes that the bits depend on. The builds before and after both give the right results.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the earlier build for `busycanvases` | Three differ once. In 12 repeats against the final one, two give the same results. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 10 failures before and 7 after. |
+| The same, with separate processes | Five differ once. In 12 repeats all give the same results. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, against the earlier build | One differs: `triangle.html` crashed before and passes after. On its own it passes three times out of three on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `idb-26025` failed after and not before. It varies: in further runs it failed on this build, on the one before and on an older one. |
+
+`idb-26025` is a layout that is wrong after a change, on some runs. It isn't explained yet.
+
+Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 110 ms | 112 ms | 0.976 (0.945–1.04) | 0.986 |
+| `drawElements` | 108 ms | 110 ms | 0.997 (0.978–1.02) | 0.975 |
+| Another vertex array for each draw | 212 ms | 215 ms | 1 (0.951–1.04) | 1 |
+| Three attributes set for each draw | 691 ms | 702 ms | 0.978 (0.952–1.02) | 1 |
+
+Setting attributes for each draw may cost about 2% more, which is within what differs by chance.
+
+Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webgldraws) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.009, and 1.001 with a copy of the old build.
