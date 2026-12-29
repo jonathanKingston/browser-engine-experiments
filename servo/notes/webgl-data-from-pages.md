@@ -379,12 +379,12 @@ The patch adds `primitive-restart.html` to Servo's own tests, with strips and po
 
 | Check | Result |
 |---|---|
-| WPT on the same 14,356 pages, with separate processes, against the build for `robustwebgl` | Seven differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures before and 4 after. In 24 further runs it fails 6 times on each. |
+| WPT on the same 14,356 pages, with separate processes, against the build for `robustwebgl` | Seven differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures before and 4 after. In 24 further runs it fails 6 times on each. `out-of-flow-in-inline-content-intrinsic-size-001.html` ended with an error in the run for `robustwebgl`, as WebDriver no longer found the window of the test. It passes in this run, and in all 12 repeats on each build. |
 | 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. |
 | Servo's own WebGL pages | The new page differs, and no other. |
 | `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
 
-**Draws with many indices are slower with Mesa's software renderer.** It reads the indices on the CPU. Medians for one draw over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html). The last column compares an older build with a copy of itself:
+**Draws with many indices are slower with Mesa's software renderer.** With primitive restart on, it compares every index with the restart value on the CPU, and splits the draw there (`prim_restart_loop` in `draw_pt.c` of Mesa 25.2.8). A GPU usually does this in hardware. That wasn't measured. Medians for one draw over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html). The last column compares an older build with a copy of itself:
 
 | Indices | Before | After | Before/after (95% interval) | Old/copy |
 |---|---:|---:|---|---:|
@@ -395,6 +395,6 @@ The patch adds `primitive-restart.html` to Servo's own tests, with strips and po
 | 3,000,000, the same each time | 14.7 ms | 18.2 ms | 0.81 (0.775–0.824) | 1 |
 | 3,000,000, all changed | 17.4 ms | 20.7 ms | 0.832 (0.81–0.851) | 1 |
 
-WebGL 2 asks for this, so there is no way around it for such a draw. A GPU wasn't measured.
+So these draws take 17–24% longer from 60,000 indices on, and up to 8% with 600. WebGL 2 asks for this.
 
 20,000 small draws over 16 rounds, and uploads and read-backs over 12, don't get measurably slower. The [results](../bench/compare/webglrestart) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 1 for an older build against a copy of itself.
