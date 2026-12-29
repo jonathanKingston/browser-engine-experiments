@@ -136,7 +136,7 @@ class PendingTests(unittest.TestCase):
 
         # Both the provenance link and the report's own digest remain checked.
         stage.write_text(json.dumps({**rebased, "recorded_sources": {
-            **rebased["recorded_sources"], "sha256": "wrong report",
+            **rebased["recorded_sources"], "sha256": hashlib.sha256(raw + b" ").hexdigest(),
         }}))
         with self.assertRaisesRegex(ValueError, "focused source record"):
             list(entries(INVENTORY))
