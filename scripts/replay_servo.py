@@ -86,6 +86,8 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "surfman": Crate("https://github.com/servo/surfman.git", "surfman", "0.14.0",
+                     "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00"),
     "http": Crate("https://github.com/hyperium/http.git", "http", "1.5.0",
                   "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"),
     "httparse": Crate("https://github.com/seanmonstar/httparse.git", "httparse", "1.10.1",

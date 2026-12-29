@@ -287,13 +287,29 @@ def attempt(out, checkout, stage, pins, text, before, revisions, options, accept
     return candidate, saved, failures
 
 
-def baseline(checkout, pins, name):
+def baseline(checkout, pins, name, *, nightly=False):
     """Stop unless the series type-checks before the stage, so a failure after it is the stage's."""
     with checked_sources(checkout, pins):
         broken = type_check(checkout)
     if broken:
-        raise SystemExit(f"`./mach check` fails before {name} is applied, so its work cannot be "
-                         f"type-checked. Fix that, or pass --no-check.\n\n{broken}")
+        reason = f"`./mach check` fails before {name} is applied, so its work cannot be type-checked."
+        if nightly:
+            # No attempt was made on this stage, so there is no trial to record.
+            error = re.search(r"^error\[(E[0-9]{4})\]:", broken, re.M)
+            event = {"event": "servo-rebase-blocked", "phase": "baseline",
+                     "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     "servo": pins["servo"], "wpt": pins.get("wpt"),
+                     "position": len(pins["patches"]) + 1, "stage": name,
+                     "attempts": 0, "error": error[1] if error else None}
+            line = json.dumps(event)
+            print(line, flush=True)
+            try:
+                with (checkout.parent / "baseline-failures.jsonl").open("a") as stream:
+                    stream.write(line + "\n")
+            except OSError:
+                print("Could not save the baseline failure. See the log above.", file=sys.stderr)
+            raise ValueError(f"{reason} Fix the baseline before retrying.\n\n{broken}")
+        raise SystemExit(f"{reason} Fix that, or pass --no-check.\n\n{broken}")
 
 
 def accept(candidate, saved, checkout, stage, rebase=REBASE):
@@ -336,7 +352,8 @@ def publish(names, revisions, body):
         git(ROOT, "switch", "-")
 
 
-def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed=False, targets=None):
+def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed=False, targets=None,
+                   *, nightly=False):
     """Resolve up to the requested stops and return the last accepted survey."""
     stages = PINS["patches"]
     checkout, series = out / "checkout", out / "drift/series"
@@ -383,7 +400,7 @@ def resolve_stages(out, revisions, rebase, args, ensure_server=None, drop_landed
             print(f"{stage['name']} already has the branch {branch(stage['name'])}.")
             break
         pins = open_stage(checkout, series, stage, ready=args.check and (
-            lambda pins: baseline(checkout, pins, stage["name"])))
+            lambda pins: baseline(checkout, pins, stage["name"], nightly=nightly)))
         (checkout / "upstream.diff").write_bytes(
             upstream_diff(out / "drift", stage, PINS, report["upstream"]))
         text = brief(stage, entry, position, report["upstream"], stage_note(position),
@@ -430,7 +447,7 @@ def resolve_all(out, revisions, rebase, *, chat, model, attempts=2, minutes=60, 
                               minutes=minutes, check=True, pull_request=False, stops=len(stages) + 1)
     try:
         _, failures, current = resolve_stages(out, revisions, rebase, args, ensure_server,
-                                              drop_landed=True, targets=targets)
+                                              drop_landed=True, targets=targets, nightly=True)
     except SystemExit as error:
         raise ValueError(str(error)) from error
     found = stopped(current[0], stages)
