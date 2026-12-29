@@ -1,0 +1,276 @@
+diff --git a/components/script/dom/svg/direct.rs b/components/script/dom/svg/direct.rs
+index 69dd7a45c8eebdb82c4401d391ea6969e402aa0d..8e2da66a71db7fea20896b5b190f146a28d3687d 100644
+--- a/components/script/dom/svg/direct.rs
++++ b/components/script/dom/svg/direct.rs
+@@ -58,6 +58,8 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
++use crate::dom::cdatasection::CDATASection;
++use crate::dom::characterdata::CharacterData;
+ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeTraits};
+@@ -73,6 +75,7 @@ use crate::dom::svg::svggelement::SVGGElement;
+ use crate::dom::svg::svggeometryelement::SVGGeometryElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svgimageelement::SVGImageElement;
++use crate::dom::svg::svglength::resolve_relative_lengths;
+ use crate::dom::svg::svgstyleelement::SVGStyleElement;
+ use crate::dom::svg::svgsvgelement::{
+     RESOLVED_GEOMETRY_ATTRIBUTE, SVGSVGElement, has_svg_transform, strip_from_image, svg_transform,
+@@ -81,7 +84,7 @@ use crate::dom::svg::svgswitchelement::SVGSwitchElement;
+ use crate::dom::svg::svgtextelement::SVGTextElement;
+ use crate::dom::svg::svguseelement::SVGUseElement;
+ use crate::dom::text::Text;
+-use crate::dom::xmlserialization::serialize_node;
++use crate::dom::xmlserialization::{is_xml_char, serialize_node};
+ 
+ /// The most elements with an image of their own. More of them share images again.
+ const MAX_CHANGING: usize = 64;
+@@ -169,11 +172,20 @@ impl DependencyNode {
+     }
+ }
+ 
++/// Inputs to a leaf text label apart from its opaque fill and outer placement.
++/// These are values, not references to DOM nodes in the untraced drawing cache.
++#[derive(PartialEq)]
++struct TextInputs {
++    attributes: Vec<(QualName, String)>,
++    children: Vec<String>,
++}
++
+ struct CachedElement {
+     version: u64,
+     style: ServoArc<ComputedValues>,
+     viewport: (f32, f32),
+     source: Source,
++    text: Option<(TextInputs, usvg::Color)>,
+     paint: Option<Arc<Paint>>,
+     dependencies: Dependencies,
+     /// Whether the renderer draws the element with everything in it.
+@@ -220,6 +232,8 @@ enum Source {
+     None,
+     Shape(Arc<Shape>),
+     Document(String),
++    /// The retained text tree has a new fill; its old markup is no longer its source.
++    RecoloredText,
+ }
+ 
+ /// The content of an element, before the renderer reads any markup.
+@@ -1253,6 +1267,7 @@ impl Walk<'_> {
+                 style: style.clone(),
+                 viewport: (0., 0.),
+                 source: Source::None,
++                text: None,
+                 paint: None,
+                 dependencies: Dependencies::None,
+                 is_whole: false,
+@@ -1314,6 +1329,97 @@ impl Walk<'_> {
+         }
+     }
+ 
++    /// Keep the existing renderer's shaping for a plain, unselected label. Retain the raw
++    /// style attribute: the copy can contain declarations that the renderer reads itself.
++    fn text_inputs(
++        &self,
++        no_gc: &NoGC,
++        element: &SVGGraphicsElement,
++        style: &ComputedValues,
++    ) -> Option<(TextInputs, usvg::Color)> {
++        if !element.is::<SVGTextElement>() ||
++            !self.animated_parts(no_gc, element.upcast()).is_empty() ||
++            style
++                .flags
++                .contains(ComputedValueFlags::IS_RELEVANT_LINK_VISITED)
++        {
++            return None;
++        }
++        let svg = style.get_inherited_svg();
++        if !matches!(svg.stroke.kind, SVGPaintKind::None) ||
++            !style.get_inherited_text().text_shadow.0.is_empty()
++        {
++            return None;
++        }
++        let SVGPaintKind::Color(color) = &svg.fill.kind else {
++            return None;
++        };
++        let color = style.resolve_color(color).into_srgb_legacy();
++        if color.alpha != 1. || !matches!(svg.fill_opacity, SVGOpacity::Opacity(1.)) {
++            return None;
++        }
++        let [r, g, b, _] = *color.raw_components();
++        let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
++        let color = usvg::Color::new_rgb(byte(r), byte(g), byte(b));
++        let mut children = Vec::new();
++        for child in element.upcast::<Node>().children() {
++            let text = child.downcast::<Text>()?;
++            if child.is::<CDATASection>() || self.is_selected(text) {
++                return None;
++            }
++            children.push(text.upcast::<CharacterData>().data().to_string());
++        }
++        let mut attributes = Vec::new();
++        for attr in element.upcast::<Element>().attrs().borrow().iter() {
++            let value = attr.value();
++            if *attr.namespace() == ns!() &&
++                matches!(
++                    *attr.local_name(),
++                    local_name!("fill") | local_name!("opacity") | local_name!("transform")
++                )
++            {
++                // The copy retains these raw attributes even when their style is overridden.
++                // Preserve its parse failure for characters that cannot occur in XML.
++                if *attr.local_name() != local_name!("transform") && !value.chars().all(is_xml_char)
++                {
++                    return None;
++                }
++                continue;
++            }
++            if *attr.namespace() == ns!() &&
++                matches!(
++                    *attr.local_name(),
++                    local_name!("x") |
++                        local_name!("y") |
++                        local_name!("dx") |
++                        local_name!("dy") |
++                        local_name!("textLength")
++                ) &&
++                value.bytes().any(|byte| byte.is_ascii_alphabetic()) &&
++                resolve_relative_lengths(&self.root.owner_window(), style, &value).is_some()
++            {
++                // These units can depend on the window or root font even when this label's
++                // style and SVG viewport are unchanged. Let the copy resolve them again.
++                return None;
++            }
++            attributes.push((
++                QualName::new(
++                    attr.prefix().cloned(),
++                    attr.namespace().clone(),
++                    attr.local_name().clone(),
++                ),
++                value.to_string(),
++            ));
++        }
++        Some((
++            TextInputs {
++                attributes,
++                children,
++            },
++            color,
++        ))
++    }
++
+     /// The paint of an element, and whether the element has changed before.
+     fn element_paint(
+         &mut self,
+@@ -1366,6 +1472,67 @@ impl Walk<'_> {
+             }
+         }
+ 
++        let text = (!is_whole)
++            .then(|| self.text_inputs(cx.no_gc(), element, style))
++            .flatten();
++        if let Some((inputs, color)) = &text &&
++            let Some(cached) = self.state.elements.get(&key) &&
++            !cached.is_whole &&
++            cached.viewport == viewport &&
++            matches!(&cached.dependencies, Dependencies::Nodes { ids, nodes } if ids.is_empty() && nodes.len() == 1) &&
++            let Some((old_inputs, old_color)) = &cached.text &&
++            inputs == old_inputs &&
++            cached.style.flags == style.flags &&
++            cached.style.writing_mode == style.writing_mode &&
++            cached.style.effective_zoom == style.effective_zoom &&
++            cached.style.visited_style().is_none() &&
++            style.visited_style().is_none() &&
++            cached
++                .style
++                .differing_properties(style)
++                .iter()
++                .all(|property| {
++                    matches!(
++                        property,
++                        LonghandId::Fill | LonghandId::Opacity | LonghandId::Transform
++                    )
++                }) &&
++            let Some(old_paint) = &cached.paint &&
++            let PaintKind::Document(tree) = &old_paint.kind
++        {
++            let changed = old_color != color;
++            let old_paint = old_paint.clone();
++            let paint = if changed {
++                tree.with_plain_text_fill(*old_color, *color).map(|tree| {
++                    Arc::new(Paint {
++                        id: self.next_id(),
++                        kind: PaintKind::Document(Box::new(tree)),
++                        bounds: old_paint.bounds,
++                        margin: old_paint.margin,
++                    })
++                })
++            } else {
++                // Only outer placement or the spelling of the same fill changed.
++                Some(old_paint)
++            };
++            if let Some(paint) = paint {
++                let dependencies = self.dependencies(cx.no_gc(), element, Vec::new());
++                if let Some(cached) = self.state.elements.get_mut(&key) {
++                    if changed {
++                        cached.note_change(drawing);
++                        cached.source = Source::RecoloredText;
++                    }
++                    cached.version = version;
++                    cached.style = style.clone();
++                    cached.text = text;
++                    cached.dependencies = dependencies;
++                    cached.paint = Some(paint.clone());
++                    let changes = cached.place(placement, drawing);
++                    return Ok((Some(paint), changes));
++                }
++            }
++        }
++
+         let content = if is_whole {
+             None
+         } else {
+@@ -1384,6 +1551,7 @@ impl Walk<'_> {
+             cached.version = version;
+             cached.viewport = viewport;
+             cached.dependencies = dependencies;
++            cached.text = text;
+         }
+         Ok(result)
+     }
+@@ -1435,6 +1603,7 @@ impl Walk<'_> {
+                 style: style.clone(),
+                 viewport: (0., 0.),
+                 source: content.source,
++                text: None,
+                 paint: paint.clone(),
+                 dependencies: Dependencies::None,
+                 is_whole,
+@@ -2497,9 +2666,9 @@ impl SVGSVGElement {
+     /// Forget what text looks like after a font changed.
+     pub(super) fn forget_direct_text(&self) {
+         if let Some(state) = self.direct().borrow_mut().as_mut() {
+-            state
+-                .elements
+-                .retain(|_, element| !matches!(element.source, Source::Document(_)));
++            state.elements.retain(|_, element| {
++                !matches!(element.source, Source::Document(_) | Source::RecoloredText)
++            });
+         }
+     }
+ 
+diff --git a/components/script/dom/xml/xmlserialization.rs b/components/script/dom/xml/xmlserialization.rs
+index 6a5528aec4fd506bc77347a55773616343011e91..442ff9d499f1d6de12ba5c657e9d111d2a697ed5 100644
+--- a/components/script/dom/xml/xmlserialization.rs
++++ b/components/script/dom/xml/xmlserialization.rs
+@@ -75,7 +75,7 @@ fn not_well_formed(message: &str) -> Error {
+ }
+ 
+ /// <https://www.w3.org/TR/xml/#NT-Char>
+-fn is_xml_char(c: char) -> bool {
++pub(crate) fn is_xml_char(c: char) -> bool {
+     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+ }
+ 
