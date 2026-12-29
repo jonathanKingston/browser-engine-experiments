@@ -155,7 +155,7 @@ The patch adds `transform-feedback-varying-names.html` to Servo's own tests, and
 | Unit tests of `servo-webgl` | All 9 pass |
 | WPT on the same 14,356 pages, in one process | Three differ once. In 12 repeats on each build they give the same results. |
 | The same, with separate processes | Three differ once. In 12 repeats, two give the same results. `caption-orthogonal-margin-in-table-block-axis.html` fails once before and never after. |
-| 2,099 Khronos WebGL pages, without most of `deqp` | Four differ once. In 12 repeats all four pass on both builds. One ran right after `too-small-buffers.html`, whose last draw has over four billion points and keeps the WebGL thread busy for minutes. With `context-lost-restored.html` the browser ended, in code that this entry doesn't touch. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Four differ once. In 12 repeats all four pass on both builds. One ran right after `too-small-buffers.html`, whose last draw has over four billion points and keeps the WebGL thread busy for minutes. With `context-lost-restored.html` the browser ended, which [`busycanvases`](#a-canvas-that-is-removed-as-it-is-drawn) fixes. |
 | `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
 
 Medians over 12 rounds. Before has `webglanswers`. The [results](../bench/compare/webglnames) have every round.
@@ -178,3 +178,52 @@ Medians over 12 rounds. Before has `webglanswers`. The [results](../bench/compar
 5,000 buffer updates look about 1% slower here, and the build seemed to use 13 MB more memory. Over 12 more rounds, with fresh copies of both builds, the updates are at 1.00 (0.985–1.03), and both builds use 324 MB. In those rounds the texture with 4 bits each is at 0.961 (0.936–0.989), and the copy of the old build at 0.978. It was at 1.00 in the first ones.
 
 Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.004, and 1.012 with the copy.
+
+## A canvas that is removed as it is drawn
+
+This is the pending entry `busycanvases`, after `failedstarts`. Any page could do this without meaning to. Servo at the pin has the same code.
+
+WebRender takes the surface of a canvas while it draws, and gives it back afterwards. A map says which contexts are being drawn, so that the WebGL thread doesn't destroy them. The thread looked into the map, unlocked it, and destroyed the surfaces of the context a little later. If WebRender took a surface in between, there was nowhere to give it back to. The browser panicked on that, on its main thread, and ended.
+
+The WebGL thread now keeps the map locked from the check until the surfaces are gone. WebRender keeps it locked from the entry in the map until it has the surface. So it either has the surface before the check, and the thread waits until it's back, or it finds none and draws nothing.
+
+[`removed-webgl-canvases.html`](../bench/removed-webgl-canvases.html) removes a frame that draws a WebGL canvas every 150 ms. Eight runs of up to 60 seconds each:
+
+| | Before | After |
+|---|---|---|
+| The browser ended | 8 times, after 1 to 14 seconds | Never |
+
+**What holding the lock can hold up.** I read the code for this:
+
+- While the WebGL thread holds the map, it sends the request to delete the image, makes the context current, destroys its WebXR layers and destroys its surfaces. It doesn't wait for another thread, and doesn't lock the map again.
+- While WebRender holds it, it only takes the surface. It never waits for the WebGL thread there.
+- Both lock the map first, and the surfaces after that.
+
+A local build measured the locks in one run of that page over 60 seconds, which removed 365 contexts and started to draw canvases 38,316 times. The thread held the map for 0.1 ms in the median, and for 2.4 ms at most. Drawing waited for it for 11 ms in the whole minute, and for 2.2 ms at most.
+
+With 60 canvases that draw in every frame, a frame takes the same time: 16.5 ms before and 16.6 ms after, in the median of ten runs of [`many-webgl-canvases.html`](../bench/many-webgl-canvases.html).
+
+These numbers are from software rendering. A graphics card's driver may take longer to destroy a surface.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes | Six differ once. In 12 repeats on each build, none is clearly worse: `event-listener-not-fully-active-navigated.html` fails 3 times before and 5 after, and the others that fail do so about as often on both. |
+| The same in one process, earlier build | Five differ once. In 12 repeats, four give the same results, and `caption-orthogonal-margin-in-table-block-axis.html` fails 11 times before and 12 after. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, earlier build | Four differ once. In 12 repeats all four pass on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000, earlier build | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+The earlier build has the same change, on an earlier version of `failedstarts`. The repeats and the 60 canvases ran on the final one, the 60-second runs and the timings below on the earlier one.
+
+Medians over 12 rounds. The [results](../bench/compare/busycanvases) have every round and the other sizes.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 15.7 ms | 15.9 ms | 0.997 (0.972–1.03) | 1.03 |
+| The same, RGB | 16.9 ms | 17.1 ms | 0.994 (0.975–1.04) | 1.03 |
+| 5,000 updates of 4 × 4 pixels | 128 ms | 130 ms | 0.987 (0.964–1) | 1.02 |
+| Buffer, 16 MB | 16 ms | 15.9 ms | 1.01 (0.981–1.06) | 0.99 |
+| 5,000 buffer updates of 64 bytes | 151 ms | 148 ms | 0.999 (0.986–1.04) | 1.01 |
+| 100 × `readPixels`, 300 × 200 | 36.4 ms | 34.4 ms | 1.05 (0.983–1.12) | 1.02 |
+| 1,000 × `readPixels`, one pixel | 86.2 ms | 86.5 ms | 0.992 (0.979–1.04) | 1.02 |
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.998, and 0.996 with a copy of the old build.
