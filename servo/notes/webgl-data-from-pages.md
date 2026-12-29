@@ -361,3 +361,40 @@ Medians for 20,000 small draws over 16 rounds, with [`many-webgl-draws.html`](..
 | 3,000,000 indices, all changed | 17.4 ms | 17.4 ms | 1.02 (0.996–1.03) | 1 |
 
 A draw with 600 indices costs about 2% more. Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/robustwebgl) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and so is the one with a copy of the old build.
+
+## Primitive restart
+
+This is the pending entry `webglrestart`, after `robustwebgl`. In WebGL 2, the largest value of an index type is not a vertex. It ends a strip, a fan or a loop, and starts the next one. WebGL 1 doesn't have this, so there it is an index like any other.
+
+Servo never turned it on, and OpenGL has it off by default. Two strips in one draw were joined through whatever vertex had that number.
+
+| OpenGL | Now, for WebGL 2 |
+|---|---|
+| OpenGL ES 3, OpenGL 4.3 and later, or with `GL_ARB_ES3_compatibility` | `GL_PRIMITIVE_RESTART_FIXED_INDEX` is on from the start. |
+| Others | `GL_PRIMITIVE_RESTART` is on for each draw with indices, with the value for their type. |
+
+**What it depends on.** Pages can't change either state. The value depends only on the type that the draw itself has. `drawArrays()` has no indices, so the second way turns it off again after each draw.
+
+The patch adds `primitive-restart.html` to Servo's own tests, with strips and points for all three types, in both versions of WebGL. The build before gives 2 of its 10 results, and the one after all, in either of the two ways. Mesa took the second one with `MESA_GL_VERSION_OVERRIDE=4.1` and that extension turned off.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes, against the build for `robustwebgl` | Seven differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures before and 4 after. In 24 further runs it fails 6 times on each. `out-of-flow-in-inline-content-intrinsic-size-001.html` ended with an error in the run for `robustwebgl`, as WebDriver no longer found the window of the test. It passes in this run, and in all 12 repeats on each build. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. |
+| Servo's own WebGL pages | The new page differs, and no other. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
+
+**Draws with many indices are slower with Mesa's software renderer.** With primitive restart on, it compares every index with the restart value on the CPU, and splits the draw there (`prim_restart_loop` in `draw_pt.c` of Mesa 25.2.8). A GPU usually does this in hardware. That wasn't measured. Medians for one draw over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html). The last column compares an older build with a copy of itself:
+
+| Indices | Before | After | Before/after (95% interval) | Old/copy |
+|---|---:|---:|---|---:|
+| 600, the same each time | 0.0073 ms | 0.0078 ms | 0.93 (0.913–0.95) | 1 |
+| 600, all changed | 0.0363 ms | 0.0369 ms | 0.991 (0.953–1.01) | 1 |
+| 60,000, the same each time | 0.298 ms | 0.353 ms | 0.846 (0.829–0.852) | 0.996 |
+| 60,000, all changed | 0.365 ms | 0.428 ms | 0.838 (0.815–0.865) | 1.03 |
+| 3,000,000, the same each time | 14.7 ms | 18.2 ms | 0.81 (0.775–0.824) | 1 |
+| 3,000,000, all changed | 17.4 ms | 20.7 ms | 0.832 (0.81–0.851) | 1 |
+
+So these draws take 17–24% longer from 60,000 indices on, and up to 8% with 600. WebGL 2 asks for this.
+
+20,000 small draws over 16 rounds, and uploads and read-backs over 12, don't get measurably slower. The [results](../bench/compare/webglrestart) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 1 for an older build against a copy of itself.
