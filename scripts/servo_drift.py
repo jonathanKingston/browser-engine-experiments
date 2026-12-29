@@ -420,12 +420,24 @@ def survey(out, revisions, resolved=None, targets=None):
     fetch(wpt, WPT, PINS["wpt"], revisions["wpt"], trees=True)
 
     repos = {"servo": servo, "stylo": stylo}
-    for key, target in targets.items():
-        crate = CRATES[key]._replace(version=target["version"], checksum=target["checksum"])
+    # A resolution may fix a patch on the crate we already pin. Without its
+    # checkout, replay would silently copy the original patch and tree IDs.
+    crates = set(targets)
+    if resolved:
+        files = {path.name for path in resolved.glob("*.patch") if path.is_file()}
+        crates.update(key for stage in stages for key, file in stage["files"].items()
+                      if key in CRATES and key not in moved and Path(file).name in files)
+    for key in sorted(crates):
+        crate = locked_crate(key)
+        revision = PINS[key]
+        if key in targets:
+            target = targets[key]
+            crate = crate._replace(version=target["version"], checksum=target["checksum"])
+            revision = target["revision"]
         if lock.count(crate.header() + crate.source()) != 1:
             raise ValueError(f"Servo does not lock {crate.package} {crate.version}")
-        repos[key], revisions[key] = out / key, target["revision"]
-        fetch(repos[key], crate.repo, PINS[key], revisions[key])
+        repos[key], revisions[key] = out / key, revision
+        fetch(repos[key], crate.repo, *dict.fromkeys((PINS[key], revision)))
         moved.pop(key, None)
     materialize(repos, PINS, out / "index")
     results = replay(repos, PINS, revisions, out / "index", moved, resolved)
