@@ -450,3 +450,41 @@ The patch adds `checked-draws.html` to Servo's own tests, which runs without rob
 The largest cost in time is `getError()`, at about 0.06 ms for each call that follows a draw. It used to answer without asking the WebGL thread. The copies take as much memory as the index buffers.
 
 **In contexts with robust access,** the same draws, uploads, read-backs and memory don't change measurably. Two uploads look slower. 5,000 small `bufferSubData()` calls take about 2.5% longer, but so they do in a copy of the build before. An RGB texture takes 18 ms instead of 17.5, and nothing in the patch explains that. The [results](../bench/compare/webgldrawchecks) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 0.999 for a copy of the build before.
+
+## Uniform buffers
+
+This is the pending entry `uniformranges`, after `webgldrawchecks`. A uniform block reads its values from a buffer, or from a range of one. WebGL 2 asks for an `INVALID_OPERATION` error if a block isn't all there.
+
+| Case | Before | Now |
+|---|---|---|
+| Which binding a block reads | Taken from the list of uniforms, at the number of the binding. Often no binding was checked. | Kept with the block. Linking sets it back to 0, as in OpenGL. |
+| A range that starts later than its length | Refused, though it is valid | Drawn |
+| A range that ends after the buffer | Not checked | The block has to be in the part that is in the buffer. |
+| A buffer that gets smaller after its range was bound | Not checked | Checked for each draw |
+| After the error | The draw went on. | Nothing is drawn. |
+
+Without robust buffer access, the WebGL thread checks the same for itself, with the state that OpenGL has.
+
+**What it depends on.** The size of the buffer, the range, the binding of each block and the program. The check reads all of them for each draw and keeps no result, so there is nothing to clear.
+
+The patch adds `uniform-buffer-ranges.html` to Servo's own tests, with all five ways to draw. The build before gives none of its 4 results, and the one after all.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes, against the build for `webgldrawchecks` | Four differ once. In 12 repeats on each build, one fails more often after: `caption-orthogonal-margin-in-table-block-axis.html`, with 4 failures before and 6 after. The build for `webglrestart` fails it 7 times. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | `large-uniform-buffers.html` passes a test that it failed before. Three others differ. Two are the page that crashed in each run, which isn't the same one. `uninitialized-test-2.html` timed out, but takes 9.5 to 10 s of its 10 s on earlier builds too. |
+| The same, with the thread's check for all contexts | The same page passes. Nothing else differs from the build before with its check, apart from `uninitialized-test-2.html`, which now passed. |
+| Servo's own WebGL pages, with and without the thread's check | The new page differs, and no other. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `idb-26025` failed only after. It has no canvas, and failed now and then on every build: an image failed to load between the two layouts that the script compares. |
+
+Medians over 16 rounds. [`many-uniform-block-draws.html`](../bench/many-uniform-block-draws.html) makes small draws that read a uniform block, and [`many-webgl-draws.html`](../bench/many-webgl-draws.html) 20,000 without one:
+
+| Work | Before | After | Before/after (95% interval) |
+|---|---:|---:|---|
+| The same block for each draw | 117 ms | 114 ms | 1.03 (1–1.07) |
+| Another range for each draw | 218 ms | 202 ms | 1.02 (0.97–1.12) |
+| `drawArrays` | 113 ms | 112 ms | 1.01 (0.959–1.03) |
+| `drawElements` | 107 ms | 110 ms | 0.974 (0.955–1.01) |
+| `drawArrays`, with another vertex array for each | 200 ms | 202 ms | 1 (0.949–1.07) |
+
+With the thread's check, draws that read the same block each time take about 3% longer: 116 ms instead of 113, or 0.968 (0.929–0.985). The others don't change measurably, and neither do uploads and read-backs. The [results](../bench/compare/uniformranges) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and 0.999 for an older build against a copy of itself.
