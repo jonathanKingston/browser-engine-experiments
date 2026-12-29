@@ -13,9 +13,9 @@ FILES = {
     "assets/mono.woff2": "67e1e8acc933323784cae48200ec4cef56cfe2236db52ced7c868ba87a0128b9",
     "assets/print.css": "e66cf764bce5f9f8551af90a5a068cb709717ab07c4ccea6fcc5356fc8b898ed",
     "assets/skim.webp": "a7141469270443f49b26ae8f50567a8ab9ea7919446cbf1488fdcc912dfcd333",
-    "dashboard/dashboard.css": "72104d8284517bcedd9196a1bfbc703d1f03da510d99c64f77422593e0a1a9eb",
+    "dashboard/dashboard.css": "cf3afeada32a55aacb4f7c955329147f23148e630a4711797f38978a73c32705",
     "dashboard/data.json": "d039d018c0b7cefa88d466cd56f650f0312c5b26d679b904782a490132dec20a",
-    "dashboard/index.html": "93c6bfb8a17baeca847a9d416fdc2ce485006b2e043f67a0c4a548b00cbe60b2",
+    "dashboard/index.html": "660bdf016a4f47e6e03a2ebd43f1081a44310947a0af2ab05d19644abee05bc1",
     "dashboard/latest.json": "c8d0e5c4a695445446a9857cdb5481b076e2a33e4b0dd5e3eae2f7038c261b5b",
     "dashboard/notices.txt": "32b71b33f127d36ebd7dd80dfc5b9d423b1a73a1132c62b0266c5089e9b1f6ae",
     "index.html": "5af90a85344e68061da49ebc869e6e6a0a15ad3b14ead4198a7775b3b4fccb37"
@@ -58,6 +58,10 @@ def package(source, target):
     results = json.loads(files["dashboard/data.json"])
     comparisons = json.loads(files["dashboard/latest.json"])
     check(results["updated"] in html and comparisons["checked"] in html, "Review result dates")
+    check(html.count("<h1>") == 1 and "<h1>Engine progress</h1>" in html, "Review the main heading")
+    check(html.count("Results as of ") == 1 and "Results updated " not in html, "Review the results timestamp")
+    check("name: 'Skim'" in html and "name: 'Skim (estimate)'" in html and "Servo nightly" in html,
+          "Review the comparison labels")
     check("Source run " in html and "MIT License" in notices and notices.count("SIL OPEN FONT LICENSE") >= 2,
           "Check provenance and licenses")
 
