@@ -443,10 +443,16 @@ RELAYOUT = """
   scrollTo(0,0);reset();await F();reset();
   // Showing or skipping contents moves others, which can take some more frames to settle.
   if(auto)for(let n=0;n<5;n++){await F();reset()}
-  L();
-  const before=snap(),root=document.documentElement;
-  root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
-  const after=snap(),near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
+  // An image can also finish or fail between the two layouts. They then show different contents.
+  let late=0,before,after;
+  for(const k of ['load','error'])document.addEventListener(k,()=>late++,true);
+  const root=document.documentElement;
+  for(let n=0,seen;n<5&&late!==seen;n++){
+    seen=late;L();before=snap();
+    root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
+    after=snap();
+  }
+  const near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
   const i=before.findIndex((b,n)=>!b.every((v,k)=>near(v,after[n][k])));
   if(i>=0)console.log('FUZZ-DIFF '+all[i].localName+' '+(all[i].id||'-')+' '+before[i].map(Math.round)+' -> '+after[i].map(Math.round));
 }
