@@ -104,6 +104,47 @@ class PendingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing comparison"):
             list(entries(INVENTORY))
 
+    def test_rebased_entry_preserves_the_original_measured_pair(self):
+        path, raw = self.comparison()
+        stage = path.with_name("stage.json")
+        original = json.loads(stage.read_bytes())
+        replay_before = {**original["before"], "servo": "1" * 40}
+        predecessor = path.parent.parent / "new-predecessor"
+        predecessor.mkdir()
+        (predecessor / "stage.json").write_text(json.dumps({
+            "after": original["after"], "before": original["before"], "trees": replay_before,
+        }))
+        rebased = {
+            **original, "after": predecessor.name, "before": replay_before,
+            "trees": {**replay_before, "servo": "2" * 40},
+            "recorded_sources": {
+                "stages": [original["after"], "one"],
+                "sha256": original["focused_sha256"],
+                "before": original["before"], "after": original["trees"],
+            },
+        }
+        stage.write_text(json.dumps(rebased))
+        self.assertEqual(list(entries(INVENTORY)), [("one", {"a"}, {"b"}, True)])
+        self.assertEqual(gzip.decompress(path.read_bytes()), raw)
+        self.assertEqual(json.loads(stage.read_bytes()), rebased)
+
+        # The old results must not be silently attributed to the replay parent.
+        stage.write_text(json.dumps({key: value for key, value in rebased.items()
+                                     if key != "recorded_sources"}))
+        with self.assertRaisesRegex(ValueError, "stage order"):
+            list(entries(INVENTORY))
+
+        # Both the provenance link and the report's own digest remain checked.
+        stage.write_text(json.dumps({**rebased, "recorded_sources": {
+            **rebased["recorded_sources"], "sha256": "wrong report",
+        }}))
+        with self.assertRaisesRegex(ValueError, "focused source record"):
+            list(entries(INVENTORY))
+        stage.write_text(json.dumps(rebased))
+        path.write_bytes(gzip.compress(raw + b" "))
+        with self.assertRaisesRegex(ValueError, "report hash"):
+            list(entries(INVENTORY))
+
     def test_invalid_lists_name_the_line(self):
         for text, message in (("/a\n", "one/urls.txt:1 must start"), ("+/a\n\n", "urls.txt:2 must start"),
                               ("+/c\n", "outside the pinned WPT inventory: c"), ("+/a\n-/a\n", "urls.txt:2 repeats a")):
