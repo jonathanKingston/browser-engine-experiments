@@ -227,3 +227,174 @@ Medians over 12 rounds. The [results](../bench/compare/busycanvases) have every 
 | 1,000 × `readPixels`, one pixel | 86.2 ms | 86.5 ms | 0.992 (0.979–1.04) | 1.02 |
 
 Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.998, and 0.996 with a copy of the old build.
+
+## Draws and uniforms
+
+This is the pending entry `webgldraws`, after `busycanvases`. Scripts can't do any of this, as the page's own process checks it. A process that has been taken over skips those checks.
+
+| Command | Check | Otherwise |
+|---|---|---|
+| All draws | Every attribute that is enabled has a buffer. Without one, OpenGL takes the offset for a pointer. | Nothing is drawn. |
+| Draws with indices | The indices are in the bound buffer. Without one, OpenGL takes the offset for a pointer. | Nothing is drawn. |
+| Reads of a uniform | There is always room for 16 values, the most that a type has. OpenGL writes all values of the uniform, but the page says how many it wants. | The page gets as many as it asked for. |
+| Binding a vertex array | It exists | The command is dropped. |
+
+WebGL has the same rule for attributes: a draw with one that is enabled and has no buffer is an error, also if the program doesn't use it.
+
+**What it depends on.** Asking OpenGL about every attribute for each draw would be slow. The thread keeps a bit for each attribute of each vertex array, which says that it is enabled without a buffer. These are all the commands that can change it:
+
+- Enabling or disabling an attribute, and the three commands that set its buffer. The thread asks OpenGL about that attribute again.
+- Deleting a buffer. The bound vertex array loses it, so the thread asks about all of its attributes. Other vertex arrays keep a deleted buffer, and OpenGL keeps its data for them.
+- Creating, binding and deleting a vertex array. Each has its own bits. Deleting the bound one leaves the one that OpenGL has from the start.
+
+Whether the indices fit is asked for each draw, as any command that binds or fills a buffer can change it.
+
+A local build sent the wrong commands from a frame, beside a page on another site that kept drawing. The change to the sender isn't in this repository. Each ran with WebGL 1 and WebGL 2, with the same results:
+
+| Wrong command | Before | After |
+|---|---|---|
+| Draw with an attribute that has no buffer | The browser ends | Goes on |
+| The same with a vertex array that was deleted and bound again | The browser ends | Goes on |
+| Draw with indices and no buffer for them | The browser ends | Goes on |
+| Draw with indices far behind the end of the buffer | Goes on | Goes on |
+| Read one value of a 4 × 4 matrix | Goes on | Goes on |
+
+The last two had no effect that showed here. The last one did write past the end of the value.
+
+The patch adds `vertex-attributes-without-buffers.html` to Servo's own tests. It draws after each of the changes that the bits depend on. The builds before and after both give the right results.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the earlier build for `busycanvases` | Three differ once. In 12 repeats against the final one, two give the same results. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 10 failures before and 7 after. |
+| The same, with separate processes | Five differ once. In 12 repeats all give the same results. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, against the earlier build | One differs: `triangle.html` crashed before and passes after. On its own it passes three times out of three on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `idb-26025` failed after and not before. It varies: in further runs it failed on this build, on the one before and on an older one. |
+
+`idb-26025` is a layout that is wrong after a change, on some runs. It isn't explained yet.
+
+Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 110 ms | 112 ms | 0.976 (0.945–1.04) | 0.986 |
+| `drawElements` | 108 ms | 110 ms | 0.997 (0.978–1.02) | 0.975 |
+| Another vertex array for each draw | 212 ms | 215 ms | 1 (0.951–1.04) | 1 |
+| Three attributes set for each draw | 691 ms | 702 ms | 0.978 (0.952–1.02) | 1 |
+
+Setting attributes for each draw may cost about 2% more, which is within what differs by chance.
+
+Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webgldraws) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.009, and 1.001 with a copy of the old build.
+
+## Sizes and offsets
+
+This is the pending entry `webglbuffersizes`, after `webgldraws`. The OpenGL bindings that Servo uses take sizes and offsets in buffers as signed 32-bit numbers. Servo cut larger ones to that, so that OpenGL got another number than the page had sent.
+
+| Command | Now |
+|---|---|
+| `bufferData` | Above 2,147,483,644 bytes, the page gets an `OUT_OF_MEMORY` error and the buffer keeps its contents. Before, the browser tried to make it. |
+| `vertexAttribPointer`, `vertexAttribIPointer` | Offsets up to the largest buffer size go to OpenGL as they are. Larger ones go as that size. |
+| `getVertexAttribOffset` | Gives the offset that the page had set. It was cut to 32 bits. |
+| `drawArrays` | The check that all vertices are in the buffer uses the whole offset. That was cut, too. |
+| `bufferSubData`, `copyBufferSubData` | Script already checks these against the size of the buffer. The WebGL thread now also drops what doesn't fit into 32 bits. |
+| `bindBufferRange` | A larger size goes as the largest one. A range with a larger offset has nothing in it, so nothing is bound. |
+
+No buffer has anything at 2,147,483,644 bytes or later, so all offsets from there on mean the same: the draw reads nothing that is in the buffer. The limit is a multiple of four, as offsets have to be a multiple of the size of their type. OpenGL lets any allocation fail, so this limit doesn't depart from what WebGL asks for.
+
+**What it depends on.** Script and the WebGL thread both refuse larger buffers, and that is the only way to make or grow one. The limit is one constant that both use.
+
+The patch adds `large-buffer-offsets.html` to Servo's own tests, with offsets and sizes from just below the limit to 2⁴⁰. The build before gives 3 of its 7 results, and the one after all.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the build for `webgldraws` | Four differ once. In 12 repeats on each build, none fails more often after. |
+| The same, with separate processes | Five differ once. In 12 repeats on each build, none fails more often after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. On their own, both pass three times out of three on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `layout-26295` failed after and not before. It varies: it fails in 3 of 10 further runs on each. |
+
+`layout-26295` is an image that keeps an old position after a change, on some runs. It isn't explained yet.
+
+Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 111.8 ms | 112.3 ms | 0.992 (0.976–1.01) | 1.04 |
+| `drawElements` | 107.9 ms | 106.1 ms | 1.01 (0.996–1.07) | 1.02 |
+| Another vertex array for each draw | 209.1 ms | 209.9 ms | 0.981 (0.944–1.06) | 1.01 |
+| Three attributes set for each draw | 671.6 ms | 676.7 ms | 0.982 (0.968–1) | 0.994 |
+
+Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webglbuffersizes) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 0.988 with a copy of the old build.
+
+## Robust contexts
+
+This is the pending entry `robustwebgl`, after `webglbuffersizes`. A graphics driver can offer robust buffer access. A draw in such a context never reads memory outside the buffers it uses. Servo never asked for it.
+
+- **surfman:** the patch adds a flag for the attributes of a context. With it, surfman asks the driver for a robust context. If the driver refuses, it makes the same context without.
+- **Reading it back:** a driver can take the request and still not give robust access. So surfman asks the new context, and its attributes only have the flag if it says so.
+- **Servo:** all WebGL contexts ask for it, and nothing else in Servo does. If one doesn't get it, Servo logs a warning, once per process.
+
+A robust context can report a reset of the GPU in another way. surfman asks for none of these reports, so a lost context works as before.
+
+The patch is for surfman 0.14.0, which is the first patched source from that repository. Its own tests give the same results with and without the patch: 13 pass, and 13 need a Wayland display that this machine doesn't have.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the build for `webglbuffersizes` | Four differ once. In 12 repeats on each build, none fails more often after. |
+| The same, with separate processes | Six differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures and none before. In 24 further runs it fails 5 times before and 6 after. It has no canvas, and varied on older builds too. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. That crash moves between a few pages on earlier builds too. |
+| Servo's own WebGL pages | The same results |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
+
+These ran with Mesa's software renderer, which gives robust access when it is asked for. What it costs on a GPU isn't measured here.
+
+Medians for 20,000 small draws over 16 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html), and for single draws with indices over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 112.4 ms | 111.9 ms | 0.999 (0.968–1.03) | 1 |
+| `drawElements` | 108.2 ms | 109.9 ms | 0.964 (0.938–1.01) | 0.98 |
+| Another vertex array for each draw | 209.9 ms | 202.9 ms | 1.02 (0.975–1.07) | 0.973 |
+| Three attributes set for each draw | 697.6 ms | 670 ms | 1.03 (0.998–1.08) | 1.02 |
+| 600 indices, the same each time | 0.0071 ms | 0.0073 ms | 0.98 (0.969–0.991) | 1 |
+| 60,000 indices, the same each time | 0.298 ms | 0.298 ms | 0.999 (0.994–1) | 0.996 |
+| 60,000 indices, all changed | 0.365 ms | 0.365 ms | 1 (0.983–1.02) | 1.03 |
+| 3,000,000 indices, the same each time | 14.7 ms | 14.7 ms | 1.02 (0.99–1.06) | 1 |
+| 3,000,000 indices, all changed | 17.4 ms | 17.4 ms | 1.02 (0.996–1.03) | 1 |
+
+A draw with 600 indices costs about 2% more. Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/robustwebgl) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and so is the one with a copy of the old build.
+
+## Primitive restart
+
+This is the pending entry `webglrestart`, after `robustwebgl`. In WebGL 2, the largest value of an index type is not a vertex. It ends a strip, a fan or a loop, and starts the next one. WebGL 1 doesn't have this, so there it is an index like any other.
+
+Servo never turned it on, and OpenGL has it off by default. Two strips in one draw were joined through whatever vertex had that number.
+
+| OpenGL | Now, for WebGL 2 |
+|---|---|
+| OpenGL ES 3, OpenGL 4.3 and later, or with `GL_ARB_ES3_compatibility` | `GL_PRIMITIVE_RESTART_FIXED_INDEX` is on from the start. |
+| Others | `GL_PRIMITIVE_RESTART` is on for each draw with indices, with the value for their type. |
+
+**What it depends on.** Pages can't change either state. The value depends only on the type that the draw itself has. `drawArrays()` has no indices, so the second way turns it off again after each draw.
+
+The patch adds `primitive-restart.html` to Servo's own tests, with strips and points for all three types, in both versions of WebGL. The build before gives 2 of its 10 results, and the one after all, in either of the two ways. Mesa took the second one with `MESA_GL_VERSION_OVERRIDE=4.1` and that extension turned off.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes, against the build for `robustwebgl` | Seven differ once. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 2 failures before and 4 after. In 24 further runs it fails 6 times on each. `out-of-flow-in-inline-content-intrinsic-size-001.html` ended with an error in the run for `robustwebgl`, as WebDriver no longer found the window of the test. It passes in this run, and in all 12 repeats on each build. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. |
+| Servo's own WebGL pages | The new page differs, and no other. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
+
+**Draws with many indices are slower with Mesa's software renderer.** With primitive restart on, it compares every index with the restart value on the CPU, and splits the draw there (`prim_restart_loop` in `draw_pt.c` of Mesa 25.2.8). A GPU usually does this in hardware. That wasn't measured. Medians for one draw over 12 rounds, with [`changed-webgl-indices.html`](../bench/changed-webgl-indices.html). The last column compares an older build with a copy of itself:
+
+| Indices | Before | After | Before/after (95% interval) | Old/copy |
+|---|---:|---:|---|---:|
+| 600, the same each time | 0.0073 ms | 0.0078 ms | 0.93 (0.913–0.95) | 1 |
+| 600, all changed | 0.0363 ms | 0.0369 ms | 0.991 (0.953–1.01) | 1 |
+| 60,000, the same each time | 0.298 ms | 0.353 ms | 0.846 (0.829–0.852) | 0.996 |
+| 60,000, all changed | 0.365 ms | 0.428 ms | 0.838 (0.815–0.865) | 1.03 |
+| 3,000,000, the same each time | 14.7 ms | 18.2 ms | 0.81 (0.775–0.824) | 1 |
+| 3,000,000, all changed | 17.4 ms | 20.7 ms | 0.832 (0.81–0.851) | 1 |
+
+So these draws take 17–24% longer from 60,000 indices on, and up to 8% with 600. WebGL 2 asks for this.
+
+20,000 small draws over 16 rounds, and uploads and read-backs over 12, don't get measurably slower. The [results](../bench/compare/webglrestart) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 1 for an older build against a copy of itself.

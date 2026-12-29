@@ -1,0 +1,226 @@
+Subject: [PATCH] webgl: turn on primitive restart in WebGL 2
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 99dd8ec2e3d4bbc2c1a931f2f17f3a00eb055307..f89479dc0086f73ac6c52e6de8e76b749a8c8950 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -5,6 +5,8 @@
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+ use std::collections::hash_map::Entry;
++use std::ffi::c_void;
++use std::mem::transmute;
+ use std::num::NonZeroU32;
+ use std::rc::Rc;
+ use std::sync::{Arc, Once};
+@@ -114,8 +116,12 @@ pub struct GLState {
+     vertex_array: Option<NativeVertexArray>,
+     /// All vertex arrays, each with a bit for every attribute that is enabled but has no buffer.
+     attributes_without_buffer: FxHashMap<Option<NativeVertexArray>, u64>,
++    /// `glPrimitiveRestartIndex`, if each draw with indices has to turn on primitive restart.
++    primitive_restart_index: Option<PrimitiveRestartIndex>,
+ }
+ 
++type PrimitiveRestartIndex = unsafe extern "system" fn(index: u32);
++
+ impl GLState {
+     // Keep the logical format until the last step, including DOM source conversion,
+     // premultiplication and unpacking. R8 and RG8 have the same byte layouts.
+@@ -331,6 +337,26 @@ impl GLState {
+         false
+     }
+ 
++    /// Draw with indices. In WebGL 2, the largest value of their type always restarts the primitive.
++    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#5.18>
++    fn draw_elements(&self, gl: &Gl, type_: u32, draw: impl FnOnce()) {
++        let Some(primitive_restart_index) = self.primitive_restart_index else {
++            return draw();
++        };
++        let index = match type_ {
++            gl::UNSIGNED_BYTE => u8::MAX.into(),
++            gl::UNSIGNED_SHORT => u16::MAX.into(),
++            _ => u32::MAX,
++        };
++        // This is off otherwise, as it could also restart draws without indices.
++        unsafe {
++            gl.enable(gl::PRIMITIVE_RESTART);
++            primitive_restart_index(index);
++        }
++        draw();
++        unsafe { gl.disable(gl::PRIMITIVE_RESTART) };
++    }
++
+     // Are we faking having no alpha / depth / stencil?
+     fn fake_no_alpha(&self) -> bool {
+         self.drawing_to_default_framebuffer &
+@@ -440,6 +466,7 @@ impl Default for GLState {
+             default_vao: None,
+             vertex_array: None,
+             attributes_without_buffer: FxHashMap::from_iter([(None, 0)]),
++            primitive_restart_index: None,
+             drawing_to_default_framebuffer: true,
+         }
+     }
+@@ -934,6 +961,21 @@ impl WebGLThread {
+             state.vertex_array = default_vao;
+             state.attributes_without_buffer.insert(default_vao, 0);
+         }
++        if webgl_version == WebGLVersion::WebGL2 {
++            let version = (gl.version().major, gl.version().minor);
++            if api_type == GlType::Gles ||
++                version >= (4, 3) ||
++                gl.supported_extensions()
++                    .contains("GL_ARB_ES3_compatibility")
++            {
++                unsafe { gl.enable(gl::PRIMITIVE_RESTART_FIXED_INDEX) };
++            } else {
++                let function = device.get_proc_address(&ctx, "glPrimitiveRestartIndex");
++                // The function has this type, and an `Option` of one is `None` for null.
++                state.primitive_restart_index =
++                    unsafe { transmute::<*const c_void, Option<PrimitiveRestartIndex>>(function) };
++            }
++        }
+         debug!("Created state {:?}", state);
+ 
+         state.restore_invariant(&gl);
+@@ -2728,7 +2770,9 @@ impl WebGLImpl {
+                 offset,
+             } => {
+                 if state.can_draw_elements(gl, count, type_, offset) {
+-                    unsafe { gl.draw_elements(mode, count, type_, offset as _) }
++                    state.draw_elements(gl, type_, || unsafe {
++                        gl.draw_elements(mode, count, type_, offset as _)
++                    });
+                 }
+             },
+             WebGLCommand::DrawElementsInstanced {
+@@ -2739,9 +2783,9 @@ impl WebGLImpl {
+                 primcount,
+             } => {
+                 if state.can_draw_elements(gl, count, type_, offset) {
+-                    unsafe {
++                    state.draw_elements(gl, type_, || unsafe {
+                         gl.draw_elements_instanced(mode, count, type_, offset as i32, primcount)
+-                    }
++                    });
+                 }
+             },
+             WebGLCommand::VertexAttribDivisor { index, divisor } => unsafe {
+diff --git a/tests/wpt/mozilla/meta/mozilla/webgl/primitive-restart.html.ini b/tests/wpt/mozilla/meta/mozilla/webgl/primitive-restart.html.ini
+new file mode 100644
+index 0000000000000000000000000000000000000000..a734ad168f8bf1ae9bbd8f383aa98aa22a7e0ac0
+--- /dev/null
++++ b/tests/wpt/mozilla/meta/mozilla/webgl/primitive-restart.html.ini
+@@ -0,0 +1 @@
++prefs: ["dom_webgl2_enabled:true"]
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/primitive-restart.html b/tests/wpt/mozilla/tests/mozilla/webgl/primitive-restart.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..b709d7b2dcb91c9fb8a871334a612a6a6afe0e00
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/primitive-restart.html
+@@ -0,0 +1,105 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>Primitive restart is always on in WebGL 2, and never in WebGL 1</title>
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++"use strict";
++const size = 16;
++const types = {
++    UNSIGNED_BYTE: Uint8Array,
++    UNSIGNED_SHORT: Uint16Array,
++    UNSIGNED_INT: Uint32Array,
++};
++
++// Vertices 0 to 2 cover the bottom left corner and 3 to 5 the top right one. All others are at one point
++// that is in neither.
++const point = [0.1, -0.3];
++const pointPixel = [8, 5];
++// A triangle from the bottom left corner to that point covers this.
++const betweenPixel = [5, 4];
++function setUp(type) {
++    const canvas = document.createElement("canvas");
++    canvas.width = canvas.height = size;
++    const gl = canvas.getContext(type);
++    assert_not_equals(gl, null);
++    if (type == "webgl")
++        gl.getExtension("OES_element_index_uint");
++    const program = gl.createProgram();
++    for (const [type, source] of [
++        [gl.VERTEX_SHADER, "attribute vec2 position; void main() { gl_Position = vec4(position, 0, 1); gl_PointSize = 4.0; }"],
++        [gl.FRAGMENT_SHADER, "void main() { gl_FragColor = vec4(0, 1, 0, 1); }"],
++    ]) {
++        const shader = gl.createShader(type);
++        gl.shaderSource(shader, source);
++        gl.compileShader(shader);
++        gl.attachShader(program, shader);
++    }
++    gl.bindAttribLocation(program, 0, "position");
++    gl.linkProgram(program);
++    gl.useProgram(program);
++    const vertices = new Float32Array(2 * 65536);
++    for (let i = 0; i < vertices.length; i += 2)
++        vertices.set(point, i);
++    vertices.set([-1, -1, -0.2, -1, -1, -0.2, 1, 1, 0.2, 1, 1, 0.2]);
++    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
++    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
++    gl.enableVertexAttribArray(0);
++    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
++    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
++    return gl;
++}
++
++function clear(gl) {
++    gl.clearColor(0, 0, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++}
++
++function isDrawn(gl, x, y) {
++    const pixel = new Uint8Array(4);
++    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++    return pixel[1] == 255;
++}
++
++for (const [name, array] of Object.entries(types)) {
++    const restart = 2 ** (8 * array.BYTES_PER_ELEMENT) - 1;
++
++    for (const instances of [0, 2]) {
++        test(() => {
++            const gl = setUp("webgl2");
++            const indices = new array([0, 1, 2, restart, 3, 4, 5]);
++            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
++            clear(gl);
++            if (instances)
++                gl.drawElementsInstanced(gl.TRIANGLE_STRIP, indices.length, gl[name], 0, instances);
++            else
++                gl.drawElements(gl.TRIANGLE_STRIP, indices.length, gl[name], 0);
++            assert_true(isDrawn(gl, 1, 1), "first triangle");
++            assert_true(isDrawn(gl, size - 2, size - 2), "second triangle");
++            assert_false(isDrawn(gl, ...betweenPixel), "between them");
++        }, `webgl2: triangle strips, ${name}, ${instances} instances`);
++    }
++
++    // The largest index of 32 bits is never in a buffer.
++    if (array == Uint32Array)
++        continue;
++    for (const type of ["webgl", "webgl2"]) {
++        test(() => {
++            const gl = setUp(type);
++            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new array([restart]), gl.STATIC_DRAW);
++            clear(gl);
++            gl.drawElements(gl.POINTS, 1, gl[name], 0);
++            assert_equals(isDrawn(gl, ...pointPixel), type == "webgl");
++            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new array([restart - 1]), gl.STATIC_DRAW);
++            clear(gl);
++            gl.drawElements(gl.POINTS, 1, gl[name], 0);
++            assert_true(isDrawn(gl, ...pointPixel), "the index before it");
++            // It is no index in this draw.
++            clear(gl);
++            gl.drawArrays(gl.POINTS, restart, 1);
++            assert_true(isDrawn(gl, ...pointPixel), "drawArrays");
++        }, `${type}: one point, ${name}`);
++    }
++}
++</script>
