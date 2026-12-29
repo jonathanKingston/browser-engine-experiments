@@ -284,3 +284,42 @@ Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](.
 Setting attributes for each draw may cost about 2% more, which is within what differs by chance.
 
 Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webgldraws) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.009, and 1.001 with a copy of the old build.
+
+## Sizes and offsets
+
+This is the pending entry `webglbuffersizes`, after `webgldraws`. The OpenGL bindings that Servo uses take sizes and offsets in buffers as signed 32-bit numbers. Servo cut larger ones to that, so that OpenGL got another number than the page had sent.
+
+| Command | Now |
+|---|---|
+| `bufferData` | Above 2,147,483,644 bytes, the page gets an `OUT_OF_MEMORY` error and the buffer keeps its contents. Before, the browser tried to make it. |
+| `vertexAttribPointer`, `vertexAttribIPointer` | Offsets up to the largest buffer size go to OpenGL as they are. Larger ones go as that size. |
+| `getVertexAttribOffset` | Gives the offset that the page had set. It was cut to 32 bits. |
+| `drawArrays` | The check that all vertices are in the buffer uses the whole offset. That was cut, too. |
+| `bufferSubData`, `copyBufferSubData` | Script already checks these against the size of the buffer. The WebGL thread now also drops what doesn't fit into 32 bits. |
+| `bindBufferRange` | A larger size goes as the largest one. A range with a larger offset has nothing in it, so nothing is bound. |
+
+No buffer has anything at 2,147,483,644 bytes or later, so all offsets from there on mean the same: the draw reads nothing that is in the buffer. The limit is a multiple of four, as offsets have to be a multiple of the size of their type. OpenGL lets any allocation fail, so this limit doesn't depart from what WebGL asks for.
+
+**What it depends on.** Script and the WebGL thread both refuse larger buffers, and that is the only way to make or grow one. The limit is one constant that both use.
+
+The patch adds `large-buffer-offsets.html` to Servo's own tests, with offsets and sizes from just below the limit to 2⁴⁰. The build before gives 3 of its 7 results, and the one after all.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process, against the build for `webgldraws` | Four differ once. In 12 repeats on each build, none fails more often after. |
+| The same, with separate processes | Five differ once. In 12 repeats on each build, none fails more often after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ: in each run one page crashed, but not the same one. On their own, both pass three times out of three on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `layout-26295` failed after and not before. It varies: it fails in 3 of 10 further runs on each. |
+
+`layout-26295` is an image that keeps an old position after a change, on some runs. It isn't explained yet.
+
+Medians for 20,000 small draws, over 24 rounds, with [`many-webgl-draws.html`](../bench/many-webgl-draws.html):
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| `drawArrays` | 111.8 ms | 112.3 ms | 0.992 (0.976–1.01) | 1.04 |
+| `drawElements` | 107.9 ms | 106.1 ms | 1.01 (0.996–1.07) | 1.02 |
+| Another vertex array for each draw | 209.1 ms | 209.9 ms | 0.981 (0.944–1.06) | 1.01 |
+| Three attributes set for each draw | 671.6 ms | 676.7 ms | 0.982 (0.968–1) | 0.994 |
+
+Uploads and read-backs over 12 rounds don't change measurably. The [results](../bench/compare/webglbuffersizes) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 0.988 with a copy of the old build.
