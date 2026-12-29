@@ -1,0 +1,229 @@
+# WebGL data from pages
+
+A page's process sends its WebGL commands to one thread, which draws for all pages in the browser's own process. OpenGL gets a pointer to the data of a texture, and works out from the size, format and type how much to read. The thread passed these on as the page had sent them. If the page's process sent less data than they say, OpenGL read past the end, and the browser crashed.
+
+Scripts can't do that, as the page's own process checks what they ask for. A process that has been taken over skips those checks. This follows the [entries for other broken data](broken-data-from-pages.md), and is a side path of [#139](https://github.com/jonathanKingston/browser-engine-experiments/issues/139). It is the pending entry `webgldatasizes`, after `legacytexels` and `texsuboffset`.
+
+## What the thread checks now
+
+| Command | Check | Otherwise |
+|---|---|---|
+| Uploads to 2D and 3D textures, whole or in part | The data is as long as the size, format, type and row alignment need. The type for OpenGL is the one that the length was worked out for. | The command is dropped. |
+| Uploads from a pixel buffer, and read-backs into one | A buffer is bound. Without one, OpenGL takes the offset for a pointer. OpenGL itself checks the length of the buffer. | The command is dropped. |
+| `readPixels` | The format and type are known, and neither side is longer than the largest texture or renderbuffer. | The page gets no answer. |
+| `getBufferSubData` | OpenGL has made the range of the buffer readable. | The page gets no answer. |
+| `clearBufferfv`, `clearBufferiv` and `clearBufferuiv` | There are four values for a color, and one for depth or stencil. | The command is dropped. |
+| `pixelStorei` | Only the four parameters for read-backs in WebGL 2. The others come with each upload. | The command is dropped. |
+| Copies to alpha and luminance textures, from `legacytexels` | Neither side is empty, negative or longer than the largest texture or renderbuffer. | OpenGL gets the command as it is, and rejects it. |
+
+All sizes are multiplied and added with checks for overflow. The context goes on after a dropped command.
+
+Two of these also concern pages that did nothing wrong:
+
+- `getBufferSubData` ended the page's script thread if the browser had no answer, for example because OpenGL was out of memory. The page now gets an `OUT_OF_MEMORY` error.
+- The browser panicked if a page's process ended after it had announced the data of a buffer, but before it had sent it. The command is now dropped.
+
+Compressed textures needed no change. OpenGL is told how much data there is, and compares that with the size.
+
+**What it depends on.** The length is worked out from the same values that OpenGL gets in the same command. The row alignment is one of them. OpenGL keeps the other parameters for uploads between commands: row length, image height and what to skip. They are zero whenever an upload with data runs, as only uploads from a buffer set them, and set them back. So `pixelStorei` no longer sets them. The sender can't make the data shorter afterwards, because of [`sealedmemory`](sealed-shared-memory.md). It can still change the bytes, which only changes the picture.
+
+Flipping the rows of a 3D texture used to treat all of its images as one. Scripts can't ask for that yet, but the command allows it. Each image is flipped on its own now.
+
+## Tried with wrong commands
+
+A local build changed the commands of a frame, beside a page on another site that kept drawing with WebGL and read the result back. That page had to go on. The change to the sender isn't in this repository.
+
+| Wrong command | Cases | Before | After |
+|---|---:|---|---|
+| Upload with too large a size, another type, or row lengths set before it | 3 | The browser ends | Goes on |
+| Upload whose size overflows, with too many images, or with an alignment of 0 | 3 | Goes on | Goes on |
+| Upload from a pixel buffer without one, 2D and 3D | 2 | The browser ends | Goes on |
+| `readPixels` into a pixel buffer without one | 1 | The browser ends | Goes on |
+| `readPixels` of 20,000 × 20,000 pixels | 1 | Goes on, with 1.7 GB of memory | Goes on, with 235 MB |
+| `readPixels` with a size that overflows | 1 | Goes on | Goes on |
+| `readPixels` with an unknown format | 1 | The other page stops | Goes on |
+| `getBufferSubData` past the end of the buffer | 1 | The browser ends | Goes on |
+| `getBufferSubData` of half the address space | 1 | The other page stops | Goes on |
+| `clearBufferfv` without values | 1 | The browser ends | Goes on |
+| Copy to an alpha texture with a huge or a negative size | 2 | The other page stops | Goes on |
+
+"The other page stops" means that WebGL stops for all pages. The page that sent the wrong command may lose its script thread, when it waits for an answer that doesn't come.
+
+## Checks
+
+Before is the series through `blankframecanvas`, with `legacytexels` and `texsuboffset`.
+
+| Check | Result |
+|---|---|
+| Unit tests of `servo-webgl` | All 8 pass. The new ones cover the lengths, also of sizes whose product overflows, data that is a byte short, other types, and flipped 3D textures. |
+| WebGL pages in WPT, 31 pages | No differences |
+| WPT on `css/CSS2`, `css-flexbox`, `css-grid`, `css-tables`, `css-position`, `css-overflow`, `css-contain`, `css-lists`, `cssom-view` and `dom`, 14,356 pages in one process | Five differ once. In 12 repeats on each build, four give the same results. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 8 failures before and 9 after. |
+| The same, with separate processes | Four differ once. In 12 repeats, three give the same results. `event-listener-not-fully-active-navigated.html` varies on both, with 5 failures before and 3 after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ once. In 12 repeats, both give the same results on both builds. |
+| 97 large `deqp` pages for textures | 94 give the same results. Three ran out of time once, after only. |
+| `servo_fuzz.py --relayout`, 300 pages of each of the nine kinds from seed 26000 | The same six fail on both builds: `idb-26025`, `layout-26083`, `svg-26104`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+The three `deqp` pages have over a million subtests each, and take 45 to 57 seconds of the 60 they get. With more time they pass four times out of four on each build:
+
+| Page | Before | After |
+|---|---:|---:|
+| `basic_teximage3d_2d_array_02.html` | 53.9–57 s | 54.8–57.1 s |
+| `teximage2d_pbo_cube_01.html` | 44.7–48.6 s | 45–46.7 s |
+| `texstorage2d_format_cube_01.html` | 51.8–56.6 s | 51.8–53.1 s |
+
+## Timings
+
+Medians over 16 rounds on a 4-core Linux container, with [`inv-webgl.html`](../bench/compare/pages/inv-webgl.html). The last column compares the build before with a copy of itself, to show what differs by chance. The [results](../bench/compare/webgldatasizes) have every round.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 19 ms | 18.8 ms | 1.01 (0.959–1.03) | 0.998 |
+| The same, RGB | 20.8 ms | 20.5 ms | 1 (0.952–1.08) | 0.991 |
+| The same, 4 bits each | 8.76 ms | 8.95 ms | 0.994 (0.939–1.05) | 1 |
+| The same, RGBA, rows flipped | 31.1 ms | 30.4 ms | 0.991 (0.971–1.05) | 1.02 |
+| Also multiplied by alpha | 46.3 ms | 46.2 ms | 1.02 (0.96–1.06) | 1.03 |
+| 5,000 updates of 4 × 4 pixels | 140 ms | 143 ms | 0.967 (0.951–1.01) | 0.977 |
+| 3D texture, 128 × 128 × 128 | 9.53 ms | 9.78 ms | 0.978 (0.937–1) | 0.965 |
+| Buffer, 16 MB | 18.9 ms | 19.2 ms | 1 (0.938–1.03) | 1 |
+| 5,000 buffer updates of 64 bytes | 162 ms | 168 ms | 0.983 (0.935–1.01) | 1 |
+| `getBufferSubData`, 16 MB | 18.1 ms | 17.8 ms | 1.02 (0.975–1.07) | 1.03 |
+| 100 × `readPixels`, 300 × 200 | 59.1 ms | 59.4 ms | 1 (0.958–1.05) | 1 |
+| 1,000 × `readPixels`, one pixel | 118 ms | 124 ms | 0.962 (0.943–1.09) | 1.01 |
+
+An earlier run of 12 rounds had `readPixels` of 300 × 200 pixels 4% slower. That didn't show up again.
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.007, and 0.988 with the copy.
+
+## When a page ends before its answer
+
+This is the pending entry `webglanswers`, after `webgldatasizes`. It needs no attacker.
+
+A page waits for the answer to calls such as `readPixels`, `getError` or `getParameter`. If its process ended in the meantime, for example because the system was out of memory, the answer couldn't be sent. The WebGL thread took that for a fault of its own and panicked. From then on no page had WebGL, and a page that asked for it lost its script thread.
+
+The thread now drops an answer that nobody waits for. That goes for all 77 places that send one. Nothing else reads these answers, so nothing depends on whether they arrived.
+
+[`killed-pages.py --send webgl`](../bench/killed-pages.py) replaces a frame on another site every 0.7 seconds, while the frame reads back a canvas of 2,000 × 2,000 pixels. It also kills the processes of frames at random times. Four runs of 60 seconds each, with seeds 4 to 7:
+
+| | Before | After |
+|---|---|---|
+| Runs in which WebGL stopped for all pages | 4 of 4 | 0 of 4 |
+| Processes killed in the whole run | 7 to 15 | 25 to 30 |
+| Most memory of all processes | 602 to 751 MB | 2,977 to 3,335 MB |
+
+**What stays.** The browser needs more memory after than before, as WebGL goes on. It seems to keep the canvases of killed processes, because only the page itself asks to remove them, judging from the code.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, in one process | Four differ once. In 12 repeats on each build they give the same results. |
+| The same, with separate processes | Five differ once. In 12 repeats, three give the same results. `inline-block-baseline-with-block-in-inline-001.html` fails 11 times before and 12 after. `caption-orthogonal-margin-in-table-block-axis.html` varies on both, with 5 failures before and 9 after. In the 12 repeats for `webgldatasizes`, the build that is before here had 9 failures with it in one process. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | No differences |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. `idb-26025` and `svg-26104` failed before and passed after. In five smaller runs on each build, `idb-26025` failed once before and never after, and `svg-26104` twice before and once after, so both vary. |
+
+Medians over 12 rounds. Before has `webgldatasizes`. The [results](../bench/compare/webglanswers) have every round.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 16.9 ms | 16.8 ms | 1.01 (0.977–1.06) | 1.01 |
+| The same, RGB | 17.9 ms | 17.6 ms | 1.03 (0.993–1.07) | 1.02 |
+| The same, 4 bits each | 7.95 ms | 7.91 ms | 1.03 (0.936–1.07) | 1.04 |
+| The same, RGBA, rows flipped | 26.5 ms | 26.9 ms | 0.99 (0.974–1.03) | 0.983 |
+| Also multiplied by alpha | 42 ms | 41.8 ms | 1.01 (0.981–1.01) | 0.996 |
+| 5,000 updates of 4 × 4 pixels | 136 ms | 134 ms | 1.01 (0.994–1.04) | 1.01 |
+| 3D texture, 128 × 128 × 128 | 8.98 ms | 8.93 ms | 1 (0.959–1.02) | 0.983 |
+| Buffer, 16 MB | 17.4 ms | 17.4 ms | 1.02 (0.974–1.05) | 0.999 |
+| 5,000 buffer updates of 64 bytes | 153 ms | 154 ms | 0.973 (0.951–0.995) | 0.984 |
+| `getBufferSubData`, 16 MB | 16.2 ms | 16.4 ms | 0.988 (0.943–1.03) | 0.989 |
+| 100 × `readPixels`, 300 × 200 | 50.9 ms | 52.5 ms | 1.01 (0.905–1.1) | 1.01 |
+| 1,000 × `readPixels`, one pixel | 94.7 ms | 93.9 ms | 1.01 (0.901–1.05) | 0.951 |
+
+5,000 buffer updates look about 3% slower here. Over 12 more rounds, with fresh copies of both builds, they are at 0.998 (0.959–1.07). The first run also had 18 MB more memory after. With the fresh copies it is 322 MB, against 329 before, so that was chance too.
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.002, and 0.991 with the copy.
+
+## Names with a NUL
+
+This is the pending entry `webglnames`, after `webglanswers`. Any page could do this, where WebGL 2 is on. It is off by default in Servo, and on with the experimental features.
+
+OpenGL takes names as C strings, which end at the first NUL character. The library for the calls panics on a name with a NUL inside. The page's own process rejected such names for six calls, but not for `transformFeedbackVaryings`. One call then stopped the thread that draws WebGL for all pages.
+
+`transformFeedbackVaryings` now gives an `INVALID_VALUE` error if a name has a character that GLSL doesn't have. That is the check that the other calls use, but for its limit on the length and on the start of the name. The thread also cuts all names at the first NUL, as a page that has been taken over skips the first check.
+
+The patch adds `transform-feedback-varying-names.html` to Servo's own tests, and a unit test for the thread. The page fails before and passes after. `bindAttribLocation`, `getAttribLocation`, `getUniformLocation`, `getUniformIndices`, `getUniformBlockIndex` and `getFragDataLocation` already gave the error, and a NUL in the source of a shader did no harm.
+
+| Check | Result |
+|---|---|
+| Unit tests of `servo-webgl` | All 9 pass |
+| WPT on the same 14,356 pages, in one process | Three differ once. In 12 repeats on each build they give the same results. |
+| The same, with separate processes | Three differ once. In 12 repeats, two give the same results. `caption-orthogonal-margin-in-table-block-axis.html` fails once before and never after. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Four differ once. In 12 repeats all four pass on both builds. One ran right after `too-small-buffers.html`, whose last draw has over four billion points and keeps the WebGL thread busy for minutes. With `context-lost-restored.html` the browser ended, which [`busycanvases`](#a-canvas-that-is-removed-as-it-is-drawn) fixes. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+Medians over 12 rounds. Before has `webglanswers`. The [results](../bench/compare/webglnames) have every round.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 17.6 ms | 16.9 ms | 1.03 (1.01–1.04) | 0.993 |
+| The same, RGB | 18.5 ms | 18 ms | 1.04 (0.983–1.07) | 1.02 |
+| The same, 4 bits each | 8.07 ms | 8 ms | 1 (0.968–1.02) | 0.971 |
+| The same, RGBA, rows flipped | 27.8 ms | 27.4 ms | 1.02 (1.01–1.04) | 1.02 |
+| Also multiplied by alpha | 43.5 ms | 43.5 ms | 1 (0.981–1.05) | 1 |
+| 5,000 updates of 4 × 4 pixels | 136 ms | 135 ms | 1.01 (0.984–1.02) | 1 |
+| 3D texture, 128 × 128 × 128 | 9.03 ms | 8.95 ms | 1.02 (0.956–1.05) | 0.988 |
+| Buffer, 16 MB | 18 ms | 17.7 ms | 1.03 (0.984–1.06) | 0.977 |
+| 5,000 buffer updates of 64 bytes | 155 ms | 159 ms | 0.988 (0.98–0.997) | 0.988 |
+| `getBufferSubData`, 16 MB | 16.9 ms | 17 ms | 0.989 (0.965–1.04) | 0.982 |
+| 100 × `readPixels`, 300 × 200 | 51.8 ms | 51.1 ms | 1.02 (0.923–1.06) | 1.07 |
+| 1,000 × `readPixels`, one pixel | 94.5 ms | 94 ms | 1.02 (0.968–1.06) | 1 |
+
+5,000 buffer updates look about 1% slower here, and the build seemed to use 13 MB more memory. Over 12 more rounds, with fresh copies of both builds, the updates are at 1.00 (0.985–1.03), and both builds use 324 MB. In those rounds the texture with 4 bits each is at 0.961 (0.936–0.989), and the copy of the old build at 0.978. It was at 1.00 in the first ones.
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1.004, and 1.012 with the copy.
+
+## A canvas that is removed as it is drawn
+
+This is the pending entry `busycanvases`, after `failedstarts`. Any page could do this without meaning to. Servo at the pin has the same code.
+
+WebRender takes the surface of a canvas while it draws, and gives it back afterwards. A map says which contexts are being drawn, so that the WebGL thread doesn't destroy them. The thread looked into the map, unlocked it, and destroyed the surfaces of the context a little later. If WebRender took a surface in between, there was nowhere to give it back to. The browser panicked on that, on its main thread, and ended.
+
+The WebGL thread now keeps the map locked from the check until the surfaces are gone. WebRender keeps it locked from the entry in the map until it has the surface. So it either has the surface before the check, and the thread waits until it's back, or it finds none and draws nothing.
+
+[`removed-webgl-canvases.html`](../bench/removed-webgl-canvases.html) removes a frame that draws a WebGL canvas every 150 ms. Eight runs of up to 60 seconds each:
+
+| | Before | After |
+|---|---|---|
+| The browser ended | 8 times, after 1 to 14 seconds | Never |
+
+**What holding the lock can hold up.** I read the code for this:
+
+- While the WebGL thread holds the map, it sends the request to delete the image, makes the context current, destroys its WebXR layers and destroys its surfaces. It doesn't wait for another thread, and doesn't lock the map again.
+- While WebRender holds it, it only takes the surface. It never waits for the WebGL thread there.
+- Both lock the map first, and the surfaces after that.
+
+A local build measured the locks in one run of that page over 60 seconds, which removed 365 contexts and started to draw canvases 38,316 times. The thread held the map for 0.1 ms in the median, and for 2.4 ms at most. Drawing waited for it for 11 ms in the whole minute, and for 2.2 ms at most.
+
+With 60 canvases that draw in every frame, a frame takes the same time: 16.5 ms before and 16.6 ms after, in the median of ten runs of [`many-webgl-canvases.html`](../bench/many-webgl-canvases.html).
+
+These numbers are from software rendering. A graphics card's driver may take longer to destroy a surface.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes | Six differ once. In 12 repeats on each build, none is clearly worse: `event-listener-not-fully-active-navigated.html` fails 3 times before and 5 after, and the others that fail do so about as often on both. |
+| The same in one process, earlier build | Five differ once. In 12 repeats, four give the same results, and `caption-orthogonal-margin-in-table-block-axis.html` fails 11 times before and 12 after. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, earlier build | Four differ once. In 12 repeats all four pass on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000, earlier build | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+
+The earlier build has the same change, on an earlier version of `failedstarts`. The repeats and the 60 canvases ran on the final one, the 60-second runs and the timings below on the earlier one.
+
+Medians over 12 rounds. The [results](../bench/compare/busycanvases) have every round and the other sizes.
+
+| Work | Before | After | Before/after (95% interval) | Before/copy |
+|---|---:|---:|---|---:|
+| Texture, 2048 × 2048, RGBA | 15.7 ms | 15.9 ms | 0.997 (0.972–1.03) | 1.03 |
+| The same, RGB | 16.9 ms | 17.1 ms | 0.994 (0.975–1.04) | 1.03 |
+| 5,000 updates of 4 × 4 pixels | 128 ms | 130 ms | 0.987 (0.964–1) | 1.02 |
+| Buffer, 16 MB | 16 ms | 15.9 ms | 1.01 (0.981–1.06) | 0.99 |
+| 5,000 buffer updates of 64 bytes | 151 ms | 148 ms | 0.999 (0.986–1.04) | 1.01 |
+| 100 × `readPixels`, 300 × 200 | 36.4 ms | 34.4 ms | 1.05 (0.983–1.12) | 1.02 |
+| 1,000 × `readPixels`, one pixel | 86.2 ms | 86.5 ms | 0.992 (0.979–1.04) | 1.02 |
+
+Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.998, and 0.996 with a copy of the old build.
