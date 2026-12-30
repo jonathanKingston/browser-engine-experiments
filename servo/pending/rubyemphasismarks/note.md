@@ -1,0 +1,1 @@
+**Place emphasis marks outside ruby annotations on the same side.** The marks were drawn next to the base, where the annotations hid them. Use the annotation levels on this line to position the marks and count their height once outside the outermost ruby. Drop when upstream handles [emphasis on ruby](https://drafts.csswg.org/css-text-decor-4/#text-emphasis-position-property).
