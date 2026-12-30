@@ -82,6 +82,7 @@ parameters come from the query string.
 | `inv-listops.html` | the cost of inserting, moving or removing list items (#134) |
 | `mb-contentvis.html` | `content-visibility: hidden` and `auto` (#107) |
 | `inv-canvas.html` | canvas drawing after a blurred shadow (#131) |
+| `inv-webgl.html` | sending data to WebGL textures and buffers, and reading it back |
 | `inv-container.html` | resizing a container by query outcome (#132) |
 | `inv-hit.html` | `elementFromPoint` against document size (#133) |
 | `inv-insertrule.html` | `insertRule` and the next style flush (#135) |
