@@ -21,6 +21,8 @@ TARGETS = (
     ("servo-dom-struct", "lib"),
     ("vedro-sqlite", "lib"),
     ("style_tests", "lib"),
+    ("servo-deny-public-fields", "lib"),
+    ("servo-xpath", "lib"),
 )
 BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)

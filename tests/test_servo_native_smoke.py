@@ -125,19 +125,21 @@ class NativeSmoke(unittest.TestCase):
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
                                 *example("three"), *example("four"), *example("one"), *example("five"),
-                                *example("six"), *example("tests::conformance"), *with_benchmark()]
+                                *example("six"), *example("tests::conformance"), *with_benchmark(),
+                                *example("derive"), *example("xpath")]
         native.smoke(self.out)
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
         self.context.__exit__.assert_called_once()
         self.style.assert_called_once_with(self.out / "servo")
-        self.assertEqual(self.run.call_count, 18)
+        self.assertEqual(self.run.call_count, 22)
         calls = iter(self.run.call_args_list[2:])
         for package, target in (("servo-webvtt", ["--lib"]), ("servo-webvtt", ["--test", "cue"]),
                                 ("servo-webvtt", ["--test", "parsing"]), ("selectors", ["--lib"]),
                                 ("servo-config", ["--lib"]), ("servo-dom-struct", ["--lib"]),
-                                ("vedro-sqlite", ["--lib"]), ("style_tests", ["--lib"])):
+                                ("vedro-sqlite", ["--lib"]), ("style_tests", ["--lib"]),
+                                ("servo-deny-public-fields", ["--lib"]), ("servo-xpath", ["--lib"])):
             for suffix in (["--list"], ["--test-threads", "2"]):
                 args, kwargs = next(calls)
                 self.assertEqual(list(args[0]), ["cargo", "test", "--locked", "--config", self.config,
@@ -154,9 +156,11 @@ class NativeSmoke(unittest.TestCase):
         bench_hash = sha256(b"bench::insert\n").hexdigest()
         self.assertIn(f"style_tests/lib 1 passed, test IDs SHA-256 {test_hash}", self.log.getvalue())
         self.assertIn(f"style_tests/lib ran 1 benchmark once in test mode, SHA-256 {bench_hash}", self.log.getvalue())
-        self.assertIn("Passed 9 native tests across 8 targets", self.log.getvalue())
+        self.assertIn("servo-deny-public-fields/lib 1 passed", self.log.getvalue())
+        self.assertIn("servo-xpath/lib 1 passed", self.log.getvalue())
+        self.assertIn("Passed 11 native tests across 10 targets", self.log.getvalue())
         commands = self.commands.getvalue()
-        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 16)
+        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 20)
         self.assertIn("Native inventory for servo-webvtt/lib\none: test\ntwo: test", commands)
 
     def test_wrong_tree_stops_before_build(self):
@@ -181,7 +185,8 @@ class NativeSmoke(unittest.TestCase):
         failure = subprocess.CalledProcessError(101, ["cargo"], output)
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), example("tests::cue")[0], failure,
                                 *example("three"), subprocess.CalledProcessError(1, ["cargo"]), *example("five"),
-                                *example("six"), *example("tests::conformance"), *with_benchmark()]
+                                *example("six"), *example("tests::conformance"), *with_benchmark(),
+                                *example("derive"), *example("xpath")]
         with self.assertRaises(subprocess.CalledProcessError) as caught:
             native.smoke(self.out)
         self.assertIs(caught.exception, failure)
@@ -193,6 +198,7 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("selectors/lib failed: cargo exited 1", log)
         self.assertIn("servo-dom-struct/lib 1 passed", log)
         self.assertIn("style_tests/lib 1 passed", log)
+        self.assertIn("servo-xpath/lib 1 passed", log)
         self.assertNotIn("native tests across", log)
 
     def test_target_mismatch_and_ignored_tests_are_not_successes(self):
@@ -200,7 +206,8 @@ class NativeSmoke(unittest.TestCase):
         changed = output.replace("missing", "extra").replace("skipped ... ok", "skipped ... ignored")
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), *example("two"),
                                 *example("three"), listing, changed, *example("five"), *example("six"),
-                                *example("tests::conformance"), *with_benchmark()]
+                                *example("tests::conformance"), *with_benchmark(),
+                                *example("derive"), *example("xpath")]
         with self.assertRaises(ValueError):
             native.smoke(self.out)
         log = self.log.getvalue()
@@ -209,4 +216,5 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("selectors/lib ignored skipped", log)
         self.assertIn("servo-dom-struct/lib 1 passed", log)
         self.assertIn("style_tests/lib 1 passed", log)
+        self.assertIn("servo-xpath/lib 1 passed", log)
         self.assertNotIn("native tests across", log)
