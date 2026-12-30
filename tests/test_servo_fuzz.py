@@ -108,6 +108,15 @@ class FuzzTests(unittest.TestCase):
                 self.assertEqual(small["body"], ["<p>keep</p>"])
                 self.assertIn(marker, fuzz.render(small, relayout))
 
+    def test_pages_that_were_compared_again_are_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text = BROWSER.replace('print("FUZZ-DONE"', 'print("FUZZ-AGAIN\\nFUZZ-AGAIN\\nFUZZ-DONE"')
+            process = fuzzer("--binary", browser(directory, text=text), "--out", Path(directory) / "out",
+                             "--kinds", "dom", "--start", 3, "--count", 1, "--relayout")
+            output = process.communicate(timeout=30)[0]
+            self.assertIn("1\tcompared again after something loaded\tdom-3\n", output)
+            self.assertIn('"again": 2', (Path(directory) / "out" / "runs.jsonl").read_text())
+
     def test_page_contents_do_not_select_relayout(self):
         page = {"css": [], "body": ["<p>/* FUZZ-RELAYOUT */</p>"], "steps": ["console.log('FUZZ-DIFF ')"]}
         self.assertEqual(fuzz.parse(fuzz.render(page)), (page, False))
