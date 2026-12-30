@@ -23,6 +23,9 @@ TARGETS = (
     ("style_tests", "lib"),
     ("servo-deny-public-fields", "lib"),
     ("servo-xpath", "lib"),
+    ("servo-url", "main"),
+    ("servo-base", "lib"),
+    ("profile_tests", "lib"),
 )
 BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
