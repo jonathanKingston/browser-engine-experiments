@@ -18,20 +18,27 @@ TARGETS = (
     ("selectors", "lib"),
     ("servo-config", "lib"),
     ("servo-dom-struct", "lib"),
+    ("vedro-sqlite", "lib"),
+    ("style_tests", "lib"),
 )
+BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
 # libtest adds the expected-panic annotation only when running a test.
 RESULT = re.compile(r"^test ([\w:]+)(?: - should panic)? +\.\.\. (ok|FAILED|ignored)$", re.MULTILINE)
 
 
 def checked_names(listing, output):
-    """Match libtest's list and pretty output for one target. Ignore execution order."""
-    names = LISTED.findall(listing)
+    """Check every ID, returning just the ordinary tests for the pass count."""
+    tests = LISTED.findall(listing)
+    # cargo test runs #[bench] functions once. Only --list distinguishes them.
+    benchmarks = BENCHMARKS.findall(listing)
+    names = tests + benchmarks
     count = len(names)
-    if not count or count != len(set(names)):
+    if not tests or count != len(set(names)):
         raise ValueError("Missing or duplicate tests")
     lines = [line for line in listing.splitlines() if line.strip()]
-    if len(lines) != count + 1 or not re.fullmatch(rf"{count} tests?, 0 benchmarks?", lines[-1]):
+    summary = rf"{len(tests)} tests?, {len(benchmarks)} benchmarks?"
+    if len(lines) != count + 1 or not re.fullmatch(summary, lines[-1]):
         raise ValueError("Incomplete test list")
 
     lines = [line for line in output.splitlines() if line.strip()]
@@ -41,12 +48,16 @@ def checked_names(listing, output):
             not re.fullmatch(rf"test result: ok\. {count} passed; 0 failed; 0 ignored; "
                              r"0 measured; 0 filtered out(?:; finished in \d+(?:\.\d+)?s)?", lines[-1])):
         raise ValueError("Expected exactly the discovered tests to pass")
-    return sorted(names)
+    return sorted(tests)
+
+
+def id_digest(names):
+    return sha256(("\n".join(names) + "\n").encode()).hexdigest()
 
 
 def report_failure(label, listing, output):
     """Keep failed test IDs in the report without copying captured test output."""
-    missing = set(LISTED.findall(listing))
+    missing = set(LISTED.findall(listing)) | set(BENCHMARKS.findall(listing))
     for name, result in RESULT.findall(output):
         if name not in missing:
             print(f"{label} unexpected or repeated test {name}", flush=True)
@@ -110,11 +121,21 @@ def smoke(out):
                 report_failure(label, listing, output)
                 failures.append(error)
                 continue
-            digest = sha256(("\n".join(names) + "\n").encode()).hexdigest()
-            print(f"{label} {len(names)} passed, test IDs SHA-256 {digest}, "
+            print(f"{label} {len(names)} passed, test IDs SHA-256 {id_digest(names)}, "
                   f"build and list {built - start:.2f}s, run {time.monotonic() - built:.2f}s", flush=True)
             total += len(names)
+            benchmarks = sorted(BENCHMARKS.findall(listing))
+            if benchmarks:
+                noun = "benchmark" if len(benchmarks) == 1 else "benchmarks"
+                print(f"{label} ran {len(benchmarks)} {noun} once in test mode, "
+                      f"SHA-256 {id_digest(benchmarks)}", flush=True)
     check_sources()
+    if sys.platform == "linux":
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        print(f"Child CPU {usage.ru_utime + usage.ru_stime:.2f}s, "
+              f"largest child RSS {usage.ru_maxrss / 1024:.1f} MiB")
     if failures:
         raise failures[0]
     print(f"Passed {total} native tests across {len(TARGETS)} targets")
