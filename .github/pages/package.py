@@ -14,10 +14,10 @@ FILES = {
     "assets/print.css": "e66cf764bce5f9f8551af90a5a068cb709717ab07c4ccea6fcc5356fc8b898ed",
     "assets/skim.webp": "a7141469270443f49b26ae8f50567a8ab9ea7919446cbf1488fdcc912dfcd333",
     "dashboard/dashboard.css": "cf3afeada32a55aacb4f7c955329147f23148e630a4711797f38978a73c32705",
-    "dashboard/data.json": "d039d018c0b7cefa88d466cd56f650f0312c5b26d679b904782a490132dec20a",
-    "dashboard/index.html": "660bdf016a4f47e6e03a2ebd43f1081a44310947a0af2ab05d19644abee05bc1",
-    "dashboard/latest.json": "c8d0e5c4a695445446a9857cdb5481b076e2a33e4b0dd5e3eae2f7038c261b5b",
-    "dashboard/notices.txt": "32b71b33f127d36ebd7dd80dfc5b9d423b1a73a1132c62b0266c5089e9b1f6ae",
+    "dashboard/data.json": "90b99d49cdac6fa3017c2104071785c8752b0fe448e907356f38c194d6af92bd",
+    "dashboard/index.html": "57e13daf38e6b39d25fb2fa3682461725a178656ca53455990bac70c0b2ead98",
+    "dashboard/latest.json": "493a922fdf9731581b689343bbb2515ad69a7f9243220f688dbaa55c9f21e366",
+    "dashboard/notices.txt": "c0396d1490cc44bb2ae6667c816e119316c24cec4f5bf39489e56624585be5e3",
     "index.html": "46da0f374129b0e57b6600b8e0f298c427d128ed7572676f68aebaf91e94242f"
 }
 
