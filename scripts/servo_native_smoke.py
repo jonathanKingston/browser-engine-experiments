@@ -1,4 +1,4 @@
-"""Check WebVTT on an exclusive, complete Servo replay without starting a browser."""
+"""Check small native targets on an exclusive, complete Servo replay without starting a browser."""
 import argparse
 from hashlib import sha256
 import os
@@ -11,25 +11,50 @@ import tomllib
 
 from replay_servo import CRATES, PINS, local_sources, verify
 
+TARGETS = (
+    ("servo-webvtt", "lib"),
+    ("servo-webvtt", "cue"),
+    ("servo-webvtt", "parsing"),
+    ("selectors", "lib"),
+    ("servo-config", "lib"),
+    ("servo-dom-struct", "lib"),
+)
+LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
+# libtest adds the expected-panic annotation only when running a test.
+RESULT = re.compile(r"^test ([\w:]+)(?: - should panic)? +\.\.\. (ok|FAILED|ignored)$", re.MULTILINE)
+
 
 def checked_names(listing, output):
     """Match libtest's list and pretty output for one target. Ignore execution order."""
-    names = re.findall(r"^(\S+): test$", listing, re.MULTILINE)
+    names = LISTED.findall(listing)
     count = len(names)
     if not count or count != len(set(names)):
-        raise ValueError("Missing or duplicate WebVTT tests")
+        raise ValueError("Missing or duplicate tests")
     lines = [line for line in listing.splitlines() if line.strip()]
     if len(lines) != count + 1 or not re.fullmatch(rf"{count} tests?, 0 benchmarks?", lines[-1]):
-        raise ValueError("Incomplete WebVTT test list")
+        raise ValueError("Incomplete test list")
 
     lines = [line for line in output.splitlines() if line.strip()]
-    passed = re.findall(r"^test (\S+) +\.\.\. ok$", output, re.MULTILINE)
+    passed = [name for name, result in RESULT.findall(output) if result == "ok"]
     if (len(lines) != count + 2 or not re.fullmatch(rf"running {count} tests?", lines[0]) or
             sorted(passed) != sorted(names) or
             not re.fullmatch(rf"test result: ok\. {count} passed; 0 failed; 0 ignored; "
                              r"0 measured; 0 filtered out(?:; finished in \d+(?:\.\d+)?s)?", lines[-1])):
-        raise ValueError("Expected exactly the discovered WebVTT tests to pass")
+        raise ValueError("Expected exactly the discovered tests to pass")
     return sorted(names)
+
+
+def report_failure(label, listing, output):
+    """Keep failed test IDs in the report without copying captured test output."""
+    missing = set(LISTED.findall(listing))
+    for name, result in RESULT.findall(output):
+        if name not in missing:
+            print(f"{label} unexpected or repeated test {name}", flush=True)
+        missing.discard(name)
+        if result != "ok":
+            print(f"{label} {result} {name}", flush=True)
+    for name in sorted(missing):
+        print(f"{label} missing result for {name}", flush=True)
 
 
 def smoke(out):
@@ -53,34 +78,46 @@ def smoke(out):
         if args[:2] == ("cargo", "test"):
             command = [os.path.relpath(arg, engine) if isinstance(arg, Path) else arg for arg in args]
             print(" ".join(command), file=sys.stderr, flush=True)
-        try:
-            return subprocess.check_output(args, cwd=engine, env=env, text=True)
-        except subprocess.CalledProcessError as error:
-            for test in re.findall(r"^test ([\w:]+) +\.\.\. FAILED$", error.output or "", re.MULTILINE):
-                print(f"Failed WebVTT test {test}", flush=True)
-            raise
+        return subprocess.check_output(args, cwd=engine, env=env, text=True)
 
     rust = run("rustc", "--version").strip()
     if rust.split()[:2] != ["rustc", channel]:
         raise ValueError(f"Expected Rust {channel}")
-    print(f"WebVTT on {stage['name']} {trees['servo']}, {rust}, {run('cargo', '--version').strip()}", flush=True)
+    print(f"Native tests on {stage['name']} {trees['servo']}, {rust}, {run('cargo', '--version').strip()}", flush=True)
     total = 0
+    failures = []
     with local_sources(out, [key for key in CRATES if key in trees]) as config:
-        cargo = ["cargo", "test", "--locked", "--config", config, "-j", "2", "-p", "servo-webvtt"]
-        for name in ("lib", "cue", "parsing"):
+        cargo = ["cargo", "test", "--locked", "--config", config, "-j", "2"]
+        for package, name in TARGETS:
+            label = f"{package}/{name}"
             target = ["--lib"] if name == "lib" else ["--test", name]
-            args = [*cargo, *target, "--", "--color", "never", "--format", "pretty"]
+            args = [*cargo, "-p", package, *target, "--", "--color", "never", "--format", "pretty"]
             start = time.monotonic()
-            listing = run(*args, "--list")
-            built = time.monotonic()
-            print(f"WebVTT inventory for {name}\n{listing}", file=sys.stderr, flush=True)
-            names = checked_names(listing, run(*args, "--test-threads", "2"))
+            listing = output = ""
+            try:
+                listing = run(*args, "--list")
+                built = time.monotonic()
+                print(f"Native inventory for {label}\n{listing}", file=sys.stderr, flush=True)
+                output = run(*args, "--test-threads", "2")
+                names = checked_names(listing, output)
+            except (ValueError, subprocess.CalledProcessError) as error:
+                if isinstance(error, subprocess.CalledProcessError):
+                    output = error.output or ""
+                    reason = f"cargo exited {error.returncode}"
+                else:
+                    reason = str(error)
+                print(f"{label} failed: {reason}", flush=True)
+                report_failure(label, listing, output)
+                failures.append(error)
+                continue
             digest = sha256(("\n".join(names) + "\n").encode()).hexdigest()
-            print(f"{name} {len(names)} passed, test IDs SHA-256 {digest}, "
+            print(f"{label} {len(names)} passed, test IDs SHA-256 {digest}, "
                   f"build and list {built - start:.2f}s, run {time.monotonic() - built:.2f}s", flush=True)
             total += len(names)
     check_sources()
-    print(f"WebVTT passed {total} tests")
+    if failures:
+        raise failures[0]
+    print(f"Passed {total} native tests across {len(TARGETS)} targets")
 
 
 if __name__ == "__main__":

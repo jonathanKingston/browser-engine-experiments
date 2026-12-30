@@ -28,6 +28,14 @@ class Results(unittest.TestCase):
         listing, output = example("single")
         self.assertEqual(native.checked_names(listing, output.replace("; finished in 0.02s", "")), ["single"])
 
+    def test_expected_panic_annotation_does_not_change_the_id(self):
+        listing, output = example("tests::empty")
+        output = output.replace(" ... ok", " - should panic ... ok")
+        self.assertEqual(native.checked_names(listing, output), ["tests::empty"])
+        for changed in (output.replace("should panic", "unknown"), output.replace("... ok", "... FAILED")):
+            with self.assertRaises(ValueError):
+                native.checked_names(listing, changed)
+
     def test_requires_unique_tests_and_complete_output(self):
         listing, output = example("first", "second")
         for pair in (example(), example("same", "same"), (listing, ""), (listing * 2, output),
@@ -57,28 +65,33 @@ class NativeSmoke(unittest.TestCase):
 
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
-                                *example("three"), *example("four")]
+                                *example("three"), *example("four"), *example("one"), *example("five"),
+                                *example("six")]
         native.smoke(self.out)
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
         self.context.__exit__.assert_called_once()
-        self.assertEqual(self.run.call_count, 8)
+        self.assertEqual(self.run.call_count, 14)
         calls = iter(self.run.call_args_list[2:])
-        for target in (["--lib"], ["--test", "cue"], ["--test", "parsing"]):
+        for package, target in (("servo-webvtt", ["--lib"]), ("servo-webvtt", ["--test", "cue"]),
+                                ("servo-webvtt", ["--test", "parsing"]), ("selectors", ["--lib"]),
+                                ("servo-config", ["--lib"]), ("servo-dom-struct", ["--lib"])):
             for suffix in (["--list"], ["--test-threads", "2"]):
                 args, kwargs = next(calls)
                 self.assertEqual(list(args[0]), ["cargo", "test", "--locked", "--config", self.config,
-                                                 "-j", "2", "-p", "servo-webvtt", *target, "--",
+                                                 "-j", "2", "-p", package, *target, "--",
                                                  "--color", "never", "--format", "pretty", *suffix])
                 self.assertEqual(kwargs["cwd"], self.out / "servo")
                 self.assertEqual(kwargs["env"]["RUSTUP_TOOLCHAIN"], "1.99.1")
                 self.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(self.out / "native-smoke-target"))
         self.assertIn(sha256(b"one\ntwo\n").hexdigest(), self.log.getvalue())
-        self.assertIn("WebVTT passed 4 tests", self.log.getvalue())
+        self.assertIn("servo-webvtt/lib 2 passed", self.log.getvalue())
+        self.assertIn("selectors/lib 1 passed", self.log.getvalue())
+        self.assertIn("Passed 7 native tests across 6 targets", self.log.getvalue())
         commands = self.commands.getvalue()
-        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 6)
-        self.assertIn("WebVTT inventory for lib\none: test\ntwo: test", commands)
+        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 12)
+        self.assertIn("Native inventory for servo-webvtt/lib\none: test\ntwo: test", commands)
 
     def test_wrong_tree_stops_before_build(self):
         self.verify.side_effect = ValueError("wrong tree")
@@ -97,11 +110,34 @@ class NativeSmoke(unittest.TestCase):
             native.smoke(self.out)
         self.run.assert_not_called()
 
-    def test_cargo_failure_exits_lock_context_without_success(self):
-        failure = subprocess.CalledProcessError(101, ["cargo"], "test tests::cue ... FAILED\n")
-        self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), example("tests::cue")[0], failure]
-        with self.assertRaises(subprocess.CalledProcessError):
+    def test_cargo_failure_keeps_other_targets_and_restores_the_lock(self):
+        output = "test tests::cue - should panic ... FAILED\ncaptured text\n"
+        failure = subprocess.CalledProcessError(101, ["cargo"], output)
+        self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), example("tests::cue")[0], failure,
+                                *example("three"), subprocess.CalledProcessError(1, ["cargo"]), *example("five"),
+                                *example("six")]
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
             native.smoke(self.out)
+        self.assertIs(caught.exception, failure)
         self.context.__exit__.assert_called_once()
-        self.assertIn("Failed WebVTT test tests::cue", self.log.getvalue())
-        self.assertNotIn("WebVTT passed", self.log.getvalue())
+        self.assertEqual(self.verify.call_count, len(native.PINS["patches"][-1]["trees"]) * 2)
+        log = self.log.getvalue()
+        self.assertIn("servo-webvtt/cue FAILED tests::cue", log)
+        self.assertNotIn("captured text", log)
+        self.assertIn("selectors/lib failed: cargo exited 1", log)
+        self.assertIn("servo-dom-struct/lib 1 passed", log)
+        self.assertNotIn("native tests across", log)
+
+    def test_target_mismatch_and_ignored_tests_are_not_successes(self):
+        listing, output = example("missing", "skipped")
+        changed = output.replace("missing", "extra").replace("skipped ... ok", "skipped ... ignored")
+        self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), *example("two"),
+                                *example("three"), listing, changed, *example("five"), *example("six")]
+        with self.assertRaises(ValueError):
+            native.smoke(self.out)
+        log = self.log.getvalue()
+        self.assertIn("selectors/lib unexpected or repeated test extra", log)
+        self.assertIn("selectors/lib missing result for missing", log)
+        self.assertIn("selectors/lib ignored skipped", log)
+        self.assertIn("servo-dom-struct/lib 1 passed", log)
+        self.assertNotIn("native tests across", log)
