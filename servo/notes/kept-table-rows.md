@@ -72,7 +72,7 @@ Medians over 12 rounds on a 4-core Linux container, with [`inv-table.html`](../b
 | Check | Result |
 |---|---|
 | [`table-row-changes.html`](../bench/table-row-changes.html): 26 kinds of tables, each with every change and with a second one on top. Positions, sizes, overflow and hit tests are compared with a fresh layout. | None of 3,016 differs. They include other column widths, spans across kept rows, collapsed borders, baselines, percentage heights, groups that are hidden, collapsed, moved or added, and a table in columns. Printed pages are not tested, as this build can't print. |
-| Screenshots of the same tables after 24 of the changes, against a fresh page | All 576 are the same. |
+| Screenshots of the same tables after 32 of the changes, against a fresh page | All 832 are the same. |
 | [`overflow-between-boxes.html`](../bench/overflow-between-boxes.html) | None of 105 differs. |
 | WPT on the usual 14,356 pages, with separate processes | None differs from the build with none of the three entries. |
 | The same in one process | Four differ. None changes for good in 12 more runs. |
