@@ -516,7 +516,7 @@ With one process for everything, no process ends before the browser does, so not
 | Removed, with a WebGL canvas | 0.6 MB | 0.1 MB |
 | Removed, with a 2D canvas | 0 MB | 0 MB |
 
-One open file stays for each killed process, before and after, even without a canvas. This patch doesn't change that.
+One open file stays for each killed process, before and after, even without a canvas. This patch doesn't change that. The next entry, [`endedreporters`](multiprocess.md#memory-reports-after-a-crash), closes it.
 
 | Check | Result |
 |---|---|

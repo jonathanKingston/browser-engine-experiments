@@ -94,6 +94,36 @@ What stays:
 * With `--sandbox`, the browser still waits for ever for a process that ends before it connects. No page loads in that mode anyway.
 * A process that stays alive without connecting still holds up the constellation.
 
+### Memory reports after a crash
+
+This is the pending entry `endedreporters`, after `endedcanvases`. The browser asks every page and worker for a memory report, through a sender that each of them registers. They unregister when they end by themselves. Those of a process that crashed or was killed stayed, which had two effects:
+
+- One socket stayed open in the browser for each such process.
+- The next memory report sent a request to them, and the thread for all reports stopped at the error. `about:memory` then never answered, until the browser was started again.
+
+Each reporter now belongs to a process. The constellation tells the thread when a process has ended, after it has waited for it, and all its reporters go. If a process crashes at the same time as a report, the thread logs that and goes on.
+
+| [`memory-after-crash.py`](../bench/memory-after-crash.py): reports after three pages were killed | Before | After |
+|---|---|---|
+| First report | No answer | 5 of 5 processes |
+| Second report | No answer | 5 of 5 processes |
+
+| [`ended-canvases.py`](../bench/ended-canvases.py): open files that stay for each killed process | Before | After |
+|---|---:|---:|
+| With a WebGL canvas, with a 2D one, or without any | 1 | 0 |
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, against the build for `endedcanvases` | Six differ once with separate processes, and two in one process. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 1 failure before and 4 after. In earlier repeats, the build before failed it 5 times and three older ones 3 or 4 times. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+| Speedometer 3, five rounds over 32 suites | No clear difference: the geometric mean of before/after is 1.010, and 1.011 for the build before against a copy of itself. The [results](../bench/compare/endedreporters) have every round. |
+
+**What else waits for a process.** I read the places where a thread of the browser waits for an answer, and looked for those where it comes from a page's process:
+
+- Request bodies that are cut off need a fix of their own, which will be another entry.
+- WebGL uploads, display lists and WebDriver get an error, and go on.
+- Developer tools mostly get an error too. In a few places, for example when they walk the tree of a page, they would stop at it. This needs connected tools, and I haven't tried it.
+
 ## The first full run
 
 The first full run with `--multiprocess` was on macOS at stage 2978, `avifsignature`. It passed 114,672 pages, against 114,683 with one process on the same build. 46 pages crashed, against one. The pending batch that ends in `quietprocessexit` fixes these causes:
