@@ -36,6 +36,8 @@ With 2,000 sections, they had 42% and 62% more page faults than before. So growi
 
 Medians over 12 rounds on a 4-core Linux container, with [`inv-frame.html`](../bench/compare/pages/inv-frame.html). Before is the build for `cutoffuploads`, without `shareddisplaylists`. The last column compares that build with a copy of itself. The [results](../bench/compare/keptlistbuilder) have every round. In `frames-earlier.jsonl.gz`, `old` is the first version and `after` the second.
 
+The gain adds up with that of `shareddisplaylists`. Between two builds with all 46 entries that were pending on 30 December 2026, one of them without this one, 8,000 sections are at 1.2 (1.14–1.22) for text and 1.13 (1.1–1.18) for color ([results](../bench/compare/overflowbetweenboxes/frames.jsonl.gz)).
+
 | Sections | Change in each frame | Before | After | Before/after (95% interval) | Before/copy |
 |---:|---|---:|---:|---|---:|
 | 100 | Text | 8.75 ms | 8.91 ms | 0.996 (0.965–1.02) | 0.983 |
