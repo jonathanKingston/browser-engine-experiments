@@ -1,0 +1,1 @@
+**Draw curves with huge coordinates (after `tablepadding`).** `tiny-skia` ended the page when it looked for the edge of a picture on a huge curve, such as a circle in an SVG with a height of `1e8`, and the search ended at the very end of the curve. [Cause and checks](notes/svg-huge-curves.md). Drop this when `tiny-skia` accepts that.
