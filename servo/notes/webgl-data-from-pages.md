@@ -488,3 +488,42 @@ Medians over 16 rounds. [`many-uniform-block-draws.html`](../bench/many-uniform-
 | `drawArrays`, with another vertex array for each | 200 ms | 202 ms | 1 (0.949–1.07) |
 
 With the thread's check, draws that read the same block each time take about 3% longer: 116 ms instead of 113, or 0.968 (0.929–0.985). The others don't change measurably, and neither do uploads and read-backs. The [results](../bench/compare/uniformranges) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and 0.999 for an older build against a copy of itself.
+
+## Canvases of ended processes
+
+This is the pending entry `endedcanvases`, after `uniformranges`. The browser's process keeps the contents of all canvases, for 2D and WebGL. A page asks it to delete them, which it can't do if its process crashed or was killed. They stayed until the browser closed, with their buffers and textures.
+
+Each canvas now belongs to the process that asked for it. When the constellation finds that a process has ended, it tells both canvas threads, and they delete what belonged to it.
+
+**The order of messages:**
+
+- **WebGL** has one channel. The process is gone before the message is sent, so everything that it sent comes first.
+- **2D canvases** get their commands on one channel, and requests for new ones on another. A command for a canvas that is gone is dropped. If a canvas was made for a process that can't get the answer any more, it is deleted at once.
+- **A frame that waits for a canvas** doesn't wait for one that is deleted.
+- **A WebGL canvas that WebRender is still using** is deleted as soon as it is done, as for any other canvas.
+
+With one process for everything, no process ends before the browser does, so nothing changes.
+
+**With `--sandbox` on Linux,** a page's process has its own numbering for processes. Its id then doesn't match the one that the browser knows, so its canvases stay, as before. That mode shows no page at all on the machine used here, with or without this patch, so it isn't tested.
+
+[`ended-canvases.py`](../bench/ended-canvases.py) opens 40 pages in a row, each with a process of its own and a large canvas. It either kills the process or removes the frame. This is what the browser keeps for each of the last 29:
+
+| Page | Before | After |
+|---|---:|---:|
+| Killed, with a WebGL canvas | 76.7 MB | 0.1 MB |
+| Killed, with a 2D canvas | 31.6 MB | 0 MB |
+| Killed, without a canvas | 0.1 MB | 0 MB |
+| Removed, with a WebGL canvas | 0.6 MB | 0.1 MB |
+| Removed, with a 2D canvas | 0 MB | 0 MB |
+
+One open file stays for each killed process, before and after, even without a canvas. This patch doesn't change that.
+
+| Check | Result |
+|---|---|
+| Processes killed at random while they draw and make canvases, for 60 s from each of three seeds | The browser keeps going and shows the next page, before and after. All processes together had up to 3,230 MB before and 640 MB after. |
+| WPT on the same 14,356 pages, against the build for `uniformranges` | Five differ once with separate processes, and four in one process. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 3 failures before and 5 after. It fails 4 times on each of the two builds before those, and has no canvas. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | The same as before, apart from the one page that crashes in each run, which isn't the same one. |
+| Servo's own WebGL pages | No differences. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others after. |
+
+Small draws, uploads, read-backs and large index buffers don't change measurably. The [results](../bench/compare/endedcanvases) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.985, and 0.999 for an older build against a copy of itself. It hardly uses canvases, and nothing else in the patch runs unless a process ends.
