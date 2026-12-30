@@ -12,7 +12,7 @@ import tomllib
 
 from replay_servo import CRATES, PINS, local_sources, verify
 
-TARGETS = (
+CORE_TARGETS = (
     ("servo-webvtt", "lib"),
     ("servo-webvtt", "cue"),
     ("servo-webvtt", "parsing"),
@@ -30,6 +30,8 @@ TARGETS = (
     ("servo-hyper-serde", "tokens"),
     ("servo-pixels", "lib"),
     ("servo-pixels", "pixels"),
+)
+SCROLL_DATA_TARGETS = (
     ("servo-paint-api", "scroll_tree"),
     ("servo-net-traits", "multipart_image"),
     ("servo-net-traits", "no_vary_search"),
@@ -37,6 +39,7 @@ TARGETS = (
     ("servo-net-traits", "whitespace"),
     ("servo-storage-traits", "lib"),
 )
+TARGETS = CORE_TARGETS + SCROLL_DATA_TARGETS
 BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
 # libtest adds the expected-panic annotation only when running a test.
@@ -110,14 +113,7 @@ def report_failure(label, listing, output):
         print(f"{label} missing result for {name}", flush=True)
 
 
-def build_jobs():
-    """Use up to four CPUs on hosted Linux runners and keep local builds at two."""
-    if sys.platform == "linux" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-        return min(4, os.cpu_count() or 2)
-    return 2
-
-
-def smoke(out):
+def smoke(out, targets=TARGETS):
     out = out.resolve()
     engine = out / "servo"
     stage = PINS["patches"][-1]
@@ -147,8 +143,8 @@ def smoke(out):
     total = 0
     failures = []
     with local_sources(out, [key for key in CRATES if key in trees]) as config:
-        cargo = ["cargo", "test", "--locked", "--config", config, "-j", str(build_jobs())]
-        for package, name in TARGETS:
+        cargo = ["cargo", "test", "--locked", "--config", config, "-j", "2"]
+        for package, name in targets:
             label = f"{package}/{name}"
             target = ["--lib"] if name == "lib" else ["--test", name]
             args = [*cargo, "-p", package, *target, "--", "--color", "never", "--format", "pretty"]
@@ -188,10 +184,17 @@ def smoke(out):
               f"largest child RSS {usage.ru_maxrss / 1024:.1f} MiB")
     if failures:
         raise failures[0]
-    print(f"Passed {total} native tests across {len(TARGETS)} targets")
+    print(f"Passed {total} native tests across {len(targets)} targets")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="dedicated replay_servo.py directory")
+    groups = {"core": CORE_TARGETS, "scroll-data": SCROLL_DATA_TARGETS}
+    parser.add_argument("--group", choices=groups, help="run one advisory group (default: both)")
+    args = parser.parse_args(argv)
+    smoke(args.out, groups.get(args.group, TARGETS))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="dedicated replay_servo.py directory")
-    smoke(parser.parse_args().out)
+    main()

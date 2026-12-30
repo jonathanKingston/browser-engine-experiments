@@ -131,27 +131,10 @@ class NativeSmoke(unittest.TestCase):
         self.enterContext(mock.patch.object(Path, "read_text", return_value='[toolchain]\nchannel = "1.99.1"'))
         self.run = self.enterContext(mock.patch.object(native.subprocess, "check_output"))
 
-    def test_build_jobs_on_hosted_linux(self):
-        for system, runner, cpus, jobs in (
-            ("linux", "github-hosted", 4, 4),
-            ("linux", "github-hosted", 8, 4),
-            ("linux", "github-hosted", 1, 1),
-            ("linux", "github-hosted", None, 2),
-            ("linux", "self-hosted", 8, 2),
-            ("linux", "", 8, 2),
-            ("darwin", "github-hosted", 8, 2),
-        ):
-            with (self.subTest(system=system, runner=runner, cpus=cpus),
-                  mock.patch.object(native.sys, "platform", system),
-                  mock.patch.dict(native.os.environ, RUNNER_ENVIRONMENT=runner),
-                  mock.patch.object(native.os, "cpu_count", return_value=cpus)):
-                self.assertEqual(native.build_jobs(), jobs)
-
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
                                 *example("three"), *example("four"), *example("one"), *after_selectors()]
-        with mock.patch.dict(native.os.environ, RUNNER_ENVIRONMENT="self-hosted"):
-            native.smoke(self.out)
+        native.main(["--out", str(self.out)])
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
@@ -208,6 +191,20 @@ class NativeSmoke(unittest.TestCase):
         commands = self.commands.getvalue()
         self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 46)
         self.assertIn("Native inventory for servo-webvtt/lib\none: test\ntwo: test", commands)
+
+    def test_cli_groups_cover_the_targets_once_in_order(self):
+        core = example("ordinary") * 17
+        extra = example("ordinary") * 6
+        self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *core,
+                                "rustc 1.99.1", "cargo 1.99.1", *extra]
+        for group in ("core", "scroll-data"):
+            native.main(["--out", str(self.out), "--group", group])
+        inventory = [line.removeprefix("Native inventory for ") for line in self.commands.getvalue().splitlines()
+                     if line.startswith("Native inventory for ")]
+        self.assertEqual(inventory, ["/".join(pair) for pair in native.TARGETS])
+        self.assertIn("Passed 17 native tests across 17 targets", self.log.getvalue())
+        self.assertIn("Passed 6 native tests across 6 targets", self.log.getvalue())
+        self.assertEqual(self.verify.call_count, len(native.PINS["patches"][-1]["trees"]) * 4)
 
     def test_wrong_tree_stops_before_build(self):
         self.verify.side_effect = ValueError("wrong tree")
