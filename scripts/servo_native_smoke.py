@@ -1,5 +1,6 @@
 """Check small native targets on an exclusive, complete Servo replay without starting a browser."""
 import argparse
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -25,6 +26,32 @@ BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
 # libtest adds the expected-panic annotation only when running a test.
 RESULT = re.compile(r"^test ([\w:]+)(?: - should panic)? +\.\.\. (ok|FAILED|ignored)$", re.MULTILINE)
+
+
+# Stage 3205 (darkcanvas) extended MediaData in Stylo and layout, but missed
+# the mock in tests/unit/style/stylist.rs. Retire this when the mock catches up.
+OLD_STYLIST = "4f2dfc564683b952b052fa0cca7d00b740cce2aa2496628d863583723317c46d"
+
+
+@contextmanager
+def style_fixture(engine):
+    """Supply layout's initial page scheme only to the exact older test mock."""
+    path = engine / "tests/unit/style/stylist.rs"
+    original = path.read_bytes()
+    if sha256(original).hexdigest() != OLD_STYLIST:
+        yield
+        return
+    after = b"            prefers_color_scheme: PrefersColorScheme::Light,\n"
+    field = b"            page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),\n"
+    if original.count(after) != 1:
+        raise ValueError("Expected one style test device")
+    updated = original.replace(after, after + field)
+    print(f"Style test mock with initial page_color_scheme, SHA-256 {sha256(updated).hexdigest()}", flush=True)
+    try:
+        path.write_bytes(updated)
+        yield
+    finally:
+        path.write_bytes(original)
 
 
 def checked_names(listing, output):
@@ -106,11 +133,12 @@ def smoke(out):
             start = time.monotonic()
             listing = output = ""
             try:
-                listing = run(*args, "--list")
-                built = time.monotonic()
-                print(f"Native inventory for {label}\n{listing}", file=sys.stderr, flush=True)
-                output = run(*args, "--test-threads", "2")
-                names = checked_names(listing, output)
+                with style_fixture(engine) if package == "style_tests" else nullcontext():
+                    listing = run(*args, "--list")
+                    built = time.monotonic()
+                    print(f"Native inventory for {label}\n{listing}", file=sys.stderr, flush=True)
+                    output = run(*args, "--test-threads", "2")
+                    names = checked_names(listing, output)
             except (ValueError, subprocess.CalledProcessError) as error:
                 if isinstance(error, subprocess.CalledProcessError):
                     output = error.output or ""

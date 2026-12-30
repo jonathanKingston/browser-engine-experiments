@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -75,6 +76,36 @@ class Results(unittest.TestCase):
                 native.checked_names(*pair)
 
 
+class StyleFixture(unittest.TestCase):
+    def setUp(self):
+        self.engine = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.engine / "tests/unit/style/stylist.rs"
+        self.path.parent.mkdir(parents=True)
+        self.original = b"            prefers_color_scheme: PrefersColorScheme::Light,\n"
+        self.enterContext(mock.patch.object(native, "OLD_STYLIST", sha256(self.original).hexdigest()))
+
+    def test_restores_the_mock_on_success_and_failure(self):
+        field = b"            page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),\n"
+        expected = self.original + field
+        self.path.write_bytes(self.original)
+        with redirect_stdout(io.StringIO()) as log, native.style_fixture(self.engine):
+            self.assertEqual(self.path.read_bytes(), expected)
+        self.assertIn(sha256(expected).hexdigest(), log.getvalue())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        with self.assertRaisesRegex(RuntimeError, "compile"), redirect_stdout(io.StringIO()):
+            with native.style_fixture(self.engine):
+                self.assertEqual(self.path.read_bytes(), expected)
+                raise RuntimeError("compile")
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_other_sources_run_intact(self):
+        changed = self.original + b"            page_color_scheme: Default::default(),\n"
+        self.path.write_bytes(changed)
+        with native.style_fixture(self.engine):
+            self.assertEqual(self.path.read_bytes(), changed)
+        self.assertEqual(self.path.read_bytes(), changed)
+
+
 class NativeSmoke(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(native.os.environ, RUSTUP_TOOLCHAIN="1.99.1"))
@@ -82,6 +113,7 @@ class NativeSmoke(unittest.TestCase):
         self.log = io.StringIO()
         self.enterContext(redirect_stdout(self.log))
         self.commands = self.enterContext(redirect_stderr(io.StringIO()))
+        self.style = self.enterContext(mock.patch.object(native, "style_fixture"))
         self.verify = self.enterContext(mock.patch.object(native, "verify"))
         sources = self.enterContext(mock.patch.object(native, "local_sources"))
         self.context = sources.return_value
@@ -99,6 +131,7 @@ class NativeSmoke(unittest.TestCase):
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
         self.context.__exit__.assert_called_once()
+        self.style.assert_called_once_with(self.out / "servo")
         self.assertEqual(self.run.call_count, 18)
         calls = iter(self.run.call_args_list[2:])
         for package, target in (("servo-webvtt", ["--lib"]), ("servo-webvtt", ["--test", "cue"]),
