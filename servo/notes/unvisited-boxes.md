@@ -71,7 +71,7 @@ Speedometer 3 is level: over 32 suites and five rounds, the geometric mean of be
 | `TodoMVC-WebComponents` | 0.948 (0.876–0.999) |
 | `TodoMVC-jQuery-Complex-DOM` | 0.991 (0.981–1.01) |
 
-`TodoMVC-WebComponents` varies between 42 and 124 ms from round to round. Against the build without any of the three entries, it is at 0.953 (0.855–1.09). The new code only runs for collapsed cells and for transforms that can't be inverted, so this is probably noise.
+`TodoMVC-WebComponents` varies between 42 and 124 ms from round to round. Against the build without any of the three entries, it is at 0.953 (0.855–1.09). But this is noise: a build that counts how often the new code runs found zero for `TodoMVC-WebComponents` and `TodoMVC-Angular`. It runs 90 to 120 times in each of the suites with a complex DOM, and never in the others.
 
 ## Timings
 
