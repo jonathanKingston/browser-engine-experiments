@@ -44,7 +44,21 @@ It stops at boxes of other nodes. Those have their own damage if something in th
 | The same pages in 12 more runs on each build, that change for good | | 0 |
 | `servo_fuzz.py --relayout`, 2,700 pages from seed 28000, that fail | 5 | The same 5 |
 
-The seven WPT pages all vary. [Every result](../pending/overflowbetweenboxes/focused.json.gz) is with the entry. The five generated pages are older faults that are still open. In `layout-28031`, `mathml-28032`, `mathml-28086` and `idb-28285`, the changed page differs from a fresh one. `idb-28080` is killed or hangs.
+[Every WPT result](../pending/overflowbetweenboxes/focused.json.gz) is with the entry. These are the seven pages:
+
+| Page | Full run before | Full run after | Failures in 12 repeats before | After |
+|---|---|---|---:|---:|
+| `inline-block-baseline-with-block-in-inline-001.html` | fails | passes | 11 | 10 |
+| `caption-orthogonal-margin-in-table-block-axis.html` | fails | passes | 8 | 9 |
+| `flexbox-align-self-horiz-001-table.xhtml` | fails | passes | 0 | 0 |
+| `flexbox-align-self-baseline-horiz-001a.xhtml` | passes | fails | 0 | 0 |
+| `flexbox-align-self-horiz-001-block.xhtml` | passes | fails | 0 | 0 |
+| `grid-container-baseline-first-item-in-grid-order.html` | passes | fails | 0 | 0 |
+| `scroll-marker-in-display-none-column-crash.html` | passes | fails | 0 | 0 |
+
+The grid page also failed on two builds from before this entry, with the same message: "expected 24 but got 25". It uses the font Ahem and doesn't wait for it. If the items already use Ahem and the text next to them doesn't, the positions are 24 and 25 on the build before and after. If all text uses the same font, they are equal.
+
+The five generated pages are older faults that are still open. In `layout-28031`, `mathml-28032`, `mathml-28086` and `idb-28285`, the changed page differs from a fresh one. `idb-28080` is killed or hangs.
 
 Speedometer 3 is level: over 32 suites and five rounds, the geometric mean of before/after is 1.006, and 1.004 for the build before against a copy of itself. Five suites that were low in one of the comparisons then had 24 more rounds. They are at 0.974 to 1.04, and every interval includes 1.
 

@@ -27,11 +27,21 @@ Cells paint the backgrounds of their row and column. They share a container with
 
 | Check | Before | After |
 |---|---|---|
-| [`table-row-changes.html`](../bench/table-row-changes.html), screenshots of 24 kinds of tables after a changed row color, against a fresh page | All 24 differ | All are the same |
+| [`table-row-changes.html`](../bench/table-row-changes.html), screenshots of 24 of its 26 kinds of tables after a changed row color, against a fresh page | All 24 differ | All are the same |
 | The same with 23 other changes, 576 screenshots in all | One of 456 in the first run differs, the color of a row group | All are the same |
-| The same page, 2,352 layouts against fresh ones | The same | The same |
+| The same page, 3,016 layouts against fresh ones | The same | The same |
 | WPT on the usual 14,356 pages, with separate processes | | Five differ from the build with neither of the two entries. None changes for good in 12 more runs. |
 | `servo_fuzz.py --relayout`, 2,700 pages from seed 28000 | Five fail | The same five fail |
+
+These are the five WPT pages. "Before" has neither of the two entries:
+
+| Page | Full run before | Full run after | Failures in 12 repeats before | After |
+|---|---|---|---:|---:|
+| `caption-orthogonal-margin-in-table-block-axis.html` | fails | passes | 8 | 7 |
+| `flexbox-align-self-horiz-001-table.xhtml` | fails | passes | 0 | 0 |
+| `event-listener-not-fully-active-navigated.html` | passes | fails | 5 | 4 |
+| `scroll-marker-in-display-none-column-crash.html` | passes | fails | 0 | 0 |
+| `moveBefore-range-iframe-crash.html` | passes | fails | 0 | 0 |
 
 Speedometer 3 has a geometric mean of 0.991 before/after over 32 suites and five rounds, against 1.004 for an earlier build and a copy of itself. Five suites that were low then had 24 more rounds. They are at 0.961 to 1.03, and every interval includes 1.
 
