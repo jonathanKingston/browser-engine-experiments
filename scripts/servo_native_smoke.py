@@ -30,6 +30,12 @@ TARGETS = (
     ("servo-hyper-serde", "tokens"),
     ("servo-pixels", "lib"),
     ("servo-pixels", "pixels"),
+    ("servo-paint-api", "scroll_tree"),
+    ("servo-net-traits", "multipart_image"),
+    ("servo-net-traits", "no_vary_search"),
+    ("servo-net-traits", "structured_field"),
+    ("servo-net-traits", "whitespace"),
+    ("servo-storage-traits", "lib"),
 )
 BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
