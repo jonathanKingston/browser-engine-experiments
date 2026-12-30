@@ -343,7 +343,7 @@ class Gen:
                 lambda: f"{{let d=new DOMParser().parseFromString('<a xmlns=\"http://www.w3.org/1999/xhtml\"><script/><b>','{self.pick(['text/html', 'text/xml', 'image/svg+xml'])}');{el}.append(d.documentElement)}}",
                 lambda: f"document.implementation.createHTMLDocument('').adoptNode({el})", lambda: f"{el}.contentDocument.body.append({other})", lambda: f"{el}.contentWindow.stop();{el}.src='about:blank'",
                 lambda: f"new MutationObserver(()=>{{{other}.remove()}}).observe({el},{{childList:true,subtree:true,attributes:true}})", lambda: f"new ResizeObserver(()=>{{if(!V.still){other}.style.width=Math.random()+'px'}}).observe({el})",
-                lambda: f"new IntersectionObserver(()=>{el}.remove()).observe({other})", lambda: f"{el}.showPopover();{el}.showModal()", lambda: f"{el}.length={self.pick(['0', '3', '100001', '4294967295'])}",
+                lambda: f"new IntersectionObserver(()=>{{if(!V.still){el}.remove()}}).observe({other})", lambda: f"{el}.showPopover();{el}.showModal()", lambda: f"{el}.length={self.pick(['0', '3', '100001', '4294967295'])}",
                 lambda: f"{{let c=new MessageChannel;c.port1.postMessage({{get a(){{c.port2.close();return 1}}}},[c.port2]);}}", lambda: f"{el}.checkValidity()",
                 lambda: f"{{let w=document.createTreeWalker({el});{other}.remove();w.nextNode();w.previousNode()}}", lambda: f"document.open();document.write('<p id=e1>x<script>document.body.remove()</scr'+'ipt>')",
             ],
