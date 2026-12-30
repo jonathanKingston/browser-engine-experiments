@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -21,7 +22,34 @@ def example(*names):
     return listing, result
 
 
+def with_benchmark():
+    listing, output = example("style", "bench::insert")
+    listing = listing.replace("bench::insert: test", "bench::insert: benchmark")
+    return listing.replace("2 tests, 0 benchmarks", "1 test, 1 benchmark"), output
+
+
 class Results(unittest.TestCase):
+    def test_requires_benchmarks_to_run_without_counting_them_as_unit_tests(self):
+        listing, output = with_benchmark()
+        self.assertEqual(native.checked_names(listing, output), ["style"])
+        for pair in ((listing.replace("1 test, 1 benchmark", "2 tests, 0 benchmarks"), output),
+                     (listing.replace("bench::insert", "style"), output),
+                     (listing, example("style")[1]),
+                     (listing, output.replace("bench::insert", "bench::other")),
+                     (listing, output.replace("bench::insert ... ok", "bench::insert ... FAILED")),
+                     (listing, output.replace("0 measured", "1 measured"))):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                native.checked_names(*pair)
+
+    def test_reports_failed_and_missing_benchmarks(self):
+        listing, output = with_benchmark()
+        row = "test bench::insert ... ok"
+        for expected, result in (("FAILED", output.replace(row, "test bench::insert ... FAILED")),
+                                 ("missing result for", output.replace(row, ""))):
+            with redirect_stdout(io.StringIO()) as log:
+                native.report_failure("style_tests/lib", listing, result)
+            self.assertIn(f"style_tests/lib {expected} bench::insert", log.getvalue())
+
     def test_compares_names_without_relying_on_order(self):
         names = ("a::tests::one", "b::tests::two")
         self.assertEqual(native.checked_names(*example(*names)), list(names))
@@ -48,6 +76,36 @@ class Results(unittest.TestCase):
                 native.checked_names(*pair)
 
 
+class StyleFixture(unittest.TestCase):
+    def setUp(self):
+        self.engine = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.engine / "tests/unit/style/stylist.rs"
+        self.path.parent.mkdir(parents=True)
+        self.original = b"            prefers_color_scheme: PrefersColorScheme::Light,\n"
+        self.enterContext(mock.patch.object(native, "OLD_STYLIST", sha256(self.original).hexdigest()))
+
+    def test_restores_the_mock_on_success_and_failure(self):
+        field = b"            page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),\n"
+        expected = self.original + field
+        self.path.write_bytes(self.original)
+        with redirect_stdout(io.StringIO()) as log, native.style_fixture(self.engine):
+            self.assertEqual(self.path.read_bytes(), expected)
+        self.assertIn(sha256(expected).hexdigest(), log.getvalue())
+        self.assertEqual(self.path.read_bytes(), self.original)
+        with self.assertRaisesRegex(RuntimeError, "compile"), redirect_stdout(io.StringIO()):
+            with native.style_fixture(self.engine):
+                self.assertEqual(self.path.read_bytes(), expected)
+                raise RuntimeError("compile")
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_other_sources_run_intact(self):
+        changed = self.original + b"            page_color_scheme: Default::default(),\n"
+        self.path.write_bytes(changed)
+        with native.style_fixture(self.engine):
+            self.assertEqual(self.path.read_bytes(), changed)
+        self.assertEqual(self.path.read_bytes(), changed)
+
+
 class NativeSmoke(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(native.os.environ, RUSTUP_TOOLCHAIN="1.99.1"))
@@ -55,6 +113,7 @@ class NativeSmoke(unittest.TestCase):
         self.log = io.StringIO()
         self.enterContext(redirect_stdout(self.log))
         self.commands = self.enterContext(redirect_stderr(io.StringIO()))
+        self.style = self.enterContext(mock.patch.object(native, "style_fixture"))
         self.verify = self.enterContext(mock.patch.object(native, "verify"))
         sources = self.enterContext(mock.patch.object(native, "local_sources"))
         self.context = sources.return_value
@@ -66,17 +125,19 @@ class NativeSmoke(unittest.TestCase):
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
                                 *example("three"), *example("four"), *example("one"), *example("five"),
-                                *example("six")]
+                                *example("six"), *example("tests::conformance"), *with_benchmark()]
         native.smoke(self.out)
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
         self.context.__exit__.assert_called_once()
-        self.assertEqual(self.run.call_count, 14)
+        self.style.assert_called_once_with(self.out / "servo")
+        self.assertEqual(self.run.call_count, 18)
         calls = iter(self.run.call_args_list[2:])
         for package, target in (("servo-webvtt", ["--lib"]), ("servo-webvtt", ["--test", "cue"]),
                                 ("servo-webvtt", ["--test", "parsing"]), ("selectors", ["--lib"]),
-                                ("servo-config", ["--lib"]), ("servo-dom-struct", ["--lib"])):
+                                ("servo-config", ["--lib"]), ("servo-dom-struct", ["--lib"]),
+                                ("vedro-sqlite", ["--lib"]), ("style_tests", ["--lib"])):
             for suffix in (["--list"], ["--test-threads", "2"]):
                 args, kwargs = next(calls)
                 self.assertEqual(list(args[0]), ["cargo", "test", "--locked", "--config", self.config,
@@ -88,9 +149,14 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn(sha256(b"one\ntwo\n").hexdigest(), self.log.getvalue())
         self.assertIn("servo-webvtt/lib 2 passed", self.log.getvalue())
         self.assertIn("selectors/lib 1 passed", self.log.getvalue())
-        self.assertIn("Passed 7 native tests across 6 targets", self.log.getvalue())
+        self.assertIn("vedro-sqlite/lib 1 passed", self.log.getvalue())
+        test_hash = sha256(b"style\n").hexdigest()
+        bench_hash = sha256(b"bench::insert\n").hexdigest()
+        self.assertIn(f"style_tests/lib 1 passed, test IDs SHA-256 {test_hash}", self.log.getvalue())
+        self.assertIn(f"style_tests/lib ran 1 benchmark once in test mode, SHA-256 {bench_hash}", self.log.getvalue())
+        self.assertIn("Passed 9 native tests across 8 targets", self.log.getvalue())
         commands = self.commands.getvalue()
-        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 12)
+        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 16)
         self.assertIn("Native inventory for servo-webvtt/lib\none: test\ntwo: test", commands)
 
     def test_wrong_tree_stops_before_build(self):
@@ -115,7 +181,7 @@ class NativeSmoke(unittest.TestCase):
         failure = subprocess.CalledProcessError(101, ["cargo"], output)
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), example("tests::cue")[0], failure,
                                 *example("three"), subprocess.CalledProcessError(1, ["cargo"]), *example("five"),
-                                *example("six")]
+                                *example("six"), *example("tests::conformance"), *with_benchmark()]
         with self.assertRaises(subprocess.CalledProcessError) as caught:
             native.smoke(self.out)
         self.assertIs(caught.exception, failure)
@@ -126,13 +192,15 @@ class NativeSmoke(unittest.TestCase):
         self.assertNotIn("captured text", log)
         self.assertIn("selectors/lib failed: cargo exited 1", log)
         self.assertIn("servo-dom-struct/lib 1 passed", log)
+        self.assertIn("style_tests/lib 1 passed", log)
         self.assertNotIn("native tests across", log)
 
     def test_target_mismatch_and_ignored_tests_are_not_successes(self):
         listing, output = example("missing", "skipped")
         changed = output.replace("missing", "extra").replace("skipped ... ok", "skipped ... ignored")
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), *example("two"),
-                                *example("three"), listing, changed, *example("five"), *example("six")]
+                                *example("three"), listing, changed, *example("five"), *example("six"),
+                                *example("tests::conformance"), *with_benchmark()]
         with self.assertRaises(ValueError):
             native.smoke(self.out)
         log = self.log.getvalue()
@@ -140,4 +208,5 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("selectors/lib missing result for missing", log)
         self.assertIn("selectors/lib ignored skipped", log)
         self.assertIn("servo-dom-struct/lib 1 passed", log)
+        self.assertIn("style_tests/lib 1 passed", log)
         self.assertNotIn("native tests across", log)
