@@ -131,10 +131,27 @@ class NativeSmoke(unittest.TestCase):
         self.enterContext(mock.patch.object(Path, "read_text", return_value='[toolchain]\nchannel = "1.99.1"'))
         self.run = self.enterContext(mock.patch.object(native.subprocess, "check_output"))
 
+    def test_build_jobs_on_hosted_linux(self):
+        for system, runner, cpus, jobs in (
+            ("linux", "github-hosted", 4, 4),
+            ("linux", "github-hosted", 8, 4),
+            ("linux", "github-hosted", 1, 1),
+            ("linux", "github-hosted", None, 2),
+            ("linux", "self-hosted", 8, 2),
+            ("linux", "", 8, 2),
+            ("darwin", "github-hosted", 8, 2),
+        ):
+            with (self.subTest(system=system, runner=runner, cpus=cpus),
+                  mock.patch.object(native.sys, "platform", system),
+                  mock.patch.dict(native.os.environ, RUNNER_ENVIRONMENT=runner),
+                  mock.patch.object(native.os, "cpu_count", return_value=cpus)):
+                self.assertEqual(native.build_jobs(), jobs)
+
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
                                 *example("three"), *example("four"), *example("one"), *after_selectors()]
-        native.smoke(self.out)
+        with mock.patch.dict(native.os.environ, RUNNER_ENVIRONMENT="self-hosted"):
+            native.smoke(self.out)
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)

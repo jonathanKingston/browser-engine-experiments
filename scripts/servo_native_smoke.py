@@ -110,6 +110,13 @@ def report_failure(label, listing, output):
         print(f"{label} missing result for {name}", flush=True)
 
 
+def build_jobs():
+    """Use up to four CPUs on hosted Linux runners and keep local builds at two."""
+    if sys.platform == "linux" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        return min(4, os.cpu_count() or 2)
+    return 2
+
+
 def smoke(out):
     out = out.resolve()
     engine = out / "servo"
@@ -140,7 +147,7 @@ def smoke(out):
     total = 0
     failures = []
     with local_sources(out, [key for key in CRATES if key in trees]) as config:
-        cargo = ["cargo", "test", "--locked", "--config", config, "-j", "2"]
+        cargo = ["cargo", "test", "--locked", "--config", config, "-j", str(build_jobs())]
         for package, name in TARGETS:
             label = f"{package}/{name}"
             target = ["--lib"] if name == "lib" else ["--test", name]
