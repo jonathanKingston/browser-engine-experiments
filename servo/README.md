@@ -3820,6 +3820,27 @@ python3 scripts/servo_index.py --expected > .runs/expected.tsv
 
 Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
 
+## Prefer an upstream Servo fix
+
+Before opening or carrying a local patch, find the commit that landed the fix in Servo. Check the current pin and the candidate in a Servo checkout with the relevant history.
+
+```sh
+git merge-base --is-ancestor "$fix" "$pin"
+git merge-base --is-ancestor "$fix" "$target"
+```
+
+Exit status 0 confirms ancestry. Fetch missing history before relying on a negative result from a shallow checkout. Run the same regression on both revisions. If the pin already contains the fix, investigate any remaining failure there.
+
+When the candidate includes the fix, [refresh the series](#refresh-the-series) and move the pin. Replay every stage on clean sources. Build both revisions with and without the series, compare affected URLs and rerun the saved focused pairs for resolved stages. Compare [all six WPT shards](#record-full-runs) on matching setups and investigate losses before landing. The `servo-full` label compares stages on one pin, so it cannot establish a cross-revision result.
+
+Keep a short record in the PR.
+
+* Link the upstream fix and name the current and candidate revisions. Give the ancestry result or show equivalent behaviour with the regression test.
+* Identify the first failing stage, if any. Distinguish a failure to build the preceding stages from a patch that will not apply or a test that fails after the build.
+* Only for a temporary backport, explain the urgent user impact and the specific blocker that prevents moving the pin in time. Show the test failing before the patch and passing after it. State exactly when to remove the patch.
+
+A difficult rebase alone does not justify a backport. Use one only as a last resort, keep it minimal and preserve upstream credits and license notices. Continue the rebase and drop the backport once the verified pin covers it.
+
 ## Check drift from upstream
 
 ```sh
@@ -3842,7 +3863,7 @@ The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check 
 
 ### Refresh the series
 
-The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for crates outside the replay are copied.
 
 The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
 
@@ -3857,6 +3878,19 @@ python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt RE
 ```
 
 A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+A replacement for a crate still on its pinned revision also needs its source checkout. The survey checks the lock entry, replays the replacement and records the resulting trees only in the refreshed series. A moved crate still needs a verified target.
+
+For example, Taffy 0.17.0 at `c74da34971` discards a failed node write when built without `content_size`. The warning stops the baseline check. To carry [the writer fix](notes/taffy-write.patch) on the next rebase from Servo `158dd1a988`, keep the original stage 51 patch and its license, and append the fix in a new directory.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/patches"
+cat servo/patches/0051-revtrack-taffy.patch servo/notes/taffy-write.patch > "$work/patches/0051-revtrack-taffy.patch"
+python3 scripts/servo_drift.py --out "$work/drift" --servo REVISION --wpt REVISION --resolved "$work/patches"
+```
+
+Check that `revtrack` is listed as resolved. Use a fresh checkout for the changed series. Keep the `lanepack` to `revtrack` comparison in validation, and drop this example once the pin carries the fix.
 
 ### Rebase in progress
 
@@ -4066,7 +4100,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the same estimate beside the WPT shares, the Interop scores and the year of public runs, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the same estimate beside the WPT shares, the Interop scores and the year of public runs, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. View the [published dashboard](https://skim.here/dashboard/).
 
 The dashboard leaves out every URL with "tentative" in its path, for all browsers. WPT uses that word for tests that no agreed specification covers. The reports and tables in `results/` still count them, so their totals are higher than the dashboard's. The checks for flaky pages and for several processes keep them too, because their samples were drawn from all pages.
 
