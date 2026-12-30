@@ -28,6 +28,13 @@ def with_benchmark():
     return listing.replace("2 tests, 0 benchmarks", "1 test, 1 benchmark"), output
 
 
+def after_selectors():
+    """Successful list and run outputs shared by the full runner fixtures."""
+    return [*example("five"), *example("six"), *example("tests::conformance"), *with_benchmark(),
+            *example("derive"), *example("xpath"), *example("url"), *example("base"), *example("profile"),
+            *example("supported"), *example("tokens"), *example("colors"), *example("pixels")]
+
+
 class Results(unittest.TestCase):
     def test_requires_benchmarks_to_run_without_counting_them_as_unit_tests(self):
         listing, output = with_benchmark()
@@ -124,17 +131,14 @@ class NativeSmoke(unittest.TestCase):
 
     def test_uses_complete_replay_and_each_locked_target(self):
         self.run.side_effect = ["rustc 1.99.1 (test)", "cargo 1.99.1", *example("one", "two"),
-                                *example("three"), *example("four"), *example("one"), *example("five"),
-                                *example("six"), *example("tests::conformance"), *with_benchmark(),
-                                *example("derive"), *example("xpath"), *example("url"),
-                                *example("base"), *example("profile")]
+                                *example("three"), *example("four"), *example("one"), *after_selectors()]
         native.smoke(self.out)
         trees = native.PINS["patches"][-1]["trees"]
         checks = [mock.call(self.out / key, native.PINS[key], tree) for key, tree in trees.items()]
         self.assertEqual(self.verify.call_args_list, checks * 2)
         self.context.__exit__.assert_called_once()
         self.style.assert_called_once_with(self.out / "servo")
-        self.assertEqual(self.run.call_count, 28)
+        self.assertEqual(self.run.call_count, 36)
         calls = iter(self.run.call_args_list[2:])
         for package, target in (("servo-webvtt", ["--lib"]), ("servo-webvtt", ["--test", "cue"]),
                                 ("servo-webvtt", ["--test", "parsing"]), ("selectors", ["--lib"]),
@@ -142,7 +146,10 @@ class NativeSmoke(unittest.TestCase):
                                 ("vedro-sqlite", ["--lib"]), ("style_tests", ["--lib"]),
                                 ("servo-deny-public-fields", ["--lib"]), ("servo-xpath", ["--lib"]),
                                 ("servo-url", ["--test", "main"]), ("servo-base", ["--lib"]),
-                                ("profile_tests", ["--lib"])):
+                                ("profile_tests", ["--lib"]),
+                                ("servo-hyper-serde", ["--test", "supported"]),
+                                ("servo-hyper-serde", ["--test", "tokens"]),
+                                ("servo-pixels", ["--lib"]), ("servo-pixels", ["--test", "pixels"])):
             for suffix in (["--list"], ["--test-threads", "2"]):
                 args, kwargs = next(calls)
                 self.assertEqual(list(args[0]), ["cargo", "test", "--locked", "--config", self.config,
@@ -164,9 +171,13 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("servo-url/main 1 passed", self.log.getvalue())
         self.assertIn("servo-base/lib 1 passed", self.log.getvalue())
         self.assertIn("profile_tests/lib 1 passed", self.log.getvalue())
-        self.assertIn("Passed 14 native tests across 13 targets", self.log.getvalue())
+        self.assertIn("servo-hyper-serde/supported 1 passed", self.log.getvalue())
+        self.assertIn("servo-hyper-serde/tokens 1 passed", self.log.getvalue())
+        self.assertIn("servo-pixels/lib 1 passed", self.log.getvalue())
+        self.assertIn("servo-pixels/pixels 1 passed", self.log.getvalue())
+        self.assertIn("Passed 18 native tests across 17 targets", self.log.getvalue())
         commands = self.commands.getvalue()
-        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 26)
+        self.assertEqual(commands.count("cargo test --locked --config ../stylo.toml"), 34)
         self.assertIn("Native inventory for servo-webvtt/lib\none: test\ntwo: test", commands)
 
     def test_wrong_tree_stops_before_build(self):
@@ -190,10 +201,8 @@ class NativeSmoke(unittest.TestCase):
         output = "test tests::cue - should panic ... FAILED\ncaptured text\n"
         failure = subprocess.CalledProcessError(101, ["cargo"], output)
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), example("tests::cue")[0], failure,
-                                *example("three"), subprocess.CalledProcessError(1, ["cargo"]), *example("five"),
-                                *example("six"), *example("tests::conformance"), *with_benchmark(),
-                                *example("derive"), *example("xpath"), *example("url"),
-                                *example("base"), *example("profile")]
+                                *example("three"), subprocess.CalledProcessError(1, ["cargo"]),
+                                *after_selectors()]
         with self.assertRaises(subprocess.CalledProcessError) as caught:
             native.smoke(self.out)
         self.assertIs(caught.exception, failure)
@@ -207,6 +216,7 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("style_tests/lib 1 passed", log)
         self.assertIn("servo-xpath/lib 1 passed", log)
         self.assertIn("profile_tests/lib 1 passed", log)
+        self.assertIn("servo-pixels/pixels 1 passed", log)
         self.assertNotIn("native tests across", log)
 
     def test_last_target_build_failure_prevents_a_pass_summary(self):
@@ -225,10 +235,7 @@ class NativeSmoke(unittest.TestCase):
         listing, output = example("missing", "skipped")
         changed = output.replace("missing", "extra").replace("skipped ... ok", "skipped ... ignored")
         self.run.side_effect = ["rustc 1.99.1", "cargo 1.99.1", *example("one"), *example("two"),
-                                *example("three"), listing, changed, *example("five"), *example("six"),
-                                *example("tests::conformance"), *with_benchmark(),
-                                *example("derive"), *example("xpath"), *example("url"),
-                                *example("base"), *example("profile")]
+                                *example("three"), listing, changed, *after_selectors()]
         with self.assertRaises(ValueError):
             native.smoke(self.out)
         log = self.log.getvalue()
@@ -239,4 +246,5 @@ class NativeSmoke(unittest.TestCase):
         self.assertIn("style_tests/lib 1 passed", log)
         self.assertIn("servo-xpath/lib 1 passed", log)
         self.assertIn("profile_tests/lib 1 passed", log)
+        self.assertIn("servo-pixels/pixels 1 passed", log)
         self.assertNotIn("native tests across", log)

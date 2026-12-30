@@ -26,6 +26,10 @@ TARGETS = (
     ("servo-url", "main"),
     ("servo-base", "lib"),
     ("profile_tests", "lib"),
+    ("servo-hyper-serde", "supported"),
+    ("servo-hyper-serde", "tokens"),
+    ("servo-pixels", "lib"),
+    ("servo-pixels", "pixels"),
 )
 BENCHMARKS = re.compile(r"^([\w:]+): benchmark$", re.MULTILINE)
 LISTED = re.compile(r"^([\w:]+): test$", re.MULTILINE)
