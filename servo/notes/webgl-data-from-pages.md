@@ -527,3 +527,18 @@ One open file stays for each killed process, before and after, even without a ca
 | `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others after. |
 
 Small draws, uploads, read-backs and large index buffers don't change measurably. The [results](../bench/compare/endedcanvases) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.985, and 0.999 for an older build against a copy of itself. It hardly uses canvases, and nothing else in the patch runs unless a process ends.
+
+## Together with uploads from a buffer
+
+`texsubbuffer` was made by itself after `webglnames`. So it ran once in a build with the entries from `webgldatasizes` to `cutoffuploads`:
+
+| Check | Result |
+|---|---|
+| [`texsubbuffer.html`](../bench/texsubbuffer.html) | 51 of 51 pass: with one process, with separate processes, and with the preference for robust access off. |
+| Its [72 Khronos pages](../bench/texsubbuffer.txt) | No page is worse than in the build without `texsubbuffer`. The first 36 ran on both builds. Of the others, those that didn't fully pass ran on both. |
+| `tex-unpack-params.html` | Ended with an error before. Now it finishes, and 931 of 986 pass. |
+| `tex-unpack-params-with-flip-y-and-premultiply-alpha.html` | Ended with an error before. Now it finishes, and 765 of 767 pass. |
+| `basic_texsubimage2d_cube_04.html` and `texsubimage2d_align.html` | Time out on both builds. |
+| `teximage2d_pbo_params.html` | 104,094 of 104,106 pass on both builds. |
+
+Run these pages with one browser at a time. Some take 3 to 5 GB, and have over a million results, so the reports of a few pages take hundreds of MB.
