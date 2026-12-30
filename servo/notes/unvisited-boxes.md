@@ -61,7 +61,17 @@ And in one process, where the full run before is without `zoomedcontents`:
 
 `moveBefore-range-iframe-crash.html` and `scrollend-event-fires-on-visual-viewport.html` always fail when they run alone, on both builds.
 
-Speedometer 3 is level: over 32 suites and five rounds, the geometric mean of before/after is 0.998, and 1.014 for a build against a copy of itself. The lowest suites are `TodoMVC-Angular` at 0.895 and `TodoMVC-WebComponents` at 0.91. The copy has one at 0.872.
+Speedometer 3 is level: over 32 suites and five rounds, the geometric mean of before/after is 0.998, and 1.014 for a build against a copy of itself. The lowest suites are `TodoMVC-Angular` at 0.895 and `TodoMVC-WebComponents` at 0.91. The copy has one at 0.872. Five suites that were low in one of the comparisons then had 24 more rounds:
+
+| Suite | Before/after (95% interval) |
+|---|---|
+| `React-Stockcharts-SVG` | 1.02 (1–1.06) |
+| `TodoMVC-Angular` | 0.951 (0.932–1.02) |
+| `TodoMVC-Angular-Complex-DOM` | 1.01 (0.983–1.04) |
+| `TodoMVC-WebComponents` | 0.948 (0.876–0.999) |
+| `TodoMVC-jQuery-Complex-DOM` | 0.991 (0.981–1.01) |
+
+`TodoMVC-WebComponents` varies between 42 and 124 ms from round to round. Against the build without any of the three entries, it is at 0.953 (0.855–1.09). The new code only runs for collapsed cells and for transforms that can't be inverted, so this is probably noise.
 
 ## Timings
 
