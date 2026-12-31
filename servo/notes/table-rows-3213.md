@@ -80,3 +80,78 @@ A separate check compared edited tables with fresh layouts. Collapsing
 a column or column group could leave descendants with stale rectangles
 on all three builds, even when the pixels matched. This defect remains
 in the measured candidate.
+
+## Separate static table comparison
+
+For this comparison we timed a synchronous edit through forced layout on one
+Mac. We left startup, navigation, paint and presentation outside the interval.
+The three Skim builds are the same combinations described above. This series
+used a separate workload and its results stand apart from the earlier timing
+and memory measurements.
+
+| Build | Append (ms) | Widen once (ms) | Repeated widening (ms) |
+| --- | ---: | ---: | ---: |
+| Chrome 159.0.8154.113 | 2.610 | 8.470 | 8.015 |
+| Firefox 162.0.2 | 4.800 | 5.960 | 5.500 |
+| Skim stage 3213 | 20.675 | 21.990 | 19.905 |
+| Three prerequisites | 21.665 | 22.320 | 20.060 |
+| Candidate with row boxes | 11.770 | 22.205 | 20.580 |
+
+The table gives medians across 12 balanced rounds. Each round launched all
+five builds in sequence. We kept all 60 measured launches and ran eight
+additional same-build controls separately. An earlier attempt stopped on
+a final DOM check. We corrected the untimed padding cleanup in all four
+templates and restarted with fresh launches in the original order. No timings
+from the stopped attempt entered the comparison.
+
+We compared times within each round before taking medians. The candidate
+used 45.61% less append time than the prerequisites and 43.81% less than
+stage 3213. It beat both in all 12 rounds. Appending still took 4.42× as
+long as Chrome (95% interval 4.33–4.65) and 2.44× as long as Firefox
+(2.36–2.66). We used 20,000 bootstrap draws for each interval. Repeated
+widening took 2.99% longer than with the prerequisites, with a slowdown in
+11 of 12 rounds.
+
+The DOM checksums matched. Chrome differed by one CSS pixel at four sampled
+cell offsets on append and eight on widening. We did not establish pixel
+equivalence. These observations apply only to synchronous table layout.
+
+## Six builds on the same table
+
+On 31 December 2026 we repeated the static comparison on macOS 27.0.1 arm64
+with a sixth browser, Ladybird. We kept the stage 3213 baseline, the same
+three prerequisites and the same pending row-box candidate. Each round
+ran all six builds, one at a time. Every build occupied each position twice
+over the 12 rounds. All 72 launches contributed timings. We kept 36 extra
+instrumented launches separate.
+
+The table had 4,000 rows and five cells per row. We timed one synchronous
+edit through the read of `offsetHeight`, excluding paint and presentation.
+For repeated widening each launch contributed the median of five changes.
+The table gives medians across the 12 launches for each build, in milliseconds.
+Lower times are better.
+
+| Build | Append | Widen once | Repeated widening |
+| --- | ---: | ---: | ---: |
+| Chrome 159.0.8154.113 | 2.635 | 8.470 | 8.200 |
+| Firefox 162.0.2 | 4.380 | 5.820 | 5.440 |
+| Ladybird 2026.53.1 | 8.1775 | 13.555 | 12.9575 |
+| Skim stage 3213 | 20.595 | 21.750 | 19.960 |
+| Three prerequisites | 20.905 | 22.840 | 20.035 |
+| Pending row-box candidate | 11.845 | 22.505 | 20.615 |
+
+Ratios are medians of within-round ratios, so they can differ from a ratio
+of the displayed medians. The candidate took less time to append than the
+prerequisites in all 12 rounds. It took 4.52× as long as Chrome, 2.64× as
+long as Firefox and 1.44× as long as Ladybird. Single widening was inconclusive.
+Repeated widening cost 3.31% more than the prerequisites in the paired
+comparison and was slower in ten rounds. The patches remain pending.
+
+The DOM checksums matched. The Skim builds agreed on geometry. Some sampled
+cell offsets in Chrome and Ladybird differed from Skim by one CSS pixel.
+The comparison measures this layout operation only. The signed [Ladybird
+release](https://github.com/LadybirdBrowser/ladybird/releases/tag/2026.53.1)
+at [bfaa2558](https://github.com/LadybirdBrowser/ladybird/commit/bfaa25584bf46c235452176ab9225e4927d68e03)
+predates [#21360](https://github.com/LadybirdBrowser/ladybird/pull/21360)
+and [#21354](https://github.com/LadybirdBrowser/ladybird/pull/21354).
+The table describes that release.
