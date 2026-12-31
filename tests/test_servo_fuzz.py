@@ -94,6 +94,33 @@ class FuzzTests(unittest.TestCase):
                 page, found = fuzz.parse(html)
                 self.assertEqual((fuzz.render(page, found), found), (html, relayout))
 
+    def test_reducing_saved_pages_keeps_the_relayout_check_across_versions(self):
+        page = {"css": [], "body": ["<p>keep</p>", "<hr>"], "steps": []}
+        html = fuzz.render(page, True)
+        marker = "/* FUZZ-RELAYOUT */"
+        # Older checks wrote FUZZ-DIFF without a marker. A marked check may change its code.
+        old = "\n{\n  console.log('FUZZ-DIFF ' + 'p');\n}\n"
+        for check in (old, fuzz.RELAYOUT.removeprefix(marker), marker + "\n{}\n"):
+            with self.subTest(check=check[:30]):
+                saved, relayout = fuzz.parse(html.replace(fuzz.RELAYOUT, check))
+                self.assertTrue(relayout)
+                small = fuzz.reduce(saved, relayout, lambda text: "<p>keep</p>" in text and fuzz.RELAYOUT in text)
+                self.assertEqual(small["body"], ["<p>keep</p>"])
+                self.assertIn(marker, fuzz.render(small, relayout))
+
+    def test_pages_that_were_compared_again_are_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text = BROWSER.replace('print("FUZZ-DONE"', 'print("FUZZ-AGAIN\\nFUZZ-AGAIN\\nFUZZ-DONE"')
+            process = fuzzer("--binary", browser(directory, text=text), "--out", Path(directory) / "out",
+                             "--kinds", "dom", "--start", 3, "--count", 1, "--relayout")
+            output = process.communicate(timeout=30)[0]
+            self.assertIn("1\tcompared again after something loaded\tdom-3\n", output)
+            self.assertIn('"again": 2', (Path(directory) / "out" / "runs.jsonl").read_text())
+
+    def test_page_contents_do_not_select_relayout(self):
+        page = {"css": [], "body": ["<p>/* FUZZ-RELAYOUT */</p>"], "steps": ["console.log('FUZZ-DIFF ')"]}
+        self.assertEqual(fuzz.parse(fuzz.render(page)), (page, False))
+
     def test_the_log_is_read_once(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "log"

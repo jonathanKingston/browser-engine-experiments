@@ -175,7 +175,7 @@ class DriftTests(Fixture):
             self.assertEqual((self.series / file).read_bytes(), raw)
         self.assertFalse((self.series / "conflict").exists())
 
-    def test_patched_crate_moves_with_the_target(self):
+    def add_taffy(self):
         source = self.sources / "taffy"
         source.mkdir()
         git(source, "init", "-q")
@@ -190,6 +190,50 @@ class DriftTests(Fixture):
         commit(source, "both")
         for stage in stages[2:]:
             stage["trees"]["taffy"] = git(source, "rev-parse", "HEAD^{tree}")
+
+    def test_resolution_for_a_crate_still_on_the_same_pin(self):
+        self.add_taffy()
+        self.pins["wpt"] = self.pins["stylo"]
+        fetch(self.directory / "wpt", self.sources / "stylo", self.pins["wpt"])
+        (self.directory / "patches").mkdir()
+        for name, raw in self.patches.items():
+            (self.directory / name).write_bytes(raw)
+        resolved = self.directory / "resolved"
+        resolved.mkdir()
+        source = self.sources / "taffy"
+        fetch(self.directory / "taffy", source, self.pins["taffy"])
+        git(source, "checkout", "-q", "--detach", self.pins["taffy"])
+        write(source, {"lib": edited(6, "fixed")})
+        expected = git(source, "write-tree")
+        replacement = git(source, "diff", "--cached", "--full-index").encode() + b"\n"
+        crate = CRATES["taffy"]
+        lock = crate.header() + crate.source()
+        files = servo_drift.patched_files(self.pins, self.patches.__getitem__)
+
+        def survey(moved=None):
+            with patch.multiple(servo_drift, PINS=self.pins, DATA=self.directory,
+                                upstream_lock=lambda *_: (lock, self.head["stylo"], moved or {}),
+                                patched_files=lambda: files, reference=lambda: ({}, {}), pairs=lambda _: []):
+                revisions = {**self.head, "wpt": self.pins["wpt"]}
+                return servo_drift.survey(self.directory, revisions, resolved)[0]
+
+        self.assertNotIn("taffy", survey()["upstream"])
+        (resolved / "both-taffy.patch").write_bytes(replacement)
+        report = survey()
+        self.assertIn({"position": 3, "name": "both", "result": "resolved"}, report["stages"])
+        self.assertEqual(report["upstream"]["taffy"], self.pins["taffy"])
+        pins = json.loads((self.series / "pins.json").read_text())
+        self.assertNotIn("crates", pins)
+        self.assertEqual(pins["patches"][2]["trees"]["taffy"], expected)
+        self.assertIn(b"+fixed", (self.series / "patches/both-taffy.patch").read_bytes())
+        self.assertEqual(survey({"taffy": ["0.18.0"]})["series"]["stages"], 2)
+        lock = b""
+        with self.assertRaisesRegex(ValueError, "does not lock taffy"):
+            survey()
+
+    def test_patched_crate_moves_with_the_target(self):
+        self.add_taffy()
+        source = self.sources / "taffy"
         git(source, "checkout", "-q", "-b", "upstream", self.pins["taffy"])
         write(source, {"lib": edited(4, "theirs")})
         self.head["taffy"] = commit(source, "upstream")
