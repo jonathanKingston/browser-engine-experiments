@@ -14,6 +14,53 @@ The 49 gains were 44 visual tests and five pages that now pass every assertion. 
 
 This comparison used the dummy media backend. The [full macOS run](../results/full/runs.json) used GStreamer. The focused results leave both the settled and full scores unchanged.
 
+## How this affects the dotted line
+
+We matched the full WPT URLs, including query strings, against the individual
+reports for [gap decorations](../pending/laneoccupancy/),
+[font fallback](../pending/systemuicascade/) and [ruby emphasis](../pending/rubyemphasismarks/).
+Their 37, 6 and 6 gains are exactly the same 49 as in the combined run.
+The settled subset went from 645 to 691 passes on 1,352 pages. The estimate
+already included those 46 gains. Three tentative gap tests fall outside the
+chart. Repeating the gains together adds no further URLs.
+
+The dotted line counts each URL change once against the active build.
+A page already passing cannot add another pass. If two reports disagree,
+a loss takes precedence. The solid line changes only with a full run.
+
+## A separate check with newer fixtures
+
+On 31 December 2026 we compared the same two Skim builds on macOS arm64.
+Both used dummy media, libwebrtc, separate content processes and one WPT
+worker. The runner stayed at [the pinned WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb).
+The last WPT row uses a separate manifest of fixtures from [a newer WPT revision](https://github.com/web-platform-tests/wpt/tree/eaa8989234cc62199c2f2b5a9ae71de15a7720ad).
+
+| Selection | Stage 3213 | With the three layout patches |
+| --- | ---: | ---: |
+| Pinned WPT selection | 30/39 | 32/39 |
+| Additional pinned controls | 21/27 | 21/27 |
+| Newer WPT selection | 39/39 | 39/39 |
+| Named assertions in the newer selection | 323/323 | 323/323 |
+| Separate Ladybird-native fixtures run in Skim | 3/3 | 3/3 |
+
+The two 39-page selections have different URLs. Sixteen of the newer paths
+also appear among the 27 controls at the older revision. Compare across
+columns within each row. All 66 outcomes on the pinned stage 3213 build matched the archive.
+The negative and spanner gap-decoration tests already appear in the 49 gains
+below. Each also passed with the gap patch alone. The newer pages and the
+three independent fixtures contribute no extra passes to the chart.
+
+For each WPT selection, sort the URL paths with their leading slash and
+write one per line with a final newline. The SHA-256 digests are
+`2f71d50c0573236dc23736d24daa38c19f17e57c8ac89fdbdd6000573390a1a1`
+for the 39 pinned pages and
+`d0f97a1d3218e2197d3f81f1ef305e9f9a5a76cc0cae0645c93a303f4d6b007d`
+for the newer selection.
+
+One preliminary worker failed before any test started. We also excluded
+a separate table experiment that lacked confirmation of a content process.
+Neither contributed a result to these rows.
+
 ## What ran
 
 Both optimized builds used macOS 27.0.1 on arm64, libwebrtc and multiple processes. The control ran first. Each run used a fresh profile and three WPT workers. The selected rows matched the separate macOS comparisons from the same day, including assertion names and results. All 540 adjacent controls had identical results in the two builds.
