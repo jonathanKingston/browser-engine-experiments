@@ -49,6 +49,8 @@ These four WPT pages measure sizes in Ahem in a script that runs while the page 
 
 Copies of the last three show that nothing else changed. If they wait for the font, both builds pass all tests. If the font never loads, both fail the same ones.
 
+Edge 161 on Windows has the same results in a [run on wpt.fyi](https://wpt.fyi/results/?run_id=5083965380362240) of 31 December 2026: it passes the first page and fails the same 3 of 16 and 6 of 24 tests of the other two, and the one on the text path. All nine are about the bottom edge. In the fallback font, the lines break in other places, and the last fragment of the inline box ends before the first one starts, by 53 pixels in Servo. The containing block can't have a negative height, but these tests expect the edge of the last fragment.
+
 `at-font-face-font-matching.html` starts each test once the first of two fonts is used, and it can only pass with both. It fails before and after. Of its 107 tests, 1 to 3 failed in the 12 repeats before, and 2 to 6 after. With a simpler server it was the other way around: 8 to 14 before, and 1 to 3 after, in eight runs each. If the page waits for both fonts, the same number fails in each of eight runs on both builds, which is one.
 
 The other pages that differ in the full runs:
@@ -66,9 +68,9 @@ The other pages that differ in the full runs:
 
 `mo-lspace-rspace-with-positive-scriptlevel.html` also measures its font while the page loads. See [Web font races](web-font-races.md).
 
-## Not fixed here
+## Changed rules
 
-When a script removes a `@font-face` rule, the first size that it reads can still be from the removed font. The same goes for adding a rule with a `local()` font. Layout only finds the change while it runs, and script marks the text afterwards. This was the same before.
+Sizes could also be old after a script changed `@font-face` rules. The next entry, `fontrules`, [fixes that](font-rule-changes.md).
 
 ## Upstream
 

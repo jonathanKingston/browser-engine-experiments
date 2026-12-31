@@ -1,0 +1,1 @@
+**Lay out again before a size is read after a change of `@font-face` rules (after `fontqueue`).** The first size that a script read after it removed or moved a rule was still the old one. Text also never got a font with a `unicode-range` if its rule came after the first layout, as with a late stylesheet from Google Fonts. [Cause and checks](notes/font-rule-changes.md).

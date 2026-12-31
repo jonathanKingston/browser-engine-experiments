@@ -1,0 +1,177 @@
+Subject: [PATCH] fonts: lay out again after a change of the font rules
+
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 4e54c0a1b33b7c0b9c472b9783a34d930fead41b..50548b1d80a0fd15c98111d833cb760b5a71eb2b 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -989,12 +989,12 @@ impl WebFontDownloadState {
+                 }
+ 
+                 // Layout may be running now, and would only use the font for the rest of the text. So
+-                // the font waits until the script thread takes the finished loads. Only a `local()`
+-                // font that didn't wait for a download can be used at once, as this is still the
+-                // thread that starts layout.
++                // the font waits until the script thread takes the finished loads. Only the `local()`
++                // font of a new rule can be used at once if it didn't wait for a download, as layout
++                // is still updating the rules.
+                 let mut waiting_template = None;
+                 if !is_too_late_to_display {
+-                    if self.has_started_download {
++                    if self.has_started_download || !initiator.is_during_layout {
+                         waiting_template = Some((family_name, new_template));
+                     } else {
+                         self.font_context
+@@ -1083,6 +1083,7 @@ pub trait FontContextWebFontMethods {
+     fn load_font_face_rule(
+         &self,
+         rule: &UnloadedFontFaceRule,
++        is_during_layout: bool,
+         document_context: &WebFontDocumentContext,
+     );
+     /// Load the font of a face that belongs to a `@font-face` rule.
+@@ -1128,12 +1129,13 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+             self.add_unloaded_font_face_with_rule(css_font_face_descriptors, Some(rule));
+             return;
+         }
+-        self.load_font_face_rule(&rule, document_context);
++        self.load_font_face_rule(&rule, true /* is_during_layout */, document_context);
+     }
+ 
+     fn load_font_face_rule(
+         &self,
+         rule: &UnloadedFontFaceRule,
++        is_during_layout: bool,
+         document_context: &WebFontDocumentContext,
+     ) {
+         let descriptors = &rule.font_face_rule.descriptors;
+@@ -1143,6 +1145,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         let initiator = FontFaceRuleInitiator {
+             font_face_rule: rule.font_face_rule.clone(),
+             callback: rule.callback.clone(),
++            is_during_layout,
+         };
+         self.start_loading_one_web_font(
+             Some(rule.webview_id),
+@@ -1159,7 +1162,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         document_context: &WebFontDocumentContext,
+     ) {
+         if let Some(rule) = font_face.rule.as_ref() {
+-            self.load_font_face_rule(rule, document_context);
++            self.load_font_face_rule(rule, false /* is_during_layout */, document_context);
+         }
+     }
+ 
+@@ -1172,7 +1175,8 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         callback: StylesheetWebFontLoadFinishedCallback,
+         document_context: &WebFontDocumentContext,
+     ) -> WebFontSetDifference {
+-        let difference = self
++        let generation = self.web_font_generation();
++        let mut difference = self
+             .known_font_face_rules
+             .lock()
+             .diff_old_and_new_font_face_rules(stylist, shadow_font_faces, guards);
+@@ -1201,6 +1205,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+             self.have_removed_web_fonts.store(true, Ordering::Relaxed);
+         }
+ 
++        difference.font_matching_changed = self.web_font_generation() != generation;
+         difference
+     }
+ 
+@@ -1714,6 +1719,8 @@ pub(crate) struct FontFaceRuleInitiator {
+     font_face_rule: ServoArc<FontFaceRuleInfo>,
+     #[ignore_malloc_size_of = "dyn Fn"]
+     callback: StylesheetWebFontLoadFinishedCallback,
++    /// Whether layout started the load, while it updated the rules.
++    is_during_layout: bool,
+ }
+ 
+ #[derive(MallocSizeOf)]
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 606a45ac48470d1a471ec25e6509d7a10224262a..88d5557de78eb37ffe26e1439d4c525fe1d227ee 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -2611,14 +2611,17 @@ impl LayoutThread {
+             self.font_context.invalidate_font_feature_values_map();
+             // Load new @font-face rules and remove old ones if necessary.
+             // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
+-            self.font_context.rebuild_font_face_set(
++            let mut difference = self.font_context.rebuild_font_face_set(
+                 self.webview_id,
+                 &self.stylist,
+                 &self.shadow_font_faces,
+                 guards,
+                 self.web_font_finished_loading_callback.clone(),
+                 &reflow_request.document_context,
+-            )
++            );
++            // Without a box tree, this reflow lays out all text with the new set.
++            difference.font_matching_changed &= self.box_tree.borrow().is_some();
++            difference
+         } else {
+             WebFontSetDifference::default()
+         };
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 2ab288cf639505f5268f921867634646f4a929eb..4a91128576395fb8589fa9a89edf330ddb871698 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3717,8 +3717,13 @@ impl Window {
+             self.emit_timeline_marker(marker.end());
+         }
+ 
++        let font_matching_changed = reflow_result.changed_web_fonts.font_matching_changed;
+         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
+         self.upcast::<GlobalScope>().load_needed_font_faces(cx);
++        if font_matching_changed && !is_rendering_update {
++            // Script is about to read the new layout, and this one still has the old fonts.
++            self.reflow_for_non_flushing_update_the_rendering_queries(cx);
++        }
+ 
+         self.handle_restyled_svg_elements_post_reflow(
+             cx.no_gc(),
+@@ -5416,24 +5421,22 @@ impl Window {
+         cx: &mut JSContext,
+         changed_web_fonts: WebFontSetDifference,
+     ) {
++        let document = self.Document();
++        if changed_web_fonts.font_matching_changed {
++            // TODO: This should only dirty nodes that are rendered using any of the changed
++            // web fonts!
++            document.dirty_all_nodes_after_font_change(cx.no_gc());
++        }
++
+         if changed_web_fonts.is_empty() {
+             return;
+         }
+ 
+-        let document = self.Document();
+         let fonts = document.Fonts(cx);
+         if !changed_web_fonts.removed_font_faces.is_empty() {
+             fonts.notify_font_face_rules_removed(cx, &changed_web_fonts.removed_font_faces);
+         }
+ 
+-        if !changed_web_fonts.removed_font_faces.is_empty() ||
+-            changed_web_fonts.cascade_index_of_any_rule_changed
+-        {
+-            // TODO: This should only dirty nodes that are rendered using any of the removed
+-            // web fonts!
+-            document.dirty_all_nodes_after_font_change(cx.no_gc());
+-        }
+-
+         // Adding each `FontFace` switches the set to loading if needed.
+         for new_web_font in changed_web_fonts.added_font_faces {
+             if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font) {
+diff --git a/components/shared/fonts/lib.rs b/components/shared/fonts/lib.rs
+index 31afc3639a6f0f48805f6de9fbfc7dd3b5b31631..d9a0f8381361b7d77a2621a8f79d9bb3bd4cbdd3 100644
+--- a/components/shared/fonts/lib.rs
++++ b/components/shared/fonts/lib.rs
+@@ -319,6 +319,8 @@ pub struct WebFontSetDifference {
+     ///
+     /// This can cause different fonts to be selected during font matching.
+     pub cascade_index_of_any_rule_changed: bool,
++    /// Whether font matching can have another result for the text that layout had before.
++    pub font_matching_changed: bool,
+ }
+ 
+ impl WebFontSetDifference {
