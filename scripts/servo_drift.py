@@ -407,7 +407,43 @@ def saved_rows(found, index):
             for url, change in found if url in index]
 
 
-def survey(out, revisions, resolved=None, targets=None):
+def pin_watch(lock, changes):
+    """Add review hints to the existing survey. Never change the series or its test set."""
+    from servo_releases import RELEASE, SERVO, tags
+
+    try:
+        names = [tag for tag in tags(SERVO) if RELEASE.fullmatch(tag)]
+    except subprocess.CalledProcessError:
+        names = []  # A tag lookup failure should not discard the replay.
+    release = max(names, key=lambda tag: tuple(map(int, tag[1:].split("."))), default=None)
+
+    # Include keys that move together, even when the crate was added by a local stage.
+    trees = PINS["patches"][-1]["trees"]
+    crates = {}
+    for key in sorted(trees.keys() & CRATES.keys()):
+        crate = locked_crate(key)
+        crates[key] = {"revision": PINS[key], "tree": trees[key], "package": crate.package,
+                       "version": crate.version, "checksum": crate.checksum,
+                       "exact_in_upstream_lock": lock.count(crate.header() + crate.source()) == 1}
+
+    pending = {}
+    unexamined = {}
+    for file in sorted((DATA / "pending").glob("*/*.patch")):
+        key, name = file.stem, file.parent.name
+        if key not in changes:
+            unexamined.setdefault(key, []).append(name)
+            continue
+        for path in sorted(patched_paths(file.read_bytes()).intersection(changes[key])):
+            pending.setdefault(key, {}).setdefault(path, []).append(name)
+
+    library = json.loads((DATA / "mozjs-library.json").read_text())
+    harness = json.loads((DATA / "harness/h2flow.json").read_text())
+    return {"release": release, "crates": crates, "mozjs_library": library,
+            "harness": harness, "inventory_sha256": PINS["inventory_sha256"],
+            "pending_overlap": pending, "pending_unexamined": unexamined}
+
+
+def survey(out, revisions, resolved=None, targets=None, *, watch_pins=False):
     """Compare the pins with the given upstream revisions and collect the report.
 
     `targets` has the new version of each patched crate that moves with Servo.
@@ -470,6 +506,8 @@ def survey(out, revisions, resolved=None, targets=None):
         "tests": saved_rows(retested, index),
         "inventory": {"urls": len(inventory), "changed": len(retested)},
     }
+    if watch_pins:
+        report["pin_watch"] = pin_watch(lock, changes)
     affected = {row["url"] for key in ("expectations", "tests") for row in report[key]}
     affected.update(url for url, entries in index.items()
                     if any(differs and touched.intersection(names)
@@ -491,6 +529,42 @@ def url_table(rows):
                   for row in rows])
 
 
+def render_watch(report):
+    watch = report["pin_watch"]
+    release = watch["release"]
+    latest = (f"[{release}](https://github.com/servo/servo/releases/tag/{release})"
+              if release else "unavailable")
+    old, new = report["toolchain"]
+    lines = ["## Coordinated pins", "", f"Highest numbered Servo tag: {latest}. "
+             f"Survey target: `{report['upstream']['servo']}`. Rust: `{old or 'unknown'}` → "
+             f"`{new or 'unknown'}`.", ""]
+    lines += table(("Patched package", "Pinned version", "Pinned commit", "Exact upstream lock entry"),
+                   [(entry["package"], entry["version"], f"`{entry['revision'][:10]}`",
+                     "yes" if entry["exact_in_upstream_lock"] else "no")
+                    for entry in watch["crates"].values()])
+    library = watch["mozjs_library"]
+    harness = watch["harness"]
+    library_match = library["tree"] == watch["crates"]["mozjs"]["tree"]
+    harness_match = harness["wpt"] == report["pins"]["wpt"]
+    lines += [f"SpiderMonkey library ({library['system']}) for `{library['tree']}` "
+              f"({'matches' if library_match else 'differs from'} the local patched tree). "
+              f"h2flow on `{harness['wpt']}` "
+              f"({'matches' if harness_match else 'differs from'} the WPT pin). Check both before reuse.",
+              "", "### Pending patches touching changed files", ""]
+    rows = [(key, f"`{path}`", ", ".join(names))
+            for key, files in watch["pending_overlap"].items() for path, names in files.items()]
+    lines += table(("Source", "Changed path", "Pending entries"), rows) if rows else [
+        "No overlap in the sources compared.", ""]
+    if watch["pending_unexamined"]:
+        lines += ["No path comparison for " + ", ".join(watch["pending_unexamined"]) +
+                  ". See `drift.json` for their pending entries.", ""]
+    lines += ["These are review leads. No new browser results. Keep WPT fixed for the four-way "
+              "compatibility comparison. Resolve conflicts and verify the complete replay and "
+              "matched results before proposing a coordinated move. A WPT update also needs "
+              "a new inventory and harness check.", ""]
+    return lines
+
+
 def render(report, affected, total):
     pins, heads = report["pins"], report["upstream"]
     lines = ["# Servo drift", "", "| Source | Pinned | Upstream | Files changed | Patched by us |",
@@ -507,6 +581,9 @@ def render(report, affected, total):
         lines += [f"`{CRATES[key].package}` {crate['pinned']} is no longer locked. Upstream has "
                   f"{' and '.join(crate['upstream']) or 'dropped it'}. The {crate['stages']:,} "
                   "stages that patch it were left out.", ""]
+
+    if "pin_watch" in report:
+        lines += render_watch(report)
 
     stages = report["stages"]
     count = Counter(stage["result"] for stage in stages)
@@ -556,6 +633,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True,
                         help="directory for the fetched sources and the report")
+    parser.add_argument("--watch-pins", action="store_true",
+                        help="include release, build inputs and pending patch overlaps in the survey")
     parser.add_argument("--servo", help="Servo revision to try instead of main")
     parser.add_argument("--wpt", help="WPT revision to compare instead of master")
     parser.add_argument("--resolved", type=Path,
@@ -585,7 +664,8 @@ def main():
         print(f"Saved {', '.join(saved)} for {stage['name']}.\n")
     revisions = {name: getattr(args, name) or upstream(SOURCES.get(name, WPT), branch)
                  for name, branch in BRANCHES.items()}
-    report, affected = survey(out, revisions, args.resolved and args.resolved.resolve(), targets)
+    report, affected = survey(out, revisions, args.resolved and args.resolved.resolve(), targets,
+                              watch_pins=args.watch_pins)
     (out / "drift.json").write_text(json.dumps(report, indent=1) + "\n")
     (out / "affected.txt").write_text("".join(url + "\n" for url in affected))
     print(render(report, affected, len(PINS["patches"])), end="")
