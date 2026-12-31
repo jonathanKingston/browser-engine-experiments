@@ -1,0 +1,1 @@
+**Stop at intrinsic heights in quirks mode.** A child with a percentage height can look past a block with `height: auto`. It now stops at `min-content`, `max-content`, `fit-content` and `fit-content()` instead of taking its height from a taller ancestor. Drop when Servo makes the same distinction.
