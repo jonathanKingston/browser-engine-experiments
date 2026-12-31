@@ -2,7 +2,7 @@
 
 The [Blitz coverage run](coverage/full.json.gz) passed 4,105 URLs that [Servo nightly](../../servo/results/reference.tsv.gz) missed on WPT `c154e12b61`. Chrome Stable and Safari Stable both passed 2,267 of these. Each query variant counts separately. This selection favors Blitz by design.
 
-Servo passed **2,260 / 2,267 (99.69%)** at `serializedbodytypes`, the latest build to test the whole selection. The [run history](../../servo/README.md#blitz-overlap) covers changes to the Servo revision, workers and test order. See [full-suite scores](../../servo/results/progress.md) for overall support.
+Servo passed **2,261 / 2,267 (99.74%)** at `texsuboffset`, the latest build to test the whole selection. The [run history](../../servo/README.md#blitz-overlap) covers changes to the Servo revision, workers and test order. See [full-suite scores](../../servo/results/progress.md) for overall support.
 
 ## Complete runs and subsequent focused tests
 
@@ -26,18 +26,18 @@ The [original comparison](../../servo/results/blitz-overlap.csv) is the starting
 | `hyphensproperty` | 2,267 | 107 | 0 | 2,090 / 2,267 (92.19%) |
 | `avifsignature` | 2,267 | 155 | 0 | 2,245 / 2,267 (99.03%) |
 | `serializedbodytypes` | 2,267 | 15 | 0 | 2,260 / 2,267 (99.69%) |
+| `texsuboffset` | 2,267 | 1 | 0 | 2,261 / 2,267 (99.74%) |
 
 ## Remaining by area
 
-The last observation of each URL leaves **7 remaining**. The last column counts those where Firefox Stable also passes.
+The last observation of each URL leaves **6 remaining**. The last column counts those where Firefox Stable also passes.
 
 | Area | `tryorder` | `sanitizerdeclarative` | Last observed | Remaining | Also Firefox |
 |---|---:|---:|---:|---:|---:|
-| All | 909 / 2,267 (40.10%) | 1,058 / 2,267 (46.67%) | 2,260 / 2,267 (99.69%) | 7 | 6 |
+| All | 909 / 2,267 (40.10%) | 1,058 / 2,267 (46.67%) | 2,261 / 2,267 (99.74%) | 6 | 5 |
 | css/css-text | 0 / 123 (0.00%) | 0 / 123 (0.00%) | 121 / 123 (98.37%) | 2 | 2 |
 | css/css-transforms | 0 / 98 (0.00%) | 0 / 98 (0.00%) | 96 / 98 (97.96%) | 2 | 2 |
 | css/CSS2 | 163 / 215 (75.81%) | 163 / 215 (75.81%) | 214 / 215 (99.53%) | 1 | 0 |
-| css/css-contain | 104 / 130 (80.00%) | 106 / 130 (81.54%) | 129 / 130 (99.23%) | 1 | 1 |
 | css/css-fonts | 1 / 12 (8.33%) | 1 / 12 (8.33%) | 11 / 12 (91.67%) | 1 | 1 |
 | accessibility/crashtests | 0 / 1 (0.00%) | 0 / 1 (0.00%) | 1 / 1 (100.00%) | 0 | 0 |
 | avif | 0 / 1 (0.00%) | 0 / 1 (0.00%) | 1 / 1 (100.00%) | 0 | 0 |
@@ -57,6 +57,7 @@ The last observation of each URL leaves **7 remaining**. The last column counts 
 | css/css-color | 0 / 2 (0.00%) | 0 / 2 (0.00%) | 2 / 2 (100.00%) | 0 | 0 |
 | css/css-color-adjust | 0 / 2 (0.00%) | 0 / 2 (0.00%) | 2 / 2 (100.00%) | 0 | 0 |
 | css/css-conditional | 2 / 3 (66.67%) | 2 / 3 (66.67%) | 3 / 3 (100.00%) | 0 | 0 |
+| css/css-contain | 104 / 130 (80.00%) | 106 / 130 (81.54%) | 130 / 130 (100.00%) | 0 | 0 |
 | css/css-counter-styles | 83 / 83 (100.00%) | 83 / 83 (100.00%) | 83 / 83 (100.00%) | 0 | 0 |
 | css/css-display | 2 / 2 (100.00%) | 2 / 2 (100.00%) | 2 / 2 (100.00%) | 0 | 0 |
 | css/css-easing | 0 / 1 (0.00%) | 0 / 1 (0.00%) | 1 / 1 (100.00%) | 0 | 0 |

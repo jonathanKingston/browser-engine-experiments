@@ -47,6 +47,10 @@ the staged harness patch. To prepare a dedicated checkout if needed, use
 `python3 scripts/replay_servo_harness.py --harness h2flow --out "$H2"`
 with a new destination.
 
+Use Git with the `builtin_objectmode` attribute. The export skips 16 symbolic
+links in `tools/third_party/websockets` to reproduce the measured set of
+3,458 support files.
+
 ```sh
 set -eu
 runner="$PWD/servo/bench/wpt-watch/run.py"
@@ -54,7 +58,8 @@ work=$(mktemp -d)
 mkdir "$work/wpt"
 git -C "$H2" archive 12e99620beb9a973f9dfe0a70f2d718eca103845 -- \
   tools resources common images fonts wpt LICENSE.md \
-  fullscreen/api/element-request-fullscreen-options.html | tar -x -C "$work/wpt"
+  fullscreen/api/element-request-fullscreen-options.html \
+  ':(exclude,attr:builtin_objectmode=120000)' | tar -x -C "$work/wpt"
 
 # Prepare only. Download and verify three files at their individual commits.
 python3 -B "$runner" --wpt "$work/wpt" --fetch --out "$work/input"
