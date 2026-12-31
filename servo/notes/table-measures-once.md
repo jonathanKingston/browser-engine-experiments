@@ -8,7 +8,7 @@ A table whose width isn't given is measured twice in each layout. Its container 
 
 | Input | What happens when it changes |
 |---|---|
-| Styles, contents, spans and the grid of cells | They can only change between two layouts of the box tree. Each layout has a number, the measures carry it, and any other layout drops them. This also covers several layouts in one reflow, such as those for container queries, scrollbars and anchors |
+| Styles, contents, spans and the grid of cells | They can only change between two layouts. Each layout has a number, the measures carry it, and any other layout drops them. This also covers several layouts in one reflow, such as those for container queries, scrollbars and anchors. A layout of only the absolutely positioned boxes that changed (`LayoutRoot::try_layout`) doesn't start at the box tree, and gets a number of its own |
 | Writing mode that the container passes in | Kept with the measures and compared |
 | Collapsed borders | They follow from the table and the writing mode, and are kept with the measures |
 | Fixed table layout | Only follows from the style of the table |
@@ -16,7 +16,7 @@ A table whose width isn't given is measured twice in each layout. Its container 
 | Cells with an orthogonal flow | They are laid out to be measured, which replaces their fragments. A table with such a cell is measured again |
 | First layout for `orthogonal` container queries | Isn't kept, because it records sizes while it measures |
 
-Each layout takes the measures away. A table that is laid out twice in one layout of the box tree, for example by a flex container, is measured again the second time.
+Each layout takes the measures away. A table that is laid out twice in one layout, for example by a flex container, is measured again the second time.
 
 A table that is measured but not laid out keeps its measures until the next time.
 
@@ -32,6 +32,8 @@ Nothing here changes how the size of one cell is measured, or how long it's kept
 | Spans of columns and rows | Yes |
 | `table-layout`, `border-collapse`, `border-spacing`, width, font and writing mode of the table | Yes |
 | Width, font and writing mode of the container | Yes |
+| Width of a container query that restyles the cells, alone and with a change of text | Yes |
+| Only the cells of a table that is absolutely positioned, or in an absolutely positioned block, flex container or grid, with and without a container query | Yes |
 | Contents that are skipped by `content-visibility: hidden` | Yes |
 | A style from a container query | Yes, with `container-type: inline-size` |
 | An image that loads after the first layout, or changes to another one | Yes |
@@ -42,17 +44,27 @@ An image or font that loads later starts a new layout, which has another number.
 
 ## Timings
 
-Medians in ms of 12 paired rounds, on the pages `inv-table.html` with 1,000 and 4,000 rows. Above 1 is faster. The interval is 95%.
+Medians in ms of 12 paired rounds, on `inv-table.html`. Above 1 is faster. The interval is 95%.
 
-| Change | 1,000 rows before | After | Before/after | 4,000 rows before | After | Before/after |
-|---|---:|---:|---:|---:|---:|---:|
-| Text of one number | 4.12 | 3.46 | 1.26 (1.15–1.43) | 19.0 | 16.2 | 1.17 (1.13–1.22) |
-| Padding of one cell | 3.99 | 3.29 | 1.25 (1.13–1.34) | 19.9 | 16.0 | 1.24 (1.19–1.29) |
-| One more row | 7.13 | 6.42 | 1.19 (1.13–1.25) | 32.7 | 29.2 | 1.09 (1.07–1.17) |
-| A wider cell | 14.1 | 13.2 | 1.08 (1.01–1.14) | 68.1 | 62.7 | 1.08 (1.06–1.11) |
-| The whole table again | 60.2 | 59.4 | 1.04 (0.996–1.14) | 321 | 320 | 1.01 (0.952–1.09) |
+| Table | Change | 1,000 rows before | After | Before/after | 4,000 rows before | After | Before/after |
+|---|---|---:|---:|---:|---:|---:|---:|
+| In the flow | Text of one number | 4.24 | 3.66 | 1.14 (1.06–1.18) | 20.7 | 18.3 | 1.12 (1.10–1.18) |
+| | Padding of one cell | 4.13 | 3.50 | 1.18 (1.14–1.21) | 22.2 | 19.5 | 1.15 (1.06–1.21) |
+| | One more row | 7.51 | 6.80 | 1.11 (1.04–1.17) | 35.3 | 32.8 | 1.07 (1.06–1.09) |
+| | A wider cell | 15.1 | 14.9 | 1.01 (0.942–1.07) | 70.7 | 69.9 | 1.01 (0.983–1.02) |
+| | The whole table again | 59.2 | 59.4 | 1.02 (0.962–1.04) | 324 | 333 | 0.978 (0.943–1.01) |
+| Absolutely positioned | Text of one number | 4.92 | 4.36 | 1.10 (1.07–1.17) | 25.6 | 22.1 | 1.16 (1.06–1.18) |
+| | Padding of one cell | 4.78 | 4.00 | 1.22 (1.12–1.30) | 25.7 | 22.7 | 1.14 (1.08–1.19) |
+| | One more row | 7.85 | 6.96 | 1.12 (1.10–1.19) | 34.6 | 30.4 | 1.12 (1.05–1.16) |
+| | A wider cell | 15.6 | 15.1 | 1.04 (0.978–1.09) | 75.7 | 71.7 | 1.03 (1.00–1.07) |
+| Collapsed borders | Text of one number | 5.46 | 4.63 | 1.15 (1.11–1.30) | 27.7 | 23.5 | 1.17 (1.12–1.25) |
+| | Padding of one cell | 5.27 | 4.46 | 1.21 (1.11–1.31) | 27.9 | 24.2 | 1.18 (1.13–1.25) |
+| | One more row | 8.41 | 7.61 | 1.13 (1.03–1.24) | 40.1 | 35.4 | 1.12 (1.10–1.17) |
+| | A wider cell | 16.8 | 16.4 | 1.06 (0.915–1.07) | 80.1 | 78.3 | 1.02 (0.993–1.07) |
 
-An identical copy of the build before gives 0.965 to 1.02 in these rows. Paragraphs with changing widths, small changes in 2,000 sections and 6,000 inline boxes don't differ beyond that noise.
+The same binary against itself gives 0.948 to 1.05 in these rows. The first version gave 1.17 to 1.26 for one number or padding in a table in the flow, and 1.08 for a wider cell. These rounds don't confirm the gain for the wider cell.
+
+These other results are from the first version, which had no new number for layouts of only absolutely positioned boxes: Speedometer, the usual 14,356 WPT pages, the 1,453 editing pages, and paragraphs, sections and inline boxes, whose timings don't change beyond noise.
 
 Speedometer 3, before/after over 32 tests in five rounds, is 0.994. An identical copy of the build before gives 0.999. Four tests looked slowest there, and ran 20 more rounds:
 
@@ -69,11 +81,12 @@ None differs beyond noise.
 
 | Test | Before | After |
 |---|---|---|
-| `table-measures-once.html`: 29 changes, each followed by a change of text, and late images and fonts, in 11 tables and 12 containers | 8,052 checked, none differs from a new copy | The same, with the same boxes |
+| `table-measures-once.html`: 32 changes, each followed by a change of text, and late images and fonts, in 13 tables and 20 containers | 17,420 checked, none differs from a new copy | The same, with the same boxes |
 | `servo_fuzz.py --relayout`, 400 pages of each of 9 kinds from seed 48000 | None fails | None fails |
 | The same, 300 pages of each kind from seed 42000 | None fails | None fails |
-| WPT, 1,453 pages of `editing`, `selection`, `input-events` and `html/editing` | | None changes |
-| WPT on the usual 14,356 pages, with separate processes | | None changes for good in 12 more runs |
+| WPT, 1,885 pages of `css-tables`, `css-contain`, `css-conditional` and `css-position`, with separate processes | | One differs in the full run, and varies on both builds. See below |
+| WPT, 1,453 pages of `editing`, `selection`, `input-events` and `html/editing`, first version | | None changes |
+| WPT on the usual 14,356 pages, with separate processes, first version | | None changes for good in 12 more runs |
 
 These are the WPT pages that differ in the run of all pages:
 
@@ -83,7 +96,7 @@ These are the WPT pages that differ in the run of all pages:
 | `scroll-marker-focus-scroll-crash.html` | passes | fails | 0 | 0 |
 | `event-listener-not-fully-active-navigated.html` | fails | passes | 3 | 4 |
 
-The measured build has the new field of `LayoutContext` two fields higher than the patch, which avoids a conflict with another entry.
+`caption-orthogonal-margin-in-table-block-axis.html` also varies. It failed once in the run of `css-tables` on the new build, and in 2 of 71 repeats before and 5 of 71 after. The width of one caption is then that of the fallback font, and that of the next one is from Ahem. This isn't from keeping measures, which leave captions out. A font that arrives during a layout is used at once, so this layout has boxes with both fonts. A page with 1,500 such tables shows it on both builds, and the layout that follows is right for all of them. This is left for another entry.
 
 ## Upstream
 
