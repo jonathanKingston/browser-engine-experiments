@@ -1,0 +1,1 @@
+**Measure the cells of a table once per layout (after `contentsvisible`).** A table without a given width was measured twice in each layout, first for its container and then again to lay it out. The second time now takes the measures of the first. Small changes in large tables are 1.17–1.26 times faster. [What it depends on, timings and tests](notes/table-measures-once.md).

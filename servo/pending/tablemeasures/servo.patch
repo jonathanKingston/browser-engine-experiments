@@ -1,0 +1,250 @@
+Subject: [PATCH] layout: measure the cells of a table once per layout
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index acff78f3dabd7faac79c2ec559d9f49faf4a2882..9acf1a4e151d5e7accda4c3889a0fd1ce9798b87 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -363,6 +363,10 @@ pub(crate) struct LayoutContext<'a> {
+     /// Intrinsic contributions preserved across final size-query restyles.
+     pub query_contributions: FxHashMap<OpaqueNode, ContentSizes>,
+ 
++    /// Which layout of the box tree this is. Each one in this process gets another number,
++    /// also if the same reflow lays out the box tree several times.
++    pub box_tree_layout: AtomicU64,
++
+     /// A FontContext to be used during layout.
+     pub font_context: Arc<FontContext>,
+ 
+diff --git a/components/layout/flow/root.rs b/components/layout/flow/root.rs
+index 807ea6a1a4c801a9396dde1c6acba9e53daad7af..665201598dd9b104f5a2c5e6b49b839978838a0e 100644
+--- a/components/layout/flow/root.rs
++++ b/components/layout/flow/root.rs
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::atomic::{AtomicU64, Ordering};
++
+ use app_units::Au;
+ use euclid::Rect;
+ use euclid::default::Size2D as UntypedSize2D;
+@@ -405,6 +407,12 @@ impl BoxTree {
+         scrollbars_for_auto: ScrollbarAxes,
+         is_viewport_covered: bool,
+     ) -> FragmentTree {
++        static BOX_TREE_LAYOUTS: AtomicU64 = AtomicU64::new(1);
++        layout_context.box_tree_layout.store(
++            BOX_TREE_LAYOUTS.fetch_add(1, Ordering::Relaxed),
++            Ordering::Relaxed,
++        );
++
+         let viewport_overflow = self.used_viewport_overflow(is_viewport_covered);
+         let viewport_scrollbars = ScrollbarAxes::new(viewport_overflow, scrollbars_for_auto);
+         let viewport_scrollbar_gutter = if is_viewport_covered {
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 62a6ac6844771f0d02db99e643d1e7af17136655..7d0058afcc50eb3677ad5717e2db9b7f5dcc8f79 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -2710,6 +2710,7 @@ impl LayoutThread {
+             blocks_rebuilt_in_place: Default::default(),
+             intrinsic_queries: None,
+             query_contributions: Default::default(),
++            box_tree_layout: Default::default(),
+             counter_values: &mut counter_values,
+             scroll_anchoring_suppressions: self
+                 .scroll_anchoring_state
+diff --git a/components/layout/table/layout.rs b/components/layout/table/layout.rs
+index 72cbcfdb247eb507933910bea414eb1bc4d36c63..a6f30b356f0de69033bd0cc2af7e94170c622feb 100644
+--- a/components/layout/table/layout.rs
++++ b/components/layout/table/layout.rs
+@@ -5,6 +5,7 @@
+ use core::cmp::Ordering;
+ use std::mem;
+ use std::ops::Range;
++use std::sync::atomic::Ordering as AtomicOrdering;
+ 
+ use app_units::Au;
+ use atomic_refcell::{AtomicRef, AtomicRefCell};
+@@ -236,6 +237,24 @@ pub(crate) struct TableLayout<'a> {
+     /// Information about collapsed borders.
+     collapsed_borders: Option<CollapsedBorders>,
+     is_in_fixed_mode: bool,
++    /// Whether a cell had to be laid out to be measured.
++    has_measured_orthogonal_cell: bool,
++}
++
++/// The measures of a table, which don't depend on its containing block. Computing its inline
++/// content sizes leaves them on the [`Table`], and laying it out takes them, so that this
++/// doesn't measure all cells again.
++///
++/// Styles and boxes can only change between two layouts of the box tree, so the measures are
++/// only used in the same one.
++#[derive(Debug)]
++pub(crate) struct TableMeasures {
++    box_tree_layout: u64,
++    writing_mode: WritingMode,
++    rows: Vec<RowLayout>,
++    columns: Vec<ColumnLayout>,
++    cell_measures: Vec<Vec<LogicalVec2<CellOrTrackMeasure>>>,
++    collapsed_borders: Option<CollapsedBorders>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -283,7 +302,48 @@ impl<'a> TableLayout<'a> {
+             basis_for_cell_padding_percentage: Au::zero(),
+             collapsed_borders: None,
+             is_in_fixed_mode,
++            has_measured_orthogonal_cell: false,
++        }
++    }
++
++    /// Leave the measures of this [`TableLayout`] for [`Self::take_measures`].
++    fn keep_measures(self, layout_context: &LayoutContext, writing_mode: WritingMode) {
++        // Measuring an orthogonal cell replaces its fragments, so each layout has to do it.
++        // The first sizes for orthogonal size queries can still change during a layout.
++        // The number is zero before the first layout.
++        let box_tree_layout = layout_context.box_tree_layout.load(AtomicOrdering::Relaxed);
++        if self.has_measured_orthogonal_cell ||
++            layout_context.intrinsic_queries.is_some() ||
++            box_tree_layout == 0
++        {
++            return;
+         }
++        *self.table.measures.borrow_mut() = Some(Box::new(TableMeasures {
++            box_tree_layout,
++            writing_mode,
++            rows: self.rows,
++            columns: self.columns,
++            cell_measures: self.cell_measures,
++            collapsed_borders: self.collapsed_borders,
++        }));
++    }
++
++    /// Use the measures from computing the inline content sizes during this layout of the box
++    /// tree. Returns false if there are none.
++    fn take_measures(&mut self, layout_context: &LayoutContext, writing_mode: WritingMode) -> bool {
++        let Some(measures) = self.table.measures.borrow_mut().take() else {
++            return false;
++        };
++        if measures.box_tree_layout != layout_context.box_tree_layout.load(AtomicOrdering::Relaxed) ||
++            measures.writing_mode != writing_mode
++        {
++            return false;
++        }
++        self.rows = measures.rows;
++        self.columns = measures.columns;
++        self.cell_measures = measures.cell_measures;
++        self.collapsed_borders = measures.collapsed_borders;
++        true
+     }
+ 
+     /// This is an implementation of *Computing Cell Measures* from
+@@ -374,20 +434,22 @@ impl<'a> TableLayout<'a> {
+                         // > the child is calculated to fit its content; and this resulting
+                         // > content-based size is used as input to the inline-axis min-content
+                         // > size and max-content size of the parent.
+-                        Some(inline_size) => cell
+-                            .context
+-                            .content_block_size_under_default_constraint(
+-                                layout_context,
+-                                &mut PositioningContext::default(),
+-                                inline_size,
+-                                &IndefiniteContainingBlock {
+-                                    size: IndefiniteContainingBlockSize::default(),
+-                                    style: &self.table.style,
+-                                },
+-                                constraint_space.preferred_aspect_ratio,
+-                                &LazySize::intrinsic(),
+-                            )
+-                            .into(),
++                        Some(inline_size) => {
++                            self.has_measured_orthogonal_cell = true;
++                            cell.context
++                                .content_block_size_under_default_constraint(
++                                    layout_context,
++                                    &mut PositioningContext::default(),
++                                    inline_size,
++                                    &IndefiniteContainingBlock {
++                                        size: IndefiniteContainingBlockSize::default(),
++                                        style: &self.table.style,
++                                    },
++                                    constraint_space.preferred_aspect_ratio,
++                                    &LazySize::intrinsic(),
++                                )
++                                .into()
++                        },
+                         None => {
+                             cell.context
+                                 .inline_content_sizes(layout_context, &constraint_space)
+@@ -1752,7 +1814,10 @@ impl<'a> TableLayout<'a> {
+         containing_block_for_table: &IndefiniteContainingBlock,
+     ) -> IndependentFormattingContextLayoutResult {
+         let table_writing_mode = containing_block_for_children.style.writing_mode;
+-        self.compute_border_collapse(table_writing_mode);
++        let has_measures = self.take_measures(layout_context, table_writing_mode);
++        if !has_measures {
++            self.compute_border_collapse(table_writing_mode);
++        }
+         let layout_style = self.table.layout_style(Some(&self));
+ 
+         self.pbm = layout_style
+@@ -1760,7 +1825,9 @@ impl<'a> TableLayout<'a> {
+                 table_writing_mode,
+                 containing_block_for_table.inline_size().unwrap_or_default(),
+             );
+-        self.compute_measures(layout_context, table_writing_mode);
++        if !has_measures {
++            self.compute_measures(layout_context, table_writing_mode);
++        }
+         self.compute_table_width(containing_block_for_children);
+ 
+         // The table wrapper is the one that has the CSS properties for the grid's border and padding. This
+@@ -3335,6 +3402,7 @@ impl ComputeInlineContentSizes for Table {
+             layout.compute_caption_minimum_inline_size(layout_context) -
+                 layout.pbm.padding_border_sums.inline,
+         );
++        layout.keep_measures(layout_context, writing_mode);
+ 
+         InlineContentSizesResult {
+             sizes: grid_content_sizes.max(caption_content_sizes),
+diff --git a/components/layout/table/mod.rs b/components/layout/table/mod.rs
+index ef288753c8a41910dd2ef28fade8445fab428287..c3e16f6f5bb32aee82c452d6e9fbab71cefde9cd 100644
+--- a/components/layout/table/mod.rs
++++ b/components/layout/table/mod.rs
+@@ -71,7 +71,7 @@ mod layout;
+ use std::ops::Range;
+ 
+ use app_units::Au;
+-use atomic_refcell::AtomicRef;
++use atomic_refcell::{AtomicRef, AtomicRefCell};
+ pub use construct::TableBuilder;
+ pub(crate) use construct::{AnonymousTableContent, AnonymousTableContentElement};
+ use euclid::{Point2D, Size2D, UnknownUnit, Vector2D};
+@@ -95,7 +95,7 @@ use crate::fragment_tree::{BaseFragmentInfo, Fragment};
+ use crate::geom::{LogicalSides1D, PhysicalVec};
+ use crate::layout_box_base::LayoutBoxBase;
+ use crate::style_ext::BorderStyleColor;
+-use crate::table::layout::TableLayout;
++use crate::table::layout::{TableLayout, TableMeasures};
+ use crate::{PropagatedBoxTreeData, SharedStyle};
+ 
+ pub type TableSize = Size2D<usize, UnknownUnit>;
+@@ -150,6 +150,10 @@ pub struct Table {
+ 
+     /// Whether percentage columns are taken into account during inline content sizes calculation.
+     percentage_columns_allowed_for_inline_content_sizes: bool,
++
++    /// What the inline content sizes were computed from, for the layout that follows.
++    #[ignore_malloc_size_of = "Only used until this table is laid out"]
++    measures: AtomicRefCell<Option<Box<TableMeasures>>>,
+ }
+ 
+ impl Table {
+@@ -174,6 +178,7 @@ impl Table {
+             size: TableSize::zero(),
+             anonymous: false,
+             percentage_columns_allowed_for_inline_content_sizes,
++            measures: AtomicRefCell::default(),
+         }
+     }
+ 
