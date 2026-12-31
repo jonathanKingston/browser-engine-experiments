@@ -21,33 +21,41 @@ Layout now tells script whether font matching can have changed at all. That cove
 - **When the page is drawn:** the new layout waits for the next frame, as before.
 - **A `local()` font with a `unicode-range`:** script loads it after the layout that found a character for it. It now waits until that script ends, like a downloaded font.
 
+The extra layout comes last, after all results of the first one are applied. In an earlier version it came before that. When a script changed the rules and the height of an `<iframe>` at once, the frame then got the size with the old font last, and could keep it.
+
 ## Checks
 
-"Before" is a build with all entries up to `fontqueue`.
+"Before" is a build with all entries up to `fontqueue`. "After" is this entry, except in the two rows that say "earlier version".
 
 | Check | Before | After |
 |---|---|---|
-| [`font-rule-changes.html`](../bench/font-rule-changes.html): sizes after adding, removing, disabling and moving rules, against the same text in new boxes | 25 of 76 differ | None differs, in three runs |
+| [`font-rule-changes.html`](../bench/font-rule-changes.html): sizes, frames and scroll positions after adding, removing, disabling and moving rules, against the same text in new boxes | 33 of 129 differ | None differs, in three runs. With the earlier version, 6 differ. |
 | [`fonts-during-layout.html`](../bench/fonts-during-layout.html), the page of `fontqueue` | None of 136 differs | None differs |
 | `servo_fuzz.py --relayout`, 400 pages of each of 9 kinds from seed 48000 and 300 from 49000 | One fails, `mathml-49256` | The same one fails |
 | WPT on the usual 14,356 pages, with separate processes | | None changes for good in 12 more runs |
-| WPT on the 5,834 pages of `html/canvas` and `svg` | | None changes for good |
 | WPT on 4,622 pages of `css-fonts`, `css-font-loading`, `css-text`, `css-writing-modes` and `mathml` | | None changes for good |
-| Speedometer 3, 32 suites in five rounds, geometric mean of before/after | 0.994 for a build against a copy of itself | 1.001 |
+| WPT on the 169 pages of `the-iframe-element` | | None changes for good |
+| WPT on the 5,834 pages of `html/canvas` and `svg`, earlier version | | None changes for good |
+| Speedometer 3, 32 suites in five rounds, geometric mean of before/after, earlier version | 0.994 for a build against a copy of itself | 1.001 |
 
 The WPT pages that differ in the full runs:
 
 | Page | Full run before | Full run after | Failures in 12 repeats before | After |
 |---|---|---|---:|---:|
-| `initial_color_alpha_false.html` | passes | fails | 0 | 0 |
-| `drawimage_css_image_value_view_fragment.html` | passes | fails | 0 | 0 |
-| `createImageBitmap-colorSpaceConversion.html` | fails | fails | 12 | 12 |
-| `scroll-marker-in-display-none-column-crash.html` | fails | passes | 0 | 0 |
-| `event-listener-not-fully-active-navigated.html` | fails | passes | 4 | 6 |
-| `moveBefore-iframe-crash.html` | passes | fails | 0 | 0 |
+| `flexbox-align-self-baseline-horiz-001a.xhtml` | fails | passes | 0 | 0 |
+| `flexbox-align-self-horiz-001-table.xhtml` | passes | fails | 0 | 0 |
+| `scroll-marker-focus-scroll-crash.html` | passes | fails | 0 | 0 |
+| `scroll-marker-in-display-none-column-crash.html` | fails | passes | 12 | 12 |
+| `event-listener-not-fully-active-navigated.html` | fails | passes | 4 | 2 |
+| `iframe-loading-lazy-reload-location-reload.html` | fails | passes | 2 | 1 |
+| `iframe-loading-lazy-reload-navigation-reload.html` | fails | passes | 3 | 1 |
+| `srcdoc-lifecycle-crash-crbug-1472607.https.html` | passes | fails | 8 | 7 |
 | `at-font-face-font-matching.html` | fails | fails | 12 | 12 |
+| `initial_color_alpha_false.html`, earlier version | passes | fails | 0 | 0 |
+| `drawimage_css_image_value_view_fragment.html`, earlier version | passes | fails | 0 | 0 |
+| `createImageBitmap-colorSpaceConversion.html`, earlier version | fails | fails | 12 | 12 |
 
-The last page depends on when its fonts arrive, see [A web font that arrives during a layout](fonts-during-layout.md). In these repeats, 1 to 9 of its 107 tests fail before and 1 to 6 after.
+`at-font-face-font-matching.html` depends on when its fonts arrive, see [A web font that arrives during a layout](fonts-during-layout.md). In these repeats, 3 to 10 of its 107 tests fail before and 4 to 9 after.
 
 ### Time
 
@@ -55,10 +63,10 @@ The last page depends on when its fonts arrive, see [A web font that arrives dur
 
 | Change | First read before | After | Both reads before | After |
 |---|---:|---:|---:|---:|
-| A rule for another font is added | 4.2 ms | 4.1 ms | 4.3 ms | 4.2 ms |
-| That rule is removed | 4.9 ms | 54.0 ms | 53.4 ms | 54.0 ms |
-| A rule for the font of the text is added, which has to be downloaded | 3.8 ms | 3.5 ms | 3.8 ms | 3.6 ms |
-| That rule is removed | 5.8 ms | 54.9 ms | 55.9 ms | 55.0 ms |
+| A rule for another font is added | 3.8 ms | 3.8 ms | 3.8 ms | 3.9 ms |
+| That rule is removed | 4.6 ms | 49.9 ms | 50.1 ms | 49.9 ms |
+| A rule for the font of the text is added, which has to be downloaded | 3.4 ms | 3.3 ms | 3.4 ms | 3.4 ms |
+| That rule is removed | 5.4 ms | 50.6 ms | 51.0 ms | 50.7 ms |
 
 So the second layout isn't new. It only happens before the first read instead of after it. All text is laid out again, also when a rule that no text uses is removed, as before.
 
