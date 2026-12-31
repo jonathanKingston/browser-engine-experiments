@@ -57,6 +57,115 @@ The operating system or a crash can end a content process. The constellation use
 
 The tab test kills processes to check each of these, except the last one and WebGPU.
 
+### When a process ends as it starts
+
+A new content process connects to the browser, which then sends it what to run. The constellation waited for that connection, and can't handle anything else meanwhile. If the process ended first, the wait never did. If the system couldn't start it at all, the constellation panicked. Either way, no page could load a document that needs a new process after that.
+
+With the pending entry `failedstarts`, the browser also watches the process while it waits, and gives up once the process has ended. The wait only ends when a message arrives, so the browser then sends itself one in place of the process. If that fails, as when too many files are open, it tries again every 20 ms. What the process was to run is then dropped. That includes the channel whose end tells the constellation about a process that ends later, so all of the above applies: the page gets a crash page, and a manager of workers starts again with the next worker. If the process of the crash page doesn't start either, the tab or frame stays empty, and the browser doesn't try again by itself.
+
+The constellation now also keeps the document that a process was to load, even if the process can no longer take it. Without that, there would be nothing to replace with a crash page.
+
+[`failed-starts.py`](../bench/failed-starts.py) adds a frame on another site every 0.7 seconds, half of them through a redirect, and makes the new processes fail for five seconds. It counts the frames whose script ran:
+
+| How processes fail | Before the entry: frames before, during, after | With the entry | Crash pages |
+|---|---|---|---:|
+| The browser's program is gone | 5, 0, 0 | 5, 0, 7 | 7, which fail too |
+| The process ends at once | 5, 0, 0 | 5, 0, 7 | 7, which fail too |
+| Every other process is killed within milliseconds | 5, 0, 0 | 5, 2, 7 | 5 |
+
+Shared and service workers run again afterwards. If the first process of a tab is killed, the tab shows the crash page.
+
+An empty page takes as long to open as before: 162 ms against 164 ms. The median ratio of 60 pairs is 0.99.
+
+| Check, against a build with `webglnames` | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes | Three differ once. `flexbox-align-self-horiz-001-table.xhtml` is the only one that fails just after, and it passes in all of 12 repeats. |
+| The same in each process mode, earlier build | Three differ once in each. In 12 repeats on each build, none is clearly worse: `caption-orthogonal-margin-in-table-block-axis.html` fails 10 times before and 12 after, `inline-block-baseline-with-block-in-inline-001.html` 9 and 10. |
+| 2,099 Khronos WebGL pages, without most of `deqp`, earlier build | Four differ once. In 12 repeats all four pass on both builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000, earlier build | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+| WebGL timings, 12 rounds, and Speedometer 3, five rounds, earlier build | No clear difference: the geometric mean of Speedometer before/after is 0.996, and 1.005 with a copy of the old build. The [results](../bench/compare/failedstarts) have every round. |
+
+The checks marked as earlier ran on a build before a review. The final one only changes how the wait ends when a process has ended. It ran `failed-starts.py`, the empty page, two new unit tests and WPT with separate processes. The tests of `servo-constellation` need `--features multiprocess`, and the `derive` feature of `zeroize`, which a build of the whole browser turns on.
+
+On macOS, the code for this was only read and not run.
+
+What stays:
+
+* With `--sandbox`, the browser still waits for ever for a process that ends before it connects. No page loads in that mode anyway.
+* A process that stays alive without connecting still holds up the constellation.
+
+### Memory reports after a crash
+
+This is the pending entry `endedreporters`, after `endedcanvases`. The browser asks every page and worker for a memory report, through a sender that each of them registers. They unregister when they end by themselves. Those of a process that crashed or was killed stayed, which had two effects:
+
+- One socket stayed open in the browser for each such process.
+- The next memory report sent a request to them, and the thread for all reports stopped at the error. `about:memory` then never answered, until the browser was started again.
+
+Each reporter now belongs to a process. The constellation tells the thread when a process has ended, after it has waited for it, and all its reporters go. If a process crashes at the same time as a report, the thread logs that and goes on.
+
+| [`memory-after-crash.py`](../bench/memory-after-crash.py): reports after three pages were killed | Before | After |
+|---|---|---|
+| First report | No answer | 5 of 5 processes |
+| Second report | No answer | 5 of 5 processes |
+
+| [`ended-canvases.py`](../bench/ended-canvases.py): open files that stay for each killed process | Before | After |
+|---|---:|---:|
+| With a WebGL canvas, with a 2D one, or without any | 1 | 0 |
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, against the build for `endedcanvases` | Six differ once with separate processes, and two in one process. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 1 failure before and 4 after. In earlier repeats, the build before failed it 5 times and three older ones 3 or 4 times. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. |
+| Speedometer 3, five rounds over 32 suites | No clear difference: the geometric mean of before/after is 1.010, and 1.011 for the build before against a copy of itself. The [results](../bench/compare/endedreporters) have every round. |
+
+**What else waits for a process.** I read the places where a thread of the browser waits for an answer, and looked for those where it comes from a page's process:
+
+- Request bodies that are cut off have [an entry of their own](#uploads-that-are-cut-off).
+- WebGL uploads, display lists and WebDriver get an error, and go on.
+- Developer tools mostly get an error too. In a few places, for example when they walk the tree of a page, they would stop at it. This needs connected tools, and I haven't tried it.
+
+### Uploads that are cut off
+
+This is the pending entry `cutoffuploads`, after `endedreporters`. It lands after `receivedmemorylimits`, which changes the same function. A page's process hands the body of a request to the browser in parts, and the browser had one signal for "this was all" and "no more will come". That had two effects:
+
+- A streamed body that was cut off ended like a complete one. The server couldn't tell the difference, so it could store half an upload as a whole one.
+- For other bodies, which the browser collects before it sends them, the loop that collects them never ended once the page's process was gone. Each one kept a thread busy.
+
+Now only a real end counts as one. If the parts stop without it, the request fails, both for the page and for the server.
+
+| [`cut-off-uploads.py`](../bench/cut-off-uploads.py), HTTP/1.1, five runs on each build: what the server got | Before | After |
+|---|---|---|
+| A stream with an error after its first part | Complete, 5 of 5 | Failed, 5 of 5 |
+| A stream of an aborted `fetch` | Complete, 2 of 5 | Failed, 5 of 5 |
+| A stream whose page process was killed | Complete, 5 of 5 | Failed, 5 of 5 |
+| A stream whose frame was removed | Failed, 5 of 5 | Failed, 5 of 5 |
+| A stream that closes, and an empty one | Complete, 5 of 5 | Complete, 5 of 5 |
+| A text or a blob whose frame was removed after it was sent | Complete, 5 of 5 | Complete, 5 of 5 |
+| 300 texts whose page process was killed: load of the browser afterwards | 210% to 225% of a core in 4 of 5 | 3% of a core in 5 of 5 |
+
+Over HTTP/2, four runs of each case on each build gave this. It used a small local server, which isn't in the repository:
+
+| What the server got | Before | After |
+|---|---|---|
+| A stream with an error, or whose page process was killed | Complete, 8 of 8 | Reset, 8 of 8 |
+| A stream of an aborted `fetch` | Complete, 3 of 4 | Reset, 4 of 4 |
+| A stream that closes, and an empty one | Complete, 8 of 8 | Complete, 8 of 8 |
+
+- **How it ends:** HTTP/1.1 closes the connection without the last chunk, and HTTP/2 resets the stream.
+- **A known length:** these bodies, such as a file, are collected first. If one stops short, nothing is sent. The new test in `servo-net` covers this and streams, each with an end, an error and a closed channel. It fails without the patch.
+- **Sent once:** the server got exactly one request in every run with a single upload, on both builds.
+- **After the page is gone:** texts and blobs in memory that the browser already has in full are still sent.
+
+| Check | Result |
+|---|---|
+| Tests of `servo-net` | 502 pass and 7 fail, the same 7 without the patch. They fail on the test machine, which has no IPv6, or because of shared state between tests. |
+| Upload timings, 12 rounds: 300 small ones, five of 20 MB, and one stream of 5,000 parts | No clear difference: before/after is 1.024, 1.001 and 1.037. |
+| WPT on 2,094 pages for `fetch`, `xhr`, `streams`, `beacon` and `service-workers`, and the usual 14,356 | On the first set, 12 differ once with separate processes and four in one process. On the second, five and six. In 12 repeats on each build, none changes for good. `beacon-basic.https.window.html` failed 7 of 24 times after and 4 before, and then 5 of 28 after and 5 of 29 before. `event-listener-not-fully-active-navigated.html` failed 3 of 12 after and 1 before, as it varies on older builds. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | The same four fail on both builds: `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287`. `svg-26104` takes about 15 seconds, close to the limit, and timed out once. In three more runs on each build it timed out once, on the build before. |
+| Speedometer 3, five rounds over 32 suites | No clear difference: the geometric mean of before/after is 1.003, and 1.001 for the build before against a copy of itself. The [results](../bench/compare/cutoffuploads) have every round. |
+
+Servo's main branch at `752f3bc3` (29 December 2026) has the same code as the pin in all these places, so there is no upstream fix to use instead.
+
 ## The first full run
 
 The first full run with `--multiprocess` was on macOS at stage 2978, `avifsignature`. It passed 114,672 pages, against 114,683 with one process on the same build. 46 pages crashed, against one. The pending batch that ends in `quietprocessexit` fixes these causes:

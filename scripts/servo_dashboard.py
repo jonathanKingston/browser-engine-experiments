@@ -115,7 +115,8 @@ def notes():
 def updated():
     try:
         # Date the data, not edits to the notes around it.
-        command = ["git", "log", "-1", "--format=%cI", "--", "servo/results", "servo/pins.json"]
+        command = ["git", "log", "-1", "--format=%cI", "--", "servo/results", "servo/pins.json",
+                   "servo/libraries/series.json"]
         stamp = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -749,6 +750,18 @@ def recurring_crashes(rows, latest):
                     "observation": row[f"{stage}_observation"], "evidence": row[f"{stage}_evidence"]} for row in rows]
 
 
+def complete_counts(rows, passed, browsers):
+    """Count the full inventory and the settled protocol subsets on the same run."""
+    groups = {}
+    for suite in ("classic", "bidi", "interop"):
+        prefix = f"webdriver/tests/{suite}/"
+        tests = {url for url in rows if url.startswith(prefix) and "tentative" not in url}
+        groups[suite] = {"urls": len(tests), "passed": len(tests & passed),
+                         "browsers": {name: len(tests & browsers[name]) for name in MAJOR}}
+    return {"urls": len(rows), "passed": sum(row[0] == "PASS" for row in rows.values()),
+            "webdriver": groups}
+
+
 def build(tentative=False):
     """Collect the page's data. The saved tables count tentative tests too, so a check against them asks for those."""
     keep = (lambda tests: tests) if tentative else settled
@@ -977,6 +990,7 @@ def build(tentative=False):
 
     return {
         "updated": updated(),
+        "complete": {"report_sha256": full[-1][0]["sha256"], **complete_counts(full[-1][2], latest, browsers)},
         "pins": {key: PINS[key] for key in ("servo", "stylo", "taffy", "wpt")},
         "previous_servo": PREVIOUS["servo"],
         "patches": len(PINS["patches"]),

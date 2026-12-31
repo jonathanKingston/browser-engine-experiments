@@ -60,7 +60,8 @@ The total depends on which checks are in the pages. Compare it between builds, a
 
 ```sh
 apt-get install xvfb openbox dbus at-spi2-core python3-pyatspi gir1.2-atspi-2.0
-/usr/bin/python3 scripts/servo_screenreader.py --servo .runs/servo-pair/servo/target/release/svgcsstransform --label series --save
+/usr/bin/python3 scripts/servo_screenreader.py --servo .runs/servo-pair/servo/target/release/svgcsstransform --stage svgcsstransform --label series --save
+/usr/bin/python3 scripts/servo_screenreader.py --servo .runs/servo-pair/servo/target/release/svgcsstransform --stage svgcsstransform --label series-default --pref '' --save
 /usr/bin/python3 scripts/servo_screenreader.py --servo NIGHTLY/servoshell --label nightly --save
 /usr/bin/python3 scripts/servo_screenreader.py --servo NIGHTLY/servoshell --label nightly-default --pref '' --save
 /usr/bin/python3 scripts/servo_screenreader.py --chrome google-chrome --save
