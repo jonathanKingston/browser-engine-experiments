@@ -91,6 +91,20 @@ def full_run(data, floor, ledger, old):
                 "WebDriver breakdown differs from the full run")
 
 
+def layout_trial(path=RESULTS / "batches/layout-3213.json.gz"):
+    """Summarize the one matched pair, independently of estimates and full runs."""
+    stage = {"name": "combined3213",
+             "focused_sha256": "7d01d4e0678709c984d377ba2f8c55645066e7133fb3b3bc03fd223ced793cab"}
+    inventory, _ = dashboard.reference()
+    before, after = dashboard.load_pair("texsuboffset", stage, inventory, path)
+    delta = dashboard.transitions(before, after, set())
+    return {"date": "2026-12-31", "urls": len(before),
+            "before": sum(row[0] == "PASS" for row in before.values()),
+            "after": sum(row[0] == "PASS" for row in after.values()),
+            "gains": delta["url+"], "losses": delta["url-"],
+            "sub_gains": delta["sub+"], "sub_losses": delta["sub-"]}
+
+
 def native(path, old):
     """Require complete AT-SPI fixtures, one binary, both modes and a Chrome control."""
     servo_screenreader.check(path)
@@ -312,5 +326,6 @@ def prepare(data, floor, revision, prior=previous):
     releases = json.loads((RESULTS / "releases.json").read_bytes())
     checks["Release channels and updates"]["stamp"] = "Upstream through " + releases["nightlies"]["until"]
     checks["Patches carried"]["stamp"] = "Current series · count only"
+    data["layout_trial"] = layout_trial()
     public_fields(data)
     return data
