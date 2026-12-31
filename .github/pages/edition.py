@@ -105,6 +105,14 @@ def layout_trial(path=RESULTS / "batches/layout-3213.json.gz"):
             "sub_gains": delta["sub+"], "sub_losses": delta["sub-"]}
 
 
+def table_trial(path=ROOT / "servo/bench/compare/keptrowboxes/mac-3213.json"):
+    """Keep this one reviewed experiment separate from speed scores and full runs."""
+    saved = path.read_bytes()
+    require(sha256(saved).hexdigest() == "b5e2ef05fe36ee2155bef8f24cb220784bdc2260e6a3dfc3da2a26f79d74a24f",
+            "Unexpected table trial hash")
+    return json.loads(saved)
+
+
 def native(path, old):
     """Require complete AT-SPI fixtures, one binary, both modes and a Chrome control."""
     servo_screenreader.check(path)
@@ -327,5 +335,6 @@ def prepare(data, floor, revision, prior=previous):
     checks["Release channels and updates"]["stamp"] = "Upstream through " + releases["nightlies"]["until"]
     checks["Patches carried"]["stamp"] = "Current series · count only"
     data["layout_trial"] = layout_trial()
+    data["table_trial"] = table_trial()
     public_fields(data)
     return data
