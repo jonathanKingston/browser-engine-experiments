@@ -59,6 +59,23 @@ class EditionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected focused report hash"):
                 e.layout_trial(other)
 
+    def test_table_trial_keeps_the_two_baselines_separate(self):
+        trial = e.table_trial()
+        self.assertEqual((trial["date"], trial["stage"], trial["rows"]), ("2026-12-31", 3213, 4000))
+        self.assertEqual(trial["append"]["paired_speedup_over_prerequisites"], 1.847)
+        self.assertEqual(trial["rss"]["initial_mib_vs_prerequisites"], 0.6719)
+        self.assertEqual(trial["rss"]["final_pct_vs_prerequisites"], -6.9435)
+        self.assertEqual(trial["widen"]["elapsed_pct_vs_stage"], 2.193)
+        self.assertEqual(trial["widen"]["elapsed_pct_vs_prerequisites"], -0.284)
+        wpt = trial["wpt"]
+        self.assertEqual(wpt["checked"] + sum(wpt["excluded"].values()), wpt["selected"])
+        with TemporaryDirectory() as folder:
+            other = Path(folder) / "different.json"
+            trial["widen"]["elapsed_pct_vs_stage"] *= -1
+            other.write_text(json.dumps(trial))
+            with self.assertRaisesRegex(ValueError, "Unexpected table trial hash"):
+                e.table_trial(other)
+
     def test_native_requires_complete_matching_binary_and_modes(self):
         reports = json.loads(e.servo_screenreader.SAVED.read_bytes())
         for key in ("series", "series-default"):
