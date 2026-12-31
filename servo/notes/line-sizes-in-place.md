@@ -50,7 +50,7 @@ Medians in ms over 12 rounds on a 4-core Linux container, with [`inv-textwidth.h
 | WPT on the usual 14,356 pages, with separate processes and in one process | | None changes for good in 12 more runs |
 
 - `mixed-36236` has two stable layouts, with and without a scrollbar, as the [note on row boxes](kept-row-boxes.md#checks) says.
-- `edit-38190` passes in 12 more runs of each build. The hang is not explained yet. It happened before this entry, and nothing suggests that the entry fixes it.
+- `edit-38190` isn't a hang, but slow drawing. Every element has a shadow of 100 million px and a blur of a million px. It takes 0.4 s or 10 to 42 s in 40 runs of the new build, depending on whether a state in between is drawn, and always ends. The fuzzer waits for 15 s. Mesa's software renderer takes that time, not layout.
 
 [Every WPT result](../pending/linesizes/focused.json.gz) is with separate processes. These pages differ:
 
