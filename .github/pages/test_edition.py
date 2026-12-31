@@ -1,5 +1,6 @@
 """Exercise publication decisions without rerunning any browser suite."""
 from copy import deepcopy
+import gzip
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,17 @@ class EditionTests(unittest.TestCase):
         data["complete"]["webdriver"]["bidi"]["passed"] += 1
         with self.assertRaises(ValueError):
             e.full_run(data, self.floor, ledger, ledger)
+
+    def test_layout_trial_reads_the_reviewed_pair_only(self):
+        self.assertEqual(e.layout_trial(), {
+            "date": "2026-12-31", "urls": 1464, "before": 706, "after": 755,
+            "gains": 49, "losses": 0, "sub_gains": 946, "sub_losses": 0,
+        })
+        with TemporaryDirectory() as folder:
+            other = Path(folder) / "different.json.gz"
+            other.write_bytes(gzip.compress(b"{}", mtime=0))
+            with self.assertRaisesRegex(ValueError, "Unexpected focused report hash"):
+                e.layout_trial(other)
 
     def test_native_requires_complete_matching_binary_and_modes(self):
         reports = json.loads(e.servo_screenreader.SAVED.read_bytes())
