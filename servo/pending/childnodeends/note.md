@@ -1,0 +1,1 @@
+**Read the ends of a live child list without copying siblings.** On a cold `childNodes` lookup, use the first or last child link or reject an out-of-range index. Keep the vector for middle lookups and its existing invalidation rules. Drop this when Servo handles these reads without copying the list.
