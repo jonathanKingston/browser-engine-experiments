@@ -1,0 +1,1 @@
+**Order script replies after subscribed events.** Let the WebDriver client receive synchronous history and console notifications before it can unsubscribe on a script reply. Keep the script thread responsive while a promise settles.
