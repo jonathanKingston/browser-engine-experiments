@@ -1,0 +1,1 @@
+**Draw column rules on the inline edges of table cells.** Use logical border styles for the HTML table rules attribute so the border follows the writing mode. Drop this patch when Servo draws column rules on the same edges in vertical text.
