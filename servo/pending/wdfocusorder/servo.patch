@@ -1,0 +1,247 @@
+Subject: [PATCH] servo: Order WebDriver keyboard dispatch after the focus update
+
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 31546ca9944c5a620e8e2adf131c07a29b9ad644..8ad1f84e06aa83757f0df90bf4a0483403a00ae3 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -13,6 +13,7 @@ use embedder_traits::virtual_authenticator::{
+ use embedder_traits::{
+     CustomHandlersAutomationMode, EmbedderMsg, JSValue, JavaScriptEvaluationError,
+     JavaScriptEvaluationResultSerializationError, WebDriverFrameId, WebDriverJSResult,
++    WebDriverSendKeysReply,
+ };
+ use euclid::default::{Point2D, Rect, Size2D};
+ use hyper_serde::Serde;
+@@ -1278,8 +1279,13 @@ pub(crate) fn handle_will_send_keys(
+     element_id: String,
+     text: String,
+     strict_file_interactability: bool,
+-    reply: GenericSender<Result<bool, ErrorStatus>>,
++    WebDriverSendKeysReply {
++        prepared: reply,
++        focus,
++    }: WebDriverSendKeysReply,
+ ) {
++    use servo_constellation_traits::ScriptToConstellationMessage;
++
+     // Set 5. Let element be the result of trying to get a known element.
+     let element = match get_known_element(documents, pipeline, element_id) {
+         Ok(element) => element,
+@@ -1369,6 +1375,19 @@ pub(crate) fn handle_will_send_keys(
+             // Put the caret after all child content, including non-text nodes.
+             let _ = selection.Collapse(cx, Some(node), node.len());
+         }
++
++        // Keep the focus and activity messages on one ordered channel. The
++        // constellation answers WebDriver directly so Script can keep handling
++        // tasks, including teardown. Never override a focus handler's choice.
++        let channel = element.global().script_to_constellation_chan();
++        let check = ScriptToConstellationMessage::IsCurrentlyFullyActive(pipeline, focus);
++        if channel.send(check).is_err() {
++            let _ = reply.send(Err(ErrorStatus::NoSuchWindow));
++            return;
++        }
++    } else {
++        // No pending focus update for a field that already had focus.
++        let _ = focus.send(true);
+     }
+ 
+     let _ = reply.send(Ok(true));
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index c66ef13c52d285864b4b6ba02461b20366deff6f..076d4ce39f2e782224f26eb0fbc878cd1351f93e 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -233,6 +233,14 @@ pub enum WebDriverCommandMsg {
+     ResetAllCookies(Sender<()>),
+ }
+ 
++/// Script answers after preparing the element. If key dispatch is needed,
++/// the focus acknowledgement must also arrive before WebDriver sends input.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct WebDriverSendKeysReply {
++    pub prepared: GenericSender<Result<bool, ErrorStatus>>,
++    pub focus: GenericSender<bool>,
++}
++
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverScriptCommand {
+     /// A fragment or frame reload must be carried out in the expected document.
+@@ -353,13 +361,8 @@ pub enum WebDriverScriptCommand {
+     IsEnabled(String, GenericSender<Result<bool, ErrorStatus>>),
+     IsSelected(String, GenericSender<Result<bool, ErrorStatus>>),
+     GetTitle(GenericSender<String>),
+-    /// Deal with the case of input element for Element Send Keys, which does not send keys.
+-    WillSendKeys(
+-        String,
+-        String,
+-        bool,
+-        GenericSender<Result<bool, ErrorStatus>>,
+-    ),
++    /// Prepare the target and order keyboard input after any focus changes.
++    WillSendKeys(String, String, bool, WebDriverSendKeysReply),
+     GetDisplayListEpoch(GenericSender<(PipelineId, Epoch)>),
+     SetProtocolHandlerAutomationMode(CustomHandlersAutomationMode),
+     SetPermission(
+diff --git a/components/webdriver_server/focus.rs b/components/webdriver_server/focus.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9418565bd304b2508d6c3496ffa297ef5bdebed
+--- /dev/null
++++ b/components/webdriver_server/focus.rs
+@@ -0,0 +1,97 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::time::Duration;
++
++use servo_base::generic_channel::{GenericReceiver, TryReceiveError};
++use webdriver::error::{ErrorStatus, WebDriverError, WebDriverResult};
++
++/// Wait only on the WebDriver thread. The reply is for this command alone, so
++/// dropping the receiver on timeout also discards any late acknowledgement.
++pub(crate) fn wait_for_focus(
++    receiver: GenericReceiver<bool>,
++    timeout: Duration,
++) -> WebDriverResult<()> {
++    match receiver.try_recv_timeout(timeout) {
++        Ok(true) => Ok(()),
++        Ok(false) | Err(TryReceiveError::ReceiveError(_)) => {
++            Err(WebDriverError::new(ErrorStatus::NoSuchWindow, ""))
++        },
++        Err(TryReceiveError::Empty) => Err(WebDriverError::new(
++            ErrorStatus::Timeout,
++            "Waiting for the browsing context focus update",
++        )),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++
++    use servo_base::generic_channel::{self, GenericSender};
++
++    use super::*;
++
++    enum Message {
++        Focus,
++        Remove,
++        Activity(GenericSender<bool>),
++    }
++
++    // The fake services focus and activity messages in order, without ever
++    // waiting for a task on the Script thread.
++    fn check_after(changes: impl IntoIterator<Item = Message>) -> WebDriverResult<()> {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        let (queue, messages) = mpsc::channel();
++        for change in changes {
++            queue.send(change).unwrap();
++        }
++        queue.send(Message::Activity(sender)).unwrap();
++        drop(queue);
++        std::thread::scope(|scope| {
++            scope.spawn(move || {
++                let mut active = false;
++                for message in messages {
++                    match message {
++                        Message::Focus => active = true,
++                        Message::Remove => active = false,
++                        Message::Activity(reply) => reply.send(active).unwrap(),
++                    }
++                }
++            });
++            wait_for_focus(receiver, Duration::from_secs(1))
++        })
++    }
++
++    #[test]
++    fn acknowledgement_follows_focus() {
++        check_after([Message::Focus]).unwrap();
++    }
++
++    #[test]
++    fn removal_before_activity_prevents_dispatch() {
++        let error = check_after([Message::Focus, Message::Remove]).unwrap_err();
++        assert_eq!(error.error, ErrorStatus::NoSuchWindow);
++    }
++
++    #[test]
++    fn shutdown_disconnects_the_waiter() {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        drop(sender);
++        let error = wait_for_focus(receiver, Duration::from_secs(1)).unwrap_err();
++        assert_eq!(error.error, ErrorStatus::NoSuchWindow);
++    }
++
++    #[test]
++    fn stalled_constellation_cannot_release_the_next_command() {
++        let (stalled, first) = generic_channel::channel().unwrap();
++        let error = wait_for_focus(first, Duration::from_millis(10)).unwrap_err();
++        assert_eq!(error.error, ErrorStatus::Timeout);
++        let (next, second) = generic_channel::channel().unwrap();
++        let _ = stalled.send(true);
++        next.send(false).unwrap();
++        let error = wait_for_focus(second, Duration::from_secs(1)).unwrap_err();
++        assert_eq!(error.error, ErrorStatus::NoSuchWindow);
++    }
++}
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index 7d845a2d3a00f274114fe9b08ba384c4927b0ef5..51494dcb68db337372627256b5cdf2637ea4ea6e 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -9,6 +9,7 @@
+ mod actions;
+ mod bidi;
+ mod capabilities;
++mod focus;
+ mod script_argument_extraction;
+ mod session;
+ mod timeout;
+@@ -34,7 +35,7 @@ use embedder_traits::{
+     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
+     JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, NewWindowTypeHint,
+     WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult, WebDriverLoadStatus,
+-    WebDriverLoadStatusMessage, WebDriverScriptCommand,
++    WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSendKeysReply,
+ };
+ use euclid::{Point2D, Rect, Size2D};
+ use http::method::Method;
+@@ -83,7 +84,7 @@ use crate::actions::{
+     ActionItem, ELEMENT_CLICK_BUTTON, InputSourceState, PendingActions, PointerInputState,
+ };
+ use crate::session::{PageLoadStrategy, WebDriverSession};
+-use crate::timeout::{DEFAULT_PAGE_LOAD_TIMEOUT, SCREENSHOT_TIMEOUT};
++use crate::timeout::{DEFAULT_PAGE_LOAD_TIMEOUT, RENDERING_TIMEOUT, SCREENSHOT_TIMEOUT};
+ 
+ /// <https://262.ecma-international.org/6.0/#sec-number.max_safe_integer>
+ /// 2^53 - 1
+@@ -2479,12 +2480,16 @@ impl Handler {
+         // Step 4. Handle any user prompt.
+         self.handle_any_user_prompts(self.webview_id()?)?;
+ 
+-        let (sender, receiver) = generic_channel::channel().unwrap();
++        let (Some((prepared, receiver)), Some((focus, activity))) =
++            (generic_channel::channel(), generic_channel::channel())
++        else {
++            return Err(WebDriverError::new(ErrorStatus::UnknownError, ""));
++        };
+         let cmd = WebDriverScriptCommand::WillSendKeys(
+             element.to_string(),
+             keys.text.to_string(),
+             self.session()?.strict_file_interactability(),
+-            sender,
++            WebDriverSendKeysReply { prepared, focus },
+         );
+         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+ 
+@@ -2494,6 +2499,10 @@ impl Handler {
+             return Ok(WebDriverResponse::Void);
+         }
+ 
++        // Use the existing input readiness budget only for the focus acknowledgement.
++        // Do not charge time spent in page handlers or the file picker to this wait.
++        focus::wait_for_focus(activity, RENDERING_TIMEOUT)?;
++
+         // Step 10. Let input id be a the result of generating a UUID.
+         let id = Uuid::new_v4().to_string();
+ 
