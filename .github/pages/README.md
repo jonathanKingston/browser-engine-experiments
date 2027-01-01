@@ -46,6 +46,20 @@ before updating the reference and its checks. Individual source dates belong
 to their own tests. The headline dates the saved results, and the full run
 also carries the date of the full-run ledger commit.
 
+## Reviewing dashboard changes
+
+Keep the engineering notes in site/dashboard/index.html separate from the measured
+report. For each topic link the public issue or pull request, check its status and
+date, and move completed work to the changelog with its test evidence and limits.
+For a template change, review the HTML diff and update its SHA-256 in package.py.
+If an inline script changes, update its CSP hash first. Never change a digest to
+accept an unexplained difference.
+
+The Chrome comparison uses the latest complete settled run and the pinned
+reference, not latest.json. The two directional differences must reconcile
+with the pass totals. Compare gains and losses only across compatible full runs.
+Check #development and #engines at narrow and wide widths in the preview.
+
 ## Local checks
 
 Use a full checkout with Python 3.11 or newer. Run these from the repository root.
