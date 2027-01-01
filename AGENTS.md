@@ -17,3 +17,9 @@ Before calling a bug ours, find the cause and try a smaller page on the unpatche
 If a patch knowingly departs from a specification, add a preference that turns that off. List both in `servo/notes/specification-differences.md`.
 
 Before opening or carrying a Servo backport, [check the upstream fix and the pin](servo/README.md#prefer-an-upstream-servo-fix). When upstream catches up, shrink or drop the patch. Document what still earns its place.
+
+## Scope and examples
+
+Keep public work focused on the engine, web standards and generic embedding. Leave application UI and policy to the embedder. Keep test drivers and fixtures out of production paths.
+
+Use public references and self-contained examples. Do not name, link to, describe or hint at unreleased projects, private plans, internal consumers or private affiliations. Check code, documentation, tests, dashboards, commit messages, issues and pull requests, including links, logs and screenshots.
