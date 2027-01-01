@@ -26,8 +26,18 @@ Run from the repository root with Node.js 18 or newer on the path.
 python3 -m unittest discover -s tests -p test_webextension_messaging.py -v
 ```
 
-The unit test runs the popup and worker scripts in separate Node contexts
-with an in-memory event model. It checks both listener orders and namespace
-spellings, then confirms that a retained observer, a fresh worker or an
-incorrect reply tag fails the check. This validates the fixture only.
-Browser installation, native delivery and cold wake remain unverified.
+The [offline dispatcher](check_messaging.cjs) runs the popup and worker
+scripts on separate Node threads. The first send waits for top-level
+listener registration. The second uses the same execution. Each execution
+owns its channel and accepts at most one pending request.
+
+Both listener orders and namespace spellings must work. A retained observer,
+a new worker between sends or a mismatched tag must fail the popup check.
+The test also stops a worker with a queued send and stops another after
+dispatch but before accepting its reply. A closed channel rejects new work.
+The driver waits for each thread to exit.
+
+This models the fixed fixture only. Native delivery needs a browser-owned
+extension execution and a same-extension sender. The web worker control
+routes DOM messages to a web registration and supplies neither identity.
+Browser installation and native cold wake remain unverified.
