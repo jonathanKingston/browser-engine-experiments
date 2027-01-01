@@ -1,0 +1,1 @@
+**Notice image map changes under a still cursor.** When script moves an `area`, or gives the image another map, `mouseout`, `mouseover` and the pointer events now follow at the next input. Before, only a new layout made Servo look again at what is under the cursor, and an image map has none. Send upstream with the image map hit testing.
