@@ -1,0 +1,1 @@
+**Trim discarded spaces before shaping anonymous flex and grid items.** A trailing collapsible space could change the advance of the last letter through kerning and shift the next item. Discard it after collecting the item's text. Drop this patch when Servo excludes those spaces from shaping.
