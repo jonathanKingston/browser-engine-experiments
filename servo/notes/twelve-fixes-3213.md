@@ -1,14 +1,22 @@
 # Twelve pending fixes together on stage 3213
 
-On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was already pending, ran every page that the focused comparisons of the twelve cover. The control is stage 3213 without them. Both ran on Linux x86-64.
+On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was already pending, ran a selection of WPT pages. The control is stage 3213 without them. Both ran on Linux x86-64.
 
 | | Stage 3213 | Combined |
 | --- | ---: | ---: |
 | Pages | 19,703 | 19,703 |
 | Passing pages, one run | 16,877 | 16,920 |
-| Pages that pass only on this build in all three repeats | 0 | 45 |
+| Pages reported passing only on this build in all three repeats | 0 | 45 |
 
-The [page list](twelve-fixes-3213.tsv) has 46 pages and the entry each belongs to: 44 from the twelve and two from `imagemaphover`. No page got worse in a way that repeats. The focused comparisons had already shown these gains, so this run adds nothing to the estimate. It doesn't change the full score either.
+The [page list](twelve-fixes-3213.tsv) contains 46 distinct URLs. Of the 45 gains reported in all three repeats, 43 belong to these twelve changes and two to the earlier `imagemaphover` patch. The remaining SVG hover case depends on test order. The single run gained 43 pages net. These counts describe different comparisons.
+
+The eleven individual comparisons outside `shortmedia` cover 19,704 distinct URLs, one more than the reported combined run. The original combined URL list is needed to reconcile the difference. The table describes the reported selection only. The TSV lists only changed pages.
+
+## How the estimate counts these changes
+
+The twelve individual comparisons show 44 distinct new passing pages, including the separate GStreamer result, and 11 additional passing assertions. They lost no passing pages or assertions. Four of those 44 pages are tentative. On [main at review time](https://github.com/jonathanKingston/skim-engine/tree/41481a9052014e682cfb272dff46875fd6eeb3c7), none of the other 40 already passed on stage 3213 or overlapped another pending gain or loss. Those 40 estimated gains include the order-sensitive hover result. The estimate gives losses precedence and counts each URL once. Neither the combined table nor the separate media run is added again. The full-run score is unchanged.
+
+The tentative `shadow-dom/Document-caretPositionFromPoint.tentative.html` page passed 11 of 14 assertions on both individual controls. It reached 12 with `hiddencaretcontrols` alone and 13 with `textareacharwidth` alone. Only the combined result lists 14 of 14. Neither individual report contributes a passing page for it.
 
 ## What doesn't repeat
 
