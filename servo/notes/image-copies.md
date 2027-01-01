@@ -29,6 +29,16 @@ selected content and one involving JPEG orientation. Six more pages from the
 30-page selection still needed fixture support. These results do not identify
 a gain for either patch alone or change the WPT score.
 
+After that comparison the nested fixture gained an explicit check that every
+non-shallow copy still owns its rectangle. Previously a missing rectangle
+could skip the descendant checks. The recorded counts cover the original
+fixture. In headless Firefox 149, the stricter page passed the five original tests
+and a new missing-rectangle control. It rejected 12 injected defects. They covered missing
+rectangles at creation, nested replacement and reinsertion, an unexpected
+child in a shallow copy, an incorrect width and an absent original rectangle.
+The older page let two missing-rectangle controls pass. These checks verify
+the fixture. Run it again on both Skim builds before activation.
+
 ## Repeat the controls
 
 Use a fresh profile for each local fixture on both builds. Record failures as
@@ -40,7 +50,8 @@ on a local secure origin. Keep them outside the scored WPT inventory.
   `globalThis.receipt`. Check the count and the measured height after cloning,
   importing, changing and removing the attribute. The fallback height must
   differ from the expected height with a viewBox.
-* [Nested geometry](../bench/image-copies/nested.https.html) has five tests.
+* [Nested geometry](../bench/image-copies/nested.https.html) has six tests.
+  The extra test requires the geometry check to reject an empty inner SVG.
   Check descendant bounds and screen scale as well as the outer box. Changes
   in another namespace must leave geometry alone. Reinsert the copies and
   check that the source still has its original geometry.
