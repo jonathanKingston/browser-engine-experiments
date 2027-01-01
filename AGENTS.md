@@ -26,6 +26,12 @@ Once the focused checks pass, combine compatible patches on the same pins. Recor
 
 Share full builds across the batch. Keep all required native tests, WPT runs, performance comparisons and release checks for each build configuration. Run timed comparisons without competing work. Reuse results only when the inputs and settings match. Focused results never change the full-suite score.
 
+## Engine progress
+
+For verified changes, save the evidence with the existing harness and follow the [dashboard checks](.github/pages/README.md#local-checks). Regenerate the edition from Git and review the results before publication. Never edit scores by hand or replace historical runs.
+
+Update the dated changelog for significant results and the In development section when work changes status. Link public issues or pull requests and distinguish pending experiments from active stages.
+
 ## Scope and examples
 
 Keep public work focused on the engine, web standards and generic embedding. Leave application UI and policy to the embedder. Keep test drivers and fixtures out of production paths.
