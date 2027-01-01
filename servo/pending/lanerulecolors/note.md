@@ -1,0 +1,1 @@
+**Cycle column rule colors in logical gutter order.** Keep one color across segments of a split rule. Expand rule-color to both axes and serialize the shorthand only for equal lists. Drop the patches once upstream handles list parsing and painting.
