@@ -1,0 +1,1 @@
+**Match decoded still pixels to the frame's sRGB metadata.** With default color conversion, select the converted snapshot before constructing the frame. Keep the original channels for explicit no-conversion requests. Drop this patch when Servo matches frame pixels and metadata for profiled images.

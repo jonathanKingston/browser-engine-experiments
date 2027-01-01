@@ -33,6 +33,33 @@ pending estimate and leaves the [full runs](../results/full/runs.json) unchanged
   `seg-break-transformation-019.tentative.html` and `word-break-keep-all-001.html`.
   The same 16 assertions failed in `white-space-collapse-002.html`.
 
+## Follow-up with local fonts and images
+
+On the same day, the same two binaries ran [28 additional pages](fixtures-3213.tsv)
+with local font and image resources. The combined build passed all 28, up
+from 20. All eight gains came from tentative CSS Text tests for segment
+breaks. The other 20 pages kept passing. The two sets have no URLs in common.
+
+| Tested pages | Stage 3213 | Combined | Assertions before | Assertions after |
+| --- | ---: | ---: | ---: | ---: |
+| First comparison | 92/121 | 117/121 | 228/246 | 230/246 |
+| CSS Text with CSSFW fonts | 9/17 | 17/17 | 72/126 | 126/126 |
+| Canvas with image resources | 6/6 | 6/6 | 132/132 | 132/132 |
+| Right-to-left alignment | 5/5 | 5/5 | — | — |
+| **Unique pages and assertions** | **112/149** | **145/149** | **432/504** | **488/504** |
+
+Each of the 126 font assertions on each build used the same loaded font face
+before and after measurement. The canvas tests checked the loaded images.
+The five alignment tests matched their references on both builds. In each
+120-pixel box, the second line showed a 40-pixel glyph at offsets of 0, 40,
+80, 80 and 0 pixels for left, center, right, RTL start and RTL end. All 66
+additional launches exited naturally. Both builds logged texture warnings.
+
+The 33 page gains and 56 assertion gains describe the combined build only.
+The four page failures and 16 failing assertions from the first comparison
+remain. The other 25 planned pages, with 41 assertions, are outside these
+totals. No full-suite score or pending estimate uses these gains.
+
 ## Scope and build identities
 
 These are results for the **combined** source trees. The individual patches
@@ -64,9 +91,9 @@ Each test and reference ran separately. The runner checked completion after
 load, required two settled frames and verified all 466 natural exits.
 Texture warnings appeared in both builds. This run measured correctness only.
 
-Of 174 planned pages, 53 stayed outside this comparison. These included 19
+Of 174 planned pages, 53 stayed outside the first comparison. These included 19
 generated tests, four canvas tests needing background resources, five tests
 needing other support files, 17 needing font MIME handling, six needing PNG
-MIME handling and two SVG tests needing visible glyph checks. These 53 pages
-and their 299 assertions receive no credit. Broader compatibility, performance
-and activation checks are still separate.
+MIME handling and two SVG tests needing visible glyph checks. The follow-up
+above accounts for 28 of those 53 pages and 258 of their 299 assertions.
+Broader compatibility, performance and activation checks are still separate.
