@@ -1,0 +1,1 @@
+**Refuse shapes whose first points are not numbers (after `hugecanvascurves`).** `tiny-skia-path` keeps out shapes with coordinates that overflow, but it didn't check the first one or two points. Drawing such a shape can go on forever. [Cause and checks](notes/tiny-skia-nan-bounds.md). Drop this when `tiny-skia` checks them too.

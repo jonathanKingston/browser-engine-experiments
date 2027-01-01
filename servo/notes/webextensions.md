@@ -25,3 +25,21 @@ The [unpacked fixture](../bench/webextensions/extension/manifest.json) requests 
 | Document lifetime | Follow the fragment link, then reload and navigate away and back. Expect no extra markers on a fragment change and a fresh sequence on each new document. [Chromium’s fragment test](https://github.com/chromium/chromium/blob/a21ce95c24ce3964416f09ae1862f53f319eb4d0/chrome/browser/extensions/content_script_apitest.cc#L273-L289) is a precedent. | Unmeasured. Treat restored documents separately. |
 
 On Linux, Debian Chromium `156.0.8078.79` loaded the control page. Browser policy blocked loading the unpacked fixture. Firefox and branded Chrome were unavailable. No comparison result was assigned. Record a result only with the exact browser build, fixture revision, successful loading, URLs, frame and per-document observations. Keep blocked or unrun cases separate from failures.
+
+## DOM-free navigation experiment
+
+The [fixed package](../bench/webextensions/dom-free/manifest.json) is a separate test input. It has one MV3 declaration for the exact loopback URL and no permissions. The port belongs to the test harness. No portable match-pattern support is implied. The host read both files, rejected any byte mismatch and used the bundled copy of [start.js](../bench/webextensions/dom-free/start.js). The script checks for unexpected bindings, returns 42 and installs a callback whose first result must be 1.
+
+The Linux test used the [historical gridaxes tree](../history/d7997db411/pins.json) `50f1f440d05e44692584a5977276ed642be1298d` plus a local testbinding patch, yielding tree `a20511301482bc24aa0733881d8491e7aaeafeaf`. The WebView test executable had SHA-256 `68c0c0f7ce019e2180fccd47951e454c5b6ee7262c1688b7b189d6ba1135d1f4`. That experimental runtime and binary are outside this change. The package alone cannot reproduce a browser run.
+
+The host armed a single navigation after an explicit grant. Before HTML parsing, the test hook checked the committed URL, origin, document state, response opt-in and policy. It ran the script in a dedicated non-system JavaScript realm and joined its thread before parsing continued. The first page script saw no global marker, callback or prototype marker. The extension had no DOM access.
+
+The first version checked document policy too early and incorrectly ran on a response with CSP. The corrected hook also checked the response headers. Two corrected runs each produced these results across 14 top-level loads.
+
+| Cases | Loads | Observed |
+|---|---:|---|
+| Armed match, including a fresh start after the CSP control | 2 | Callback returned 1 each time. |
+| No grant, wrong path, unarmed return, revoked grant, other port, disabled package | 6 | No callback. |
+| Three setup pages followed by matching responses without opt-in, with report-only CSP or with enforced CSP | 6 | No callback. Enforced CSP also blocked the page script. |
+
+The zero-callback cases test the host’s denial paths. This experiment supplies no evidence for shared DOM access, persistent worlds, general installation or background worker APIs. It leaves the readiness check unscored.

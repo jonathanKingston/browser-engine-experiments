@@ -43,6 +43,8 @@ class Crate(NamedTuple):
 
 
 CRATES = {
+    "ipc-channel": Crate("https://github.com/servo/ipc-channel.git", "ipc-channel", "0.23.2",
+                         "65bc10d8e621bb8225c07c04b8e650c4a1b35fff5de8f5ede8facc6c795e5fcc"),
     "taffy": Crate("https://github.com/DioxusLabs/taffy.git", "taffy", "0.17.0",
                    "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"),
     "csp": Crate("https://github.com/rust-ammonia/rust-content-security-policy.git",
@@ -63,6 +65,9 @@ CRATES = {
     "usvg": Crate("https://github.com/linebender/resvg.git", "usvg", "0.50.0",
                   "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
                   "crates/usvg"),
+    "svgtypes": Crate("https://github.com/linebender/resvg.git", "svgtypes", "0.16.2",
+                      "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e",
+                      "crates/svgtypes"),
     "urlpattern": Crate("https://github.com/denoland/rust-urlpattern.git", "urlpattern", "0.6.0",
                         "df16f50ef4cc145211879a3867ba757076b25dfee812040dcb0658bd9ae7904b"),
     "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
@@ -84,6 +89,8 @@ CRATES = {
     "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
                        "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
                        "webrender"),
+    "surfman": Crate("https://github.com/servo/surfman.git", "surfman", "0.14.0",
+                     "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00"),
     "http": Crate("https://github.com/hyperium/http.git", "http", "1.5.0",
                   "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"),
     "httparse": Crate("https://github.com/seanmonstar/httparse.git", "httparse", "1.10.1",
@@ -206,6 +213,10 @@ def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False, dat
         raise ValueError("Use a new directory for an earlier stage")
     for name in repos:
         verify(out / name, pins[name], trees[name])
+    if start:
+        # A failed check leaves the patch staged. Recheck it before accepting this stage on resume.
+        for name in stages[start - 1]["files"]:
+            check_added_lines(out / name, expected[start - 1][name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
         # apply --index updates only the named repositories. Check the lines that
         # this patch adds and the complete set of tree IDs at every step, without
@@ -274,9 +285,12 @@ def sanitizer_compilers(out, triple):
     A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
     """
     suffix = newest_clang()
-    # bindgen must read the headers of the libclang that it loads.
-    resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
-    found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
+    # bindgen can use a different compiler/library from the native sanitizer build. By default,
+    # its headers and libclang come from the same compiler.
+    binding_compiler = os.environ.get("CLANG_PATH", shutil.which(f"clang{suffix}"))
+    resources = subprocess.check_output([binding_compiler, "-print-resource-dir"], text=True).strip()
+    found = {"CLANG_PATH": binding_compiler,
+             "LIBCLANG_PATH": os.environ.get("LIBCLANG_PATH", str(Path(resources).parents[1]))}
     for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
         path = out / f"sanitizer-{compiler}"
         path.write_text(f"""#!/bin/bash

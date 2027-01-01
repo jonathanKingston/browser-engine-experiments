@@ -51,10 +51,12 @@ Medians of five rounds on 2026-12-26, on the same Mac, with Chrome 159, Firefox 
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Speedometer | 2978, `avifsignature` | 24.3 | 27.2 | 52.9 | 56.1 | 65.3 |
 | Speedometer | 2994, `unchangedtransitions` | 28.1 | 27.0 | 53.4 | 57.9 | 66.2 |
+| Speedometer | 3192, `popupopener` | 30.0 | 27.4 | 53.5 | 58.3 | 66.5 |
 | JetStream | 2994, `unchangedtransitions` | 282 | can't load it | 331 | 487 | 517 |
 
+* **With a compiler profile** stage 3192 scores 33.6, and takes 0.89 of the time of the plain build. [The note on such builds](profiled-builds.md) has more.
 * **The run at 2978 was disturbed.** Other programs slowed its last two rounds, and Chrome's fifth never started. Repeat it.
-* **Slower since stage 2030:** `Charts-observable-plot` and `Perf-Dashboard` before 2978. `Charts-chartjs` varies too much to say. [Issue 805](https://github.com/jonathanKingston/browser-engine-experiments/issues/805) follows them.
+* **Slower since stage 2030:** only `Perf-Dashboard`, from 41 to 44 ms at 3192, and 50 at 2978. `selectwidestoption` made each drop-down work out the style of every option, and `optionlabels` has most of that time back. `Charts-chartjs` is faster than at 2030 by now. `Charts-observable-plot` didn't change: it was already slow at the first timed stage. [Issue 805](https://github.com/jonathanKingston/browser-engine-experiments/issues/805) follows them.
 * **Not timed yet:** [issue 818](https://github.com/jonathanKingston/browser-engine-experiments/issues/818) has the list.
 
 ## The first Speedometer runs

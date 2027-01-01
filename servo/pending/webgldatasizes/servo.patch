@@ -1,0 +1,878 @@
+Subject: [PATCH] webgl: check the size of data from pages
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index 94e2febfd3db7230e260302f3d98bbc8ee092544..6ce287e10a3c379dd840f4fa8aafe672065f4e81 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -2315,7 +2315,10 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             copy_bytes,
+             sender,
+         ));
+-        let data = receiver.recv().unwrap();
++        // There is no answer if the buffer can't be read, for example because GL had no memory for it.
++        let Ok(data) = receiver.recv() else {
++            return self.base.webgl_error(OutOfMemory);
++        };
+         let dst_end = dst_byte_offset + copy_bytes;
+         let dst_buffer = dst_buffer.as_mut_slice_safe(cx.no_gc()).unwrap_or(&mut []);
+         dst_buffer[dst_byte_offset..dst_end].copy_from_slice(&data);
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 98e4e6365acb6be852f1bde66521319cfebff3e2..341a2ad97a1f7225a1a91e0a630e94afeae2f166 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -152,6 +152,15 @@ impl GLState {
+             return false;
+         }
+ 
++        // GL rejects these sizes itself.
++        let valid_size = 1..=max_image_size(gl);
++        if ![width, height]
++            .iter()
++            .all(|&length| valid_size.contains(&(length as u32)))
++        {
++            return false;
++        }
++
+         // Neither pixel buffers nor pixel-store layout affect copyTex(Sub)Image.
+         let stores = [
+             (gl::PACK_ALIGNMENT, 1),
+@@ -205,7 +214,7 @@ impl GLState {
+                         target,
+                         level,
+                         dx,
+-                        dy + row,
++                        dy.saturating_add(row),
+                         dz,
+                         width,
+                         rows,
+@@ -219,7 +228,7 @@ impl GLState {
+                         target,
+                         level,
+                         dx,
+-                        dy + row,
++                        dy.saturating_add(row),
+                         width,
+                         rows,
+                         upload,
+@@ -238,6 +247,12 @@ impl GLState {
+         true
+     }
+ 
++    /// Returns whether a buffer is bound to this binding for pixels. Without one, GL takes an offset
++    /// in the buffer for a pointer.
++    fn has_buffer(&self, gl: &Gl, binding: u32) -> bool {
++        self.webgl_version == WebGLVersion::WebGL2 && unsafe { gl.get_parameter_i32(binding) } != 0
++    }
++
+     // Are we faking having no alpha / depth / stencil?
+     fn fake_no_alpha(&self) -> bool {
+         self.drawing_to_default_framebuffer &
+@@ -1259,11 +1274,17 @@ impl WebGLImpl {
+             WebGLCommand::BlendFuncSeparate(src_rgb, dest_rgb, src_alpha, dest_alpha) => unsafe {
+                 gl.blend_func_separate(src_rgb, dest_rgb, src_alpha, dest_alpha)
+             },
+-            WebGLCommand::BufferData(buffer_type, ref receiver, usage) => unsafe {
+-                gl.buffer_data_u8_slice(buffer_type, &receiver.recv().unwrap(), usage)
++            WebGLCommand::BufferData(buffer_type, ref receiver, usage) => {
++                let Ok(data) = receiver.recv() else {
++                    return warn!("The page ended before it sent the data of a buffer");
++                };
++                unsafe { gl.buffer_data_u8_slice(buffer_type, &data, usage) }
+             },
+-            WebGLCommand::BufferSubData(buffer_type, offset, ref receiver) => unsafe {
+-                gl.buffer_sub_data_u8_slice(buffer_type, offset as i32, &receiver.recv().unwrap())
++            WebGLCommand::BufferSubData(buffer_type, offset, ref receiver) => {
++                let Ok(data) = receiver.recv() else {
++                    return warn!("The page ended before it sent the data of a buffer");
++                };
++                unsafe { gl.buffer_sub_data_u8_slice(buffer_type, offset as i32, &data) }
+             },
+             WebGLCommand::CopyBufferSubData(src, dst, src_offset, dst_offset, size) => {
+                 unsafe {
+@@ -1277,12 +1298,18 @@ impl WebGLImpl {
+                 };
+             },
+             WebGLCommand::GetBufferSubData(buffer_type, offset, length, ref sender) => unsafe {
+-                let ptr = gl.map_buffer_range(
+-                    buffer_type,
+-                    offset as i32,
+-                    length as i32,
+-                    gl::MAP_READ_BIT,
+-                );
++                let (Ok(map_offset), Ok(map_length)) =
++                    (i32::try_from(offset), i32::try_from(length))
++                else {
++                    return warn!("Cannot read {length} bytes of a buffer at {offset}");
++                };
++                let ptr =
++                    gl.map_buffer_range(buffer_type, map_offset, map_length, gl::MAP_READ_BIT);
++                // For example because the buffer is shorter.
++                if ptr.is_null() {
++                    let _ = gl.get_error();
++                    return warn!("Cannot read {length} bytes of a buffer at {offset}");
++                }
+                 let data: &[u8] = slice::from_raw_parts(ptr as _, length);
+                 let buffer = GenericSharedMemory::from_bytes(data);
+                 sender.send(buffer).unwrap();
+@@ -1481,17 +1508,42 @@ impl WebGLImpl {
+                     let _ = unsafe { gl.get_error() };
+                 }
+             },
+-            WebGLCommand::PixelStorei(name, val) => unsafe { gl.pixel_store_i32(name, val) },
++            WebGLCommand::PixelStorei(name, val) => {
++                // The unpack parameters come with each upload, and are zero in between.
++                if state.webgl_version != WebGLVersion::WebGL2 ||
++                    !matches!(
++                        name,
++                        gl::PACK_ALIGNMENT |
++                            gl::PACK_ROW_LENGTH |
++                            gl::PACK_SKIP_ROWS |
++                            gl::PACK_SKIP_PIXELS
++                    )
++                {
++                    return warn!("Unexpected pixel storage parameter {name:#x}");
++                }
++                unsafe { gl.pixel_store_i32(name, val) }
++            },
+             WebGLCommand::PolygonOffset(factor, units) => unsafe {
+                 gl.polygon_offset(factor, units)
+             },
+             WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
+-                let len =
+-                    read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
++                let len = (rect.size.width.max(rect.size.height) <= max_image_size(gl))
++                    .then(|| read_pixels_bytes_per_pixel(format, pixel_type))
++                    .flatten()
++                    .and_then(|bytes_per_pixel| data_length(rect.size, 1, bytes_per_pixel, 1));
++                let Some(len) = len else {
++                    return warn!("Cannot read {:?} pixels", rect.size);
++                };
+                 let mut pixels = vec![0; len];
+                 unsafe {
+                     // We don't want any alignment padding on pixel rows.
+                     gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
++                    if state.webgl_version == WebGLVersion::WebGL2 {
++                        // These still have the values of the last `ReadPixelsPP`.
++                        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
++                        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
++                        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
++                    }
+                     gl.read_pixels(
+                         rect.origin.x as i32,
+                         rect.origin.y as i32,
+@@ -1510,16 +1562,21 @@ impl WebGLImpl {
+                     .send((GenericSharedMemory::from_vec(pixels), alpha_mode))
+                     .unwrap();
+             },
+-            WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
+-                gl.read_pixels(
+-                    rect.origin.x,
+-                    rect.origin.y,
+-                    rect.size.width,
+-                    rect.size.height,
+-                    format,
+-                    pixel_type,
+-                    glow::PixelPackData::BufferOffset(offset as u32),
+-                );
++            WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => {
++                if !state.has_buffer(gl, gl::PIXEL_PACK_BUFFER_BINDING) {
++                    return warn!("There is no buffer to read pixels into");
++                }
++                unsafe {
++                    gl.read_pixels(
++                        rect.origin.x,
++                        rect.origin.y,
++                        rect.size.width,
++                        rect.size.height,
++                        format,
++                        pixel_type,
++                        glow::PixelPackData::BufferOffset(offset as u32),
++                    );
++                }
+             },
+             WebGLCommand::RenderbufferStorage(target, format, width, height) => unsafe {
+                 gl.renderbuffer_storage(target, format, width, height)
+@@ -1903,16 +1960,20 @@ impl WebGLImpl {
+                 pixel_format,
+                 ref data,
+             } => {
+-                let pixels = prepare_pixels(
++                let Some(pixels) = prepare_pixels(
+                     format,
+                     data_type,
++                    effective_data_type,
+                     size,
++                    depth,
+                     unpacking_alignment,
+                     alpha_treatment,
+                     y_axis_treatment,
+                     pixel_format,
+-                    Cow::Borrowed(data),
+-                );
++                    data,
++                ) else {
++                    return warn!("The page sent too little data for a texture of {size:?}");
++                };
+ 
+                 unsafe {
+                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+@@ -1944,16 +2005,20 @@ impl WebGLImpl {
+                 pixel_format,
+                 ref data,
+             } => {
+-                let pixels = prepare_pixels(
++                let Some(pixels) = prepare_pixels(
+                     format,
+                     data_type,
++                    effective_data_type,
+                     size,
++                    1,
+                     unpacking_alignment,
+                     alpha_treatment,
+                     y_axis_treatment,
+                     pixel_format,
+-                    Cow::Borrowed(data),
+-                );
++                    data,
++                ) else {
++                    return warn!("The page sent too little data for a texture of {size:?}");
++                };
+ 
+                 unsafe {
+                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+@@ -1979,20 +2044,25 @@ impl WebGLImpl {
+                 effective_data_type,
+                 unpacking_alignment,
+                 offset,
+-            } => unsafe {
+-                gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
++            } => {
++                if !state.has_buffer(gl, gl::PIXEL_UNPACK_BUFFER_BINDING) {
++                    return warn!("There is no buffer to read a texture from");
++                }
++                unsafe {
++                    gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+ 
+-                gl.tex_image_2d(
+-                    target,
+-                    level as i32,
+-                    state.texture_storage_format(internal_format) as i32,
+-                    size.width as i32,
+-                    size.height as i32,
+-                    0,
+-                    state.texture_upload_format(format),
+-                    effective_data_type,
+-                    PixelUnpackData::BufferOffset(offset as u32),
+-                );
++                    gl.tex_image_2d(
++                        target,
++                        level as i32,
++                        state.texture_storage_format(internal_format) as i32,
++                        size.width as i32,
++                        size.height as i32,
++                        0,
++                        state.texture_upload_format(format),
++                        effective_data_type,
++                        PixelUnpackData::BufferOffset(offset as u32),
++                    );
++                }
+             },
+             WebGLCommand::TexSubImage2D {
+                 target,
+@@ -2009,16 +2079,20 @@ impl WebGLImpl {
+                 pixel_format,
+                 ref data,
+             } => {
+-                let pixels = prepare_pixels(
++                let Some(pixels) = prepare_pixels(
+                     format,
+                     data_type,
++                    effective_data_type,
+                     size,
++                    1,
+                     unpacking_alignment,
+                     alpha_treatment,
+                     y_axis_treatment,
+                     pixel_format,
+-                    Cow::Borrowed(data),
+-                );
++                    data,
++                ) else {
++                    return warn!("The page sent too little data for a texture of {size:?}");
++                };
+ 
+                 unsafe {
+                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+@@ -2052,16 +2126,20 @@ impl WebGLImpl {
+                 pixel_format,
+                 ref data,
+             } => {
+-                let pixels = prepare_pixels(
++                let Some(pixels) = prepare_pixels(
+                     format,
+                     data_type,
++                    effective_data_type,
+                     size,
++                    depth,
+                     unpacking_alignment,
+                     alpha_treatment,
+                     y_axis_treatment,
+                     pixel_format,
+-                    Cow::Borrowed(data),
+-                );
++                    data,
++                ) else {
++                    return warn!("The page sent too little data for a texture of {size:?}");
++                };
+ 
+                 unsafe {
+                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+@@ -2092,25 +2170,30 @@ impl WebGLImpl {
+                 row_length,
+                 image_height,
+                 offset,
+-            } => unsafe {
+-                gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+-                gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, row_length as i32);
+-                gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, image_height as i32);
+-                gl.tex_image_3d(
+-                    target,
+-                    level as i32,
+-                    state.texture_storage_format(internal_format) as i32,
+-                    size.width as i32,
+-                    size.height as i32,
+-                    depth as i32,
+-                    0,
+-                    state.texture_upload_format(format),
+-                    effective_data_type,
+-                    PixelUnpackData::BufferOffset(offset),
+-                );
+-                // Every other upload expects tightly packed rows and images.
+-                gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
+-                gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, 0);
++            } => {
++                if !state.has_buffer(gl, gl::PIXEL_UNPACK_BUFFER_BINDING) {
++                    return warn!("There is no buffer to read a texture from");
++                }
++                unsafe {
++                    gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
++                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, row_length as i32);
++                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, image_height as i32);
++                    gl.tex_image_3d(
++                        target,
++                        level as i32,
++                        state.texture_storage_format(internal_format) as i32,
++                        size.width as i32,
++                        size.height as i32,
++                        depth as i32,
++                        0,
++                        state.texture_upload_format(format),
++                        effective_data_type,
++                        PixelUnpackData::BufferOffset(offset),
++                    );
++                    // Every other upload expects tightly packed rows and images.
++                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
++                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, 0);
++                }
+             },
+             WebGLCommand::TexSubImage3DPBO {
+                 target,
+@@ -2126,26 +2209,31 @@ impl WebGLImpl {
+                 row_length,
+                 image_height,
+                 offset,
+-            } => unsafe {
+-                gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
+-                gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, row_length as i32);
+-                gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, image_height as i32);
+-                gl.tex_sub_image_3d(
+-                    target,
+-                    level as i32,
+-                    xoffset,
+-                    yoffset,
+-                    zoffset,
+-                    size.width as i32,
+-                    size.height as i32,
+-                    depth as i32,
+-                    state.texture_upload_format(format),
+-                    effective_data_type,
+-                    PixelUnpackData::BufferOffset(offset),
+-                );
+-                // Every other upload expects tightly packed rows and images.
+-                gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
+-                gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, 0);
++            } => {
++                if !state.has_buffer(gl, gl::PIXEL_UNPACK_BUFFER_BINDING) {
++                    return warn!("There is no buffer to read a texture from");
++                }
++                unsafe {
++                    gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
++                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, row_length as i32);
++                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, image_height as i32);
++                    gl.tex_sub_image_3d(
++                        target,
++                        level as i32,
++                        xoffset,
++                        yoffset,
++                        zoffset,
++                        size.width as i32,
++                        size.height as i32,
++                        depth as i32,
++                        state.texture_upload_format(format),
++                        effective_data_type,
++                        PixelUnpackData::BufferOffset(offset),
++                    );
++                    // Every other upload expects tightly packed rows and images.
++                    gl.pixel_store_i32(gl::UNPACK_ROW_LENGTH, 0);
++                    gl.pixel_store_i32(gl::UNPACK_IMAGE_HEIGHT, 0);
++                }
+             },
+             WebGLCommand::CompressedTexImage3D {
+                 target,
+@@ -2926,14 +3014,23 @@ impl WebGLImpl {
+                     gl.bind_buffer_range(target, index, id, offset as i32, size as i32);
+                 }
+             },
+-            WebGLCommand::ClearBufferfv(buffer, draw_buffer, ref value) => unsafe {
+-                gl.clear_buffer_f32_slice(buffer, draw_buffer as u32, value)
++            WebGLCommand::ClearBufferfv(buffer, draw_buffer, ref value) => {
++                if value.len() < clear_buffer_values(buffer) {
++                    return warn!("The page sent too few values to clear a buffer");
++                }
++                unsafe { gl.clear_buffer_f32_slice(buffer, draw_buffer as u32, value) }
+             },
+-            WebGLCommand::ClearBufferiv(buffer, draw_buffer, ref value) => unsafe {
+-                gl.clear_buffer_i32_slice(buffer, draw_buffer as u32, value)
++            WebGLCommand::ClearBufferiv(buffer, draw_buffer, ref value) => {
++                if value.len() < clear_buffer_values(buffer) {
++                    return warn!("The page sent too few values to clear a buffer");
++                }
++                unsafe { gl.clear_buffer_i32_slice(buffer, draw_buffer as u32, value) }
+             },
+-            WebGLCommand::ClearBufferuiv(buffer, draw_buffer, ref value) => unsafe {
+-                gl.clear_buffer_u32_slice(buffer, draw_buffer as u32, value)
++            WebGLCommand::ClearBufferuiv(buffer, draw_buffer, ref value) => {
++                if value.len() < clear_buffer_values(buffer) {
++                    return warn!("The page sent too few values to clear a buffer");
++                }
++                unsafe { gl.clear_buffer_u32_slice(buffer, draw_buffer as u32, value) }
+             },
+             WebGLCommand::ClearBufferfi(buffer, draw_buffer, depth, stencil) => unsafe {
+                 gl.clear_buffer_depth_stencil(buffer, draw_buffer as u32, depth, stencil)
+@@ -3480,31 +3577,89 @@ fn map_dot_separated<F: Fn(&str, &mut String)>(s: &str, f: F) -> String {
+     mapped
+ }
+ 
++/// Returns the largest width or height that a framebuffer, texture or renderbuffer can have.
++fn max_image_size(gl: &Gl) -> u32 {
++    [gl::MAX_TEXTURE_SIZE, gl::MAX_RENDERBUFFER_SIZE]
++        .map(|name| unsafe { gl.get_parameter_i32(name) } as u32)
++        .into_iter()
++        .max()
++        .unwrap()
++}
++
++/// Returns the length of the data that GL reads or writes for pixels of this size, or `None` if the
++/// parameters aren't valid. Each row starts at a multiple of the alignment, and the last one isn't
++/// padded.
++fn data_length(
++    size: Size2D<u32>,
++    depth: u32,
++    bytes_per_pixel: usize,
++    alignment: u32,
++) -> Option<usize> {
++    if !matches!(alignment, 1 | 2 | 4 | 8) {
++        return None;
++    }
++    let row_length = (size.width as usize).checked_mul(bytes_per_pixel)?;
++    let rows = (size.height as usize).checked_mul(depth as usize)?;
++    if row_length == 0 || rows == 0 {
++        return Some(0);
++    }
++    row_length
++        .checked_next_multiple_of(alignment as usize)?
++        .checked_mul(rows - 1)?
++        .checked_add(row_length)
++}
++
++/// Returns how many values GL reads to clear this kind of buffer.
++fn clear_buffer_values(buffer: u32) -> usize {
++    if buffer == gl::COLOR { 4 } else { 1 }
++}
++
++/// Converts the data of an upload to what GL expects. Returns `None` if there is too little of it.
++///
++/// GL only gets a pointer to the data and reads as much as the other parameters say, all of which
++/// come from another process.
+ #[expect(clippy::too_many_arguments)]
+ fn prepare_pixels(
+     format: TexFormat,
+     data_type: TexDataType,
++    effective_data_type: u32,
+     size: Size2D<u32>,
++    depth: u32,
+     unpacking_alignment: u32,
+     alpha_treatment: Option<AlphaTreatment>,
+     y_axis_treatment: YAxisTreatment,
+     pixel_format: Option<PixelFormat>,
+-    mut pixels: Cow<[u8]>,
+-) -> Cow<[u8]> {
++    pixels: &[u8],
++) -> Option<Cow<'_, [u8]>> {
++    if effective_data_type != data_type.as_gl_constant() &&
++        (data_type, effective_data_type) != (TexDataType::HalfFloat, gl::HALF_FLOAT)
++    {
++        return None;
++    }
++    // A packed type is always read whole. GL rejects it with a format of fewer components.
++    let bytes_per_pixel = bytes_per_pixel(format, data_type).max(data_type.element_size()) as usize;
++    let length = |bytes_per_pixel| data_length(size, depth, bytes_per_pixel, unpacking_alignment);
++
++    let source_length = match pixel_format {
++        Some(PixelFormat::BGRA8 | PixelFormat::RGBA8) => length(4)?,
++        Some(_) => return None,
++        None => length(bytes_per_pixel)?,
++    };
++    let mut pixels = Cow::Borrowed(pixels.get(..source_length)?);
++    if pixels.is_empty() {
++        return Some(pixels);
++    }
++
+     match alpha_treatment {
+         Some(AlphaTreatment::Premultiply) => {
+-            if let Some(pixel_format) = pixel_format {
+-                match pixel_format {
+-                    PixelFormat::BGRA8 | PixelFormat::RGBA8 => {},
+-                    _ => unimplemented!("unsupported pixel format ({:?})", pixel_format),
+-                }
++            if pixel_format.is_some() {
+                 premultiply_inplace(TexFormat::RGBA, TexDataType::UnsignedByte, pixels.to_mut());
+             } else {
+                 premultiply_inplace(format, data_type, pixels.to_mut());
+             }
+         },
+         Some(AlphaTreatment::Unmultiply) => {
+-            assert!(pixel_format.is_some());
++            pixel_format?;
+             unmultiply_inplace::<false>(pixels.to_mut());
+         },
+         None => {},
+@@ -3514,19 +3669,24 @@ fn prepare_pixels(
+         pixels = image_to_tex_image_data(pixel_format, format, data_type, pixels);
+     }
+ 
++    // Some conversions leave less data than before.
++    if pixels.len() < length(bytes_per_pixel)? {
++        return None;
++    }
++
+     if y_axis_treatment == YAxisTreatment::Flipped {
+         // FINISHME: Apply alpha conversion and Y-axis flipping in a single pass.
+         pixels = flip_pixels_y(
+-            format,
+-            data_type,
++            bytes_per_pixel,
+             size.width as usize,
+             size.height as usize,
++            depth as usize,
+             unpacking_alignment as usize,
+             pixels,
+         );
+     }
+ 
+-    pixels
++    Some(pixels)
+ }
+ 
+ /// Translates an image in rgba8 (red in the first byte) format to
+@@ -3821,7 +3981,10 @@ fn image_to_tex_image_data<'a>(
+         // Validation should have ensured that we only hit the
+         // above cases, but we haven't turned the (format, type)
+         // into an enum yet so there's a default case here.
+-        _ => unreachable!("Unsupported formats {:?} {:?}", format, data_type),
++        _ => {
++            error!("Unsupported formats {format:?} {data_type:?}");
++            pixels
++        },
+     }
+ }
+ 
+@@ -3883,43 +4046,47 @@ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [
+     }
+ }
+ 
+-/// Flips the pixels on the Y axis, reusing the buffer if already owned.
++/// Flips the pixels of each image on the Y axis, reusing the buffer if already owned.
+ fn flip_pixels_y<'a>(
+-    format: TexFormat,
+-    data_type: TexDataType,
++    bytes_per_pixel: usize,
+     width: usize,
+     height: usize,
++    depth: usize,
+     unpacking_alignment: usize,
+     pixels: Cow<'a, [u8]>,
+ ) -> Cow<'a, [u8]> {
+-    let row_bytes = width * bytes_per_pixel(format, data_type) as usize;
++    let row_bytes = width * bytes_per_pixel;
+     let stride = (row_bytes + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+     let row_padding = stride - row_bytes;
+ 
+     match pixels {
+         Cow::Owned(mut pixels) => {
+             // The input may omit padding after the last row.
+-            pixels.resize(height * stride, 0);
+-
+-            for row in 0..height / 2 {
+-                let top_start = row * stride;
+-                let bottom_start = (height - 1 - row) * stride;
+-                let (before_bottom, from_bottom) = pixels.split_at_mut(bottom_start);
+-                // Swap only the pixel data so padding bytes stay in place.
+-                let top = &mut before_bottom[top_start..top_start + row_bytes];
+-                let bottom = &mut from_bottom[..row_bytes];
+-                top.swap_with_slice(bottom);
++            pixels.resize(depth * height * stride, 0);
++
++            for image in pixels.chunks_exact_mut(height * stride) {
++                for row in 0..height / 2 {
++                    let top_start = row * stride;
++                    let bottom_start = (height - 1 - row) * stride;
++                    let (before_bottom, from_bottom) = image.split_at_mut(bottom_start);
++                    // Swap only the pixel data so padding bytes stay in place.
++                    let top = &mut before_bottom[top_start..top_start + row_bytes];
++                    let bottom = &mut from_bottom[..row_bytes];
++                    top.swap_with_slice(bottom);
++                }
+             }
+ 
+             Cow::Owned(pixels)
+         },
+         Cow::Borrowed(pixels) => {
+-            let mut flipped = Vec::with_capacity(height * stride);
++            let mut flipped = Vec::with_capacity(depth * height * stride);
+ 
+-            for source_row in (0..height).rev() {
+-                let start = source_row * stride;
+-                flipped.extend_from_slice(&pixels[start..start + row_bytes]);
+-                flipped.resize(flipped.len() + row_padding, 0);
++            for image in 0..depth {
++                for source_row in (0..height).rev() {
++                    let start = (image * height + source_row) * stride;
++                    flipped.extend_from_slice(&pixels[start..start + row_bytes]);
++                    flipped.resize(flipped.len() + row_padding, 0);
++                }
+             }
+ 
+             Cow::Owned(flipped)
+@@ -4067,21 +4234,30 @@ impl FramebufferRebindingInfo {
+ 
+ /// Returns the bytes per pixel of a `readPixels` format and type, including the integer
+ /// formats and the packed types that glow's size helpers reject.
+-fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
++fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> Option<usize> {
+     let components = match format {
+         gl::RED | gl::RED_INTEGER | gl::ALPHA | gl::LUMINANCE => 1,
+         gl::RG | gl::RG_INTEGER | gl::LUMINANCE_ALPHA => 2,
+         gl::RGB | gl::RGB_INTEGER => 3,
+         gl::RGBA | gl::RGBA_INTEGER => 4,
+-        _ => unreachable!("readPixels formats are validated on the script side"),
++        _ => return None,
+     };
+-    match pixel_type {
++    Some(match pixel_type {
+         gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1 | gl::UNSIGNED_SHORT_5_6_5 => 2,
+         gl::UNSIGNED_INT_2_10_10_10_REV |
+         gl::UNSIGNED_INT_10F_11F_11F_REV |
+         gl::UNSIGNED_INT_5_9_9_9_REV => 4,
+-        _ => components * bytes_per_type(pixel_type),
+-    }
++        gl::BYTE |
++        gl::UNSIGNED_BYTE |
++        gl::SHORT |
++        gl::UNSIGNED_SHORT |
++        gl::INT |
++        gl::UNSIGNED_INT |
++        gl::HALF_FLOAT |
++        gl::HALF_FLOAT_OES |
++        gl::FLOAT => components * bytes_per_type(pixel_type),
++        _ => return None,
++    })
+ }
+ 
+ #[cfg(test)]
+@@ -4159,6 +4335,175 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn test_data_length() {
++        let size = Size2D::new(3, 2);
++        // GL reads no padding after the last row.
++        for (alignment, length) in [(1, 18), (2, 19), (4, 21), (8, 25)] {
++            let bytes_per_pixel = 3;
++            assert_eq!(
++                data_length(size, 1, bytes_per_pixel, alignment),
++                Some(length)
++            );
++        }
++        assert_eq!(data_length(size, 5, 3, 4), Some(9 * 12 + 9));
++        for empty in [(0, 2, 1), (3, 0, 1), (3, 2, 0)] {
++            assert_eq!(
++                data_length(Size2D::new(empty.0, empty.1), empty.2, 4, 4),
++                Some(0)
++            );
++        }
++        for alignment in [0, 3, 16, u32::MAX] {
++            assert_eq!(data_length(size, 1, 3, alignment), None);
++        }
++        let huge = Size2D::new(u32::MAX, u32::MAX);
++        assert_eq!(data_length(huge, 1, 16, 8), None);
++        assert_eq!(data_length(huge, u32::MAX, 1, 1), None);
++    }
++
++    #[test]
++    fn test_prepare_pixels_needs_enough_data() {
++        let prepare = |format, data_type: TexDataType, depth, alignment, pixel_format, length| {
++            let y_axis_treatments = [YAxisTreatment::AsIs, YAxisTreatment::Flipped];
++            let results = y_axis_treatments.map(|y_axis_treatment| {
++                prepare_pixels(
++                    format,
++                    data_type,
++                    data_type.as_gl_constant(),
++                    Size2D::new(3, 2),
++                    depth,
++                    alignment,
++                    None,
++                    y_axis_treatment,
++                    pixel_format,
++                    &vec![7; length],
++                )
++                .map(|pixels| pixels.len())
++            });
++            assert_eq!(results[0].is_some(), results[1].is_some());
++            results[0]
++        };
++        let rgba8 = Some(PixelFormat::RGBA8);
++        for (format, data_type, depth, alignment, pixel_format, needed, prepared) in [
++            (
++                TexFormat::RGB,
++                TexDataType::UnsignedByte,
++                1,
++                4,
++                None,
++                21,
++                21,
++            ),
++            (
++                TexFormat::RGB,
++                TexDataType::UnsignedByte,
++                5,
++                4,
++                None,
++                117,
++                117,
++            ),
++            (TexFormat::RGBA, TexDataType::Float, 1, 8, None, 96, 96),
++            (
++                TexFormat::RGB,
++                TexDataType::UnsignedShort565,
++                1,
++                1,
++                None,
++                12,
++                12,
++            ),
++            (
++                TexFormat::RGBA,
++                TexDataType::UnsignedByte,
++                1,
++                1,
++                rgba8,
++                24,
++                24,
++            ),
++            (
++                TexFormat::RGB,
++                TexDataType::UnsignedByte,
++                1,
++                1,
++                rgba8,
++                24,
++                18,
++            ),
++            (TexFormat::RGBA, TexDataType::Float, 1, 1, rgba8, 24, 96),
++        ] {
++            let prepare =
++                |length| prepare(format, data_type, depth, alignment, pixel_format, length);
++            assert_eq!(prepare(needed), Some(prepared));
++            assert_eq!(prepare(needed + 1), Some(prepared));
++            assert_eq!(prepare(needed - 1), None);
++            assert_eq!(prepare(0), None);
++        }
++        // A type that doesn't fit the format is still read whole.
++        assert_eq!(
++            prepare(
++                TexFormat::Red,
++                TexDataType::UnsignedShort4444,
++                1,
++                1,
++                None,
++                11
++            ),
++            None
++        );
++        assert_eq!(
++            prepare(
++                TexFormat::Red,
++                TexDataType::UnsignedShort4444,
++                1,
++                1,
++                None,
++                12
++            ),
++            Some(12)
++        );
++        // There is no such conversion.
++        assert_eq!(
++            prepare(TexFormat::DepthStencil, TexDataType::Float, 1, 1, rgba8, 24),
++            None
++        );
++    }
++
++    #[test]
++    fn test_prepare_pixels_checks_the_effective_type() {
++        let prepare = |data_type, effective_data_type| {
++            prepare_pixels(
++                TexFormat::Red,
++                data_type,
++                effective_data_type,
++                Size2D::new(1, 1),
++                1,
++                1,
++                None,
++                YAxisTreatment::AsIs,
++                None,
++                &[0; 16],
++            )
++            .is_some()
++        };
++        assert!(prepare(TexDataType::UnsignedByte, gl::UNSIGNED_BYTE));
++        assert!(prepare(TexDataType::HalfFloat, gl::HALF_FLOAT));
++        assert!(prepare(TexDataType::HalfFloat, gl::HALF_FLOAT_OES));
++        assert!(!prepare(TexDataType::UnsignedByte, gl::FLOAT));
++    }
++
++    #[test]
++    fn test_flip_pixels_y_flips_each_image() {
++        // Two images of two rows, padded to four bytes except for the last one.
++        let pixels = [1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8];
++        for pixels in [Cow::Borrowed(&pixels[..]), Cow::Owned(pixels.to_vec())] {
++            let flipped = flip_pixels_y(2, 1, 2, 2, 4, pixels);
++            let rows: Vec<_> = flipped.chunks(4).map(|row| &row[..2]).collect();
++            assert_eq!(rows, [[3, 4], [1, 2], [7, 8], [5, 6]]);
++        }
++    }
++
+     #[test]
+     fn test_image_to_tex_image_data_packed_rev() {
+         let rgba8 = vec![255, 0, 128, 255];

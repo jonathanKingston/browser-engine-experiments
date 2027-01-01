@@ -1,0 +1,925 @@
+diff --git a/components/constellation/browsingcontext.rs b/components/constellation/browsingcontext.rs
+index c09cf7a..7008a05 100644
+--- a/components/constellation/browsingcontext.rs
++++ b/components/constellation/browsingcontext.rs
+@@ -68,6 +68,17 @@ pub struct BrowsingContext {
+     /// All the pipelines that have been presented or will be presented in
+     /// this browsing context.
+     pub pipelines: FxHashSet<PipelineId>,
++
++    /// The current opener, independent of the document in this browsing context.
++    pub opener: Option<BrowsingContextId>,
++
++    /// Whether this context was created as an auxiliary context. Setting its opener later does
++    /// not make an ordinary top-level or nested context auxiliary.
++    pub is_auxiliary: bool,
++
++    /// The creator allowed to navigate this popup from a sandbox. Disowning the opener does
++    /// not revoke this permission, and reusing a named window does not transfer it.
++    pub permitted_sandboxed_navigator: Option<BrowsingContextId>,
+ }
+ 
+ impl BrowsingContext {
+@@ -96,6 +107,9 @@ impl BrowsingContext {
+             pipeline_id,
+             parent_pipeline_id,
+             pipelines,
++            opener: None,
++            is_auxiliary: false,
++            permitted_sandboxed_navigator: None,
+         }
+     }
+ 
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index a205268..5e441dc 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1131,6 +1131,36 @@ where
+         Rc::ptr_eq(&source_group, &target_group).then_some(context)
+     }
+ 
++    /// Update the browsing context and the document caches used to start or move navigations.
++    /// Pipelines retained from a previous group must not inherit the replacement's opener.
++    fn set_browsing_context_opener(
++        &mut self,
++        target: BrowsingContextId,
++        opener: Option<BrowsingContextId>,
++    ) -> bool {
++        let Some(context) = self.browsing_contexts.get(&target) else {
++            return false;
++        };
++        let Some(group) = self.browsing_context_group_for_webview_id(&context.webview_id) else {
++            return false;
++        };
++        let Some(context) = self.browsing_contexts.get_mut(&target) else {
++            return false;
++        };
++        context.opener = opener;
++        for pipeline in self.pipelines.values_mut() {
++            if pipeline.browsing_context_id == target &&
++                pipeline
++                    .browsing_context_group
++                    .upgrade()
++                    .is_some_and(|pipeline_group| Rc::ptr_eq(&pipeline_group, &group))
++            {
++                pipeline.opener = opener;
++            }
++        }
++        true
++    }
++
+     /// The opener policy of the active document in the top-level browsing context of a pipeline.
+     fn top_level_opener_policy(&self, pipeline_id: PipelineId) -> Option<DocumentOpenerPolicy> {
+         let webview_id = self.pipelines.get(&pipeline_id)?.webview_id;
+@@ -1181,6 +1211,19 @@ where
+                 pipeline.opener = None;
+             }
+         }
++        for context in self.browsing_contexts.values_mut() {
++            if context.id == browsing_context_id {
++                context.is_auxiliary = false;
++            }
++            if context.id == browsing_context_id || context.opener == Some(browsing_context_id) {
++                context.opener = None;
++            }
++            if context.id == browsing_context_id ||
++                context.permitted_sandboxed_navigator == Some(browsing_context_id)
++            {
++                context.permitted_sandboxed_navigator = None;
++            }
++        }
+ 
+         for event_loop in self.event_loops() {
+             let _ = event_loop.send(ScriptThreadMessage::SwitchBrowsingContextGroup(
+@@ -1572,7 +1615,7 @@ where
+         let viewport_details = webview
+             .take_pending_viewport_details(&browsing_context_id)
+             .unwrap_or(viewport_details);
+-        let browsing_context = BrowsingContext::new(
++        let mut browsing_context = BrowsingContext::new(
+             browsing_context_id,
+             webview_id,
+             pipeline_id,
+@@ -1582,6 +1625,12 @@ where
+             inherited_secure_context,
+             inherited_upgrade_insecure_navigations_set,
+         );
++        browsing_context.opener = self
++            .pipelines
++            .get(&pipeline_id)
++            .and_then(|pipeline| pipeline.opener);
++        browsing_context.is_auxiliary =
++            browsing_context.is_top_level() && browsing_context.opener.is_some();
+         self.browsing_contexts
+             .insert(browsing_context_id, browsing_context);
+ 
+@@ -2320,13 +2369,55 @@ where
+                 let _ = response_sender.send(allowed);
+             },
+             ScriptToConstellationMessage::GetOpenerOfRemoteWindow(target, response_sender) => {
+-                // Only a top-level browsing context has an opener.
+                 let opener = self
+-                    .browsing_context_in_group_of_webview(target, webview_id)
+-                    .filter(|context| target == context.webview_id)
+-                    .and_then(|context| self.pipelines.get(&context.pipeline_id)?.opener);
++                    .pipelines
++                    .get(&source_pipeline_id)
++                    .and_then(|source| {
++                        let context = self.browsing_context_in_group_of_pipeline(target, source)?;
++                        self.browsing_context_in_group_of_pipeline(context.opener?, source)
++                    })
++                    .map(|context| (context.id, context.webview_id));
+                 let _ = response_sender.send(opener);
+             },
++            ScriptToConstellationMessage::IsAllowedToCloseBrowsingContext(
++                target,
++                params,
++                sender,
++            ) => {
++                let allowed = self
++                    .allowed_to_close_browsing_context(source_pipeline_id, target, params)
++                    .is_some();
++                let _ = sender.send(allowed);
++            },
++            ScriptToConstellationMessage::DisownOpener(sender) => {
++                let context_id = self.pipelines.get(&source_pipeline_id).and_then(|source| {
++                    self.browsing_context_in_group_of_pipeline(source.browsing_context_id, source)
++                        .map(|context| context.id)
++                });
++                if let Some(context_id) = context_id {
++                    self.set_browsing_context_opener(context_id, None);
++                }
++                let _ = sender.send(());
++            },
++            ScriptToConstellationMessage::SetOpenerOfBrowsingContext(target, sender) => {
++                let source = self
++                    .pipelines
++                    .get(&source_pipeline_id)
++                    .filter(|source| {
++                        self.browsing_context_in_group_of_pipeline(
++                            source.browsing_context_id,
++                            source,
++                        )
++                        .is_some() &&
++                            self.browsing_context_in_group_of_pipeline(target, source)
++                                .is_some() &&
++                            self.is_familiar_with(source, target)
++                    })
++                    .map(|source| source.browsing_context_id);
++                let allowed = source
++                    .is_some_and(|source| self.set_browsing_context_opener(target, Some(source)));
++                let _ = sender.send(allowed);
++            },
+             ScriptToConstellationMessage::AbortLoadUrl => {
+                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
+             },
+@@ -2435,25 +2526,6 @@ where
+             ScriptToConstellationMessage::JointSessionHistoryLength(response_sender) => {
+                 self.handle_joint_session_history_length(webview_id, response_sender);
+             },
+-            ScriptToConstellationMessage::SetOpener(opener) => {
+-                let opener = opener.filter(|id| {
+-                    self.browsing_context_in_group_of_webview(*id, webview_id)
+-                        .is_some()
+-                });
+-                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+-                    pipeline.opener = opener;
+-                }
+-            },
+-            ScriptToConstellationMessage::GetOpener(browsing_context_id, response_sender) => {
+-                let result = self
+-                    .browsing_context_in_group_of_webview(browsing_context_id, webview_id)
+-                    .and_then(|bc| self.pipelines.get(&bc.pipeline_id))
+-                    .and_then(|pipeline| self.browsing_contexts.get(&pipeline.opener?))
+-                    .map(|opener| (opener.id, opener.webview_id));
+-                if let Err(error) = response_sender.send(result) {
+-                    warn!("Sending reply to get opener failed ({error:?}).");
+-                }
+-            },
+             ScriptToConstellationMessage::SetOpenerPolicy(opener_policy) => {
+                 if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                     pipeline.opener_policy = Some(opener_policy);
+@@ -2505,10 +2577,19 @@ where
+                 }
+             },
+             // Notification that the new document is ready to become active
++            ScriptToConstellationMessage::SetDocumentOrigin(origin) => {
++                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
++                    pipeline.document_origin = Some(origin);
++                }
++            },
+             ScriptToConstellationMessage::ActivateDocument {
++                origin,
+                 service_worker_client,
+                 switches_browsing_context_group,
+             } => {
++                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
++                    pipeline.document_origin = Some(origin);
++                }
+                 if let Some(client) = service_worker_client {
+                     self.set_service_worker_client(source_pipeline_id, client);
+                 }
+@@ -5931,6 +6012,7 @@ where
+             opener_webview_id,
+             opener_pipeline_id,
+             noopener,
++            source_sandboxing_flags,
+             response_sender,
+         } = load_info;
+ 
+@@ -6050,6 +6132,13 @@ where
+             is_opener_secure,
+             opener_upgrade_insecure_navigations_set,
+         );
++        if !noopener &&
++            source_sandboxing_flags
++                .contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG) &&
++            let Some(context) = self.browsing_contexts.get_mut(&new_browsing_context_id)
++        {
++            context.permitted_sandboxed_navigator = Some(opener_browsing_context_id);
++        }
+         self.set_frame_tree_for_webview(new_webview_id);
+     }
+ 
+@@ -6957,8 +7046,69 @@ where
+         }
+     }
+ 
+-    /// Ask the event loop of `target` to close it on behalf of another document, if that is
+-    /// allowed to navigate it, and return whether it is.
++    /// Whether the source's active browsing context is familiar with the target. Use origins
++    /// reported by document creation, not URL origins: a response can impose an opaque origin.
++    /// <https://html.spec.whatwg.org/multipage/#familiar-with>
++    fn is_familiar_with(&self, source: &Pipeline, mut target: BrowsingContextId) -> bool {
++        // A group switch reuses the browsing-context ID. The replacement document's origin
++        // must not grant the retiring document familiarity with another window.
++        let source_document = self
++            .browsing_context_in_group_of_pipeline(source.browsing_context_id, source)
++            .and_then(|context| self.pipelines.get(&context.pipeline_id))
++            .unwrap_or(source);
++        let source_origin = source_document.document_origin.as_ref();
++        let mut visited = HashSet::new();
++        while visited.insert(target) {
++            let Some(context) = self.browsing_context_in_group_of_pipeline(target, source) else {
++                return false;
++            };
++            if target == source.webview_id {
++                return true;
++            }
++            let same_origin = |pipeline: &Pipeline| {
++                source_origin
++                    .zip(pipeline.document_origin.as_ref())
++                    .is_some_and(|(source, target)| source == target)
++            };
++            if self
++                .pipelines
++                .get(&context.pipeline_id)
++                .is_some_and(same_origin) ||
++                self.ancestor_pipelines_of_browsing_context_iter(target)
++                    .any(same_origin)
++            {
++                return true;
++            }
++            let Some(opener) = context.opener.filter(|_| context.is_auxiliary) else {
++                return false;
++            };
++            target = opener;
++        }
++        false
++    }
++
++    /// The policy check shared by local and remote `close()`. No request is sent back to a
++    /// script event loop, since the caller can be blocked waiting for this answer.
++    fn allowed_to_close_browsing_context(
++        &self,
++        source_pipeline_id: PipelineId,
++        target: BrowsingContextId,
++        params: SourceSnapshotParams,
++    ) -> Option<PipelineId> {
++        let source = self.pipelines.get(&source_pipeline_id)?;
++        let context = self.browsing_context_in_group_of_pipeline(target, source)?;
++        if !context.is_top_level() ||
++            !self.is_familiar_with(source, target) ||
++            !self.allowed_by_sandboxing_to_navigate(source, target, params)
++        {
++            return None;
++        }
++        self.pipelines
++            .get(&context.pipeline_id)
++            .map(|pipeline| pipeline.id)
++    }
++
++    /// Ask the target event loop to perform an authorized close.
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
+     fn handle_close_remote_browsing_context(
+         &mut self,
+@@ -6966,33 +7116,25 @@ where
+         target: BrowsingContextId,
+         params: SourceSnapshotParams,
+     ) -> bool {
+-        let Some(source) = self.pipelines.get(&source_pipeline_id) else {
+-            return false;
+-        };
+-        let Some(target_pipeline) = self
+-            .browsing_context_in_group_of_webview(target, source.webview_id)
+-            .filter(|context| target == context.webview_id)
+-            .and_then(|context| self.pipelines.get(&context.pipeline_id))
++        let Some(target_pipeline_id) =
++            self.allowed_to_close_browsing_context(source_pipeline_id, target, params)
+         else {
+             return false;
+         };
+-        // The opener is the one permitted sandboxed navigator of its popup.
+-        if target_pipeline.opener != Some(source.browsing_context_id) &&
+-            !self.allowed_by_sandboxing_to_navigate(source, target, params)
+-        {
++        let Some(target_pipeline) = self.pipelines.get(&target_pipeline_id) else {
+             return false;
+-        }
+-        let target_pipeline_id = target_pipeline.id;
++        };
+         let msg = ScriptThreadMessage::CloseWindow(target_pipeline_id);
+         if let Err(error) = target_pipeline.event_loop.send(msg) {
+             self.handle_send_error(target_pipeline_id, error.into());
++            return false;
+         }
+         true
+     }
++
+     /// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+     ///
+-    /// `target` is another browsing context than that of `source`, so the step for the
+-    /// source itself doesn't apply. Callers check for a permitted sandboxed navigator.
++    /// Check ancestry before the popup's permitted navigator exception.
+     fn allowed_by_sandboxing_to_navigate(
+         &self,
+         source: &Pipeline,
+@@ -7001,6 +7143,10 @@ where
+     ) -> bool {
+         use SandboxingFlagSet as Flags;
+ 
++        if source.browsing_context_id == target {
++            return true;
++        }
++
+         // If source is an ancestor of target, then return true.
+         if self
+             .ancestor_pipelines_of_browsing_context_iter(target)
+@@ -7012,8 +7158,10 @@ where
+         // If target is an ancestor of source, only a top-level traversable is
+         // restricted. The flag depends on the transient activation of source.
+         if self
+-            .ancestor_pipelines_of_browsing_context_iter(source.browsing_context_id)
+-            .any(|ancestor| ancestor.browsing_context_id == target)
++            .browsing_context_in_group_of_pipeline(source.browsing_context_id, source)
++            .is_some() &&
++            self.ancestor_pipelines_of_browsing_context_iter(source.browsing_context_id)
++                .any(|ancestor| ancestor.browsing_context_id == target)
+         {
+             let flag = if params.has_transient_activation {
+                 Flags::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+@@ -7023,6 +7171,14 @@ where
+             return target != source.webview_id || !params.sandboxing_flags.contains(flag);
+         }
+ 
++        // The permission belongs to the browsing context, not its current document or opener.
++        if self.browsing_contexts.get(&target).is_some_and(|context| {
++            context.is_top_level() &&
++                context.permitted_sandboxed_navigator == Some(source.browsing_context_id)
++        }) {
++            return true;
++        }
++
+         // If the sandboxed navigation browsing context flag is set, then return false.
+         !params
+             .sandboxing_flags
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+index 2e14607..d1349d8 100644
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -46,6 +46,10 @@ pub struct Pipeline {
+ 
+     pub opener: Option<BrowsingContextId>,
+ 
++    /// The document's actual origin, including response sandboxing and inherited opaque origins.
++    /// Script supplies it before the document becomes active.
++    pub document_origin: Option<ImmutableOrigin>,
++
+     /// The opener policy of the document, if it is in a top-level browsing context.
+     pub opener_policy: Option<DocumentOpenerPolicy>,
+ 
+@@ -190,6 +194,7 @@ impl Pipeline {
+             webview_id,
+             browsing_context_group: Weak::new(),
+             opener,
++            document_origin: None,
+             opener_policy: None,
+             new_group_agent_cluster_key: None,
+             event_loop,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 345a4e7..48b5cfa 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -185,6 +185,11 @@ mod from_script {
+                 Self::LoadFinished { .. } => target!("LoadFinished"),
+                 Self::LoadUrl(..) => target!("LoadUrl"),
+                 Self::CloseRemoteBrowsingContext(..) => target!("CloseRemoteBrowsingContext"),
++                Self::IsAllowedToCloseBrowsingContext(..) => {
++                    target!("IsAllowedToCloseBrowsingContext")
++                },
++                Self::DisownOpener(..) => target!("DisownOpener"),
++                Self::SetOpenerOfBrowsingContext(..) => target!("SetOpenerOfBrowsingContext"),
+                 Self::NavigateRemoteBrowsingContext(..) => {
+                     target!("NavigateRemoteBrowsingContext")
+                 },
+@@ -206,8 +211,6 @@ mod from_script {
+                 Self::ScriptLoadedURLInIFrame(..) => target!("ScriptLoadedURLInIFrame"),
+                 Self::ScriptNewIFrame(..) => target!("ScriptNewIFrame"),
+                 Self::CreateAuxiliaryWebView(..) => target!("ScriptNewAuxiliary"),
+-                Self::SetOpener(..) => target!("SetOpener"),
+-                Self::GetOpener(..) => target!("GetOpener"),
+                 Self::SetOpenerPolicy(..) => target!("SetOpenerPolicy"),
+                 Self::GetTopLevelOpenerPolicy(..) => target!("GetTopLevelOpenerPolicy"),
+                 Self::MoveNavigationToNewEventLoop(..) => target!("MoveNavigationToNewEventLoop"),
+@@ -215,6 +218,7 @@ mod from_script {
+                 Self::ReportTimingToContainer(..) => target!("ReportTimingToContainer"),
+                 Self::GetBrowsingContextGroupSize(..) => target!("GetBrowsingContextGroupSize"),
+                 Self::ClearIsInitialAboutBlank => target!("ClearIsInitialAboutBlank"),
++                Self::SetDocumentOrigin(..) => target!("SetDocumentOrigin"),
+                 Self::RevokeMediaCapture(..) => target!("RevokeMediaCapture"),
+                 Self::ActivateDocument { .. } => target!("ActivateDocument"),
+                 Self::TopLevelHeadParsed => target!("TopLevelHeadParsed"),
+diff --git a/components/script/browsing_context.rs b/components/script/browsing_context.rs
+index 6a8a571..89afebf 100644
+--- a/components/script/browsing_context.rs
++++ b/components/script/browsing_context.rs
+@@ -314,15 +314,15 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+             window.as_global_scope().ancestor_sites(),
+         )
+     });
+-    if let Some(client) =
+-        set_up_service_worker_client(cx, &document, ServiceWorkerClientId::new(), controller)
+-    {
+-        // The document is active already, so this only tells the constellation about the client.
+-        window.send_to_constellation(ScriptToConstellationMessage::ActivateDocument {
+-            service_worker_client: Some(client),
+-            switches_browsing_context_group: false,
+-        });
+-    }
++    let service_worker_client =
++        set_up_service_worker_client(cx, &document, ServiceWorkerClientId::new(), controller);
++    // This document is already active. Opaque and initial documents also need to report their
++    // origin, even when they cannot be service worker clients.
++    window.send_to_constellation(ScriptToConstellationMessage::ActivateDocument {
++        origin: document.origin().immutable().clone(),
++        service_worker_client,
++        switches_browsing_context_group: false,
++    });
+ 
+     // Step 23. Make active document.
+     // Note: already occurred in ScriptThread::create_realm.
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index e20a9ab..ad88879 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2025,6 +2025,10 @@ impl Document {
+     /// TODO: Remove this when we create documents after processing headers
+     pub(crate) fn mark_as_internal(&self) {
+         *self.origin.borrow_mut() = MutableOrigin::new(ImmutableOrigin::new_opaque());
++        self.window()
++            .send_to_constellation(ScriptToConstellationMessage::SetDocumentOrigin(
++                self.origin().immutable().clone(),
++            ));
+         self.window().update_jsprincipals_from_document(self);
+     }
+ 
+diff --git a/components/script/dom/window/dissimilaroriginwindow.rs b/components/script/dom/window/dissimilaroriginwindow.rs
+index 7264367..5bef7a4 100644
+--- a/components/script/dom/window/dissimilaroriginwindow.rs
++++ b/components/script/dom/window/dissimilaroriginwindow.rs
+@@ -249,7 +249,7 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+     fn Opener(&self, cx: &mut JSContext, retval: MutableHandleValue) {
+         self.window_proxy
+-            .opener_of_remote_window(&mut CurrentRealm::assert(cx), retval);
++            .opener(&mut CurrentRealm::assert(cx), retval);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 01e10d1..39bc8e6 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1344,32 +1344,21 @@ impl Window {
+         }
+     }
+ 
+-    /// Whether this window can close `target`, a top-level window in the same event loop. The
+-    /// constellation checks this for other event loops.
+-    /// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+-    fn is_allowed_by_sandboxing_to_close(&self, target: &Window) -> bool {
+-        let source_proxy = self.window_proxy();
+-        let target_proxy = target.window_proxy();
+-        // If source is target, then return true.
+-        if source_proxy == target_proxy {
+-            return true;
+-        }
+-        let params = self.source_snapshot_params();
+-        // If target is an ancestor of source:
+-        if *source_proxy.top() == *target_proxy {
+-            let flag = if params.has_transient_activation {
+-                SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+-            } else {
+-                SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITHOUT_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+-            };
+-            return !params.sandboxing_flags.contains(flag);
+-        }
+-        // If source's sandboxed navigation browsing context flag is set, only the one permitted
+-        // sandboxed navigator can navigate target.
+-        !params
+-            .sandboxing_flags
+-            .contains(SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG) ||
+-            target_proxy.opener_id() == Some(source_proxy.browsing_context_id())
++    /// Use the same familiarity and sandbox checks for local and remote windows. The
++    /// constellation answers from its document metadata without calling back into script.
++    /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
++    fn is_allowed_to_close(&self, target: &Window) -> bool {
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return false;
++        };
++        self.send_to_constellation(
++            ScriptToConstellationMessage::IsAllowedToCloseBrowsingContext(
++                target.window_proxy().browsing_context_id(),
++                self.source_snapshot_params(),
++                sender,
++            ),
++        );
++        receiver.recv().unwrap_or(false)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#definitely-close-a-top-level-traversable>
+@@ -2040,7 +2029,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         if value.is_null() {
+             if let Some(proxy) = self.window_proxy.get() {
+                 proxy.disown();
+-                self.send_to_constellation(ScriptToConstellationMessage::SetOpener(None));
++                if let Some((sender, receiver)) = generic_channel::channel() {
++                    self.send_to_constellation(ScriptToConstellationMessage::DisownOpener(sender));
++                    let _ = receiver.recv();
++                }
+             }
+             return Ok(());
+         }
+@@ -2075,7 +2067,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+             None => return,
+         };
+         // Step 3. If thisTraversable's is closing is true, then return.
+-        if window_proxy.is_closing() {
++        if !self.is_top_level() || window_proxy.is_closing() {
+             return;
+         }
+         // Step 4. If all the following are true: [...]
+@@ -2083,12 +2075,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         //   active browsing context; and
+         // - the incumbent global object's navigable is allowed by sandboxing to navigate
+         //   thisTraversable, given sourceSnapshotParams,
+-        // TODO: Check for a familiar browsing context.
+-        //
+         // Note: The constellation checked this for a script in another event loop.
+         if GlobalScope::incumbent()
+             .and_then(DomRoot::downcast::<Window>)
+-            .is_some_and(|source| !source.is_allowed_by_sandboxing_to_close(self))
++            .is_some_and(|source| !source.is_allowed_to_close(self))
+         {
+             return;
+         }
+@@ -2109,6 +2099,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+ 
+             if is_script_closable {
+                 // Step 6.1. Set thisTraversable's is closing to true.
++                window_proxy.cache_opener_for_close(cx, self);
+                 window_proxy.close();
+ 
+                 // Step 6.2. Queue a task on the DOM manipulation task source to definitely close thisTraversable.
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index 0923894..50dcf2b 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -383,6 +383,7 @@ impl WindowProxy {
+             opener_webview_id: window.webview_id(),
+             opener_pipeline_id: self.currently_active.get().unwrap(),
+             noopener,
++            source_sandboxing_flags: document.active_sandboxing_flag_set(),
+             response_sender,
+         };
+         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
+@@ -495,100 +496,56 @@ impl WindowProxy {
+         self.is_created_by_web_content.get()
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+-    ///
+-    /// This is for a window in another event loop, whose document can set or disown its opener.
+-    pub(crate) fn opener_of_remote_window(
+-        &self,
+-        cx: &mut CurrentRealm,
+-        mut retval: MutableHandleValue,
+-    ) {
+-        let global = GlobalScope::from_current_realm(cx);
+-        let (result_sender, result_receiver) = generic_channel::channel().unwrap();
+-        let _ =
+-            global
+-                .script_to_constellation_chan()
+-                .send(ScriptToConstellationMessage::GetOpener(
+-                    self.browsing_context_id,
+-                    result_sender,
+-                ));
+-        let Some((opener_id, opener_webview_id)) = result_receiver.recv().ok().flatten() else {
+-            return retval.set(NullValue());
+-        };
+-        let opener_proxy = self
+-            .script_window_proxies
+-            .find_window_proxy(opener_id)
+-            .unwrap_or_else(|| {
+-                WindowProxy::new_dissimilar_origin(
+-                    cx,
+-                    &global,
+-                    opener_id,
+-                    opener_webview_id,
+-                    None,
+-                    None,
+-                    CreatorBrowsingContextInfo::from(None, None),
+-                )
+-            });
+-        if opener_proxy.is_browsing_context_discarded() {
+-            return retval.set(NullValue());
+-        }
+-        opener_proxy.to_jsval(cx, retval);
+-    }
+-
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+     pub(crate) fn opener(&self, cx: &mut CurrentRealm, mut retval: MutableHandleValue) {
+-        if self.disowned.get() {
++        if self.is_browsing_context_discarded() || (self.is_closing() && self.disowned.get()) {
+             return retval.set(NullValue());
+         }
+-        let current_global = GlobalScope::from_current_realm(cx);
+-        let opener = match self.document() {
+-            Some(..) => self.opener.get(),
++        let opener_proxy = if self.is_closing() {
+             // The constellation may already have forgotten a window that this event loop closed.
+-            None if self.is_closing() => self.opener.get(),
+-            None => self.opener_in_another_event_loop(),
++            self.opener
++                .get()
++                .and_then(|id| self.script_window_proxies.find_window_proxy(id))
++        } else {
++            // The opener may have been disowned by a previous document in another event loop.
++            self.opener_in_another_event_loop()
++                .map(|(id, webview_id)| self.ensure_opener_proxy(cx, id, webview_id))
+         };
+-        let Some(opener_id) = opener else {
++        let Some(opener_proxy) = opener_proxy else {
+             return retval.set(NullValue());
+         };
+-        let parent_browsing_context = self.parent.as_deref();
+-        let opener_proxy = match self.script_window_proxies.find_window_proxy(opener_id) {
+-            Some(window_proxy) => window_proxy,
+-            None => {
+-                let sender_pipeline_id = self
+-                    .currently_active()
+-                    .or_else(|| Some(GlobalScope::incumbent()?.pipeline_id()))
+-                    .unwrap_or_else(|| current_global.pipeline_id());
+-                match ScriptThread::get_top_level_for_browsing_context(
+-                    self.webview_id(),
+-                    sender_pipeline_id,
+-                    opener_id,
+-                ) {
+-                    Some(opener_top_id) => {
+-                        let creator =
+-                            CreatorBrowsingContextInfo::from(parent_browsing_context, None);
+-                        let opener_proxy = WindowProxy::new_dissimilar_origin(
+-                            cx,
+-                            &current_global,
+-                            opener_id,
+-                            opener_top_id,
+-                            None,
+-                            None,
+-                            creator,
+-                        );
+-                        self.script_window_proxies
+-                            .insert(cx, opener_id, &opener_proxy);
+-                        opener_proxy
+-                    },
+-                    None => return retval.set(NullValue()),
+-                }
+-            },
+-        };
+         if opener_proxy.is_browsing_context_discarded() {
+             return retval.set(NullValue());
+         }
+         opener_proxy.to_jsval(cx, retval);
+     }
+ 
++    /// Register the proxy while its context is still known to the constellation. The WebView
++    /// comes from the same query that checked the target and opener in the requesting group.
++    fn ensure_opener_proxy(
++        &self,
++        cx: &mut CurrentRealm,
++        opener_id: BrowsingContextId,
++        opener_webview_id: WebViewId,
++    ) -> DomRoot<WindowProxy> {
++        if let Some(proxy) = self.script_window_proxies.find_window_proxy(opener_id) {
++            return proxy;
++        }
++        let current_global = GlobalScope::from_current_realm(cx);
++        let creator = CreatorBrowsingContextInfo::from(self.parent.as_deref(), None);
++        let proxy = WindowProxy::new_dissimilar_origin(
++            cx,
++            &current_global,
++            opener_id,
++            opener_webview_id,
++            None,
++            None,
++            creator,
++        );
++        self.script_window_proxies.insert(cx, opener_id, &proxy);
++        proxy
++    }
++
+     /// Close a window whose document is in another event loop, if `close` returns whether that is
+     /// allowed. Its opener stays available to the rest of the calling script.
+     pub(crate) fn close_in_another_event_loop(
+@@ -596,22 +553,41 @@ impl WindowProxy {
+         cx: &mut CurrentRealm,
+         close: impl FnOnce() -> bool,
+     ) {
+-        let opener = self.opener_in_another_event_loop();
+-        // This creates the `WindowProxy` of the opener, if this event loop has none yet.
+-        rooted!(&in(cx) let mut opener_proxy = UndefinedValue());
+-        self.opener(cx, opener_proxy.handle_mut());
++        let opener = self.opener_in_another_event_loop().map(|(id, webview_id)| {
++            self.ensure_opener_proxy(cx, id, webview_id);
++            id
++        });
+         if !close() {
+             return;
+         }
+         if opener.is_some() || self.is_auxiliary() || self.is_created_by_web_content() {
+             self.opener.set(opener);
++            self.disowned.set(opener.is_none());
+             self.close();
+         }
+     }
+ 
+-    /// The browsing context that opened this one, whose active document is in another event loop.
+-    /// This one can have disowned its opener there.
+-    fn opener_in_another_event_loop(&self) -> Option<BrowsingContextId> {
++    /// Keep the current opener for script that finishes after a local close. The stored creation
++    /// opener can be stale after another document disowned it.
++    pub(crate) fn cache_opener_for_close(&self, cx: &mut JSContext, source: &Window) {
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return;
++        };
++        source.send_to_constellation(ScriptToConstellationMessage::GetOpenerOfRemoteWindow(
++            self.browsing_context_id,
++            sender,
++        ));
++        let opener = receiver.recv().ok().flatten().map(|(id, webview_id)| {
++            self.ensure_opener_proxy(&mut CurrentRealm::assert(cx), id, webview_id);
++            id
++        });
++        self.opener.set(opener);
++        self.disowned.set(opener.is_none());
++    }
++
++    /// The current opener and its WebView. Another document of this context may have disowned
++    /// or replaced the opener in another event loop.
++    fn opener_in_another_event_loop(&self) -> Option<(BrowsingContextId, WebViewId)> {
+         let (sender, receiver) = generic_channel::channel()?;
+         GlobalScope::incumbent()?
+             .script_to_constellation_chan()
+@@ -623,6 +599,22 @@ impl WindowProxy {
+         receiver.recv().ok()?
+     }
+ 
++    /// A reused window gets a new opener, but keeps the sandboxed navigator assigned at creation.
++    fn set_opener_from_window_open(&self, source: &Window) {
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return;
++        };
++        source.send_to_constellation(ScriptToConstellationMessage::SetOpenerOfBrowsingContext(
++            self.browsing_context_id,
++            sender,
++        ));
++        if receiver.recv().unwrap_or(false) {
++            self.opener
++                .set(Some(source.window_proxy().browsing_context_id()));
++            self.disowned.set(false);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#window-open-steps>
+     pub(crate) fn open(
+         &self,
+@@ -737,6 +729,9 @@ impl WindowProxy {
+                 let targets_own_tree = ["_self", "_parent", "_top"]
+                     .iter()
+                     .any(|name| non_empty_target.eq_ignore_ascii_case(name));
++                if !noopener && !(targets_own_tree && compat!(compat_own_window_opener_enabled)) {
++                    chosen.set_opener_from_window_open(source_document.window());
++                }
+                 return Ok((!noopener || targets_own_tree).then_some(chosen));
+             },
+         };
+@@ -857,13 +852,7 @@ impl WindowProxy {
+                 !(is_own_or_ancestor && compat!(compat_own_window_opener_enabled)) &&
+                 let Some(target_browsing_context) = target_document.browsing_context()
+             {
+-                target_browsing_context
+-                    .opener
+-                    .set(Some(self.browsing_context_id));
+-                target_browsing_context.disowned.set(false);
+-                target_window.send_to_constellation(ScriptToConstellationMessage::SetOpener(Some(
+-                    self.browsing_context_id,
+-                )));
++                target_browsing_context.set_opener_from_window_open(source_document.window());
+             }
+         }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 647724c..fe8844f 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -5075,6 +5075,7 @@ impl ScriptThread {
+         }
+         script_to_constellation_chan
+             .send(ScriptToConstellationMessage::ActivateDocument {
++                origin: document.origin().immutable().clone(),
+                 service_worker_client,
+                 switches_browsing_context_group,
+             })
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 5833955..c82012f 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1071,6 +1071,8 @@ pub struct AuxiliaryWebViewCreationRequest {
+     pub opener_pipeline_id: PipelineId,
+     /// Whether the new browsing context has no opener, and a browsing context group of its own.
+     pub noopener: bool,
++    /// The sandboxing flags of the document creating the popup, before any escape from sandboxing.
++    pub source_sandboxing_flags: SandboxingFlagSet,
+     /// Sender for the constellation’s response to our request.
+     pub response_sender: GenericSender<Option<AuxiliaryWebViewCreationResponse>>,
+ }
+@@ -1394,15 +1396,6 @@ pub enum ScriptToConstellationMessage {
+     },
+     /// Get the top-level browsing context info for a given browsing context.
+     GetTopForBrowsingContext(BrowsingContextId, GenericSender<Option<WebViewId>>),
+-    /// Set the opener of the browsing context of the sender, or disown it.
+-    /// <https://html.spec.whatwg.org/multipage/#opener-browsing-context>
+-    SetOpener(Option<BrowsingContextId>),
+-    /// Get the opener of a browsing context whose document is in another event loop, and the
+-    /// webview of the opener.
+-    GetOpener(
+-        BrowsingContextId,
+-        GenericSender<Option<(BrowsingContextId, WebViewId)>>,
+-    ),
+     /// Whether the browsing context group of the sender has more than one top-level browsing
+     /// context.
+     HasOtherBrowsingContextsInGroup(GenericSender<bool>),
+@@ -1462,9 +1455,19 @@ pub enum ScriptToConstellationMessage {
+     ///
+     /// The reply is whether the source document is allowed to navigate it.
+     CloseRemoteBrowsingContext(BrowsingContextId, SourceSnapshotParams, GenericSender<bool>),
+-    /// Get the opener of a browsing context whose active document is in another event loop.
++    /// Check the same authorization for a window in the caller's event loop, without queuing close.
++    IsAllowedToCloseBrowsingContext(BrowsingContextId, SourceSnapshotParams, GenericSender<bool>),
++    /// Disown the sending document's opener. Acknowledge before another event loop observes it.
++    DisownOpener(GenericSender<()>),
++    /// Update a reused window's opener without changing its permitted sandboxed navigator.
++    SetOpenerOfBrowsingContext(BrowsingContextId, GenericSender<bool>),
++    /// Get the current opener and its WebView, for either a local or a remote context.
++    /// Both contexts must be in the requesting document's recorded browsing context group.
+     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
+-    GetOpenerOfRemoteWindow(BrowsingContextId, GenericSender<Option<BrowsingContextId>>),
++    GetOpenerOfRemoteWindow(
++        BrowsingContextId,
++        GenericSender<Option<(BrowsingContextId, WebViewId)>>,
++    ),
+     /// Abort loading after sending a LoadUrl message.
+     AbortLoadUrl,
+     /// Stop the navigations of the browsing context to other documents, except for those of a
+@@ -1543,8 +1546,12 @@ pub enum ScriptToConstellationMessage {
+     /// Notifies the constellation that the document of the sending pipeline is no longer the initial
+     /// `about:blank` document.
+     ClearIsInitialAboutBlank,
++    /// Update a document whose origin changed after creation, without activating it again.
++    SetDocumentOrigin(ImmutableOrigin),
+     /// Mark a new document as active
+     ActivateDocument {
++        /// The document's actual origin after applying its response and creation sandboxing flags.
++        origin: ImmutableOrigin,
+         /// Which service worker client the document is. There is none if it cannot use service
+         /// workers.
+         service_worker_client: Option<ServiceWorkerClient>,

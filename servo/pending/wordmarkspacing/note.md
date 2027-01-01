@@ -1,0 +1,1 @@
+**Keep a combining mark attached to its word separator.** Word spacing went on the space glyph even when its grapheme continued. Apply it along with letter spacing to the last glyph of the grapheme in visual order. Drop when upstream handles [word spacing](https://drafts.csswg.org/css-text-3/#word-spacing-property) on these clusters.

@@ -1,0 +1,5 @@
+**Preserve unknown CSP event-handler positions.** An event attribute's default compilation line is not a known source position. Pass an absent position to CSP reporting when installing the attribute, while retaining the scripted caller's URL, line and column whenever one exists. Parsed script/style positions and handler compilation stay unchanged. This fixes the two markup-handler line-number tests that already failed on the unpatched pin; it is a reporting-conformance change, not an additional security finding. Drop when upstream reports these unknown positions correctly.
+
+This pending patch applies independently after `unchangedtransitions`. When composing this with the separate inert-handler candidate, every `ScriptAttribute` check, including the deferred/adopted path, must pass `None` for the fallback position; handler compilation lines remain unchanged. That compatibility adjustment does not change its policy-check timing.
+
+Validation and exact source identities are recorded in `servo/results/csp-handler-positions/README.md`. This patch is not in the active series, so its measurements do not replace active dashboard totals or close a security finding.

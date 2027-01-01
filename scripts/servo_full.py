@@ -30,6 +30,11 @@ def record(stage, paths, directory=FULL):
     if not history and stage != "base":
         raise ValueError("Record the base run first")
     current, host = read(paths, stage)
+    # Full history traditionally omits the default settings. Normalize only
+    # after checking all six shard reports against each other.
+    for key in ("isolated", "multiprocess"):
+        if host.get(key) is False:
+            del host[key]
     check_inventory(current)
     entry = {"stage": stage}
     if history:
@@ -90,6 +95,10 @@ def compare(stages, directory, process_mode=None):
     pages = set()
     if any(again):
         first, second, host = shards(again, stages, process_mode, isolated=bool(process_mode))
+        # The two repeats must match each other, but deliberately restart per URL.
+        if process_mode:
+            host.pop("isolated")
+            platform.pop("isolated", None)
         if host != platform:
             raise ValueError("Repeats on another platform")
         pages = set(first)

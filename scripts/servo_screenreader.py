@@ -11,6 +11,7 @@ Needs Xvfb, openbox, dbus-run-session, at-spi2-core and the Atspi bindings
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import hashlib
 from html.parser import HTMLParser
 import json
 import os
@@ -325,6 +326,7 @@ def main():
     parser.add_argument("--pref", action="append", default=None,
                         help="Servo preferences, by default accessibility_enabled=true. "
                              "An empty value measures Servo as it ships")
+    parser.add_argument("--stage", help="patch name for a saved series or series-default run")
     parser.add_argument("--label", help="name of the run in the saved file")
     parser.add_argument("--out", type=Path, default=ROOT / ".runs/screenreader")
     parser.add_argument("--jobs", type=int, default=3, help="browsers open at once")
@@ -340,7 +342,16 @@ def main():
     prefs = [] if kind == "chrome" else ["accessibility_enabled=true"] if args.pref is None \
         else [pref for pref in args.pref if pref]
     name = args.label or kind
+    series = args.save and name in ("series", "series-default")
+    if series:
+        pins = json.loads((ROOT / "servo/pins.json").read_text())
+        if kind != "servo" or args.stage not in {patch["name"] for patch in pins["patches"]}:
+            parser.error("saving a series result needs --servo and its --stage")
+        with open(binary, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
     run = measure(kind, str(Path(binary).absolute()), prefs, args.out / name, args.jobs)
+    if series:
+        run.update(stage=args.stage, platform=f"{os.uname().sysname} {os.uname().machine}", sha256=digest)
     for stem, failed in run["failed"].items():
         for row, got in failed.items():
             print(f"{stem}: {row}: {got!r}")

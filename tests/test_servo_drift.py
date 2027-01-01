@@ -165,6 +165,47 @@ class CrateTargetsTests(unittest.TestCase):
                     crate_revision(crate)
 
 
+class PinWatchTests(unittest.TestCase):
+    def test_metadata_keeps_pending_and_active_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            for name in ("one", "two"):
+                entry = data / "pending" / name
+                entry.mkdir(parents=True)
+                (entry / "servo.patch").write_bytes(b"diff --git a/src/a b/src/a\n")
+            (entry / "stylo.patch").write_bytes(b"diff --git a/src/b b/src/b\n")
+            (entry / "taffy.patch").write_bytes(b"diff --git a/src/c b/src/c\n")
+            (data / "harness").mkdir()
+            (data / "harness/h2flow.json").write_text(json.dumps({"wpt": "a" * 40}))
+            (data / "mozjs-library.json").write_text(json.dumps({"tree": "b" * 40, "system": "test"}))
+            crate = locked_crate("mozjs")
+            lock = crate.header() + crate.source()
+            with patch.object(servo_drift, "DATA", data), patch("servo_releases.tags",
+                    return_value={"v0.9.9", "v0.10.0", "v1.0.0-rc1", "nightly"}):
+                watch = servo_drift.pin_watch(lock, {"servo": {"src/a": "M"}, "stylo": {}})
+        self.assertEqual(watch["release"], "v0.10.0")
+        self.assertEqual(watch["pending_overlap"], {"servo": {"src/a": ["one", "two"]}})
+        self.assertEqual(watch["pending_unexamined"], {"taffy": ["two"]})
+        self.assertTrue(watch["crates"]["mozjs"]["exact_in_upstream_lock"])
+        self.assertFalse(watch["crates"]["taffy"]["exact_in_upstream_lock"])
+        report = {"pin_watch": watch, "toolchain": ["1.0", "1.1"], "upstream": {"servo": "e" * 40},
+                  "pins": {"wpt": "d" * 40}}
+        lines = "\n".join(servo_drift.render_watch(report))
+        for expected in ("v0.10.0", "one, two", "No path comparison for taffy",
+                         "No new browser results", "differs from", "mozjs_sys", "1.1"):
+            self.assertIn(expected, lines)
+
+    def test_lock_identity_and_local_build_inputs(self):
+        crate = locked_crate("mozjs")
+        for version in (crate._replace(checksum="0" * 64), crate._replace(version="0.0.0")):
+            with patch("servo_releases.tags", return_value=set()):
+                watch = servo_drift.pin_watch(version.header() + version.source(), {})
+            self.assertFalse(watch["crates"]["mozjs"]["exact_in_upstream_lock"])
+            self.assertIsNone(watch["release"])
+            self.assertEqual(watch["crates"]["mozjs"]["revision"], servo_drift.PINS["mozjs"])
+            self.assertEqual(watch["inventory_sha256"], servo_drift.PINS["inventory_sha256"])
+
+
 class DriftTests(Fixture):
     def test_series_on_its_own_pins_is_unchanged(self):
         results = self.replay(self.pins)
@@ -175,7 +216,7 @@ class DriftTests(Fixture):
             self.assertEqual((self.series / file).read_bytes(), raw)
         self.assertFalse((self.series / "conflict").exists())
 
-    def test_patched_crate_moves_with_the_target(self):
+    def add_taffy(self):
         source = self.sources / "taffy"
         source.mkdir()
         git(source, "init", "-q")
@@ -190,6 +231,50 @@ class DriftTests(Fixture):
         commit(source, "both")
         for stage in stages[2:]:
             stage["trees"]["taffy"] = git(source, "rev-parse", "HEAD^{tree}")
+
+    def test_resolution_for_a_crate_still_on_the_same_pin(self):
+        self.add_taffy()
+        self.pins["wpt"] = self.pins["stylo"]
+        fetch(self.directory / "wpt", self.sources / "stylo", self.pins["wpt"])
+        (self.directory / "patches").mkdir()
+        for name, raw in self.patches.items():
+            (self.directory / name).write_bytes(raw)
+        resolved = self.directory / "resolved"
+        resolved.mkdir()
+        source = self.sources / "taffy"
+        fetch(self.directory / "taffy", source, self.pins["taffy"])
+        git(source, "checkout", "-q", "--detach", self.pins["taffy"])
+        write(source, {"lib": edited(6, "fixed")})
+        expected = git(source, "write-tree")
+        replacement = git(source, "diff", "--cached", "--full-index").encode() + b"\n"
+        crate = CRATES["taffy"]
+        lock = crate.header() + crate.source()
+        files = servo_drift.patched_files(self.pins, self.patches.__getitem__)
+
+        def survey(moved=None):
+            with patch.multiple(servo_drift, PINS=self.pins, DATA=self.directory,
+                                upstream_lock=lambda *_: (lock, self.head["stylo"], moved or {}),
+                                patched_files=lambda: files, reference=lambda: ({}, {}), pairs=lambda _: []):
+                revisions = {**self.head, "wpt": self.pins["wpt"]}
+                return servo_drift.survey(self.directory, revisions, resolved)[0]
+
+        self.assertNotIn("taffy", survey()["upstream"])
+        (resolved / "both-taffy.patch").write_bytes(replacement)
+        report = survey()
+        self.assertIn({"position": 3, "name": "both", "result": "resolved"}, report["stages"])
+        self.assertEqual(report["upstream"]["taffy"], self.pins["taffy"])
+        pins = json.loads((self.series / "pins.json").read_text())
+        self.assertNotIn("crates", pins)
+        self.assertEqual(pins["patches"][2]["trees"]["taffy"], expected)
+        self.assertIn(b"+fixed", (self.series / "patches/both-taffy.patch").read_bytes())
+        self.assertEqual(survey({"taffy": ["0.18.0"]})["series"]["stages"], 2)
+        lock = b""
+        with self.assertRaisesRegex(ValueError, "does not lock taffy"):
+            survey()
+
+    def test_patched_crate_moves_with_the_target(self):
+        self.add_taffy()
+        source = self.sources / "taffy"
         git(source, "checkout", "-q", "-b", "upstream", self.pins["taffy"])
         write(source, {"lib": edited(4, "theirs")})
         self.head["taffy"] = commit(source, "upstream")

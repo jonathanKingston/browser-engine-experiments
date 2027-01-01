@@ -208,6 +208,11 @@ class FullRunTests(unittest.TestCase):
                 self.write(f"{stage}-{page + 1}", stage, {page: ("OK", status)}, **setup)
             self.write(stage + "-2-again", stage, {1: ("OK", "PASS")}, isolated=True, **setup)
         compare(stages, self.folder, "single-process")
+        for path in self.folder.glob("*-[1-6].json"):
+            report = json.loads(path.read_text())
+            report["run_info"].update(isolated=False, multiprocess=False)
+            path.write_text(json.dumps(report))
+        compare(stages, self.folder, "single-process")
         with self.assertRaisesRegex(ValueError, "process-per-site"):
             compare(stages, self.folder, "process-per-site")
         self.write("base-2-again", "base", {1: ("OK", "PASS")}, **single)

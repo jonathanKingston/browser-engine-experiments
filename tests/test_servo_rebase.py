@@ -88,6 +88,17 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(self.validate.call_count, 1)
         self.assertEqual(self.upstream.call_count, 1)
 
+    def test_a_broken_baseline_stops_before_validation_and_publication(self):
+        self.resolve.side_effect = ValueError("check fails before fix")
+        with self.assertRaisesRegex(ValueError, "check fails before fix"):
+            nightly.run(self.out, True)
+        self.validate.assert_not_called()
+        self.github.assert_not_called()
+        state = json.loads((self.out / "target.json").read_text())
+        self.assertEqual(state["servo"], self.new)
+        self.assertNotIn("commit", state)
+        self.assertEqual(git(self.remote, "branch", "--list", "rebase/*"), "")
+
     def test_failed_validation_resumes_on_same_target_without_publishing(self):
         self.validate.side_effect = ValueError("lost passes")
         with self.assertRaisesRegex(ValueError, "lost passes"):

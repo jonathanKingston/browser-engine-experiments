@@ -24,9 +24,13 @@ from servo_benchmarks import SOURCES
 from setup import ROOT
 
 # Servo is killed after a run, so its counters go to a file as they count. On Linux that needs
-# relocated counters, and nowhere does it work with the values that LLVM records for calls and copies.
+# relocated counters. On a Mac the file is mapped over the counters, so their sections have to start
+# on a page. Clang tells the linker so, and rustc doesn't. Nowhere does it work with the values that
+# LLVM records for calls and copies.
 CONTINUOUS = ["-Cllvm-args=-disable-vp=true",
-              *(["-Cllvm-args=-runtime-counter-relocation"] if sys.platform == "linux" else [])]
+              *(["-Cllvm-args=-runtime-counter-relocation"] if sys.platform == "linux" else []),
+              *([f"-Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_{section},0x4000"
+                 for section in ("cnts", "bits", "data")] if sys.platform == "darwin" else [])]
 
 
 def profdata(engine):

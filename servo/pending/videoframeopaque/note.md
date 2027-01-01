@@ -1,0 +1,1 @@
+**Try opaque fourth bytes for default RGBX and BGRX copies.** Set the unused byte to 255 only in copied pixels, preserving padding and real alpha. Revisit this choice when [the WebCodecs copy question](https://github.com/w3c/webcodecs/issues/971) is settled.

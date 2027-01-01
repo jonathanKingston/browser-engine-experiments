@@ -1,0 +1,768 @@
+Subject: [PATCH] servo: Show the last drawing of a changed SVG until the next is ready
+
+diff --git a/components/layout/foreign_object.rs b/components/layout/foreign_object.rs
+index 0c7f98f85880372180ddbb14c85a8ac3931b1141..73b2725f64b33d0e880f064fe9dd09adf27c5c48 100644
+--- a/components/layout/foreign_object.rs
++++ b/components/layout/foreign_object.rs
+@@ -12,7 +12,6 @@ use app_units::Au;
+ use kurbo::{Affine, Rect};
+ use layout_api::{LayoutElement, LayoutNode, SVGViewBox};
+ use malloc_size_of_derive::MallocSizeOf;
+-use net_traits::image_cache::VectorImage;
+ use script::layout_dom::{ServoLayoutNode, svg_style_matrix};
+ use servo_arc::Arc as ServoArc;
+ use style::Zero;
+@@ -44,7 +43,7 @@ use crate::fragment_tree::{
+ use crate::geom::{LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize};
+ use crate::layout_box_base::LayoutBoxBase;
+ use crate::positioned::PositioningContext;
+-use crate::replaced::{svg_image, svg_image_key};
++use crate::replaced::{SVGImage, svg_image, svg_image_key};
+ use crate::sizing::{LazySize, SizeConstraint};
+ use crate::style_ext::{ComputedValuesExt, DisplayInside};
+ 
+@@ -62,7 +61,7 @@ struct ForeignObject {
+ 
+ #[derive(Debug, MallocSizeOf)]
+ struct ImageLayer {
+-    image: VectorImage,
++    image: SVGImage,
+     #[ignore_malloc_size_of = "Mostly shared with the default style"]
+     style: ServoArc<ComputedValues>,
+ }
+@@ -95,7 +94,11 @@ impl ForeignObjects {
+         };
+         result.collect(context, svg, &mut Vec::new(), propagated_data);
+         for layer in svg.svg_data().into_iter().flat_map(|data| data.layers) {
+-            let Some(image) = svg_image(context, svg.opaque(), layer.url, layer.svg_id) else {
++            let image = match layer.url {
++                Some(url) => svg_image(context, svg.opaque(), url, layer.svg_id),
++                None => Some(SVGImage::Pending(layer.svg_id)),
++            };
++            let Some(image) = image else {
+                 continue;
+             };
+             let stylist = context.style_context.stylist;
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 32c52aa9b3d0527f415853f0223a56ae7a4167b6..0accfe068a6b80015f390a0b8566f9bf16099d11 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -3697,6 +3697,7 @@ impl LayoutThread {
+         }
+         self.update_images(color_glyph_images.remove_unused());
+         scaled_vector_images.remove_unused(&*image_resolver.image_cache);
++        image_resolver.image_cache.remove_replaced_svg_drawings();
+ 
+         let (keys, instance_keys) = self
+             .font_context
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index d9c46cf296cc4ea608d155d11e5abbb754627f2d..9ecb6b039fe239f5e669c8c45910f066f124b85f 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -41,7 +41,7 @@ use web_atoms::{local_name, ns};
+ use webrender_api::ImageKey;
+ 
+ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+-use crate::context::{ImageResolver, LayoutContext, LayoutImageCacheResult};
++use crate::context::{ImageResolver, LayoutContext, LayoutImageCacheResult, ResolveImageError};
+ use crate::dom::NodeExt;
+ use crate::fragment_tree::{
+     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
+@@ -279,7 +279,7 @@ pub(crate) enum ReplacedContentKind {
+     Video(VideoInfo),
+     SVGElement {
+         is_object_root: bool,
+-        vector_image: Option<VectorImage>,
++        vector_image: Option<SVGImage>,
+         #[conditional_malloc_size_of]
+         images: Arc<Vec<SVGElementImage>>,
+         serialized_viewport: Option<(f32, f32)>,
+@@ -292,34 +292,76 @@ pub(crate) enum ReplacedContentKind {
+     },
+ }
+ 
++/// The image for an `svg` element.
++#[derive(Debug, MallocSizeOf)]
++pub(crate) enum SVGImage {
++    Loaded(VectorImage),
++    /// The image is not ready, so show the last drawing for this ID.
++    Pending(Uuid),
++}
++
+ /// Load the image for an `svg` element from its serialized source.
+ pub(crate) fn svg_image(
+     context: &LayoutContext,
+     node: OpaqueNode,
+     url: ServoUrl,
+     svg_id: Uuid,
+-) -> Option<VectorImage> {
+-    let image = context
+-        .image_resolver
+-        .get_cached_image_for_url(
+-            node,
+-            url,
+-            ImageCacheRequest::Image(None),
+-            LayoutImageDestination::BoxTreeConstruction,
+-            InternalRequest::Yes,
+-        )
+-        .ok()?;
++) -> Option<SVGImage> {
++    let image = context.image_resolver.get_cached_image_for_url(
++        node,
++        url,
++        ImageCacheRequest::Image(None),
++        LayoutImageDestination::BoxTreeConstruction,
++        InternalRequest::Yes,
++    );
+     match image {
+-        Image::Vector(mut vector_image) => {
++        Ok(Image::Vector(mut vector_image)) => {
+             vector_image.svg_id = Some(svg_id);
+-            Some(vector_image)
++            Some(SVGImage::Loaded(vector_image))
++        },
++        Ok(_) => unreachable!("SVG element can't contain a raster image."),
++        Err(ResolveImageError::ImagePending | ResolveImageError::OnlyMetadata) => {
++            Some(SVGImage::Pending(svg_id))
+         },
+-        _ => unreachable!("SVG element can't contain a raster image."),
++        Err(_) => None,
+     }
+ }
+ 
+-/// Draw the image for an `svg` element with this content box size.
++/// Draw the image for an `svg` element with this content box size. Until that is finished, this
++/// returns the last drawing, so that the element does not disappear when a script changes it.
+ pub(crate) fn svg_image_key(
++    layout_context: &LayoutContext,
++    style: &ComputedValues,
++    image: &SVGImage,
++    node: OpaqueNode,
++    size: PhysicalSize<Au>,
++    overflow: AxesOverflow,
++) -> Option<(ImageKey, VectorImageDrawing)> {
++    let svg_id = match image {
++        SVGImage::Loaded(image) => {
++            let drawn = draw_svg_image(layout_context, style, image, node, size, overflow);
++            if drawn.is_some() {
++                return drawn;
++            }
++            image.svg_id?
++        },
++        SVGImage::Pending(svg_id) => *svg_id,
++    };
++    let drawing = layout_context
++        .image_resolver
++        .image_cache
++        .last_svg_drawing(&svg_id)?;
++    Some((
++        drawing.key,
++        VectorImageDrawing {
++            id: drawing.image_id,
++            svg_id: Some(svg_id),
++            size: drawing.size,
++        },
++    ))
++}
++
++fn draw_svg_image(
+     layout_context: &LayoutContext,
+     style: &ComputedValues,
+     image: &VectorImage,
+@@ -577,23 +619,22 @@ impl ReplacedContents {
+         )
+         .into();
+ 
+-        let svg_source = match svg_data.source {
++        let vector_image = match svg_data.source {
+             None => {
+                 // The SVGSVGElement is not yet serialized, so we add it to a list
+                 // and hand it over to script to peform the serialization.
+                 context
+                     .image_resolver
+                     .queue_svg_element_for_serialization(node.opaque());
+-                None
++                Some(SVGImage::Pending(svg_data.svg_id))
+             },
+             // If `svg_source_result` is `Err()`, it means that the previous attempt
+             // had errored, then don't attempt to serialize again.
+-            Some(svg_source_result) => svg_source_result.ok(),
++            Some(svg_source_result) => svg_source_result
++                .ok()
++                .and_then(|url| svg_image(context, node.opaque(), url, svg_data.svg_id)),
+         };
+ 
+-        let vector_image =
+-            svg_source.and_then(|url| svg_image(context, node.opaque(), url, svg_data.svg_id));
+-
+         (
+             ReplacedContentKind::SVGElement {
+                 is_object_root: svg_data.is_object_root,
+@@ -1106,7 +1147,11 @@ impl ReplacedContents {
+                 let Some(vector_image) = vector_image else {
+                     return vec![];
+                 };
+-                let is_empty_svg_element = !vector_image.metadata.has_content;
++                // An older drawing is not new content.
++                let is_empty_svg_element = match vector_image {
++                    SVGImage::Loaded(image) => !image.metadata.has_content,
++                    SVGImage::Pending(_) => true,
++                };
+                 // Like in other browsers, an SVG document is always cut off at the edges of its
+                 // root element.
+                 let flags = self.base_fragment_info.flags;
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 4fea232a8cea243c4b3ee1971b1a7a14e66cb28b..84ee7dc6eaeeb0b5dfcd8485475388eb1e8e1697 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -21,8 +21,8 @@ use net_traits::image_cache::{
+     FontResolver, ForeignObjectPainter, Image, ImageCache, ImageCacheFactory, ImageCacheRequest,
+     ImageCacheResponseCallback, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
+     ImageOrMetadataAvailable, ImageResponse, PendingImageId, RasterizationCompleteResponse,
+-    RasterizationOutsets, RasterizationResult, RasterizationSize, VectorImage, VectorImageMetadata,
+-    VectorImageView,
++    RasterizationOutsets, RasterizationResult, RasterizationSize, SVGDrawing, VectorImage,
++    VectorImageMetadata, VectorImageView,
+ };
+ use net_traits::request::CorsSettings;
+ use net_traits::{FetchResponseMsg, Metadata, NetworkError};
+@@ -1168,7 +1168,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+                 key_cache: KeyCache::new(),
+                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+             })),
+-            svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
++            svg_image_uses: Default::default(),
+             broken_image_icon_data: self.broken_image_icon_data.clone(),
+             thread_pool: self.thread_pool.clone(),
+             usvg_options: Arc::new(opt),
+@@ -1179,11 +1179,52 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
+     }
+ }
+ 
++/// Which images the SVG elements use.
++#[derive(Default, MallocSizeOf)]
++struct SVGImageUses {
++    /// The image for the current content of each element, and the size of its last finished
++    /// drawing.
++    current: FxHashMap<Uuid, (PendingImageId, Option<RasterizationSize>)>,
++    /// The last finished drawing of older content, for an element without a newer one.
++    outdated: FxHashMap<Uuid, (PendingImageId, RasterizationSize)>,
++    /// The images from `outdated` that the last display list can still show.
++    replaced: Vec<PendingImageId>,
++}
++
++impl SVGImageUses {
++    fn contains(&self, image_id: PendingImageId) -> bool {
++        self.current.values().any(|(id, _)| *id == image_id) ||
++            self.outdated.values().any(|(id, _)| *id == image_id) ||
++            self.replaced.contains(&image_id)
++    }
++
++    fn is_outdated(&self, svg_id: &Uuid, image_id: PendingImageId) -> bool {
++        self.outdated
++            .get(svg_id)
++            .is_some_and(|(id, _)| *id == image_id)
++    }
++
++    /// Note that a drawing for the current content of an element is finished, or that there
++    /// cannot be one, which `None` means.
++    fn set_drawing(&mut self, svg_id: &Uuid, size: Option<RasterizationSize>) {
++        if let Some((_, drawn_size)) = self.current.get_mut(svg_id) {
++            *drawn_size = size;
++        }
++        self.replace_outdated(svg_id);
++    }
++
++    fn replace_outdated(&mut self, svg_id: &Uuid) {
++        if let Some((image_id, _)) = self.outdated.remove(svg_id) {
++            self.replaced.push(image_id);
++        }
++    }
++}
++
+ pub struct ImageCacheImpl {
+     /// Per-[`ImageCache`] data.
+     store: Arc<Mutex<ImageCacheStore>>,
+-    /// Maps an SVGElement uuid to a pending image id in the store
+-    svg_id_image_id_map: Arc<Mutex<FxHashMap<Uuid, PendingImageId>>>,
++    /// Maps an SVGElement uuid to the pending image ids in the store that it uses
++    svg_image_uses: Arc<Mutex<SVGImageUses>>,
+     /// The data to use for the broken image icon used when images cannot load.
+     broken_image_icon_data: Arc<ResourceBytes>,
+     /// Thread pool for image decoding. This is shared with other [`ImageCache`]s in the
+@@ -1205,7 +1246,7 @@ impl ImageCache for ImageCacheImpl {
+         let store_size = self.store.lock().size_of(ops);
+         let fontdb_size = self.usvg_options.conditional_size_of(ops);
+         let broken_image_size = self.broken_image_icon_data.conditional_size_of(ops);
+-        let svg_id_map = self.svg_id_image_id_map.conditional_size_of(ops);
++        let svg_id_map = self.svg_image_uses.conditional_size_of(ops);
+         let svg_font_resolver = self.usvg_font_resolver.size_of(ops);
+         vec![
+             Report {
+@@ -1396,15 +1437,31 @@ impl ImageCache for ImageCacheImpl {
+         requested_size: RasterizationSize,
+         svg_id: Option<Uuid>,
+     ) -> RasterizationResult {
++        let invalid = || {
++            if let Some(svg_id) = svg_id {
++                self.svg_image_uses.lock().set_drawing(&svg_id, None);
++            }
++            RasterizationResult::InvalidSvgParameters
++        };
+         let mut store = self.store.lock();
+         let Some(mut vector_image) = store.vector_images.get(&image_id).cloned() else {
+             warn!("Unknown image id {image_id:?} requested for rasterization");
+-            return RasterizationResult::InvalidSvgParameters;
++            return invalid();
+         };
+ 
+         // Elements with the same source share an image, so remember every one that uses it.
+-        let old_mapped_image_id =
+-            svg_id.and_then(|svg_id| self.svg_id_image_id_map.lock().insert(svg_id, image_id));
++        let old_mapped_image_id = svg_id.and_then(|svg_id| {
++            let mut uses = self.svg_image_uses.lock();
++            // A display list can draw the outdated image in another size.
++            if uses.is_outdated(&svg_id, image_id) {
++                return None;
++            }
++            match uses.current.get(&svg_id) {
++                Some((current_id, _)) if *current_id == image_id => None,
++                _ => uses.current.insert(svg_id, (image_id, None)),
++            }
++            .map(|(old_id, _)| old_id)
++        });
+         if let Some(old_mapped_image_id) = old_mapped_image_id &&
+             old_mapped_image_id != image_id &&
+             !self.svg_image_is_used(old_mapped_image_id)
+@@ -1426,6 +1483,14 @@ impl ImageCache for ImageCacheImpl {
+             .entry((image_id, requested_size))
+             .or_default();
+         if let Some(result) = entry.result.as_ref() {
++            if let Some(svg_id) = svg_id &&
++                !requested_size.for_transform
++            {
++                let mut uses = self.svg_image_uses.lock();
++                if !uses.is_outdated(&svg_id, image_id) {
++                    uses.set_drawing(&svg_id, Some(requested_size));
++                }
++            }
+             return RasterizationResult::Image(result.clone());
+         }
+ 
+@@ -1455,12 +1520,12 @@ impl ImageCache for ImageCacheImpl {
+                 "Asked for requested size {:?} which has zero size, and natural size {:?} has zero dimension. Not returning image",
+                 requested_size, natural_size
+             );
+-            return RasterizationResult::InvalidSvgParameters;
++            return invalid();
+         };
+ 
+         if natural_tinyskia_size.is_none() {
+             debug!("SVG natural size has zero dimension. Not returning image");
+-            return RasterizationResult::InvalidSvgParameters;
++            return invalid();
+         }
+ 
+         if store
+@@ -1613,36 +1678,46 @@ impl ImageCache for ImageCacheImpl {
+         }
+     }
+ 
+-    fn evict_rasterized_image(&self, svg_id: &Uuid) {
+-        let mut cancelled = Vec::new();
++    fn evict_rasterized_image(&self, svg_id: &Uuid, keep_drawing: bool) {
++        let mut unused = Vec::new();
+         {
+-            let mut store = self.store.lock();
+-            let Some(image_id) = self.svg_id_image_id_map.lock().remove(svg_id) else {
+-                return;
+-            };
+-            if self.svg_image_is_used(image_id) {
+-                return;
++            let mut uses = self.svg_image_uses.lock();
++            match uses.current.remove(svg_id) {
++                Some((image_id, Some(size))) if keep_drawing => {
++                    let older = uses.outdated.insert(*svg_id, (image_id, size));
++                    unused.extend(older.map(|(image_id, _)| image_id));
++                },
++                Some((image_id, _)) => unused.push(image_id),
++                None => {},
+             }
+-            store.pending_loads.remove(&image_id);
+-            store.vector_images.remove(&image_id);
+-            let sizes = store
+-                .rasterized_vector_images
+-                .keys()
+-                .filter_map(|(id, size)| (*id == image_id).then_some(*size))
+-                .collect::<Vec<_>>();
+-            for size in sizes {
+-                if let Some(task) = store.remove_rasterized_vector_image(&image_id, &size) &&
+-                    !task.listeners.is_empty()
+-                {
+-                    cancelled.push((image_id, size, task));
+-                }
++            if !keep_drawing {
++                unused.extend(uses.outdated.remove(svg_id).map(|(image_id, _)| image_id));
+             }
+         }
++        for image_id in unused {
++            self.remove_unused_svg_image(image_id);
++        }
++    }
+ 
+-        // Completion only releases the window's wait for this key. It never
+-        // supplies stale pixels. Invoke callbacks outside the cache locks.
+-        for (image_id, size, mut task) in cancelled {
+-            task.notify_listeners(image_id, size);
++    fn last_svg_drawing(&self, svg_id: &Uuid) -> Option<SVGDrawing> {
++        let store = self.store.lock();
++        let uses = self.svg_image_uses.lock();
++        let (image_id, size) = match uses.current.get(svg_id) {
++            Some((image_id, Some(size))) => (*image_id, *size),
++            _ => *uses.outdated.get(svg_id)?,
++        };
++        let task = store.rasterized_vector_images.get(&(image_id, size))?;
++        Some(SVGDrawing {
++            image_id,
++            size,
++            key: task.result.as_ref()?.id?,
++        })
++    }
++
++    fn remove_replaced_svg_drawings(&self) {
++        let replaced = std::mem::take(&mut self.svg_image_uses.lock().replaced);
++        for image_id in replaced {
++            self.remove_unused_svg_image(image_id);
+         }
+     }
+ 
+@@ -1808,7 +1883,7 @@ impl ImageCache for ImageCacheImpl {
+ 
+     fn clear(&self) {
+         self.store.lock().clear();
+-        *self.svg_id_image_id_map.lock() = Default::default();
++        *self.svg_image_uses.lock() = Default::default();
+     }
+ 
+     fn draw_vector_image(
+@@ -2021,10 +2096,39 @@ impl Drop for ImageCacheStore {
+ impl ImageCacheImpl {
+     /// Whether any SVG element still uses this image.
+     fn svg_image_is_used(&self, image_id: PendingImageId) -> bool {
+-        self.svg_id_image_id_map
+-            .lock()
+-            .values()
+-            .any(|used_id| *used_id == image_id)
++        self.svg_image_uses.lock().contains(image_id)
++    }
++
++    /// Remove an image of an SVG element with all of its drawings, unless an element still uses
++    /// it.
++    fn remove_unused_svg_image(&self, image_id: PendingImageId) {
++        let mut cancelled = Vec::new();
++        {
++            let mut store = self.store.lock();
++            if self.svg_image_is_used(image_id) {
++                return;
++            }
++            store.pending_loads.remove(&image_id);
++            store.vector_images.remove(&image_id);
++            let sizes = store
++                .rasterized_vector_images
++                .keys()
++                .filter_map(|(id, size)| (*id == image_id).then_some(*size))
++                .collect::<Vec<_>>();
++            for size in sizes {
++                if let Some(task) = store.remove_rasterized_vector_image(&image_id, &size) &&
++                    !task.listeners.is_empty()
++                {
++                    cancelled.push((image_id, size, task));
++                }
++            }
++        }
++
++        // Completion only releases the window's wait for this key. It never
++        // supplies stale pixels. Invoke callbacks outside the cache locks.
++        for (image_id, size, mut task) in cancelled {
++            task.notify_listeners(image_id, size);
++        }
+     }
+ 
+     /// Require self.store.lock() before calling.
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index f01ac90ac39a4bb99ddfcb2dc6fcac0faad2326d..dc8f2193c9a4f198366260bcd5196d410a875f28 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -803,6 +803,10 @@ fn test_rasterization_listener() {
+ 
+ fn load_test_vector_image(cache: &dyn ImageCache) -> PendingImageId {
+     let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
++    load_test_vector_image_from(cache, url)
++}
++
++fn load_test_vector_image_from(cache: &dyn ImageCache, url: ServoUrl) -> PendingImageId {
+     let origin = mock_origin();
+ 
+     let id = match cache.get_cached_image_status(url.clone(), &origin, None) {
+@@ -876,18 +880,78 @@ fn test_svg_eviction_keeps_shared_image() {
+         ));
+     }
+ 
+-    cache.evict_rasterized_image(&svg_ids[0]);
++    cache.evict_rasterized_image(&svg_ids[0], false);
+     assert!(matches!(
+         cache.rasterize_vector_image(image_id, size, Some(svg_ids[1])),
+         RasterizationResult::PendingRasterization
+     ));
+-    cache.evict_rasterized_image(&svg_ids[1]);
++    cache.evict_rasterized_image(&svg_ids[1], false);
+     assert!(matches!(
+         cache.rasterize_vector_image(image_id, size, Some(svg_ids[1])),
+         RasterizationResult::InvalidSvgParameters
+     ));
+ }
+ 
++#[test]
++fn test_svg_eviction_keeps_last_drawing() {
++    let (cache, key_receiver) = create_test_image_cache();
++    let size = webrender_api::units::DeviceIntSize::new(100, 100).into();
++    let svg_id = Uuid::new_v4();
++    let draw = |image_id| {
++        for _ in 0..500 {
++            handle_pending_key_requests(&cache, &key_receiver);
++            if let RasterizationResult::Image(image) =
++                cache.rasterize_vector_image(image_id, size, Some(svg_id))
++            {
++                return image.id;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        panic!("Expected a drawing");
++    };
++    let last_drawing = || {
++        cache
++            .last_svg_drawing(&svg_id)
++            .map(|drawing| (drawing.image_id, Some(drawing.key)))
++    };
++    let load = |name: &str| {
++        let url = ServoUrl::parse(&format!("http://example.com/{name}.svg")).unwrap();
++        load_test_vector_image_from(cache.as_ref(), url)
++    };
++
++    let first = load("first");
++    assert!(last_drawing().is_none());
++    let first_key = draw(first);
++    assert_eq!(last_drawing(), Some((first, first_key)));
++
++    // The content can change again before the second image is finished.
++    cache.evict_rasterized_image(&svg_id, true);
++    let second = load("second");
++    assert_eq!(last_drawing(), Some((first, first_key)));
++    cache.evict_rasterized_image(&svg_id, true);
++    let third = load("third");
++    assert_eq!(last_drawing(), Some((first, first_key)));
++
++    let third_key = draw(third);
++    assert_eq!(last_drawing(), Some((third, third_key)));
++    // A display list can still show the first image until the next one is sent.
++    assert!(matches!(
++        cache.rasterize_vector_image(first, size, None),
++        RasterizationResult::Image(_)
++    ));
++    cache.remove_replaced_svg_drawings();
++    assert!(matches!(
++        cache.rasterize_vector_image(first, size, None),
++        RasterizationResult::InvalidSvgParameters
++    ));
++    assert_eq!(last_drawing(), Some((third, third_key)));
++
++    cache.evict_rasterized_image(&svg_id, true);
++    cache.evict_rasterized_image(&svg_id, false);
++    assert!(last_drawing().is_none());
++    assert_ne!(second, third);
++}
++
+ #[test]
+ fn test_svg_eviction_completes_rasterization_listeners() {
+     // Withhold image keys so the rasterization cannot finish before eviction.
+@@ -912,7 +976,7 @@ fn test_svg_eviction_completes_rasterization_listeners() {
+     };
+     listen();
+     assert!(receiver.is_empty());
+-    cache.evict_rasterized_image(&svg_id);
++    cache.evict_rasterized_image(&svg_id, false);
+     listen();
+ 
+     for _ in 0..2 {
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 5a8d19de696f295c316e054029a9175612555bbd..1c66016c590df43639b998b7fff0e4d8ad369b85 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -412,9 +412,10 @@ impl SVGSVGElement {
+             if self.serialized_viewport.get() == viewport {
+                 return;
+             }
+-            self.evict_decoded_image();
+-            self.layers.borrow_mut().clear();
++            self.evict_decoded_image(true);
+         }
++        // Keep the IDs, so that the last drawings show until the new ones are finished.
++        let old_layers = std::mem::take(&mut *self.layers.borrow_mut());
+         self.serialized_viewport.set(viewport);
+         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+         // The copy is only markup for the decoder. An inert document keeps it from
+@@ -500,21 +501,35 @@ impl SVGSVGElement {
+         let image = self.serialize_image(cx, &cloned_node);
+         let is_drawn = image.is_ok();
+         *self.cached_serialized_data_url.borrow_mut() = Some(image);
+-        let Some((bottom, layers)) = layers.split_first().filter(|_| is_drawn) else {
+-            return;
+-        };
+-        bottom.hide(cx);
++        let mut old_ids = old_layers.iter().map(|layer| layer.svg_id);
++        if let Some((bottom, layers)) = layers.split_first().filter(|_| is_drawn) {
++            bottom.hide(cx);
++            self.serialize_layers(cx, &cloned_node, layers, &mut old_ids);
++        }
++        let image_cache = self.owner_window().image_cache();
++        for svg_id in old_ids {
++            image_cache.evict_rasterized_image(&svg_id, false);
++        }
++    }
++
++    fn serialize_layers(
++        &self,
++        cx: &mut JSContext,
++        cloned_node: &Node,
++        layers: &[Layer],
++        ids: &mut impl Iterator<Item = Uuid>,
++    ) {
+         for layer in layers {
+             if layer.nodes.is_empty() {
+                 continue;
+             }
+             layer.show(cx);
+-            if let Ok(url) = self.serialize_image(cx, &cloned_node) {
++            if let Ok(url) = self.serialize_image(cx, cloned_node) {
+                 self.layers.borrow_mut().push(SVGImageLayer {
+-                    svg_id: Uuid::new_v4(),
++                    svg_id: ids.next().unwrap_or_else(Uuid::new_v4),
+                     after: layer.after,
+                     blend_mode: layer.blend_mode,
+-                    url,
++                    url: Some(url),
+                 });
+             }
+             layer.hide(cx);
+@@ -1275,23 +1290,26 @@ impl SVGSVGElement {
+         } else if self.serialized_subtree_has_text.get() &&
+             matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(_)))
+         {
+-            self.evict_decoded_image();
++            self.evict_decoded_image(true);
+         }
+     }
+ 
+-    fn evict_decoded_image(&self) {
+-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
+-            self.evict_image(&self.uuid, url);
+-        }
++    /// With `keep_drawing`, the last drawings stay until the next ones are finished.
++    fn evict_decoded_image(&self, keep_drawing: bool) {
++        let url = self.cached_serialized_data_url.borrow().clone();
++        self.evict_image(&self.uuid, url.and_then(Result::ok).as_ref(), keep_drawing);
+         for layer in self.layers.borrow().iter() {
+-            self.evict_image(&layer.svg_id, &layer.url);
++            self.evict_image(&layer.svg_id, layer.url.as_ref(), keep_drawing);
+         }
+     }
+ 
+-    fn evict_image(&self, svg_id: &Uuid, url: &ServoUrl) {
++    fn evict_image(&self, svg_id: &Uuid, url: Option<&ServoUrl>, keep_drawing: bool) {
+         let owner_window = self.owner_window();
+         let image_cache = owner_window.image_cache();
+-        image_cache.evict_rasterized_image(svg_id);
++        image_cache.evict_rasterized_image(svg_id, keep_drawing);
++        let Some(url) = url else {
++            return;
++        };
+         owner_window.layout_mut().remove_cached_image(url);
+         image_cache.evict_completed_image(url, owner_window.origin().immutable(), &None);
+     }
+@@ -1329,9 +1347,11 @@ impl SVGSVGElement {
+         if self.cached_serialized_data_url.borrow().is_none() {
+             return;
+         }
+-        self.evict_decoded_image();
++        self.evict_decoded_image(true);
+         *self.cached_serialized_data_url.borrow_mut() = None;
+-        self.layers.borrow_mut().clear();
++        for layer in self.layers.borrow_mut().iter_mut() {
++            layer.url = None;
++        }
+         self.serialized_viewport.set(None);
+         // A new image does not change the live DOM.
+         if self.upcast::<Node>().is_connected() {
+@@ -1921,6 +1941,8 @@ impl VirtualMethods for SVGSVGElement {
+             self.clock.set(clock);
+         }
+         self.invalidate_serialized_subtree(cx.no_gc());
++        self.evict_decoded_image(false);
++        self.layers.borrow_mut().clear();
+         if context.parent.is::<Document>() && self.upcast::<Node>().GetParentNode().is_none() {
+             self.owner_document().update_object_svg_size(cx.no_gc());
+         }
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 8eaaf7520972f9f3c981a07063db5a8f61b70b41..6091ed8380313c4cea1835448fbc622c47977cb8 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -426,7 +426,9 @@ pub struct SVGImageLayer {
+     pub after: Option<OpaqueNode>,
+     #[ignore_malloc_size_of = "Plain value"]
+     pub blend_mode: MixBlendMode,
+-    pub url: ServoUrl,
++    /// The XML source of the image, like that of [`SVGElementData`]. This is missing while the
++    /// element waits for its next serialization.
++    pub url: Option<ServoUrl>,
+ }
+ 
+ /// The `viewBox` and `preserveAspectRatio` attributes of an SVG viewport.
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 65aa75fb735441188d75cb0523ff0f3d0dd1592f..07bff7ca058b45b27b60837c9bc2ff9d6dc975e1 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -55,6 +55,14 @@ pub struct VectorImage {
+     pub load_time: Option<CrossProcessInstant>,
+ }
+ 
++/// A finished drawing of the image for an SVG element.
++#[derive(Clone, Copy, Debug)]
++pub struct SVGDrawing {
++    pub image_id: VectorImageId,
++    pub size: RasterizationSize,
++    pub key: ImageKey,
++}
++
+ /// The default rasterization viewport need not match the natural dimensions
+ /// of a vector image. For example, a viewBox alone supplies only a ratio.
+ #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -441,8 +449,17 @@ pub trait ImageCache: Sync + Send {
+     /// Remove one drawing of a vector image. Nothing can show it anymore.
+     fn evict_vector_image_rasterization(&self, image_id: PendingImageId, size: RasterizationSize);
+ 
+-    /// Removes the rasterized image from the image_cache, identified by the id of the SVG
+-    fn evict_rasterized_image(&self, svg_id: &Uuid);
++    /// Removes the rasterized image from the image_cache, identified by the id of the SVG.
++    /// With `keep_drawing`, a finished drawing stays available from [`Self::last_svg_drawing`]
++    /// until the next one for this SVG is finished.
++    fn evict_rasterized_image(&self, svg_id: &Uuid, keep_drawing: bool);
++
++    /// The last finished drawing for an SVG element, to show while the next one is not ready.
++    fn last_svg_drawing(&self, svg_id: &Uuid) -> Option<SVGDrawing>;
++
++    /// Remove the drawings that newer ones have replaced. Only call this after sending a display
++    /// list, because the one before it can still show them.
++    fn remove_replaced_svg_drawings(&self);
+ 
+     /// Removes the completed image from the image_cache, identified by url, origin, and cors
+     fn evict_completed_image(

@@ -36,7 +36,7 @@ def review_measure(saved, pins):
         raise ValueError("Unknown security finding engine")
     candidates = []
     for row in findings:
-        if not row.get("candidate"):
+        if row["status"] == "fixed" or not row.get("candidate"):
             continue
         candidate = row["candidate"]
         if "validation_summary" in candidate and (
@@ -62,6 +62,9 @@ def review_measure(saved, pins):
             f"repository {saved['commit'][:10]}. "
             + (", ".join(f"{count} {priority}" for priority, count in sorted(priorities.items())) or "No")
             + f" open Servo findings; {blitz} additional Blitz {blitz_noun} counted separately. ")
+    fixed = [row for row in findings if row["status"] == "fixed"]
+    if fixed:
+        note += f"{len(fixed)} of the review's {len(findings)} findings are fixed in the active series. "
     if confirmed:
         noun = "finding" if confirmed == 1 else "findings"
         note += f"Exact-source probes confirm {confirmed} {noun} on the reviewed main tree. "

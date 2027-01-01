@@ -1,0 +1,150 @@
+Subject: [PATCH] ipc-channel: receive memory that cannot be mapped as empty
+
+diff --git a/src/platform/unix/mod.rs b/src/platform/unix/mod.rs
+index 96283da7e037ab603e7a791e445e110382cd00c7..ca89214f96b3f64f971f4cc29353bcba0c6672bc 100644
+--- a/src/platform/unix/mod.rs
++++ b/src/platform/unix/mod.rs
+@@ -824,20 +824,31 @@ impl BackingStore {
+         self.fd
+     }
+ 
+-    pub unsafe fn map_file(&self, length: Option<size_t>) -> (*mut u8, size_t) {
+-        let length = length.unwrap_or_else(|| {
+-            if !has_sealed_size(self.fd) {
+-                return 0;
+-            }
+-            let mut st = mem::MaybeUninit::uninit();
+-            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
+-                panic!("error stating fd {}: {}", self.fd, UnixError::last());
+-            }
+-            st.assume_init().st_size as size_t
+-        });
+-        if length == 0 {
+-            // This will cause `mmap` to fail, so handle it explicitly.
+-            return (ptr::null_mut(), length);
++    /// Map memory that this process created.
++    pub unsafe fn map_file(&self, length: size_t) -> *mut u8 {
++        let (address, mapped_length) = self.try_map_file(length);
++        assert_eq!(mapped_length, length);
++        address
++    }
++
++    /// Map memory from another process, which chose its size. It counts as empty if it cannot be
++    /// used, since a panic or an error would stop a router, along with all its other channels.
++    pub unsafe fn map_received_file(&self) -> (*mut u8, size_t) {
++        if !has_sealed_size(self.fd) {
++            return (ptr::null_mut(), 0);
++        }
++        let mut st = mem::MaybeUninit::uninit();
++        if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
++            return (ptr::null_mut(), 0);
++        }
++        self.try_map_file(st.assume_init().st_size.try_into().unwrap_or(0))
++    }
++
++    /// Returns a null pointer and no length if there is nothing to map, or if that fails.
++    unsafe fn try_map_file(&self, length: size_t) -> (*mut u8, size_t) {
++        // `mmap` fails without a length, and a slice cannot be longer than `isize::MAX`.
++        if length == 0 || length > isize::MAX as size_t {
++            return (ptr::null_mut(), 0);
+         }
+         let address = libc::mmap(
+             ptr::null_mut(),
+@@ -847,8 +858,9 @@ impl BackingStore {
+             self.fd,
+             0,
+         );
+-        assert!(!address.is_null());
+-        assert!(address != MAP_FAILED);
++        if address.is_null() || address == MAP_FAILED {
++            return (ptr::null_mut(), 0);
++        }
+         (address as *mut u8, length)
+     }
+ }
+@@ -886,8 +898,9 @@ impl Clone for OsIpcSharedMemory {
+     fn clone(&self) -> OsIpcSharedMemory {
+         unsafe {
+             let store = BackingStore::from_fd(libc::dup(self.store.fd()));
+-            let (address, _) = store.map_file(Some(self.length));
+-            OsIpcSharedMemory::from_raw_parts(address, self.length, store)
++            // Another process may have chosen a size that can be mapped once, but not twice.
++            let (address, length) = store.try_map_file(self.length);
++            OsIpcSharedMemory::from_raw_parts(address, length, store)
+         }
+     }
+ }
+@@ -946,14 +959,14 @@ impl OsIpcSharedMemory {
+ 
+     unsafe fn from_fd(fd: c_int) -> OsIpcSharedMemory {
+         let store = BackingStore::from_fd(fd);
+-        let (ptr, length) = store.map_file(None);
++        let (ptr, length) = store.map_received_file();
+         OsIpcSharedMemory::from_raw_parts(ptr, length, store)
+     }
+ 
+     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
+         unsafe {
+             let store = BackingStore::new(length);
+-            let (address, _) = store.map_file(Some(length));
++            let address = store.map_file(length);
+             for element in slice::from_raw_parts_mut(address, length) {
+                 *element = byte;
+             }
+@@ -964,7 +977,7 @@ impl OsIpcSharedMemory {
+     pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
+         unsafe {
+             let store = BackingStore::new(bytes.len());
+-            let (address, _) = store.map_file(Some(bytes.len()));
++            let address = store.map_file(bytes.len());
+             ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
+             OsIpcSharedMemory::from_raw_parts(address, bytes.len(), store)
+         }
+@@ -1281,18 +1294,45 @@ mod sealed_shared_memory_tests {
+             let fd = memfd_create(c"unsealed".as_ptr(), libc::MFD_ALLOW_SEALING).unwrap();
+             assert_eq!(libc::ftruncate(fd, 100_000), 0);
+             let store = BackingStore::from_fd(fd);
+-            let (address, _) = store.map_file(Some(100_000));
++            let address = store.map_file(100_000);
+             OsIpcSharedMemory::from_raw_parts(address, 100_000, store)
+         };
+         assert!(receive(region).is_empty());
+     }
+ 
++    /// This process does not map the memory, as some of these sizes would fail here too.
++    fn sealed_with_size(length: size_t) -> OsIpcSharedMemory {
++        unsafe {
++            let store = BackingStore::from_fd(create_shmem(c"huge".into(), length));
++            OsIpcSharedMemory::from_raw_parts(ptr::null_mut(), 0, store)
++        }
++    }
++
++    #[test]
++    fn memory_that_cannot_be_mapped_is_received_empty() {
++        // The largest size of a file, and one that is larger than the address space.
++        for length in [i64::MAX as size_t, 1 << 57] {
++            assert!(receive(sealed_with_size(length)).is_empty());
++        }
++    }
++
++    #[test]
++    fn a_clone_that_cannot_be_mapped_is_empty() {
++        let mut received = receive(sealed_with_size(100_000));
++        // Stand in for memory that only fits into the address space once.
++        assert_eq!(received.len(), 100_000);
++        received.length = isize::MAX as usize;
++        let clone = received.clone();
++        received.length = 100_000;
++        assert!(clone.is_empty());
++    }
++
+     #[test]
+     fn a_file_is_received_empty() {
+         let mut file = tempfile::tempfile().unwrap();
+         io::Write::write_all(&mut file, &[1; 100]).unwrap();
+         let store = BackingStore::from_fd(file.into_raw_fd());
+-        let (address, _) = unsafe { store.map_file(Some(100)) };
++        let address = unsafe { store.map_file(100) };
+         let region = unsafe { OsIpcSharedMemory::from_raw_parts(address, 100, store) };
+         assert!(receive(region).is_empty());
+     }

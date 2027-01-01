@@ -1,0 +1,1 @@
+**Build line breaks again when their contents change (after `svghugecurves`).** `brfloat` lets `display`, `float` and the like only affect a `<br>` or `<wbr>` that `content` makes an ordinary element. Changing `content` kept the old kind of box. [Cause and checks](notes/line-break-contents.md). Keep this with `brfloat`.

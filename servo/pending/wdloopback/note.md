@@ -1,0 +1,1 @@
+**Keep Classic WebDriver on IPv4 localhost.** With `--webdriver`, Servo listens on `127.0.0.1` at the requested port. This matches the existing BiDi listener and keeps the Host and Origin checks in place. Drop this patch when upstream limits the Classic listener to loopback.

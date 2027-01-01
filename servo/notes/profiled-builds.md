@@ -31,5 +31,5 @@ The machine drifts between runs, so compare only within a row. The first two row
 * **Link-time optimization doesn't add to it.** With `lto = "thin"` as well, the time was 0.95 instead of 0.89.
 * **SpiderMonkey is not part of it.** It comes from the published library. [A profile gave JetStream about 1%](javascript-speed.md).
 * **Counters are written as they count,** because Servo is killed at the end of a run. LLVM can't do that for the values of indirect calls and copies, so the profile leaves those out. The first three rows still had them, from a debugger that wrote the files. The script's build gains as much without.
-* **Not tried on a Mac yet.**
+* **On a Mac the gain is about the same.** On the Mac Studio, stage 3,192 (`popupopener`) scores 33.6 instead of 30.0, the medians of five rounds, and takes 0.89 of the time. jQuery and the ES5 to-do list gain the most, about 20%. React-Stockcharts-SVG (1.04) and CodeMirror (1.01) gain nothing.
 * **The scores on the dashboard don't use it.** They time `--optimized` builds.

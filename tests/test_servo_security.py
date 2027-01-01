@@ -67,6 +67,15 @@ class SecurityReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "candidate validation summary"):
             review_measure(saved, pins)
 
+    def test_fixed_finding_drops_its_candidate_and_is_counted_as_fixed(self):
+        saved, pins = self.review()
+        saved["findings"][0].update(status="fixed", candidate={"paired_runtime": "pass"})
+        result = review_measure(saved, pins)
+        self.assertEqual(result["value"], "0 open findings")
+        self.assertEqual(result["candidates"], [])
+        self.assertIn("1 of the review's 1 findings are fixed in the active series", result["note"])
+        self.assertNotIn("does not close findings", result["note"])
+
     def test_validation_blockers_are_visible_without_becoming_findings(self):
         saved, pins = self.review()
         saved["validation_blockers"] = [

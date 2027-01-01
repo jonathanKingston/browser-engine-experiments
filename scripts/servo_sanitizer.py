@@ -8,6 +8,8 @@ they left behind:
         --wpt .runs/wpt-STAGE.raw
 
 Two reports are the same if they are of one kind and their first frames in browser code agree.
+`--save` keeps earlier source/WPT snapshots in `history` when either pin changes. The top-level
+`servo`, `wpt` and `builds` fields describe the current snapshot.
 
 `--list` prints pages for `servo_wpt.py --urls` from the latest full run: `crash` is WPT's own crash
 tests, and `timeout` is one page that crashed or timed out from each directory that has any.
@@ -183,8 +185,11 @@ def main():
         print(len(report["pages"]), report["kind"], title, *report["pages"][:3], sep="\t")
     if args.save:
         saved = json.loads(SAVED.read_text()) if SAVED.exists() else {}
-        if saved.get("servo") != PINS["servo"]:
-            saved = {"servo": PINS["servo"], "wpt": PINS["wpt"], "builds": {}}
+        if any(saved.get(source) != PINS[source] for source in ("servo", "wpt")):
+            history = saved.pop("history", [])
+            if saved:
+                history.append(saved)
+            saved = {"servo": PINS["servo"], "wpt": PINS["wpt"], "builds": {}, "history": history}
         saved["builds"][f"{args.stage}-{args.sanitizer}"] = {"pages": pages, "kinds": kinds, "reports": {
             title: {"kind": report["kind"], "pages": len(report["pages"]), "examples": report["pages"][:3]}
             for title, report in sorted(found.items())}}

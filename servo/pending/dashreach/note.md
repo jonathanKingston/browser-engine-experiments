@@ -1,0 +1,1 @@
+**Leave the miter limit out for round and bevel joins (after `tablemeasures`).** `longdashes` only cuts a long canvas line into dashes where it can be seen, but a huge `miterLimit` made all of it count as visible, whatever its joins. A dashed line of 10 million pixels then took 29 seconds, and now takes less than a millisecond. [Cause and checks](notes/dashed-joins.md).

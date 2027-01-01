@@ -1,0 +1,502 @@
+Subject: [PATCH] ipc-channel: Own local resources for the lifetime of IPC deliveries
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index faffbcf0a92f131637256cffc55208e2f5dc59ce..b7d475fa87e3ef5bd4765d4795ff4984e64c4bae 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -22,6 +22,8 @@ use std::fmt::{self, Debug, Formatter};
+ use std::io;
+ use std::marker::PhantomData;
+ use std::ops::Deref;
++use std::sync::Arc;
++use std::thread::LocalKey;
+ use std::time::Duration;
+ 
+ thread_local! {
+@@ -34,7 +36,111 @@ thread_local! {
+     static OS_IPC_CHANNELS_FOR_SERIALIZATION: RefCell<Vec<OsIpcChannel>> = const { RefCell::new(Vec::new()) };
+ 
+     static OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION: RefCell<Vec<OsIpcSharedMemory>> =
+-        const { RefCell::new(Vec::new()) }
++        const { RefCell::new(Vec::new()) };
++
++    static OUTGOING: RefCell<Option<Outgoing>> = const { RefCell::new(None) };
++    static INCOMING: RefCell<Option<Vec<IpcLease>>> = const { RefCell::new(None) };
++}
++
++// Nested sends and receives must not consume their parent's attachments.
++// Restore the previous frame on codec errors and unwinding too.
++struct Frame<T: 'static>(&'static LocalKey<RefCell<T>>, Option<T>);
++
++impl<T> Frame<T> {
++    fn enter(slot: &'static LocalKey<RefCell<T>>, value: T) -> Self {
++        Self(slot, Some(slot.replace(value)))
++    }
++}
++
++impl<T> Drop for Frame<T> {
++    fn drop(&mut self) {
++        self.0.replace(self.1.take().unwrap());
++    }
++}
++
++#[derive(Default)]
++struct Outgoing {
++    local: Option<LocalLease>,
++    sent: Vec<IpcLease>,
++}
++
++struct LocalLease {
++    sender: IpcLease,
++    receiver: IpcReceiver<()>,
++    owners: Vec<Box<dyn Send>>,
++}
++
++/// Associates local resources with the lifetime of an IPC delivery. Forwarding
++/// transfers another send right directly to the next hop. Only the last queued
++/// or received copy going away disconnects the origin's receiver.
++#[derive(Clone)]
++pub struct IpcLease(Arc<IpcSender<()>>);
++
++impl IpcLease {
++    /// Associate a resource with the current delivery during serialization.
++    /// Resources in one envelope share a channel so large arrays of values
++    /// don't require an OS descriptor per element. Failed sends never commit.
++    pub fn hold(owner: impl Send + 'static) -> io::Result<Self> {
++        OUTGOING.with_borrow_mut(|frame| {
++            let frame = frame
++                .as_mut()
++                .ok_or_else(|| io::Error::other("no IPC send"))?;
++            if frame.local.is_none() {
++                let (sender, receiver) = channel()?;
++                frame.local = Some(LocalLease {
++                    sender: Self(Arc::new(sender)),
++                    receiver,
++                    owners: Vec::new(),
++                });
++            }
++            let local = frame.local.as_mut().unwrap();
++            local.owners.push(Box::new(owner));
++            Ok(local.sender.clone())
++        })
++    }
++}
++
++impl Serialize for IpcLease {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let previous = OUTGOING.with_borrow_mut(|frame| {
++            let frame = frame
++                .as_mut()
++                .ok_or_else(|| serde_core::ser::Error::custom("no IPC send"))?;
++            let index = frame
++                .sent
++                .iter()
++                .position(|lease| Arc::ptr_eq(&lease.0, &self.0));
++            if index.is_none() {
++                frame.sent.push(self.clone());
++            }
++            Ok::<_, S::Error>(index)
++        })?;
++        // The first use carries the send right. Subsequent uses reference the
++        // same lease within this message, including when forwarding a batch.
++        (previous, previous.is_none().then_some(self.0.as_ref())).serialize(serializer)
++    }
++}
++
++impl<'de> Deserialize<'de> for IpcLease {
++    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++        INCOMING.with_borrow_mut(|frame| {
++            let leases = frame
++                .as_mut()
++                .ok_or_else(|| D::Error::custom("no IPC receive"))?;
++            match <(Option<usize>, Option<IpcSender<()>>)>::deserialize(deserializer)? {
++                (Some(index), None) => leases
++                    .get(index)
++                    .cloned()
++                    .ok_or_else(|| D::Error::custom("unknown lease")),
++                (None, Some(sender)) => {
++                    let lease = Self(Arc::new(sender));
++                    leases.push(lease.clone());
++                    Ok(lease)
++                },
++                _ => Err(D::Error::custom("invalid lease")),
++            }
++        })
++    }
+ }
+ 
+ /// Create a connected [IpcSender] and [IpcReceiver] that
+@@ -317,21 +423,27 @@ where
+ 
+     /// Send data across the channel to the receiver.
+     pub fn send(&self, data: T) -> Result<(), IpcError> {
+-        OS_IPC_CHANNELS_FOR_SERIALIZATION.with(|os_ipc_channels_for_serialization| {
+-            OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
+-                |os_ipc_shared_memory_regions_for_serialization| {
+-                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
+-                    let os_ipc_channels = os_ipc_channels_for_serialization.take();
+-                    let os_ipc_shared_memory_regions =
+-                        os_ipc_shared_memory_regions_for_serialization.take();
+-                    Ok(self.os_sender.send(
+-                        &bytes[..],
+-                        os_ipc_channels,
+-                        os_ipc_shared_memory_regions,
+-                    )?)
+-                },
+-            )
+-        })
++        let _channels = Frame::enter(&OS_IPC_CHANNELS_FOR_SERIALIZATION, Vec::new());
++        let _regions = Frame::enter(&OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION, Vec::new());
++        let _outgoing = Frame::enter(&OUTGOING, Some(Outgoing::default()));
++        let bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
++        self.os_sender.send(
++            &bytes,
++            OS_IPC_CHANNELS_FOR_SERIALIZATION.take(),
++            OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.take(),
++        )?;
++        if let Some(local) = OUTGOING.take().unwrap().local {
++            // No values are ever sent on this channel. The router drops the
++            // handler on disconnect, including when a peer exits without reading.
++            let owners = local.owners;
++            crate::router::ROUTER.add_typed_route(
++                local.receiver,
++                Box::new(move |_| {
++                    let _ = &owners;
++                }),
++            );
++        }
++        Ok(())
+     }
+ 
+     pub fn to_opaque(self) -> OpaqueIpcSender {
+@@ -753,29 +865,16 @@ impl IpcMessage {
+     where
+         T: for<'de> Deserialize<'de> + Serialize,
+     {
+-        OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
+-            OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION.with(
+-                |os_ipc_shared_memory_regions_for_deserialization| {
+-                    // Setup the thread local memory for deserialization to take it.
+-                    *os_ipc_channels_for_deserialization.borrow_mut() = self.os_ipc_channels;
+-                    *os_ipc_shared_memory_regions_for_deserialization.borrow_mut() = self
+-                        .os_ipc_shared_memory_regions
+-                        .into_iter()
+-                        .map(Some)
+-                        .collect();
+-
+-                    let result = postcard::from_bytes(&self.data).map_err(|e| e.into());
+-
+-                    // Clear the shared memory
+-                    let _ = os_ipc_shared_memory_regions_for_deserialization.take();
+-                    let _ = os_ipc_channels_for_deserialization.take();
+-
+-                    /* Error check comes after doing cleanup,
+-                     * since we need the cleanup both in the success and the error cases. */
+-                    result
+-                },
+-            )
+-        })
++        let _channels = Frame::enter(&OS_IPC_CHANNELS_FOR_DESERIALIZATION, self.os_ipc_channels);
++        let _regions = Frame::enter(
++            &OS_IPC_SHARED_MEMORY_REGIONS_FOR_DESERIALIZATION,
++            self.os_ipc_shared_memory_regions
++                .into_iter()
++                .map(Some)
++                .collect(),
++        );
++        let _incoming = Frame::enter(&INCOMING, Some(Vec::new()));
++        postcard::from_bytes(&self.data).map_err(Into::into)
+     }
+ }
+ 
+@@ -1022,9 +1121,11 @@ where
+ {
+     let index: usize = Deserialize::deserialize(deserializer)?;
+     OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
+-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out of
+-        // bounds. We should return an `Err` result instead.
+-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_sender())
++        let mut channels = os_ipc_channels_for_deserialization.borrow_mut();
++        let channel = channels
++            .get_mut(index)
++            .ok_or_else(|| D::Error::custom("missing IPC sender"))?;
++        Ok(channel.to_sender())
+     })
+ }
+ 
+diff --git a/src/platform/macos/mod.rs b/src/platform/macos/mod.rs
+index fd0c6529b1fdd68bfacaad4cf963a8bf30057fb2..3eb76409d2bc4fd93b39fa61f6fa039f5b684616 100644
+--- a/src/platform/macos/mod.rs
++++ b/src/platform/macos/mod.rs
+@@ -73,6 +73,7 @@ const MACH_MSG_TYPE_MAKE_SEND: u8 = 20;
+ const MACH_MSG_TYPE_MAKE_SEND_ONCE: u8 = 21;
+ const MACH_MSG_TYPE_MOVE_RECEIVE: u32 = 16;
+ const MACH_MSG_TYPE_MOVE_SEND: u32 = 17;
++const MACH_MSG_TYPE_PORT_RECEIVE: u32 = MACH_MSG_TYPE_MOVE_RECEIVE;
+ const MACH_MSG_TYPE_PORT_SEND: u32 = MACH_MSG_TYPE_MOVE_SEND;
+ const MACH_MSG_VIRTUAL_COPY: c_uint = 1;
+ const MACH_MSG_VM_KERNEL: kern_return_t = 0x00000400;
+@@ -80,6 +81,7 @@ const MACH_MSG_VM_SPACE: kern_return_t = 0x00001000;
+ const MACH_NOTIFY_FIRST: i32 = 64;
+ const MACH_NOTIFY_NO_SENDERS: i32 = MACH_NOTIFY_FIRST + 6;
+ const MACH_PORT_LIMITS_INFO: i32 = 1;
++const MACH_PORT_DEAD: mach_port_t = !0;
+ const MACH_PORT_NULL: mach_port_t = 0;
+ const MACH_PORT_QLIMIT_LARGE: mach_port_msgcount_t = 1024;
+ const MACH_PORT_QLIMIT_MAX: mach_port_msgcount_t = MACH_PORT_QLIMIT_LARGE;
+@@ -594,20 +596,24 @@ impl OsIpcChannel {
+ #[derive(Debug)]
+ pub struct OsOpaqueIpcChannel {
+     port: mach_port_t,
++    disposition: mach_msg_type_name_t,
+ }
+ 
+ impl Drop for OsOpaqueIpcChannel {
+     fn drop(&mut self) {
+-        // Make sure we don't leak!
+-        debug_assert!(self.port == MACH_PORT_NULL);
++        // A discarded or partially decoded message still owns its untaken rights.
++        if matches!(self.port, MACH_PORT_NULL | MACH_PORT_DEAD) {
++            return;
++        }
++        if self.disposition == MACH_MSG_TYPE_PORT_RECEIVE {
++            drop(self.to_receiver());
++        } else {
++            drop(self.to_sender());
++        }
+     }
+ }
+ 
+ impl OsOpaqueIpcChannel {
+-    fn from_name(name: mach_port_t) -> OsOpaqueIpcChannel {
+-        OsOpaqueIpcChannel { port: name }
+-    }
+-
+     pub fn to_sender(&mut self) -> OsIpcSender {
+         OsIpcSender {
+             port: mem::replace(&mut self.port, MACH_PORT_NULL),
+@@ -802,9 +808,9 @@ fn select(
+         };
+ 
+         let ports = parsed
+-            .port_names
++            .ports
+             .into_iter()
+-            .map(OsOpaqueIpcChannel::from_name)
++            .map(|(port, disposition)| OsOpaqueIpcChannel { port, disposition })
+             .collect();
+         let shared_memory_regions = parsed
+             .shared_memory_regions
+@@ -833,7 +839,7 @@ fn select(
+ /// names and out-of-line regions leak (payloads included) unless they are
+ /// wrapped in `OsOpaqueIpcChannel` and `OsIpcSharedMemory`.
+ struct ParsedMessage {
+-    port_names: Vec<mach_port_t>,
++    ports: Vec<(mach_port_t, mach_msg_type_name_t)>,
+     /// The address and size of each out-of-line region, except the one holding
+     /// the payload.
+     shared_memory_regions: Vec<(*mut u8, usize)>,
+@@ -853,7 +859,7 @@ enum ReceivedPayload {
+ /// any bytes, so every read is bounds-checked.
+ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
+     let mut offset = mem::size_of::<Message>();
+-    let (mut port_names, mut shared_memory_regions) = (Vec::new(), Vec::new());
++    let (mut ports, mut shared_memory_regions) = (Vec::new(), Vec::new());
+     for _ in 0..descriptor_count(message)? {
+         // SAFETY: every descriptor type starts with the layout of
+         // `mach_msg_type_descriptor_t`, which is made of integers.
+@@ -862,7 +868,7 @@ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
+             MACH_MSG_PORT_DESCRIPTOR if shared_memory_regions.is_empty() => {
+                 // SAFETY: the descriptor is made of integers.
+                 let port: mach_msg_port_descriptor_t = unsafe { read_at(message, offset) }?;
+-                port_names.push(port.name);
++                ports.push((port.name, port.disposition()));
+                 offset += mem::size_of::<mach_msg_port_descriptor_t>();
+             },
+             MACH_MSG_OOL_DESCRIPTOR => {
+@@ -899,7 +905,7 @@ fn parse_message(message: &[u8]) -> Option<ParsedMessage> {
+     };
+ 
+     Some(ParsedMessage {
+-        port_names,
++        ports,
+         shared_memory_regions,
+         payload,
+     })
+diff --git a/src/platform/macos/tests.rs b/src/platform/macos/tests.rs
+index 0a19e410d6cdc4075e0443dc5152c206017efd70..d745d7029b64e8ab6fabfcd624cdee71c34a26e5 100644
+--- a/src/platform/macos/tests.rs
++++ b/src/platform/macos/tests.rs
+@@ -5,11 +5,12 @@ use super::mach_sys::{
+ use super::{
+     allocate_vm_pages, channel, destroy_message, mach_port_allocate, mach_port_mod_release,
+     mach_task_self, mark_regions_for_deallocation, parse_message, read_at, MachError, Message,
+-    OsIpcOneShotServer, OsIpcSender, OsIpcSharedMemory, ReceivedPayload, KERN_SUCCESS,
+-    MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR,
+-    MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR, MACH_MSG_PORT_DESCRIPTOR,
+-    MACH_MSG_SUCCESS, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND,
+-    MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_VIRTUAL_COPY, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE,
++    OsIpcChannel, OsIpcOneShotServer, OsIpcSender, OsIpcSharedMemory, ReceivedPayload,
++    KERN_SUCCESS, MACH_MSGH_BITS_COMPLEX, MACH_MSG_GUARDED_PORT_DESCRIPTOR,
++    MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_OOL_PORTS_DESCRIPTOR, MACH_MSG_OOL_VOLATILE_DESCRIPTOR,
++    MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_SUCCESS, MACH_MSG_TIMEOUT_NONE, MACH_MSG_TYPE_COPY_SEND,
++    MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_PORT_RECEIVE,
++    MACH_MSG_TYPE_PORT_SEND, MACH_MSG_VIRTUAL_COPY, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE,
+     MACH_PORT_RIGHT_SEND, MACH_SEND_MSG,
+ };
+ use std::{mem, ptr, slice};
+@@ -284,6 +285,23 @@ fn one_shot_server_rejects_a_simple_message_that_claims_a_region() {
+     assert!(page.is_intact());
+ }
+ 
++#[test]
++fn dropping_an_undecoded_message_releases_both_kinds_of_port_right() {
++    let (sender, receiver) = channel().unwrap();
++    let (attached_sender, _peer) = channel().unwrap();
++    let (peer, attached_receiver) = channel().unwrap();
++    let ports = vec![
++        OsIpcChannel::Sender(attached_sender.clone()),
++        OsIpcChannel::Receiver(attached_receiver),
++    ];
++    sender.send(&[], ports, vec![]).unwrap();
++    let message = receiver.recv().unwrap();
++    assert_eq!(send_refs(attached_sender.port), 2);
++    drop(message);
++    assert_eq!(send_refs(attached_sender.port), 1);
++    assert!(peer.send(&[], vec![], vec![]).is_err());
++}
++
+ #[test]
+ fn receiver_destroys_a_message_with_a_port_after_a_region() {
+     let (sender, receiver) = channel().unwrap();
+@@ -486,15 +504,21 @@ fn an_allocated_empty_region_is_an_empty_slice() {
+ #[test]
+ fn parse_finds_ports_regions_and_an_inline_payload() {
+     let bytes = RawMessage::new(true, 3)
+-        .port(7, 0)
+-        .port(8, 0)
++        .port(7, MACH_MSG_TYPE_PORT_SEND)
++        .port(8, MACH_MSG_TYPE_PORT_RECEIVE)
+         .region(0x1000 as *mut u8, 16)
+         .inline_payload(b"hi")
+         .bytes(MACH_PORT_NULL);
+ 
+     let parsed = parse_message(&bytes).unwrap();
+ 
+-    assert_eq!(parsed.port_names, [7, 8]);
++    assert_eq!(
++        parsed.ports,
++        [
++            (7, MACH_MSG_TYPE_PORT_SEND),
++            (8, MACH_MSG_TYPE_PORT_RECEIVE)
++        ]
++    );
+     assert_eq!(parsed.shared_memory_regions, [(0x1000 as *mut u8, 16)]);
+     match parsed.payload {
+         ReceivedPayload::Inline(range) => assert_eq!(&bytes[range], b"hi"),
+diff --git a/src/platform/unix/mod.rs b/src/platform/unix/mod.rs
+index fc93a4ec54f29a1ccd9b6e015ef6a53074e996f1..82d5cb014f67059f8ee729e01480e251068970cb 100644
+--- a/src/platform/unix/mod.rs
++++ b/src/platform/unix/mod.rs
+@@ -287,7 +287,9 @@ impl OsIpcSender {
+             data_buffer: &[u8],
+             len: usize,
+         ) -> Result<(), UnixError> {
+-            assert!(fds.len() <= MAX_FDS_IN_CMSG as usize);
++            if fds.len() > MAX_FDS_IN_CMSG as usize {
++                return Err(UnixError::Errno(libc::EMSGSIZE));
++            }
+ 
+             let mut fragment_size: usize = 0;
+             fragment_size =
+@@ -657,31 +659,17 @@ impl OsIpcSelectionResult {
+ 
+ #[derive(Debug)]
+ pub struct OsOpaqueIpcChannel {
+-    fd: c_int,
+-}
+-
+-impl Drop for OsOpaqueIpcChannel {
+-    fn drop(&mut self) {
+-        // Make sure we don't leak!
+-        //
+-        // The `OsOpaqueIpcChannel` objects should always be used,
+-        // i.e. converted with `to_sender()` or `to_receiver()` --
+-        // so the value should already be unset before the object gets dropped.
+-        debug_assert!(self.fd == -1);
+-    }
++    // The message owns the descriptor until deserialization takes it.
++    fd: Option<OwnedFd>,
+ }
+ 
+ impl OsOpaqueIpcChannel {
+-    fn from_fd(fd: c_int) -> OsOpaqueIpcChannel {
+-        OsOpaqueIpcChannel { fd }
+-    }
+-
+     pub fn to_sender(&mut self) -> OsIpcSender {
+-        OsIpcSender::from_fd(mem::replace(&mut self.fd, -1))
++        OsIpcSender::from_fd(self.fd.take().unwrap().into_raw_fd())
+     }
+ 
+     pub fn to_receiver(&mut self) -> OsIpcReceiver {
+-        OsIpcReceiver::from_fd(mem::replace(&mut self.fd, -1))
++        OsIpcReceiver::from_fd(self.fd.take().unwrap().into_raw_fd())
+     }
+ }
+ 
+@@ -1125,7 +1113,10 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
+             for index in 0..channel_length {
+                 let fd = *cmsg_fds.add(index);
+                 if is_socket(fd) {
+-                    channels.push(OsOpaqueIpcChannel::from_fd(fd));
++                    // SAFETY: recvmsg transferred a new descriptor for each SCM_RIGHTS entry.
++                    channels.push(OsOpaqueIpcChannel {
++                        fd: Some(OwnedFd::from_raw_fd(fd)),
++                    });
+                     continue;
+                 }
+                 shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
+@@ -1321,3 +1312,20 @@ fn is_socket(fd: c_int) -> bool {
+         (st.assume_init().st_mode & S_IFMT) == S_IFSOCK
+     }
+ }
++
++#[test]
++fn excess_descriptors_fail_without_sending_or_retaining_channels() {
++    let (sender, receiver) = channel().unwrap();
++    let (attachment, peer) = channel().unwrap();
++    let ports = (0..=MAX_FDS_IN_CMSG)
++        .map(|_| OsIpcChannel::Sender(attachment.clone()))
++        .collect();
++    drop(attachment);
++    assert!(matches!(
++        sender.send(&[], ports, vec![]),
++        Err(UnixError::Errno(libc::EMSGSIZE))
++    ));
++    assert!(matches!(peer.try_recv(), Err(UnixError::ChannelClosed)));
++    sender.send(b"still open", vec![], vec![]).unwrap();
++    assert_eq!(receiver.recv().unwrap().data, b"still open");
++}
+diff --git a/src/platform/windows/mod.rs b/src/platform/windows/mod.rs
+index 009d32f7174dc2540cce6798ddf3807d15a73824..95bdc2f72951d2f8b591428c09083937f2ecd2ac 100644
+--- a/src/platform/windows/mod.rs
++++ b/src/platform/windows/mod.rs
+@@ -2084,17 +2084,6 @@ pub struct OsOpaqueIpcChannel {
+     handle: WinHandle,
+ }
+ 
+-impl Drop for OsOpaqueIpcChannel {
+-    fn drop(&mut self) {
+-        // Make sure we don't leak!
+-        //
+-        // The `OsOpaqueIpcChannel` objects should always be used,
+-        // i.e. converted with `to_sender()` or `to_receiver()` --
+-        // so the value should already be unset before the object gets dropped.
+-        debug_assert!(!self.handle.is_valid());
+-    }
+-}
+-
+ impl OsOpaqueIpcChannel {
+     fn new(handle: WinHandle) -> OsOpaqueIpcChannel {
+         OsOpaqueIpcChannel { handle }

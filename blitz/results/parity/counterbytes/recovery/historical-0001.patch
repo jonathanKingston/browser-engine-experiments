@@ -1,0 +1,1373 @@
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 6259a73..76bcb20 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -586,8 +586,10 @@ impl LayoutPassState<'_> {
+ 
+                     let mut table_wrapper = TableTreeWrapper {
+                         doc: self,
++                        style: context.style.clone(),
+                         ctx: context,
+                     };
++                    table_wrapper.size_columns(&mut inputs);
+                     let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+ 
+                     // Absolutely positioned children take no part in the table grid. Their
+diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/layout/table.rs
+index 74e2203..cbeabcd 100644
+--- a/packages/blitz-dom/src/layout/table.rs
++++ b/packages/blitz-dom/src/layout/table.rs
+@@ -8,19 +8,11 @@ use atomic_refcell::AtomicRefCell;
+ use markup5ever::local_name;
+ use style::properties::style_structs::Border;
+ use style::servo_arc::Arc as ServoArc;
+-use style::typed_om::NumericBaseType;
+-use style::values::computed::calc::CalcPercentageLeaf;
+-use style::values::computed::length_percentage::{
+-    CalcLengthPercentage, CalcNode, ComputedLeaf, Unpacked as UnpackedLengthPercentage,
+-};
+-use style::values::computed::{Length, LengthPercentage};
+-use style::values::generics::Optional;
+ use style::values::specified::box_::{DisplayInside, DisplayOutside};
+ use style::{
+     Atom, computed_values::border_collapse::T as BorderCollapse,
+     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
+ };
+-use style_traits::values::specified::AllowedNumericType;
+ use taffy::{
+     CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
+     style_helpers,
+@@ -32,12 +24,15 @@ use crate::layout::LayoutPassState;
+ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use super::resolve_calc_value;
+ 
++mod servo_columns;
++
+ pub struct TableTreeWrapper<'a, 'doc> {
+     pub(crate) doc: &'a mut LayoutPassState<'doc>,
+     pub(crate) ctx: Arc<TableContext>,
++    // Column tracks depend on the available inline size for this layout pass.
++    pub(crate) style: taffy::Style<Atom>,
+ }
+ 
+-// Deliberately not `Clone`: `style` may hold raw pointers into `calc_values`.
+ #[derive(Debug)]
+ pub struct TableContext {
+     pub style: taffy::Style<Atom>,
+@@ -50,10 +45,9 @@ pub struct TableContext {
+     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+     pub border_style: Option<ServoArc<Border>>,
+     pub border_collapse: BorderCollapse,
+-    /// Backing storage for `calc()` track sizes synthesised by the table layout code.
+-    /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
+-    #[allow(dead_code)]
+-    calc_values: Vec<LengthPercentage>,
++    is_fixed: bool,
++    column_count: usize,
++    nested_in_cell: bool,
+ }
+ 
+ // #[derive(Debug, Clone, Eq, PartialEq)]
+@@ -70,6 +64,10 @@ pub struct TableCell {
+     pub row: u16,
+     /// Index of the column the cell originates in
+     pub column: u16,
++    colspan: u16,
++    // The original width is consumed by the column solver before Grid stretches the cell.
++    width: taffy::Dimension,
++    collapsed_border: f32,
+     style: taffy::Style<Atom>,
+ }
+ 
+@@ -82,7 +80,7 @@ struct ColumnCursor {
+     col: u16,
+     /// The total number of columns seen so far
+     num_columns: u16,
+-    /// For each column, the number of further rows it is occupied by a rowspan cell
++    /// Number of occupied rows remaining per column, including the current row
+     rowspans: Vec<u16>,
+ }
+ 
+@@ -108,7 +106,8 @@ impl ColumnCursor {
+             self.rowspans.resize(end as usize, 0);
+         }
+         for remaining in &mut self.rowspans[self.col as usize..end as usize] {
+-            *remaining = rowspan - 1;
++            // start_row consumes one count before the next row is placed.
++            *remaining = rowspan;
+         }
+         self.col = end;
+         self.num_columns = self.num_columns.max(end);
+@@ -117,6 +116,7 @@ impl ColumnCursor {
+ 
+ #[derive(Debug, Clone)]
+ pub struct TableColumn {
++    sizing: TrackSizingFunction,
+     pub node_id: NodeId,
+     /// The column group (if any) that contains the column
+     pub group: Option<NodeId>,
+@@ -169,40 +169,6 @@ fn side_width(width: app_units::Au, style: BorderStyle) -> f32 {
+     }
+ }
+ 
+-/// Build a `calc(<percent> + <length>)` track sizing function. The calc value is
+-/// boxed and stored in `calc_values` so that the raw pointer Taffy holds stays valid.
+-fn percent_plus_length(
+-    calc_values: &mut Vec<LengthPercentage>,
+-    percent: f32,
+-    length: f32,
+-) -> TrackSizingFunction {
+-    let node = CalcNode::Sum(
+-        vec![
+-            CalcNode::Leaf(ComputedLeaf::Percentage(CalcPercentageLeaf::new(
+-                percent,
+-                Optional::Some(NumericBaseType::Length),
+-            ))),
+-            CalcNode::Leaf(ComputedLeaf::Length(Length::new(length))),
+-        ]
+-        .into(),
+-    );
+-    let value = LengthPercentage::new_calc(node, AllowedNumericType::NonNegative);
+-    let dim = match value.unpack() {
+-        UnpackedLengthPercentage::Calc(calc) => {
+-            let ptr = calc as *const CalcLengthPercentage as *const ();
+-            // SAFETY: the pointer targets the heap allocation owned by `value`, which
+-            // is kept alive by `calc_values` for as long as the TableContext exists.
+-            unsafe {
+-                taffy::Dimension::from_raw(taffy::CompactLength::calc(CalcHandle::from_ptr(ptr)))
+-            }
+-        }
+-        UnpackedLengthPercentage::Length(len) => style_helpers::length(len.px()),
+-        UnpackedLengthPercentage::Percentage(p) => style_helpers::percent(p.0),
+-    };
+-    calc_values.push(value);
+-    dim.into()
+-}
+-
+ pub(crate) fn build_table_context(
+     doc: &mut BaseDocument,
+     table_root_node_id: NodeId,
+@@ -214,6 +180,20 @@ pub(crate) fn build_table_context(
+     let mut cursor = ColumnCursor::default();
+ 
+     let wm = table_wm(doc, table_root_node_id);
++    // A nested table's percentages cannot inflate its enclosing cell's max-content width.
++    let mut ancestor = doc.nodes[table_root_node_id].parent;
++    let mut nested_in_cell = false;
++    while let Some(id) = ancestor {
++        let node = &doc.nodes[id];
++        if node
++            .display_style()
++            .is_some_and(|display| display.inside() == DisplayInside::TableCell)
++        {
++            nested_in_cell = true;
++            break;
++        }
++        ancestor = node.parent;
++    }
+     let root_node = &mut doc.nodes[table_root_node_id];
+ 
+     let children = std::mem::take(&mut root_node.children);
+@@ -233,9 +213,12 @@ pub(crate) fn build_table_context(
+     style.grid_auto_columns = Vec::new();
+     style.grid_auto_rows = Vec::new();
+ 
+-    // The fixed table layout algorithm only applies when the table has a non-auto width
++    // Fixed layout requires a width other than auto or max-content.
+     let is_fixed = match stylo_styles.clone_table_layout() {
+-        TableLayout::Fixed => !style.size.width.is_auto(),
++        TableLayout::Fixed => {
++            !style.size.width.is_auto()
++                && style.size.width.tag() != taffy::CompactLength::MAX_CONTENT_TAG
++        }
+         TableLayout::Auto => false,
+     };
+ 
+@@ -245,22 +228,10 @@ pub(crate) fn build_table_context(
+     drop(stylo_styles);
+ 
+     let mut columns: Vec<TableColumn> = Vec::new();
+-    let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
+     for child_id in children.iter().copied() {
+-        collect_columns(doc, child_id, wm, &mut columns, &mut column_sizes);
+-    }
+-    // Percentage column widths only take effect in the fixed table layout algorithm
+-    if !is_fixed {
+-        for column in column_sizes.iter_mut() {
+-            if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
+-                *column = style_helpers::auto();
+-            }
+-        }
++        collect_columns(doc, child_id, wm, &mut columns);
+     }
+     let mut first_cell_border: Option<ServoArc<Border>> = None;
+-    // Percentage widths set on first-row cells: (column index, percentage, padding + border)
+-    let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
+-    let mut calc_values: Vec<LengthPercentage> = Vec::new();
+     // Header row groups are laid out before other rows, and footer row groups after
+     let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
+         let display = doc.nodes[child_id]
+@@ -288,67 +259,21 @@ pub(crate) fn build_table_context(
+                 &mut cells,
+                 &mut oof_children,
+                 &mut rows,
+-                &mut column_sizes,
+                 &mut first_cell_border,
+-                &mut percent_columns,
+             );
+         }
+     }
+-    let remaining_column = if is_fixed {
+-        style_helpers::minmax(style_helpers::length(0.0), style_helpers::fr(1.0))
+-    } else {
+-        style_helpers::auto()
+-    };
+-    // Trailing `<col>` columns which contain no cells and have no definite width
+-    // (i.e. would be zero-width) are dropped, so they don't add border-spacing.
+-    while column_sizes.len() > cursor.num_columns as usize
+-        && column_sizes
++    // In auto layout, trailing empty auto columns do not add border spacing.
++    while !is_fixed
++        && columns.len() > cursor.num_columns as usize
++        && columns
+             .last()
+-            .is_some_and(|c| c.min.into_raw().tag() == taffy::CompactLength::AUTO_TAG)
++            .is_some_and(|c| c.sizing.min.into_raw().tag() == taffy::CompactLength::AUTO_TAG)
+     {
+-        column_sizes.pop();
+         columns.pop();
+     }
+-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+-    column_sizes.resize(num_columns as usize, remaining_column);
+-    if is_fixed {
+-        // In the fixed table layout algorithm, percentage column widths resolve against
+-        // the table's content width minus the horizontal border-spacing between columns,
+-        // whereas Taffy resolves percentage tracks against the container's inner width
+-        // (from which only the outer border-spacing has been removed via padding). Fold
+-        // the inner border-spacing into the percentage using `calc(N% - N * spacing)`.
+-        let spacing_x = match border_collapse {
+-            BorderCollapse::Separate => border_spacing.width.px(),
+-            BorderCollapse::Collapse => 0.0,
+-        };
+-        let inner_spacing = spacing_x * num_columns.saturating_sub(1) as f32;
+-        let mut percent_track = |percent: f32, extra: f32| -> TrackSizingFunction {
+-            let extra = extra - percent * inner_spacing;
+-            if extra == 0.0 {
+-                style_helpers::percent(percent)
+-            } else {
+-                percent_plus_length(&mut calc_values, percent, extra)
+-            }
+-        };
+-
+-        for column in column_sizes.iter_mut() {
+-            if column.max.is_auto() {
+-                *column = remaining_column;
+-            } else if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
+-                *column = percent_track(column.max.into_raw().value(), 0.0);
+-            }
+-        }
+-
+-        // Percentage widths on cells apply to the cell's content box, so the
+-        // cell's horizontal padding and border must be added to the column width.
+-        for (col_idx, percent, extra) in percent_columns {
+-            if let Some(column) = column_sizes.get_mut(col_idx as usize) {
+-                *column = percent_track(percent, extra);
+-            }
+-        }
+-    }
+-
+-    style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
++    let column_count = columns.len().max(cursor.num_columns as usize);
++    style.grid_template_columns.clear();
+     // A row's `height` is a minimum: the row grows to fit the content of its cells.
+     // Excess table height is distributed to unconstrained rows (via the stretching of
+     // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
+@@ -432,12 +357,49 @@ pub(crate) fn build_table_context(
+             computed_grid_info: AtomicRefCell::new(None),
+             border_collapse,
+             border_style: first_cell_border,
+-            calc_values,
++            column_count,
++            nested_in_cell,
++            is_fixed,
+         },
+         layout_children,
+     )
+ }
+ 
++fn column_span(node: &crate::Node) -> u16 {
++    node.attr(local_name!("span"))
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(1u16)
++        .clamp(1, 1000)
++}
++
++fn column_sizing(style: &taffy::Style<Atom>) -> TrackSizingFunction {
++    let column: TrackSizingFunction = match style.size.width.tag() {
++        taffy::CompactLength::LENGTH_TAG => {
++            // A definite `max-width` clamps the column width; a zero width is treated as auto
++            let mut width = style.size.width.value();
++            if style.max_size.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
++                width = width.min(style.max_size.width.into_raw().value());
++            }
++            if width > 0.0 {
++                style_helpers::length(width)
++            } else {
++                style_helpers::auto()
++            }
++        }
++        taffy::CompactLength::PERCENT_TAG => style_helpers::percent(style.size.width.value()),
++        // Browsers treat calc() widths on columns as auto
++        _ => style_helpers::auto(),
++    };
++    // A definite `min-width` on a column acts as a floor on its width
++    match style.min_size.width.into_raw().tag() {
++        taffy::CompactLength::LENGTH_TAG if column.max.is_auto() => style_helpers::minmax(
++            style_helpers::length(style.min_size.width.into_raw().value()),
++            style_helpers::auto(),
++        ),
++        _ => column,
++    }
++}
++
+ /// Collect `<col>` elements (and `display: table-column` elements) along with their
+ /// widths, which take precedence over cell widths in the fixed table layout algorithm.
+ /// Columns without a specified width are recorded as `auto`.
+@@ -446,7 +408,6 @@ fn collect_columns(
+     node_id: NodeId,
+     wm: WritingMode,
+     columns: &mut Vec<TableColumn>,
+-    column_sizes: &mut Vec<TrackSizingFunction>,
+ ) {
+     let node = &doc.nodes[node_id];
+     if !node.is_element() {
+@@ -459,55 +420,41 @@ fn collect_columns(
+     match display.inside() {
+         DisplayInside::TableColumnGroup => {
+             let first_column = columns.len();
++            let group_size = column_sizing(&table_taffy_style(&node.primary_styles().unwrap(), wm));
++            let span = column_span(node);
+             let children = std::mem::take(&mut doc.nodes[node_id].children);
+             for child_id in children.iter().copied() {
+-                collect_columns(doc, child_id, wm, columns, column_sizes);
++                collect_columns(doc, child_id, wm, columns);
+             }
+             doc.nodes[node_id].children = children;
++            if columns.len() == first_column {
++                // With no children, a column group supplies its own column tracks.
++                for _ in 0..span {
++                    columns.push(TableColumn {
++                        node_id,
++                        group: None,
++                        sizing: group_size,
++                    });
++                }
++                return;
++            }
+             for column in &mut columns[first_column..] {
+                 column.group.get_or_insert(node_id);
++                if column.sizing.max.is_auto() && !group_size.max.is_auto() {
++                    column.sizing = group_size;
++                }
+             }
+         }
+         DisplayInside::TableColumn => {
+             let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
+-            let span: u16 = node
+-                .attr(local_name!("span"))
+-                .and_then(|val| val.parse::<u16>().ok())
+-                .map(|v| v.max(1))
+-                .unwrap_or(1);
+-            let column: TrackSizingFunction = match style.size.width.tag() {
+-                taffy::CompactLength::LENGTH_TAG => {
+-                    // A definite `max-width` clamps the column width; a zero width is treated as auto
+-                    let mut width = style.size.width.value();
+-                    if style.max_size.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+-                        width = width.min(style.max_size.width.into_raw().value());
+-                    }
+-                    if width > 0.0 {
+-                        style_helpers::length(width)
+-                    } else {
+-                        style_helpers::auto()
+-                    }
+-                }
+-                taffy::CompactLength::PERCENT_TAG => {
+-                    style_helpers::percent(style.size.width.value())
+-                }
+-                // Browsers treat calc() widths on columns as auto
+-                _ => style_helpers::auto(),
+-            };
+-            // A definite `min-width` on a column acts as a floor on its width
+-            let column = match style.min_size.width.into_raw().tag() {
+-                taffy::CompactLength::LENGTH_TAG if column.max.is_auto() => style_helpers::minmax(
+-                    style_helpers::length(style.min_size.width.into_raw().value()),
+-                    style_helpers::auto(),
+-                ),
+-                _ => column,
+-            };
++            let column = column_sizing(&style);
++            let span = column_span(node);
+             for _ in 0..span {
+                 columns.push(TableColumn {
+                     node_id,
+                     group: None,
++                    sizing: column,
+                 });
+-                column_sizes.push(column);
+             }
+         }
+         _ => {}
+@@ -526,9 +473,7 @@ fn collect_table_cells(
+     cells: &mut Vec<TableCell>,
+     oof_children: &mut Vec<(NodeId, taffy::Position)>,
+     rows: &mut Vec<TableRow>,
+-    columns: &mut Vec<TrackSizingFunction>,
+     first_cell_border: &mut Option<ServoArc<Border>>,
+-    percent_columns: &mut Vec<(u16, f32, f32)>,
+ ) {
+     let node = &mut doc.nodes[node_id];
+ 
+@@ -576,9 +521,7 @@ fn collect_table_cells(
+                     cells,
+                     oof_children,
+                     rows,
+-                    columns,
+                     first_cell_border,
+-                    percent_columns,
+                 );
+             }
+             doc.nodes[node_id].children = children;
+@@ -617,9 +560,7 @@ fn collect_table_cells(
+                     cells,
+                     oof_children,
+                     rows,
+-                    columns,
+                     first_cell_border,
+-                    percent_columns,
+                 );
+             }
+             doc.nodes[node_id].children = children;
+@@ -641,7 +582,10 @@ fn collect_table_cells(
+ 
+             // In the collapsed borders model the borders are laid out as gutters between
+             // the cells (see the table's `gap`) rather than as part of the cells
++            let mut collapsed_border = 0.;
+             if border_collapse == BorderCollapse::Collapse {
++                let b = style.border.resolve_or_zero(None, resolve_calc_value);
++                collapsed_border = b.left + b.right;
+                 style.border = taffy::Rect::ZERO.map(style_helpers::length);
+             }
+ 
+@@ -656,57 +600,6 @@ fn collect_table_cells(
+                 style.min_size.width = style_helpers::length(0.0);
+             }
+ 
+-            // Column widths from `<col>` elements take precedence over cell widths
+-            let col_needs_width =
+-                (col as usize) >= columns.len() || columns[col as usize].max.is_auto();
+-            if *row == 1 && col_needs_width {
+-                let column: TrackSizingFunction = match style.size.width.tag() {
+-                    taffy::CompactLength::LENGTH_TAG => {
+-                        let len = style.size.width.value();
+-                        let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+-                        let border = style.border.resolve_or_zero(None, resolve_calc_value);
+-                        match style.box_sizing {
+-                            taffy::BoxSizing::ContentBox => style_helpers::length(
+-                                len + padding.left + padding.right + border.left + border.right,
+-                            ),
+-                            taffy::BoxSizing::BorderBox => style_helpers::length(len),
+-                        }
+-                    }
+-                    taffy::CompactLength::PERCENT_TAG => {
+-                        if is_fixed {
+-                            let extra = match style.box_sizing {
+-                                taffy::BoxSizing::ContentBox => {
+-                                    let padding =
+-                                        style.padding.resolve_or_zero(None, resolve_calc_value);
+-                                    let border =
+-                                        style.border.resolve_or_zero(None, resolve_calc_value);
+-                                    padding.left + padding.right + border.left + border.right
+-                                }
+-                                taffy::BoxSizing::BorderBox => 0.0,
+-                            };
+-                            // Resolved in `build_table_context` once the column count is known
+-                            percent_columns.push((col, style.size.width.value(), extra));
+-                            style_helpers::percent(style.size.width.value())
+-                        } else {
+-                            style_helpers::auto()
+-                        }
+-                    }
+-                    taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
+-                    // Dimension values are always length, percentage, auto or calc(),
+-                    // so any other tag is a calc() value. Pass it through so that
+-                    // Taffy resolves it against the table's inner width.
+-                    _ => style.size.width.into(),
+-                };
+-                if (col as usize) < columns.len() {
+-                    if !column.max.is_auto() {
+-                        columns[col as usize] = column;
+-                    }
+-                } else {
+-                    columns.resize(col as usize, style_helpers::auto());
+-                    columns.push(column);
+-                }
+-            }
+-
+             // The margin properties do not apply to table-internal elements
+             style.margin = taffy::Rect::ZERO.map(style_helpers::length);
+ 
+@@ -729,11 +622,15 @@ fn collect_table_cells(
+                 }
+             }
+ 
++            let width = style.size.width;
+             style.size.width = style_helpers::auto();
+             cells.push(TableCell {
+                 node_id,
+                 row: row.saturating_sub(1),
+                 column: col,
++                width,
++                collapsed_border,
++                colspan,
+                 style,
+             });
+ 
+@@ -814,7 +711,7 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
+     type CustomIdent = Atom;
+ 
+     fn get_core_container_style(&self, _node_id: taffy::NodeId) -> &taffy::Style<Atom> {
+-        &self.ctx.style
++        &self.style
+     }
+ 
+     fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
+diff --git a/packages/blitz-dom/src/layout/table/servo_columns.rs b/packages/blitz-dom/src/layout/table/servo_columns.rs
+new file mode 100644
+index 0000000..f7892ed
+--- /dev/null
++++ b/packages/blitz-dom/src/layout/table/servo_columns.rs
+@@ -0,0 +1,824 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++// Column allocation extracted from Servo eeea6a92549526fd70a8550caf68e0695ec1256f.
++// https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs
++// The adapter passes spacing and prepared column measures in app units.
++// ContentSizes and Percentage stand in for Servo and Stylo's corresponding data.
++use app_units::{AU_PER_PX, Au};
++use std::{cmp::Ordering, ops::Range};
++
++#[derive(Default, Clone, Copy, Debug)]
++struct ContentSizes {
++    min_content: Au,
++    max_content: Au,
++}
++#[derive(Default, Clone, Copy, Debug)]
++struct Percentage(f32);
++struct TableLayout {
++    columns: Vec<ColumnLayout>,
++    spacing: Au,
++}
++/// Information stored during the layout of columns.
++#[derive(Clone, Debug, Default)]
++struct ColumnLayout {
++    constrained: bool,
++    has_originating_cells: bool,
++    content_sizes: ContentSizes,
++    percentage: Option<Percentage>,
++}
++/// The inline size constraints provided by a cell that span multiple columns (`colspan` > 1).
++/// These constraints are distributed to the individual columns that make up this cell's span.
++#[derive(Debug)]
++struct ColspanToDistribute {
++    starting_column: usize,
++    span: usize,
++    content_sizes: ContentSizes,
++    percentage: Option<Percentage>,
++}
++
++impl ColspanToDistribute {
++    /// A comparison function to sort the colspan cell constraints primarily by their span
++    /// width and secondarily by their starting column. This is not an implementation of
++    /// `PartialOrd` because we want to return [`Ordering::Equal`] even if `self != other`.
++    fn comparison_for_sort(a: &Self, b: &Self) -> Ordering {
++        a.span
++            .cmp(&b.span)
++            .then_with(|| a.starting_column.cmp(&b.starting_column))
++    }
++
++    fn range(&self) -> Range<usize> {
++        self.starting_column..self.starting_column + self.span
++    }
++}
++impl TableLayout {
++    fn distribute_colspanned_cells_to_columns(
++        &mut self,
++        colspan_cell_constraints: Vec<ColspanToDistribute>,
++    ) {
++        for colspan_cell_constraints in colspan_cell_constraints {
++            self.distribute_colspanned_cell_to_columns(colspan_cell_constraints);
++        }
++    }
++
++    /// Distribute the inline size from a cell with colspan != 1 to the columns that it spans.
++    /// This is heavily inspired by the approach that Chromium takes in redistributing colspan
++    /// cells' inline size to columns (`DistributeColspanCellToColumnsAuto` in
++    /// `blink/renderer/core/layout/table/table_layout_utils.cc`).
++    fn distribute_colspanned_cell_to_columns(
++        &mut self,
++        colspan_cell_constraints: ColspanToDistribute,
++    ) {
++        let border_spacing = self.spacing;
++        let column_range = colspan_cell_constraints.range();
++        let column_count = column_range.len();
++        let total_border_spacing =
++            border_spacing.scale_by((colspan_cell_constraints.span - 1) as f32);
++
++        let mut percent_columns_count = 0;
++        let mut columns_percent_sum = 0.;
++        let mut columns_non_percent_max_inline_size_sum = Au(0);
++        for column in self.columns[column_range.clone()].iter() {
++            if let Some(percentage) = column.percentage {
++                percent_columns_count += 1;
++                columns_percent_sum += percentage.0;
++            } else {
++                columns_non_percent_max_inline_size_sum += column.content_sizes.max_content;
++            }
++        }
++
++        let colspan_percentage = colspan_cell_constraints.percentage.unwrap_or_default();
++        let surplus_percent = colspan_percentage.0 - columns_percent_sum;
++        if surplus_percent > 0. && column_count > percent_columns_count {
++            for column in self.columns[column_range.clone()].iter_mut() {
++                if column.percentage.is_some() {
++                    continue;
++                }
++
++                let ratio = if columns_non_percent_max_inline_size_sum == Au(0) {
++                    1. / ((column_count - percent_columns_count) as f32)
++                } else {
++                    column.content_sizes.max_content.to_f32_px()
++                        / columns_non_percent_max_inline_size_sum.to_f32_px()
++                };
++                column.percentage = Some(Percentage(surplus_percent * ratio));
++            }
++        }
++
++        let colspan_cell_min_size =
++            (colspan_cell_constraints.content_sizes.min_content - total_border_spacing).max(Au(0));
++        let distributed_minimum =
++            Self::distribute_width_to_columns(colspan_cell_min_size, &self.columns[column_range]);
++        {
++            let column_span = &mut self.columns[colspan_cell_constraints.range()];
++            for (column, minimum_size) in column_span.iter_mut().zip(distributed_minimum) {
++                column.content_sizes.min_content.max_assign(minimum_size);
++            }
++        }
++
++        let colspan_cell_max_size =
++            (colspan_cell_constraints.content_sizes.max_content - total_border_spacing).max(Au(0));
++        let distributed_maximum = Self::distribute_width_to_columns(
++            colspan_cell_max_size,
++            &self.columns[colspan_cell_constraints.range()],
++        );
++        {
++            let column_span = &mut self.columns[colspan_cell_constraints.range()];
++            for (column, maximum_size) in column_span.iter_mut().zip(distributed_maximum) {
++                column
++                    .content_sizes
++                    .max_content
++                    .max_assign(maximum_size.max(column.content_sizes.min_content));
++            }
++        }
++    }
++
++    /// Distribute width to columns, performing step 2.4 of table layout from
++    /// <https://drafts.csswg.org/css-tables/#table-layout-algorithm>.
++    fn distribute_width_to_columns(target_inline_size: Au, columns: &[ColumnLayout]) -> Vec<Au> {
++        // No need to do anything if there is no column.
++        // Note that tables without rows may still have columns.
++        if columns.is_empty() {
++            return Vec::new();
++        }
++
++        // > First, each column of the table is assigned a sizing type:
++        // >  * percent-column: a column whose any constraint is defined to use a percentage only
++        // >                    (with a value different from 0%)
++        // >  * pixel-column: column whose any constraint is defined to use a defined length only
++        // >                  (and is not a percent-column)
++        // >  * auto-column: any other column
++        // >
++        // > Then, valid sizing methods are to be assigned to the columns by sizing type, yielding
++        // > the following sizing-guesses:
++        // >
++        // > * The min-content sizing-guess is the set of column width assignments where
++        // >   each column is assigned its min-content width.
++        // > * The min-content-percentage sizing-guess is the set of column width assignments where:
++        // >       * each percent-column is assigned the larger of:
++        // >           * its intrinsic percentage width times the assignable width and
++        // >           * its min-content width.
++        // >       * all other columns are assigned their min-content width.
++        // > * The min-content-specified sizing-guess is the set of column width assignments where:
++        // >       * each percent-column is assigned the larger of:
++        // >           * its intrinsic percentage width times the assignable width and
++        // >           * its min-content width
++        // >       * any other column that is constrained is assigned its max-content width
++        // >       * all other columns are assigned their min-content width.
++        // > * The max-content sizing-guess is the set of column width assignments where:
++        // >       * each percent-column is assigned the larger of:
++        // >           * its intrinsic percentage width times the assignable width and
++        // >           * its min-content width
++        // >       * all other columns are assigned their max-content width.
++        let mut min_content_sizing_guesses = Vec::new();
++        let mut min_content_percentage_sizing_guesses = Vec::new();
++        let mut min_content_specified_sizing_guesses = Vec::new();
++        let mut max_content_sizing_guesses = Vec::new();
++
++        for column in columns {
++            let min_content_width = column.content_sizes.min_content;
++            let max_content_width = column.content_sizes.max_content;
++            let constrained = column.constrained;
++
++            let (
++                min_content_percentage_sizing_guess,
++                min_content_specified_sizing_guess,
++                max_content_sizing_guess,
++            ) = if let Some(percentage) = column.percentage {
++                let resolved = target_inline_size.scale_by(percentage.0);
++                let percent_guess = min_content_width.max(resolved);
++                (percent_guess, percent_guess, percent_guess)
++            } else if constrained {
++                (min_content_width, max_content_width, max_content_width)
++            } else {
++                (min_content_width, min_content_width, max_content_width)
++            };
++
++            min_content_sizing_guesses.push(min_content_width);
++            min_content_percentage_sizing_guesses.push(min_content_percentage_sizing_guess);
++            min_content_specified_sizing_guesses.push(min_content_specified_sizing_guess);
++            max_content_sizing_guesses.push(max_content_sizing_guess);
++        }
++
++        // > If the assignable table width is less than or equal to the max-content sizing-guess, the
++        // > used widths of the columns must be the linear combination (with weights adding to 1) of
++        // > the two consecutive sizing-guesses whose width sums bound the available width.
++        //
++        // > Otherwise, the used widths of the columns are the result of starting from the max-content
++        // > sizing-guess and distributing the excess width to the columns of the table according to
++        // > the rules for distributing excess width to columns (for used width).
++        let max_content_sizing_sum = max_content_sizing_guesses.iter().sum();
++        if target_inline_size >= max_content_sizing_sum {
++            Self::distribute_extra_width_to_columns(
++                columns,
++                &mut max_content_sizing_guesses,
++                max_content_sizing_sum,
++                target_inline_size,
++            );
++            return max_content_sizing_guesses;
++        }
++        let min_content_specified_sizing_sum = min_content_specified_sizing_guesses.iter().sum();
++        if target_inline_size == min_content_specified_sizing_sum {
++            return min_content_specified_sizing_guesses;
++        }
++        let min_content_percentage_sizing_sum = min_content_percentage_sizing_guesses.iter().sum();
++        if target_inline_size == min_content_percentage_sizing_sum {
++            return min_content_percentage_sizing_guesses;
++        }
++        let min_content_sizes_sum = min_content_sizing_guesses.iter().sum();
++        if target_inline_size <= min_content_sizes_sum {
++            return min_content_sizing_guesses;
++        }
++
++        let bounds = |sum_a, sum_b| target_inline_size > sum_a && target_inline_size < sum_b;
++
++        let blend = |a: &[Au], sum_a: Au, b: &[Au], sum_b: Au| {
++            // First convert the Au units to f64 in order to do floating point division.
++            let weight_a = (target_inline_size - sum_b).to_f64_px() / (sum_a - sum_b).to_f64_px();
++            let weight_b = 1.0 - weight_a;
++
++            let mut remaining_assignable_width = target_inline_size;
++            let mut widths: Vec<Au> = a
++                .iter()
++                .zip(b.iter())
++                .map(|(guess_a, guess_b)| {
++                    let column_width = Au::from_f64_px(
++                        guess_a.to_f64_px() * weight_a + guess_b.to_f64_px() * weight_b,
++                    );
++                    // Clamp to avoid exceeding the assignable width. This could otherwise
++                    // happen when dealing with huge values whose sum is clamped to MAX_AU.
++                    let column_width = column_width.min(remaining_assignable_width);
++                    remaining_assignable_width -= column_width;
++                    column_width
++                })
++                .collect();
++
++            if remaining_assignable_width != Au(0) {
++                // The computations above can introduce floating-point imprecisions.
++                // Since these errors are very small (1Au), it's fine to simply adjust
++                // the first column such that the total width matches the assignable width
++                debug_assert!(
++                    remaining_assignable_width >= Au(0),
++                    "Sum of columns shouldn't exceed the assignable table width"
++                );
++                debug_assert!(
++                    remaining_assignable_width <= Au::new(widths.len() as i32),
++                    "A deviation of more than one Au per column is unlikely to be caused by float imprecision"
++                );
++
++                // We checked if the table had columns at the top of the function, so there
++                // always is a first column
++                widths[0] += remaining_assignable_width;
++            }
++
++            debug_assert!(widths.iter().sum::<Au>() == target_inline_size);
++
++            widths
++        };
++
++        if bounds(min_content_sizes_sum, min_content_percentage_sizing_sum) {
++            return blend(
++                &min_content_sizing_guesses,
++                min_content_sizes_sum,
++                &min_content_percentage_sizing_guesses,
++                min_content_percentage_sizing_sum,
++            );
++        }
++
++        if bounds(
++            min_content_percentage_sizing_sum,
++            min_content_specified_sizing_sum,
++        ) {
++            return blend(
++                &min_content_percentage_sizing_guesses,
++                min_content_percentage_sizing_sum,
++                &min_content_specified_sizing_guesses,
++                min_content_specified_sizing_sum,
++            );
++        }
++
++        assert!(bounds(
++            min_content_specified_sizing_sum,
++            max_content_sizing_sum
++        ));
++        blend(
++            &min_content_specified_sizing_guesses,
++            min_content_specified_sizing_sum,
++            &max_content_sizing_guesses,
++            max_content_sizing_sum,
++        )
++    }
++
++    /// This is an implementation of *Distributing excess width to columns* from
++    /// <https://drafts.csswg.org/css-tables/#distributing-width-to-columns>.
++    fn distribute_extra_width_to_columns(
++        columns: &[ColumnLayout],
++        column_sizes: &mut [Au],
++        column_sizes_sum: Au,
++        assignable_width: Au,
++    ) {
++        let all_columns = 0..columns.len();
++        let extra_inline_size = assignable_width - column_sizes_sum;
++
++        let has_originating_cells =
++            |column_index: &usize| columns[*column_index].has_originating_cells;
++        let is_constrained = |column_index: &usize| columns[*column_index].constrained;
++        let is_unconstrained = |column_index: &usize| !is_constrained(column_index);
++        let has_percent_greater_than_zero = |column_index: &usize| {
++            columns[*column_index]
++                .percentage
++                .is_some_and(|percentage| percentage.0 > 0.)
++        };
++        let has_percent_zero = |column_index: &usize| !has_percent_greater_than_zero(column_index);
++        let has_max_content =
++            |column_index: &usize| columns[*column_index].content_sizes.max_content != Au(0);
++
++        let max_content_sum = |column_index: usize| columns[column_index].content_sizes.max_content;
++
++        // > If there are non-constrained columns that have originating cells with intrinsic
++        // > percentage width of 0% and with nonzero max-content width (aka the columns allowed to
++        // > grow by this rule), the distributed widths of the columns allowed to grow by this rule
++        // > are increased in proportion to max-content width so the total increase adds to the
++        // > excess width.
++        let unconstrained_max_content_columns = all_columns
++            .clone()
++            .filter(is_unconstrained)
++            .filter(has_originating_cells)
++            .filter(has_percent_zero)
++            .filter(has_max_content);
++        let total_max_content_width: Au = unconstrained_max_content_columns
++            .clone()
++            .map(max_content_sum)
++            .sum();
++        if total_max_content_width != Au(0) {
++            for column_index in unconstrained_max_content_columns {
++                column_sizes[column_index] += extra_inline_size.scale_by(
++                    columns[column_index].content_sizes.max_content.to_f32_px()
++                        / total_max_content_width.to_f32_px(),
++                );
++            }
++            return;
++        }
++
++        // > Otherwise, if there are non-constrained columns that have originating cells with intrinsic
++        // > percentage width of 0% (aka the columns allowed to grow by this rule, which thanks to the
++        // > previous rule must have zero max-content width), the distributed widths of the columns
++        // > allowed to grow by this rule are increased by equal amounts so the total increase adds to
++        // > the excess width.
++        let unconstrained_no_percent_columns = all_columns
++            .clone()
++            .filter(is_unconstrained)
++            .filter(has_originating_cells)
++            .filter(has_percent_zero);
++        let total_unconstrained_no_percent = unconstrained_no_percent_columns.clone().count();
++        if total_unconstrained_no_percent > 0 {
++            let extra_space_per_column =
++                extra_inline_size.scale_by(1.0 / total_unconstrained_no_percent as f32);
++            for column_index in unconstrained_no_percent_columns {
++                column_sizes[column_index] += extra_space_per_column;
++            }
++            return;
++        }
++
++        // > Otherwise, if there are constrained columns with intrinsic percentage width of 0% and
++        // > with nonzero max-content width (aka the columns allowed to grow by this rule, which, due
++        // > to other rules, must have originating cells), the distributed widths of the columns
++        // > allowed to grow by this rule are increased in proportion to max-content width so the
++        // > total increase adds to the excess width.
++        let constrained_max_content_columns = all_columns
++            .clone()
++            .filter(is_constrained)
++            .filter(has_originating_cells)
++            .filter(has_percent_zero)
++            .filter(has_max_content);
++        let total_max_content_width: Au = constrained_max_content_columns
++            .clone()
++            .map(max_content_sum)
++            .sum();
++        if total_max_content_width != Au(0) {
++            for column_index in constrained_max_content_columns {
++                column_sizes[column_index] += extra_inline_size.scale_by(
++                    columns[column_index].content_sizes.max_content.to_f32_px()
++                        / total_max_content_width.to_f32_px(),
++                );
++            }
++            return;
++        }
++
++        // > Otherwise, if there are columns with intrinsic percentage width greater than 0% (aka the
++        // > columns allowed to grow by this rule, which, due to other rules, must have originating
++        // > cells), the distributed widths of the columns allowed to grow by this rule are increased
++        // > in proportion to intrinsic percentage width so the total increase adds to the excess
++        // > width.
++        let columns_with_percentage = all_columns.clone().filter(has_percent_greater_than_zero);
++        let total_percent = columns_with_percentage
++            .clone()
++            .map(|column_index| columns[column_index].percentage.unwrap_or_default().0)
++            .sum::<f32>();
++        if total_percent > 0. {
++            for column_index in columns_with_percentage {
++                let column_percentage = columns[column_index].percentage.unwrap_or_default();
++                column_sizes[column_index] +=
++                    extra_inline_size.scale_by(column_percentage.0 / total_percent);
++            }
++            return;
++        }
++
++        // > Otherwise, if there is any such column, the distributed widths of all columns that have
++        // > originating cells are increased by equal amounts so the total increase adds to the excess
++        // > width.
++        let has_originating_cells_columns = all_columns.filter(has_originating_cells);
++        let total_has_originating_cells = has_originating_cells_columns.clone().count();
++        if total_has_originating_cells > 0 {
++            let extra_space_per_column =
++                extra_inline_size.scale_by(1.0 / total_has_originating_cells as f32);
++            for column_index in has_originating_cells_columns {
++                column_sizes[column_index] += extra_space_per_column;
++            }
++            return;
++        }
++
++        // > Otherwise, the distributed widths of all columns are increased by equal amounts so the
++        // total increase adds to the excess width.
++        let extra_space_for_all_columns = extra_inline_size.scale_by(1.0 / columns.len() as f32);
++        for guess in column_sizes.iter_mut() {
++            *guess += extra_space_for_all_columns;
++        }
++    }
++}
++
++// Blitz adapter. Keep Taffy in charge of row sizing, placement and final cell layout.
++use super::{
++    BorderCollapse, LayoutPassState, TableCell, TableContext, TableTreeWrapper, resolve_calc_value,
++};
++use taffy::{
++    AvailableSpace, BoxSizing, CompactLength, LayoutInput, LayoutPartialTree, MaybeResolve,
++    RequestedAxis, ResolveOrZero, RunMode, Size, SizingMode, TrackSizingFunction, style_helpers,
++};
++
++fn ceil_au(px: f32) -> Au {
++    Au::from_f64_au((f64::from(px) * f64::from(AU_PER_PX)).ceil())
++}
++
++fn length(value: CompactLength) -> Option<Au> {
++    (value.tag() == CompactLength::LENGTH_TAG).then(|| Au::from_f32_px(value.value()))
++}
++
++fn percent(value: CompactLength) -> Option<Percentage> {
++    (value.tag() == CompactLength::PERCENT_TAG).then(|| Percentage(value.value().max(0.0)))
++}
++
++impl TableLayout {
++    // Servo compute_grid_min_max, excluding the table insets and inter-column gaps.
++    fn intrinsic_widths(&self, expand_percent: bool) -> ContentSizes {
++        let mut sizes = ContentSizes::default();
++        let mut non_percent = Au(0);
++        let mut percent_sum = 0.;
++        let mut largest = Au(0);
++        for col in &self.columns {
++            let widths = col.content_sizes;
++            sizes.min_content += widths.min_content;
++            sizes.max_content += widths.max_content;
++            match col.percentage {
++                Some(Percentage(p)) if p > 0. => {
++                    largest.max_assign(widths.max_content.scale_by(1.0 / p));
++                    percent_sum += p;
++                }
++                _ => non_percent += widths.max_content,
++            }
++        }
++        sizes.max_content.max_assign(largest);
++        if percent_sum > 0. && non_percent > Au(0) {
++            if percent_sum < 1. {
++                sizes
++                    .max_content
++                    .max_assign(non_percent.scale_by(1. / (1. - percent_sum)));
++            } else if expand_percent {
++                sizes.max_content = app_units::MAX_AU;
++            }
++        }
++        sizes
++    }
++}
++
++fn measure_auto_cell(
++    doc: &mut LayoutPassState<'_>,
++    cell: &TableCell,
++    constrained: bool,
++    width: Option<Au>,
++    pb: Au,
++    natural_width: &mut f32,
++) -> ContentSizes {
++    let s = &cell.style;
++    let outer = |v: Au| outer_size(v, s.box_sizing, pb);
++    // Ask Blitz for border-box intrinsic sizes without reapplying the cell's width.
++    let mut measure = |width| {
++        let result = doc.compute_child_layout(
++            crate::taffy_node_id(cell.node_id),
++            LayoutInput {
++                axis: RequestedAxis::Horizontal,
++                run_mode: RunMode::ComputeSize,
++                sizing_mode: SizingMode::ContentSize,
++                available_space: Size {
++                    width,
++                    height: AvailableSpace::MaxContent,
++                },
++                ..LayoutInput::HIDDEN
++            },
++        );
++        // Intrinsic measurements include the DOM cell borders. Collapsed
++        // borders are already represented by the table gaps. Round up so
++        // converting a text width to app units cannot force a line break.
++        let measured = (result.size.width - cell.collapsed_border).max(0.);
++        if cell.colspan == 1 && width == AvailableSpace::MaxContent {
++            *natural_width = natural_width.max(measured);
++        }
++        ceil_au(measured)
++    };
++    let min = length(s.min_size.width.into_raw()).map(outer).unwrap_or(pb);
++    let max = length(s.max_size.width.into_raw()).map(outer);
++    let clamp = |value: Au| max.map_or(value, |max| value.min(max)).max(min);
++    let min_content = clamp(measure(AvailableSpace::MinContent));
++    let intrinsic = if constrained {
++        min_content
++    } else {
++        measure(AvailableSpace::MaxContent)
++    };
++    let max_content = clamp(intrinsic.max(width.unwrap_or(pb))).max(min_content);
++    ContentSizes {
++        min_content,
++        max_content,
++    }
++}
++
++fn outer_size(size: Au, sizing: BoxSizing, padding_border: Au) -> Au {
++    match sizing {
++        BoxSizing::ContentBox => size + padding_border,
++        BoxSizing::BorderBox => size.max(padding_border),
++    }
++}
++
++/// Gather table-specific constraints before asking Grid to position the cells.
++fn collect_measures(
++    doc: &mut LayoutPassState<'_>,
++    ctx: &TableContext,
++    spacing: Au,
++    preferred: Option<Au>,
++) -> (TableLayout, Vec<f32>) {
++    let count = ctx.column_count;
++    let fixed = ctx.is_fixed;
++    let mut solver = TableLayout {
++        columns: vec![
++            ColumnLayout {
++                has_originating_cells: fixed,
++                ..Default::default()
++            };
++            count
++        ],
++        spacing,
++    };
++    for (col, declared) in solver.columns.iter_mut().zip(&ctx.columns) {
++        let min = length(declared.sizing.min.into_raw()).unwrap_or_default();
++        let max = length(declared.sizing.max.into_raw());
++        col.constrained = max.is_some();
++        col.percentage = percent(declared.sizing.max.into_raw());
++        col.content_sizes = ContentSizes {
++            min_content: if fixed || max.is_none() { min } else { Au(0) },
++            max_content: max.unwrap_or(min),
++        };
++    }
++
++    // Establish constrainedness for the whole column before measuring any of its cells.
++    for cell in &ctx.cells {
++        let Some(col) = solver.columns.get_mut(cell.column as usize) else {
++            continue;
++        };
++        col.has_originating_cells = true;
++        if cell.colspan == 1
++            && (!fixed || cell.row == 0)
++            && cell.width.tag() == CompactLength::LENGTH_TAG
++        {
++            col.constrained = true;
++        }
++    }
++    // Preserve Parley’s fractional advances when every track stays at its
++    // natural size. App units alone can shift glyphs near rounding boundaries.
++    let mut natural = if fixed {
++        Vec::new()
++    } else {
++        vec![0.0_f32; count]
++    };
++    let mut spans = Vec::new();
++    for cell in &ctx.cells {
++        let start = cell.column as usize;
++        let span = usize::from(cell.colspan);
++        if span == 0 || start + span > count || (fixed && cell.row > 0) {
++            continue;
++        }
++        let col = &mut solver.columns[start];
++        if fixed
++            && span == 1
++            && ctx
++                .columns
++                .get(start)
++                .is_some_and(|c| !c.sizing.max.is_auto())
++        {
++            continue;
++        }
++        let s = &cell.style;
++        let pad = s.padding.resolve_or_zero(None, resolve_calc_value);
++        let border = s.border.resolve_or_zero(None, resolve_calc_value);
++        let pb = Au::from_f32_px(pad.left + pad.right + border.left + border.right);
++        let width = length(cell.width.into_raw()).map(|v| outer_size(v, s.box_sizing, pb));
++        let mut percentage = percent(cell.width.into_raw());
++        if fixed && span > 1 {
++            // In fixed layout, the first row divides a spanning cell's declared
++            // width among its tracks. Explicit <col> sizes take precedence.
++            let share = width.map(|w| {
++                (w - spacing * (span as i32 - 1))
++                    .max(Au(0))
++                    .scale_by(1. / span as f32)
++            });
++            for item in &mut solver.columns[start..start + span] {
++                if item.percentage.is_none() && !item.constrained {
++                    item.percentage = percentage.map(|p| Percentage(p.0 / span as f32));
++                    if let Some(value) = share {
++                        item.constrained = true;
++                        item.content_sizes = ContentSizes {
++                            min_content: value,
++                            max_content: value,
++                        };
++                    }
++                }
++            }
++            continue;
++        }
++        if fixed
++            && s.box_sizing == BoxSizing::ContentBox
++            && let (Some(p), Some(target)) = (&mut percentage, preferred)
++            && target > Au(0)
++        {
++            // Percentages on a content-box cell exclude its padding and borders.
++            p.0 += pb.to_f32_px() / target.to_f32_px();
++        }
++        let content_sizes = if fixed {
++            let value = width.unwrap_or_default();
++            ContentSizes {
++                min_content: value,
++                max_content: value,
++            }
++        } else {
++            measure_auto_cell(doc, cell, col.constrained, width, pb, &mut natural[start])
++        };
++        if span != 1 {
++            spans.push(ColspanToDistribute {
++                starting_column: start,
++                span,
++                content_sizes,
++                percentage,
++            });
++        } else {
++            col.content_sizes
++                .min_content
++                .max_assign(content_sizes.min_content);
++            col.content_sizes
++                .max_content
++                .max_assign(content_sizes.max_content);
++            if let Some(p) = percentage {
++                col.percentage = Some(Percentage(p.0.max(col.percentage.unwrap_or_default().0)));
++            }
++        }
++    }
++    spans.sort_by(ColspanToDistribute::comparison_for_sort);
++    solver.distribute_colspanned_cells_to_columns(spans);
++    if !fixed {
++        let mut remaining = 1.0;
++        for col in &mut solver.columns {
++            if let Some(p) = &mut col.percentage {
++                p.0 = p.0.min(remaining);
++                remaining -= p.0;
++            }
++        }
++    }
++
++    (solver, natural)
++}
++
++impl TableTreeWrapper<'_, '_> {
++    pub(in crate::layout) fn size_columns(&mut self, inputs: &mut LayoutInput) {
++        let ctx = &self.ctx;
++        let count = ctx.column_count;
++        if count == 0 {
++            return;
++        }
++        let fixed = ctx.is_fixed;
++        let style = &mut self.style;
++        let basis = inputs.parent_size.width;
++        let padding = style.padding.resolve_or_zero(basis, resolve_calc_value);
++        let border = style.border.resolve_or_zero(basis, resolve_calc_value);
++        let edges = padding.left + padding.right + border.left + border.right;
++        let spacing = Au::from_f32_px(style.gap.width.resolve_or_zero(basis, resolve_calc_value));
++        let inset = Au::from_f32_px(edges) + spacing * (count as i32 - 1);
++        let adjustment = if style.box_sizing == BoxSizing::ContentBox {
++            edges
++        } else {
++            0.
++        };
++        let available = |px: f32| (Au::from_f32_px(px) - inset).max(Au(0));
++        let specified = |px: f32| available(px + adjustment);
++        let preferred = inputs.known_dimensions.width.map(available).or_else(|| {
++            if inputs.sizing_mode == SizingMode::ContentSize {
++                return None;
++            }
++            style
++                .size
++                .width
++                .maybe_resolve(basis, resolve_calc_value)
++                .map(specified)
++        });
++        // Even tracks without originating cells share in fixed layout.
++        let (solver, natural) = collect_measures(self.doc, ctx, spacing, preferred);
++        // Avoid an infinite inverse percentage contribution in unconstrained
++        // intrinsic queries (particularly flex bases and nested tables).
++        let mut intrinsic = solver.intrinsic_widths(matches!(
++            inputs.available_space.width,
++            AvailableSpace::Definite(_)
++        ));
++        if ctx.nested_in_cell && inputs.available_space.width == AvailableSpace::MaxContent {
++            intrinsic.max_content = solver
++                .columns
++                .iter()
++                .map(|c| c.content_sizes.max_content)
++                .sum();
++        }
++        let preferred = preferred.or_else(|| match style.size.width.tag() {
++            CompactLength::MIN_CONTENT_TAG => Some(intrinsic.min_content),
++            CompactLength::MAX_CONTENT_TAG => Some(
++                solver
++                    .columns
++                    .iter()
++                    .map(|c| c.content_sizes.max_content)
++                    .sum(),
++            ),
++            CompactLength::STRETCH_TAG => inputs.available_space.width.into_option().map(available),
++            _ => None,
++        });
++        let mut target = preferred.unwrap_or_else(|| match inputs.available_space.width {
++            AvailableSpace::MinContent => intrinsic.min_content,
++            AvailableSpace::MaxContent => intrinsic.max_content,
++            AvailableSpace::Definite(w) => intrinsic.max_content.min(available(w)),
++        });
++        if let Some(max) = style
++            .max_size
++            .width
++            .maybe_resolve(basis, resolve_calc_value)
++        {
++            target = target.min(specified(max));
++            // Grid's second clamp would override the table's min-content floor.
++            style.max_size.width = style_helpers::auto();
++        }
++        if let Some(min) = style
++            .min_size
++            .width
++            .maybe_resolve(basis, resolve_calc_value)
++        {
++            target = target.max(specified(min));
++        }
++        target = target.max(intrinsic.min_content);
++        // The sum of rounded columns can exceed an exactly fitting line of text.
++        // Keep the unrounded maximum advances in that case, including when an
++        // absolutely positioned ancestor is itself sized to this table.
++        let raw_width = natural.iter().sum::<f32>() + inset.to_f32_px();
++        let preserve_advance = preferred.is_none()
++            && !fixed
++            && ctx.border_collapse == BorderCollapse::Separate
++            && inputs
++                .available_space
++                .width
++                .into_option()
++                .is_none_or(|w| raw_width <= w)
++            && inputs.available_space.width != AvailableSpace::MinContent
++            && target >= available(raw_width)
++            && target <= intrinsic.max_content
++            && solver.columns.iter().zip(&natural).all(|(col, &raw)| {
++                col.percentage.is_none() && ceil_au(raw) == col.content_sizes.max_content
++            });
++        let widths = if preserve_advance {
++            inputs.known_dimensions.width = Some(raw_width);
++            natural
++        } else {
++            inputs.known_dimensions.width = Some((target + inset).to_f32_px());
++            TableLayout::distribute_width_to_columns(target, &solver.columns)
++                .into_iter()
++                .map(Au::to_f32_px)
++                .collect()
++        };
++        style.grid_template_columns = widths
++            .into_iter()
++            .map(|w| {
++                let track: TrackSizingFunction = style_helpers::length(w);
++                track.into()
++            })
++            .collect();
++    }
++}

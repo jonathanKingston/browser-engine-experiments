@@ -29,4 +29,4 @@ Pages without floats or with a single one don't change clearly, and neither does
 
 ## What is left
 
-The bands of all floats stay in the tree until the end of the formatting context, although most are far above the position of the layout. Blocks with floats inside are laid out each time.
+The bands of all floats stay in the tree until the end of the formatting context, although most are far above the position of the layout. Blocks with floats inside were laid out each time at this point. [`blockswithfloats`](blocks-below-floats.md) keeps them.

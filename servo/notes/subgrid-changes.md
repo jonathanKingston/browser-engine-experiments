@@ -37,6 +37,10 @@ A change of tracks now marks the subgrid's cached sizes and layout as stale and 
 
 The pin passes because a subgrid is an ordinary grid there, both before and after each change. The four that `subgridrelease` fixes are former subgrids. The two it leaves are the measured ones.
 
+### The items inside it
+
+`subgridmeasure` keeps the box of the subgrid, but not the boxes of its items. Measuring lays out the items with provisional tracks, and that layout replaces the fragments that scripts read. If the layout of the outer grid, or of a box around it, then came from the cache, `getBoundingClientRect()` returned an empty box at the origin for the items. This can also happen without a subgrid. [`measuredlayouts`](measured-layouts.md) fixes it.
+
 ## Computed alignment keywords
 
 Stage 53 made `flex-start` and `flex-end` compute to `flow-start` and `flow-end` when `layout_css_display_grid_lanes_enabled` is on, as css-align now asks. It wrote that as the conversion for `AlignFlags`. The six alignment properties hold their flags inside `ContentDistribution`, `SelfAlignment` and `ItemPlacement`. A derived conversion for a type with no parameters copies it, so the code never ran. The three types now forward to it.
