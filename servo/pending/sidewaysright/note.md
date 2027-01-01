@@ -1,0 +1,1 @@
+**Accept `sideways-right` for `text-orientation`.** It is an older name for `sideways` and computes to that. The specification allows it for compatibility. Stylo had it only in Firefox builds. Send upstream to Stylo.
