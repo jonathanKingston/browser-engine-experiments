@@ -398,3 +398,147 @@ The patch adds `primitive-restart.html` to Servo's own tests, with strips and po
 So these draws take 17–24% longer from 60,000 indices on, and up to 8% with 600. WebGL 2 asks for this.
 
 20,000 small draws over 16 rounds, and uploads and read-backs over 12, don't get measurably slower. The [results](../bench/compare/webglrestart) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 1 for an older build against a copy of itself.
+
+## Checked draws
+
+This is the pending entry `webgldrawchecks`, after `webglrestart`. If a context has no robust buffer access, the WebGL thread now checks each draw itself. It skips a draw that would read outside of its buffers. In a context with robust access, nothing changes.
+
+| What | How it is checked |
+|---|---|
+| Vertices | Each enabled attribute that the program uses has to have all of them in its buffer, from its offset and with its stride. |
+| Instances | The same, for attributes with a divisor. |
+| Indices | All have to be in the index buffer, and the largest one has to be a vertex that all attributes have. In WebGL 2, the value for primitive restart doesn't count. |
+| Pointers and bindings | A pointer that OpenGL would refuse is not passed on, so the check never knows another state than OpenGL has. The same goes for using a buffer for both indices and other data, which WebGL doesn't allow. |
+
+**Copies of the indices.** Reading an index buffer back would wait for the GPU, so the check keeps a copy of each one. It also keeps the largest index of up to 4,096 ranges per buffer. A scene with 1 million triangles has 3 million indices, so its copy takes 12 MB if they have 32 bits each. The copy goes away with its buffer, or with its context.
+
+**What it depends on.** These change what a draw reads:
+
+- `bufferData()`, `bufferSubData()` and `copyBufferSubData()`. The copy and the ranges that are kept change with them. After `bufferData()`, OpenGL is asked for the size, as it can fail.
+- Binding and deleting buffers. A vertex array that isn't bound keeps a buffer that gets deleted.
+- Vertex arrays, with their pointers, divisors and enabled attributes.
+- Linking, using and deleting programs. A program in use keeps working if it fails to link again.
+
+**Errors.** WebGL lets such a draw either read something harmless or give an `INVALID_OPERATION` error. A draw that is skipped gives the error. Only the WebGL thread knows about it, so `getError()` has to ask it and wait for the answer. It only does so in contexts with the check, and only if there was a draw since the last answer. Errors that script found itself still come first.
+
+`dom_webgl_robust_access_enabled` is on by default. Without it, Servo doesn't ask for robust access, so the check runs with any driver.
+
+The patch adds `checked-draws.html` to Servo's own tests, which runs without robust access.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes, against the build for `webglrestart` | Two differ once. In 12 repeats on each build, `event-listener-not-fully-active-navigated.html` fails 4 times both before and after, and `moveBefore-iframe-crash.html` never fails. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | Two differ. In each run one page crashed, but not the same one. Earlier builds have this too. |
+| The same, with the check for all contexts | Four differ. `angle-instanced-arrays-out-of-bounds.html` passes seven tests that it failed before. `too-small-buffers.html` has one draw of 4 billion points. Its `getError()` now waits for that, for longer than the page may take with a software renderer. `uninitialized-test-2.html` timed out, but takes 9.5 to 10 s of its 10 s on earlier builds too. The other is the crash from before. |
+| Servo's own WebGL pages, with and without the check | The new page differs, and no other. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others. |
+
+**What the check costs, in contexts that need it.** Medians against the build before, over 16 rounds for the small draws, 12 for the indices and 7 for `getError()`:
+
+| Work | Before | With the check | Before/after (95% interval) |
+|---|---:|---:|---|
+| 20,000 small draws, `drawArrays` | 111 ms | 111 ms | 1.01 (0.949–1.04) |
+| 20,000 small draws, `drawElements` | 107 ms | 109 ms | 0.97 (0.923–1.05) |
+| The same, with three attributes set for each | 691 ms | 693 ms | 0.997 (0.951–1.03) |
+| 5,000 small draws, each followed by `getError()` | 40 ms | 341 ms | 0.114 (0.105–0.122) |
+| 60,000 indices, the same each time | 0.358 ms | 0.359 ms | 1.01 (0.99–1.04) |
+| 60,000 indices, all changed each time | 0.434 ms | 0.445 ms | 0.96 (0.931–0.993) |
+| 3,000,000 indices, the same each time | 18.5 ms | 18.4 ms | 1.02 (0.991–1.05) |
+| 3,000,000 indices, all changed each time | 21.8 ms | 23.6 ms | 0.923 (0.905–0.948) |
+| Memory for 64 index buffers of 4 MiB | 440 MB | 691 MB | |
+
+The largest cost in time is `getError()`, at about 0.06 ms for each call that follows a draw. It used to answer without asking the WebGL thread. The copies take as much memory as the index buffers.
+
+**In contexts with robust access,** the same draws, uploads, read-backs and memory don't change measurably. Two uploads look slower. 5,000 small `bufferSubData()` calls take about 2.5% longer, but so they do in a copy of the build before. An RGB texture takes 18 ms instead of 17.5, and nothing in the patch explains that. The [results](../bench/compare/webgldrawchecks) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.992, and 0.999 for a copy of the build before.
+
+## Uniform buffers
+
+This is the pending entry `uniformranges`, after `webgldrawchecks`. A uniform block reads its values from a buffer, or from a range of one. WebGL 2 asks for an `INVALID_OPERATION` error if a block isn't all there.
+
+| Case | Before | Now |
+|---|---|---|
+| Which binding a block reads | Taken from the list of uniforms, at the number of the binding. Often no binding was checked. | Kept with the block. Linking sets it back to 0, as in OpenGL. |
+| A range that starts later than its length | Refused, though it is valid | Drawn |
+| A range that ends after the buffer | Not checked | The block has to be in the part that is in the buffer. |
+| A buffer that gets smaller after its range was bound | Not checked | Checked for each draw |
+| After the error | The draw went on. | Nothing is drawn. |
+
+Without robust buffer access, the WebGL thread checks the same for itself, with the state that OpenGL has.
+
+**What it depends on.** The size of the buffer, the range, the binding of each block and the program. The check reads all of them for each draw and keeps no result, so there is nothing to clear.
+
+The patch adds `uniform-buffer-ranges.html` to Servo's own tests, with all five ways to draw. The build before gives none of its 4 results, and the one after all.
+
+| Check | Result |
+|---|---|
+| WPT on the same 14,356 pages, with separate processes, against the build for `webgldrawchecks` | Four differ once. In 12 repeats on each build, one fails more often after: `caption-orthogonal-margin-in-table-block-axis.html`, with 4 failures before and 6 after. The build for `webglrestart` fails it 7 times. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | `large-uniform-buffers.html` passes a test that it failed before. Three others differ. Two are the page that crashed in each run, which isn't the same one. `uninitialized-test-2.html` timed out, but takes 9.5 to 10 s of its 10 s on earlier builds too. |
+| The same, with the thread's check for all contexts | The same page passes. Nothing else differs from the build before with its check, apart from `uninitialized-test-2.html`, which now passed. |
+| Servo's own WebGL pages, with and without the thread's check | The new page differs, and no other. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds. `idb-26025` failed only after. It has no canvas, and failed now and then on every build: an image failed to load between the two layouts that the script compares. |
+
+Medians over 16 rounds. [`many-uniform-block-draws.html`](../bench/many-uniform-block-draws.html) makes small draws that read a uniform block, and [`many-webgl-draws.html`](../bench/many-webgl-draws.html) 20,000 without one:
+
+| Work | Before | After | Before/after (95% interval) |
+|---|---:|---:|---|
+| The same block for each draw | 117 ms | 114 ms | 1.03 (1–1.07) |
+| Another range for each draw | 218 ms | 202 ms | 1.02 (0.97–1.12) |
+| `drawArrays` | 113 ms | 112 ms | 1.01 (0.959–1.03) |
+| `drawElements` | 107 ms | 110 ms | 0.974 (0.955–1.01) |
+| `drawArrays`, with another vertex array for each | 200 ms | 202 ms | 1 (0.949–1.07) |
+
+With the thread's check, draws that read the same block each time take about 3% longer: 116 ms instead of 113, or 0.968 (0.929–0.985). The others don't change measurably, and neither do uploads and read-backs. The [results](../bench/compare/uniformranges) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 1, and 0.999 for an older build against a copy of itself.
+
+## Canvases of ended processes
+
+This is the pending entry `endedcanvases`, after `uniformranges`. The browser's process keeps the contents of all canvases, for 2D and WebGL. A page asks it to delete them, which it can't do if its process crashed or was killed. They stayed until the browser closed, with their buffers and textures.
+
+Each canvas now belongs to the process that asked for it. When the constellation finds that a process has ended, it tells both canvas threads, and they delete what belonged to it.
+
+**The order of messages:**
+
+- **WebGL** has one channel. The process is gone before the message is sent, so everything that it sent comes first.
+- **2D canvases** get their commands on one channel, and requests for new ones on another. A command for a canvas that is gone is dropped. If a canvas was made for a process that can't get the answer any more, it is deleted at once.
+- **A frame that waits for a canvas** doesn't wait for one that is deleted.
+- **A WebGL canvas that WebRender is still using** is deleted as soon as it is done, as for any other canvas.
+
+With one process for everything, no process ends before the browser does, so nothing changes.
+
+**With `--sandbox` on Linux,** a page's process has its own numbering for processes. Its id then doesn't match the one that the browser knows, so its canvases stay, as before. That mode shows no page at all on the machine used here, with or without this patch, so it isn't tested.
+
+[`ended-canvases.py`](../bench/ended-canvases.py) opens 40 pages in a row, each with a process of its own and a large canvas. It either kills the process or removes the frame. This is what the browser keeps for each of the last 29:
+
+| Page | Before | After |
+|---|---:|---:|
+| Killed, with a WebGL canvas | 76.7 MB | 0.1 MB |
+| Killed, with a 2D canvas | 31.6 MB | 0 MB |
+| Killed, without a canvas | 0.1 MB | 0 MB |
+| Removed, with a WebGL canvas | 0.6 MB | 0.1 MB |
+| Removed, with a 2D canvas | 0 MB | 0 MB |
+
+One open file stays for each killed process, before and after, even without a canvas. This patch doesn't change that. The next entry, [`endedreporters`](multiprocess.md#memory-reports-after-a-crash), closes it.
+
+| Check | Result |
+|---|---|
+| Processes killed at random while they draw and make canvases, for 60 s from each of three seeds | The browser keeps going and shows the next page, before and after. All processes together had up to 3,230 MB before and 640 MB after. |
+| WPT on the same 14,356 pages, against the build for `uniformranges` | Five differ once with separate processes, and four in one process. In 12 repeats on each build, one fails more often after: `event-listener-not-fully-active-navigated.html`, with 3 failures before and 5 after. It fails 4 times on each of the two builds before those, and has no canvas. |
+| 2,099 Khronos WebGL pages, without most of `deqp` | The same as before, apart from the one page that crashes in each run, which isn't the same one. |
+| Servo's own WebGL pages | No differences. |
+| `servo_fuzz.py --relayout`, 2,700 pages from seed 26000 | `layout-26083`, `svg-26195`, `canvas-26270` and `dom-26287` fail on both builds, and no others after. |
+
+Small draws, uploads, read-backs and large index buffers don't change measurably. The [results](../bench/compare/endedcanvases) have every round. Speedometer 3 ran for five rounds, over 32 suites. The geometric mean of before/after is 0.985, and 0.999 for an older build against a copy of itself. It hardly uses canvases, and nothing else in the patch runs unless a process ends.
+
+## Together with uploads from a buffer
+
+`texsubbuffer` was made by itself after `webglnames`. So it ran once in a build with the entries from `webgldatasizes` to `cutoffuploads`:
+
+| Check | Result |
+|---|---|
+| [`texsubbuffer.html`](../bench/texsubbuffer.html) | 51 of 51 pass: with one process, with separate processes, and with the preference for robust access off. |
+| Its [72 Khronos pages](../bench/texsubbuffer.txt) | No page is worse than in the build without `texsubbuffer`. The first 36 ran on both builds. Of the others, those that didn't fully pass ran on both. |
+| `tex-unpack-params.html` | Ended with an error before. Now it finishes, and 931 of 986 pass. |
+| `tex-unpack-params-with-flip-y-and-premultiply-alpha.html` | Ended with an error before. Now it finishes, and 765 of 767 pass. |
+| `basic_texsubimage2d_cube_04.html` and `texsubimage2d_align.html` | Time out on both builds. |
+| `teximage2d_pbo_params.html` | 104,094 of 104,106 pass on both builds. |
+
+Run these pages with one browser at a time. Some take 3 to 5 GB, and have over a million results, so the reports of a few pages take hundreds of MB.

@@ -1,0 +1,1 @@
+**Keep large corners that fit inside an SVG image.** When painting HTML in an SVG image, use the existing curve path for circular corners larger than half the short side if every adjacent pair fits. Keep the fast path for small corners and the existing fallback for overlapping ones. Drop this when the rounded rectangle path preserves those radii.
