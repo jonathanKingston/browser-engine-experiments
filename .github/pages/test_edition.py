@@ -48,6 +48,24 @@ class EditionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             e.full_run(data, self.floor, ledger, ledger)
 
+    def test_experimental_bidi_uses_the_expanded_pair(self):
+        self.assertEqual(e.bidi_trial(), {
+            "date": "2027-01-01",
+            "files": {"before": 16, "after": 33, "total": 47, "lost": 0},
+            "assertions": {"before": 271, "after": 436, "total": 475, "lost": 0},
+            "classic": {"before": 91, "after": 91, "total": 92, "lost": 0},
+        })
+        earlier = e.ROOT / "servo/pending/wdfocusorder/focused.json.gz"
+        with self.assertRaisesRegex(ValueError, "Unexpected focused report hash"):
+            e.bidi_trial(earlier)
+
+    def test_bidi_trial_is_labelled_and_scoped_to_the_protocol_row(self):
+        page = self.files["dashboard/index.html"].decode()
+        self.assertIn("Experimental BiDi · selected tests", page)
+        self.assertIn("Excluded from all full-run scores.", page)
+        self.assertEqual(page.count("bidiTrial(D.bidi_trial)"), 1)
+        self.assertIn("c.name === 'WebDriver BiDi' ? bidiTrial(D.bidi_trial)", page)
+
     def test_layout_trial_reads_the_reviewed_pair_only(self):
         self.assertEqual(e.layout_trial(), {
             "date": "2026-12-31", "urls": 1464, "before": 706, "after": 755,
