@@ -41,6 +41,7 @@ function background({namespace, reverse, fault}) {
       if (before === responses.length) assert.equal(result, false);
     }
     assert.equal(responses.length, 1);
+    if (!fault && tag === "second") assert.equal(listeners.size, 1);
     parentPort.postMessage({type: "handled", tag, count: handlers.length});
     if (fault === "unpaired") responses[0].tag = "first";
     parentPort.postMessage({type: "reply", tag, value: responses[0]});
