@@ -12,6 +12,9 @@ from pathlib import Path
 import sys
 from threading import Thread
 
+if not __debug__:
+    raise SystemExit("Enable assertions by removing -O or -OO and unsetting PYTHONOPTIMIZE.")
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from servo_browser import Browser  # noqa: E402
 
