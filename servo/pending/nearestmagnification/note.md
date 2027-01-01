@@ -1,0 +1,1 @@
+**Choose the earlier source pixel on nearest-neighbor zoom ties.** Adjust sampling on an axis only for integer-aligned magnification without smoothing. Leave the destination rectangle alone and keep the original transform when rounding could change other samples. Drop this patch when the renderer handles these ties.
