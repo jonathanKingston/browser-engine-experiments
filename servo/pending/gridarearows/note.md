@@ -1,0 +1,1 @@
+**Continue the row sizing pattern through named grid areas.** When named areas extend a grid beyond the specified row sizes, use one forward sequence of `grid-auto-rows` for the extra rows and the rows that follow. Leave subgrids and the inferred automatic repeat count alone. Drop this when fragmentation uses the resolved row sizes.
