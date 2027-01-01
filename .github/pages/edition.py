@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import servo_dashboard as dashboard
 from servo_dashboard import (MAJOR, PINS, RESULTS, servo_benchmarks, servo_extra_results,
                              servo_libraries, servo_screenreader, servo_sites)
+from compare import outcomes
 from servo_score import machine, run_name
 
 PROJECT = "https://github.com/jonathanKingston/skim-engine"
@@ -89,6 +90,33 @@ def full_run(data, floor, ledger, old):
         require(sum(map(count, rows.values())) == count(combined) and
                 all(0 <= count(row) <= row["urls"] and row["urls"] > 0 for row in rows.values()),
                 "WebDriver breakdown differs from the full run")
+
+
+def bidi_trial(path=ROOT / "servo/pending/wdbidiwindowrealms/focused.json.gz"):
+    """Both endpoints include pending patches. Keep the pair outside full-run counts."""
+    stage = {"name": "wdbidiwindowrealms",
+             "focused_sha256": "80d29bdeab8ab2aac5a80dcf48e7b2f138cb7955fa868d99639164fc59a44407"}
+    inventory, _ = dashboard.reference()
+    before, after = dashboard.load_pair("wdfocusorder", stage, inventory, path)
+
+    def counts(prefix, assertions):
+        def selected(rows):
+            return {key: status for url, row in rows.items() if url.startswith(prefix)
+                    for key, status in outcomes(url, row) if bool(key[2]) == assertions}
+
+        left, right = selected(before), selected(after)
+        require(left and left.keys() == right.keys(), "Unmatched WebDriver selection")
+        a = {key for key in left if left[key] == "PASS"}
+        b = {key for key in right if right[key] == "PASS"}
+        return {"before": len(a), "after": len(b), "total": len(left), "lost": len(a - b)}
+
+    bidi = "webdriver/tests/bidi/"
+    classic = "webdriver/tests/classic/"
+    require(all(url.startswith((bidi, classic)) for url in before), "Unexpected WebDriver suite")
+    require(all(before[url] == after[url] for url in before if url.startswith(classic)),
+            "Classic control changed")
+    return {"date": "2027-01-01", "files": counts(bidi, False), "assertions": counts(bidi, True),
+            "classic": counts(classic, True)}
 
 
 def layout_trial(path=RESULTS / "batches/layout-3213.json.gz"):
@@ -334,6 +362,7 @@ def prepare(data, floor, revision, prior=previous):
     releases = json.loads((RESULTS / "releases.json").read_bytes())
     checks["Release channels and updates"]["stamp"] = "Upstream through " + releases["nightlies"]["until"]
     checks["Patches carried"]["stamp"] = "Current series · count only"
+    data["bidi_trial"] = bidi_trial()
     data["layout_trial"] = layout_trial()
     data["table_trial"] = table_trial()
     public_fields(data)
