@@ -16,7 +16,7 @@ FILES = {
     "assets/skim.webp": "a7141469270443f49b26ae8f50567a8ab9ea7919446cbf1488fdcc912dfcd333",
     "dashboard/dashboard.css": "cf3afeada32a55aacb4f7c955329147f23148e630a4711797f38978a73c32705",
     "dashboard/data.json": "90b99d49cdac6fa3017c2104071785c8752b0fe448e907356f38c194d6af92bd",
-    "dashboard/index.html": "447f2d9236aab3bc87dfb30e4b0daed6e098254c70b42cbf54ae5122ab877e41",
+    "dashboard/index.html": "90831ec592e9c6f0caebb89817671bb10122d8acd7c4d2fcbf64a8c75b425bd0",
     "dashboard/latest.json": "493a922fdf9731581b689343bbb2515ad69a7f9243220f688dbaa55c9f21e366",
     "dashboard/notices.txt": "c0396d1490cc44bb2ae6667c816e119316c24cec4f5bf39489e56624585be5e3",
     "index.html": "46da0f374129b0e57b6600b8e0f298c427d128ed7572676f68aebaf91e94242f"

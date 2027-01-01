@@ -1,0 +1,1 @@
+**Evaluate scripts in the active window realm.** List window realms, evaluate expressions and call functions with arguments passed by value. Observe realm changes and typed console messages. The [paired Linux results](notes/webdriver-bidi-realms.md) include the previous context and Classic controls. Retire each part as Servo implements the corresponding command.
