@@ -143,3 +143,47 @@ Among 643 visual tests that failed both times, 82 CSS gap tests changed their pi
 - [text-emphasis-ruby-003a.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-text-decor/text-emphasis-ruby-003a.html)
 - [text-emphasis-ruby-004.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-text-decor/text-emphasis-ruby-004.html)
 - [text-emphasis-ruby-004a.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-text-decor/text-emphasis-ruby-004a.html)
+
+## Tab wrapping with ruby and gaps
+
+On 1 January 2027, Skim passed **305 of 956 selected pages** with three patches applied together, up from **261** on stage 3213. Every previously passing page and assertion still passed. Fourteen pages gained passing assertions but still had failures.
+
+| Check | Tested | Stage 3213 | With the patches | Gained | Lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Visual comparisons | 862 | 229 | 268 | 39 | 0 |
+| Pages passing every harness assertion | 94 | 32 | 37 | 5 | 0 |
+| All selected pages | 956 | 261 | 305 | 44 | 0 |
+| Individual assertions | 4,248 | 454 | 1,400 | 946 | 0 |
+
+The [December comparison](https://github.com/jonathanKingston/skim-engine/pull/993) included system font fallback. This comparison included tab wrapping in its place. The two selections share 849 pages. On those pages the outcomes agreed for both builds, including 4,236 named assertion results per build.
+
+The 37 gap decoration gains, six ruby gains and all 946 assertion gains were already in the December report. The remaining gain, [pre-tab-001.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-text/white-space/pre-tab-001.html), was already in the individual tab report. Three of the 44 gains are tentative. The comparison adds no URLs to the estimate and leaves the full score unchanged.
+
+### Where rendering still falls short
+
+Of 82 visual tests that still failed and changed pixels, 73 had fewer mismatched pixels and nine had the same count. The patches preserved every pixel that previously matched. On seven Grid Lanes pages, however, the sum of squared color differences grew because some rules were black instead of the expected colors.
+
+- [column-gap-decorations-list-fill-track-reverse.tentative.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-gap-decorations-list-fill-track-reverse.tentative.html)
+- [column-gap-decorations-list-grid-axis.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-gap-decorations-list-grid-axis.html)
+- [column-gap-decorations-list-rtl-track-reverse.tentative.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-gap-decorations-list-rtl-track-reverse.tentative.html)
+- [column-gap-decorations-list-rtl.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-gap-decorations-list-rtl.html)
+- [column-gap-decorations-list-track-reverse.tentative.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-gap-decorations-list-track-reverse.tentative.html)
+- [column-subgrid-opposite-direction-rule-colors.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-subgrid-opposite-direction-rule-colors.html)
+- [column-subgrid-parent-rule-break-none.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-gaps/grid-lanes/column-subgrid-parent-rule-break-none.html)
+
+All 23 Grid Lanes fragmentation tests in the sample still failed. The patched build also logged 78 more graphics warnings on Grid Lanes pages. The patches remain under review.
+
+### Build and selection
+
+We used [stage 3213](https://github.com/jonathanKingston/skim-engine/blob/cc715d197d4cb37926b885afc510c25b1c3ca272/servo/pins.json), then applied [ruby emphasis](https://github.com/jonathanKingston/skim-engine/pull/962), [preserved tabs](https://github.com/jonathanKingston/skim-engine/pull/964) and [gap decorations](https://github.com/jonathanKingston/skim-engine/pull/965) in that order.
+
+| Component | Stage 3213 | With the patches |
+| --- | --- | --- |
+| Servo | `28a471ba170d6470b2769efa1d81f5dbeb0f7e8e` | `7988543962042c7082fd615eed8e210b9c9ef006` |
+| Stylo | `2313c7a402918c9b15266d4639c7437ddcbc84ed` | `e86d17e340df156bc5d9b536e89c95c6c1ea4078` |
+
+Both optimized macOS arm64 builds ran headless with separate content processes, dummy media, libwebrtc and an in-memory clipboard. We alternated which build ran first at 800 × 600 CSS pixels and a device pixel ratio of 1. Each visual test had a separate reference capture on each build.
+
+We matched full URLs at [the pinned WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb). Of the 982 distinct pages in the three individual reports, we excluded 25 crash tests and [one pointer test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-ui/resize-interactive.html) with ten assertions. The figures cover the 956 pages that ran. The full macOS run used GStreamer and remains at 115,113 passes out of 128,648 pages.
+
+To check the overlap, take the union of the passing URL gains in the three [individual reports](https://github.com/jonathanKingston/skim-engine/tree/cc715d197d4cb37926b885afc510c25b1c3ca272/servo/pending). Keep query strings, prefix each URL with a slash, sort and append a line feed to each. The 44 lines have SHA-256 `a9247eac097c8f55013e0dd5d969d0689ddaa25f30288dcadc183b5239c273b5`, the same as the gains in this comparison.
