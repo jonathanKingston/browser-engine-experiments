@@ -1,0 +1,188 @@
+Subject: [PATCH] servo: Resolve attached Attr references and document keyboard targets
+
+diff --git a/components/script/dom/document/focus.rs b/components/script/dom/document/focus.rs
+index e7793c2c013d38b580cb36e9aaa6530770216aac..f5599bbc2d58eebf2649257baa6b60c96c7e8117 100644
+--- a/components/script/dom/document/focus.rs
++++ b/components/script/dom/document/focus.rs
+@@ -60,6 +60,9 @@ bitflags! {
+         /// > Document's sequential focus navigation order and the user agent determines that it is
+         /// > sequentially focusable.
+         const Sequential = 1 << 1;
++        /// A document element selected as the keyboard target of Element Send Keys.
++        /// This does not add a tab stop or make the element click focusable.
++        const WebDriverRoot = 1 << 2;
+     }
+ }
+ 
+@@ -837,6 +840,7 @@ impl DocumentFocusHandler {
+                 self.last_user_interaction_was_keyboard.set(false);
+             },
+             FocusTrigger::Script |
++            FocusTrigger::WebDriverRoot |
+             FocusTrigger::ScriptWithFocusVisible(_) |
+             FocusTrigger::OtherDocument => {
+                 // Explicitly not updating anything
+@@ -1148,7 +1152,13 @@ impl DocumentFocusHandler {
+         let Some(focused) = focused_area
+             .element()
+             .map(DomRoot::from_ref)
+-            .filter(|focused| !focused.is_focusable_area(cx))
++            .filter(|focused| {
++                // Retain the original kind only while the root is still eligible.
++                let webdriver_root = focused_area.kind() == FocusableAreaKind::WebDriverRoot;
++                focused
++                    .focusable_area_kind_for_target(cx, webdriver_root)
++                    .is_empty()
++            })
+         else {
+             return;
+         };
+diff --git a/components/script/dom/element/focus.rs b/components/script/dom/element/focus.rs
+index 869ac915811ac26ba9d943a4573443ed016ded0a..96fd808d063fb245ba7f5ab15474dcb8e63f4073 100644
+--- a/components/script/dom/element/focus.rs
++++ b/components/script/dom/element/focus.rs
+@@ -42,6 +42,14 @@ impl Element {
+     /// both "Is this element a focusable area?" and "Is this element click (or sequentially)
+     /// focusable."
+     pub(crate) fn focusable_area_kind(&self, cx: &mut JSContext) -> FocusableAreaKind {
++        self.focusable_area_kind_for_target(cx, false)
++    }
++
++    pub(crate) fn focusable_area_kind_for_target(
++        &self,
++        cx: &mut JSContext,
++        webdriver_root: bool,
++    ) -> FocusableAreaKind {
+         // Do not allow unrendered, disconnected, disabled or inert nodes to be focusable areas ever.
+         // The shapes of an image map are rendered as part of the image that uses the map.
+         let node: &Node = self.upcast();
+@@ -229,6 +237,9 @@ impl Element {
+             NodeTypeId::Element(ElementTypeId::HTMLElement(
+                 HTMLElementTypeId::HTMLDialogElement,
+             )) => FocusableAreaKind::Click,
++            // WebDriver explicitly accepts the document element for keyboard input.
++            // Ordinary focus on the same element still resolves to the viewport.
++            _ if webdriver_root && self.is_document_element() => FocusableAreaKind::WebDriverRoot,
+             _ => Default::default(),
+         }
+     }
+diff --git a/components/script/dom/node/focus.rs b/components/script/dom/node/focus.rs
+index 996a8d761dfcaf57957a3c36fbb7d5907ea45c1c..ca41a2190d75bf90e69b433311e5c1f8f222583c 100644
+--- a/components/script/dom/node/focus.rs
++++ b/components/script/dom/node/focus.rs
+@@ -133,6 +133,8 @@ pub(crate) enum FocusTrigger {
+     Click,
+     Keyboard,
+     Script,
++    /// Resolve the keyboard target of Element Send Keys before applying script focus rules.
++    WebDriverRoot,
+     /// A script calling `focus()` with an explicit `focusVisible` option.
+     ScriptWithFocusVisible(bool),
+     /// The focus moved to another `Document`, or away from it.
+@@ -182,7 +184,12 @@ impl Node {
+     ) -> Option<FocusableArea> {
+         let kind = self
+             .downcast::<Element>()
+-            .map(|element| Element::focusable_area_kind(element, cx))
++            .map(|element| {
++                element.focusable_area_kind_for_target(
++                    cx,
++                    focus_trigger == FocusTrigger::WebDriverRoot,
++                )
++            })
+             .unwrap_or_default();
+         if !kind.is_empty() {
+             if let Some(iframe_element) = self.navigable_container() {
+@@ -482,7 +489,12 @@ impl Node {
+         //
+         // TODO: Handle all of these steps by converting the focus transaction code to follow
+         // the HTML focus specification.
+-        focus_handler.focus(cx, focusable_area, focus_trigger);
++        // The target is now resolved. Run the usual focus and selection updates.
++        let trigger = match focus_trigger {
++            FocusTrigger::WebDriverRoot => FocusTrigger::Script,
++            trigger => trigger,
++        };
++        focus_handler.focus(cx, focusable_area, trigger);
+         true
+     }
+ 
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 46a408dc50bb949bc3bd2a7dec49942f16740151..7621062efb618bc11eb1bd3bc7097fb8989f5071 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -1353,29 +1353,48 @@ pub(crate) fn evaluate_bidi(
+             nodes.push(UndefinedValue());
+             pending.entry(id).or_default().push(slot);
+         }
+-        for node in document
++        let mut resolved = Vec::with_capacity(pending.len());
++        let mut lookup = |node: &Node| {
++            if let Some(id) = node.unique_id_if_already_present() &&
++                let Some(slots) = pending.remove(&id)
++            {
++                resolved.push((DomRoot::from_ref(node), slots));
++            }
++            pending.is_empty()
++        };
++        'search: for node in document
+             .upcast::<Node>()
+             .traverse_preorder(ShadowIncluding::Yes)
+         {
+-            let Some(id) = node.unique_id_if_already_present() else {
+-                continue;
+-            };
+-            let Some(slots) = pending.remove(&id) else {
+-                continue;
+-            };
+-            rooted!(&in(cx) let mut value=UndefinedValue());
+-            node.to_jsval(cx, value.handle_mut());
+-            for slot in slots {
+-                nodes[slot] = value.get();
+-            }
+-            if pending.is_empty() {
++            if lookup(&node) {
+                 break;
+             }
++            // Attr nodes are not descendants of their owner. Only inspect
++            // existing DOM objects in the live element's attribute list.
++            if let Some(element) = node.downcast::<Element>() {
++                for entry in element.attrs().borrow().iter() {
++                    if let Some(attr) = entry.as_attr() &&
++                        attr.owner().as_deref() == Some(element) &&
++                        attr.upcast::<Node>().owner_doc() == document &&
++                        lookup(attr.upcast())
++                    {
++                        break 'search;
++                    }
++                }
++            }
+         }
+         if !pending.is_empty() {
+             reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
+             return;
+         }
++        // Release attribute-list borrows before entering JavaScript.
++        for (node, slots) in resolved {
++            rooted!(&in(cx) let mut value=UndefinedValue());
++            node.to_jsval(cx, value.handle_mut());
++            for slot in slots {
++                nodes[slot] = value.get();
++            }
++        }
+     }
+     rooted!(&in(cx) let mut value = UndefinedValue());
+     rooted!(&in(cx) let mut thrown=UndefinedValue());
+@@ -2071,7 +2090,11 @@ pub(crate) fn handle_will_send_keys(
+                     focusVisible: None,
+                     preventScroll: true,
+                 },
+-                FocusTrigger::Script,
++                if element.is_document_element() {
++                    FocusTrigger::WebDriverRoot
++                } else {
++                    FocusTrigger::Script
++                },
+             );
+         }
+     }

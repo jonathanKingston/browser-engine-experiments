@@ -1,6 +1,6 @@
 # Twelve pending fixes together on stage 3213
 
-On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was already pending, ran a selection of WPT pages. The control is stage 3213 without them. Both ran on Linux x86-64.
+On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was already pending, ran a selection of WPT pages. The control is stage 3213 without them. Both ran on Linux x86-64. Five of the twelve have been added to the pending queue since: `patternbilinear`, `sidewaysright`, `svgspacefragments`, `svguserules` and `tablescrollsize`. The runs are from before the rule to use GStreamer and libwebrtc for every build. They used dummy media and `rtc`, except in the separate [media run](#media).
 
 | | Stage 3213 | Combined |
 | --- | ---: | ---: |

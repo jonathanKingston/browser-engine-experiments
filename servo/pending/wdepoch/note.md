@@ -1,0 +1,1 @@
+**Reserve epoch zero for the empty frame.** Start each document’s rendering epoch at one so a synchronous scroll can paint a real display list before the first rendering update. Keep the WebDriver wait for a positive epoch when mapping iframe coordinates. Drop this patch once Servo distinguishes that first display list from the empty transaction.
