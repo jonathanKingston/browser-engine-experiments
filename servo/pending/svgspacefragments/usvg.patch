@@ -1,0 +1,271 @@
+Subject: [PATCH] Select an area of an SVG with a media fragment
+
+diff --git a/crates/usvg/src/parser/converter.rs b/crates/usvg/src/parser/converter.rs
+index ac2bb202f2c25243fa1fe8a3ee7a3d4e68227040..4e44438a8c65060eede1f5a0e6eb5acc2caf5d36 100644
+--- a/crates/usvg/src/parser/converter.rs
++++ b/crates/usvg/src/parser/converter.rs
+@@ -285,10 +285,15 @@ pub(super) fn convert_doc(
+     view: super::view::View,
+ ) -> Result<Tree, Error> {
+     let svg = svg_doc.root_element();
+-    let view_rect = view.rect.or_else(|| {
+-        svg.attribute::<&str>(AId::ViewBox)
+-            .and_then(super::view::parse_view_box)
++    let root_rect = svg
++        .attribute::<&str>(AId::ViewBox)
++        .and_then(super::view::parse_view_box);
++    let spatial_rect = view.media_fragment.and_then(|fragment| {
++        let rect = root_rect.and_then(|rect| rect.to_non_zero_rect());
++        let (_, dimensions, _) = resolve_svg_size(&svg, opt, resolvers, rect, fallback).ok()?;
++        super::view::spatial_fragment_area(fragment, dimensions)
+     });
++    let view_rect = spatial_rect.or(view.rect).or(root_rect);
+     let rect = view_rect.and_then(|rect| rect.to_non_zero_rect());
+     let (size, intrinsic_dimensions, restore_viewbox) =
+         resolve_svg_size(&svg, opt, resolvers, rect, fallback)?;
+diff --git a/crates/usvg/src/parser/mod.rs b/crates/usvg/src/parser/mod.rs
+index b8aaba8cf61e821afef28fe4c12c908f29a877e4..62ec0c9dfa4eb2a0dbc7f8b1ac511666f96eb015 100644
+--- a/crates/usvg/src/parser/mod.rs
++++ b/crates/usvg/src/parser/mod.rs
+@@ -29,6 +29,7 @@ pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
+ pub use svgtree::parse_transform;
+ #[cfg(feature = "writer")]
+ pub(crate) use svgtree::{AId, EId};
++pub use view::{is_media_fragment, spatial_fragment_area};
+ 
+ /// List of all errors.
+ #[derive(Debug)]
+diff --git a/crates/usvg/src/parser/view.rs b/crates/usvg/src/parser/view.rs
+index 9780216f4ddff57f5655f023f6fd7a0ca92e2f77..e5b6ed2d37a79e207eaf02e0a902b9a41c170729 100644
+--- a/crates/usvg/src/parser/view.rs
++++ b/crates/usvg/src/parser/view.rs
+@@ -3,17 +3,25 @@
+ //! View selection for an embedded SVG image.
+ //! <https://svgwg.org/svg2-draft/linking.html#LinksIntoSVG>
+ 
+-use crate::{Rect, Transform};
++use crate::{IntrinsicDimensions, Rect, Transform};
+ 
+ #[derive(Default)]
+-pub(super) struct View {
++pub(super) struct View<'a> {
+     pub rect: Option<Rect>,
+     pub aspect: Option<svgtypes::AspectRatio>,
+     pub transform: Option<Transform>,
++    /// A media fragment, whose area depends on the natural dimensions of the image.
++    pub media_fragment: Option<&'a str>,
+ }
+ 
+-impl View {
+-    pub fn from_fragment(xml: &roxmltree::Document, fragment: &str) -> Option<Self> {
++impl<'a> View<'a> {
++    pub fn from_fragment(xml: &roxmltree::Document, fragment: &'a str) -> Option<Self> {
++        if is_media_fragment(fragment) {
++            return Some(Self {
++                media_fragment: Some(fragment),
++                ..Self::default()
++            });
++        }
+         let mut segments = fragment.split('&');
+         let fragment = segments.next()?;
+         // A static image can ignore a following time segment. A spatial
+@@ -37,7 +45,7 @@ impl View {
+             aspect: node
+                 .attribute("preserveAspectRatio")
+                 .and_then(|v| v.parse().ok()),
+-            transform: None,
++            ..Self::default()
+         })
+     }
+ 
+@@ -65,6 +73,82 @@ impl View {
+     }
+ }
+ 
++/// Whether the decoded URL fragment (excluding the '#') of an SVG only has spatial and temporal
++/// segments.
++/// <https://svgwg.org/svg2-draft/linking.html#SVGFragmentIdentifiersDefinitions>
++pub fn is_media_fragment(fragment: &str) -> bool {
++    fragment
++        .split('&')
++        .all(|segment| segment.starts_with("xywh=") || segment.starts_with("t="))
++}
++
++/// The area that the decoded URL fragment (excluding the '#') of an SVG selects with `xywh=`. It
++/// replaces the `viewBox` of the root. The dimensions are those without the fragment.
++pub fn spatial_fragment_area(fragment: &str, dimensions: IntrinsicDimensions) -> Option<Rect> {
++    if !is_media_fragment(fragment) {
++        return None;
++    }
++    // The last valid occurrence applies.
++    // <https://www.w3.org/TR/media-frags/#error-uri-general>
++    fragment
++        .rsplit('&')
++        .filter_map(|segment| segment.strip_prefix("xywh="))
++        .find_map(|value| parse_spatial_segment(value, dimensions))
++}
++
++// <https://www.w3.org/TR/media-frags/#naming-space>
++fn parse_spatial_segment(value: &str, dimensions: IntrinsicDimensions) -> Option<Rect> {
++    let (value, is_percent) = match value.strip_prefix("percent:") {
++        Some(value) => (value, true),
++        None => (value.strip_prefix("pixel:").unwrap_or(value), false),
++    };
++    // Unlike other numbers in SVG, these only have digits.
++    let mut numbers = value.split(',').map(|number| {
++        let is_integer = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
++        is_integer.then(|| number.parse::<f32>().ok()).flatten()
++    });
++    let (Some(Some(x)), Some(Some(y)), Some(Some(w)), Some(Some(h)), None) = (
++        numbers.next(),
++        numbers.next(),
++        numbers.next(),
++        numbers.next(),
++        numbers.next(),
++    ) else {
++        return None;
++    };
++
++    let (width, height) = match (dimensions.width, dimensions.height, dimensions.aspect_ratio) {
++        (Some(width), None, Some(ratio)) => (Some(width), Some(width / ratio)),
++        (None, Some(height), Some(ratio)) => (Some(height * ratio), Some(height)),
++        (width, height, _) => (width, height),
++    };
++    let (x, y, w, h) = if is_percent {
++        if x + w > 100.0 || y + h > 100.0 {
++            return None;
++        }
++        // Without natural dimensions, this is the concrete object size for a default object size
++        // of 300x150. <https://drafts.csswg.org/css-images-3/#default-sizing>
++        let (width, height) = match (width, height, dimensions.aspect_ratio) {
++            (None, None, Some(ratio)) => {
++                (300.0_f32.min(150.0 * ratio), 150.0_f32.min(300.0 / ratio))
++            }
++            _ => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
++        };
++        let (width, height) = (width / 100.0, height / 100.0);
++        (x * width, y * height, w * width, h * height)
++    } else {
++        // An area that starts outside the image is invalid, and one that ends there is clipped.
++        // Only a natural dimension has such a limit.
++        // <https://www.w3.org/TR/media-frags/#error-media-spatial>
++        let limit = |start: f32, size: Option<f32>| size.map_or(f32::INFINITY, |size| size - start);
++        (x, y, w.min(limit(x, width)), h.min(limit(y, height)))
++    };
++    if w <= 0.0 || h <= 0.0 {
++        return None;
++    }
++    Rect::from_xywh(x, y, w, h)
++}
++
+ // A zero width or height disables rendering. A negative dimension or a
+ // malformed viewBox is ignored, so a view may inherit its root's rectangle.
+ // <https://svgwg.org/svg2-draft/coords.html#ViewBoxAttribute>
+@@ -87,7 +171,8 @@ pub(super) fn parse_view_box(value: &str) -> Option<Rect> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use crate::{Options, Resolvers, Size, Transform, Tree};
++    use super::spatial_fragment_area;
++    use crate::{IntrinsicDimensions, Options, Rect, Resolvers, Size, Transform, Tree};
+ 
+     #[test]
+     fn explicit_view_composes_parameters_and_rejects_duplicates() {
+@@ -111,6 +196,97 @@ mod tests {
+         assert_eq!(unknown.size(), Size::from_wh(10.0, 10.0).unwrap());
+     }
+ 
++    #[test]
++    fn spatial_fragment_uses_natural_dimensions() {
++        let area = |fragment, width, height, aspect_ratio| {
++            let dimensions = IntrinsicDimensions {
++                width,
++                height,
++                aspect_ratio,
++            };
++            spatial_fragment_area(fragment, dimensions)
++        };
++        let sized = |fragment| area(fragment, Some(200.0), Some(100.0), Some(2.0));
++        let rect = |x, y, w, h| Rect::from_xywh(x, y, w, h);
++        for fragment in [
++            "xywh=50,25,100,50",
++            "xywh=pixel:50,25,100,50",
++            "xywh=percent:25,25,50,50",
++            "t=1&xywh=50,25,100,50&t=2",
++            "xywh=0,0,9,9&xywh=50,25,100,50&xywh=1,2,3&xywh=200,0,1,1",
++        ] {
++            assert_eq!(sized(fragment), rect(50.0, 25.0, 100.0, 50.0), "{fragment}");
++        }
++        for fragment in [
++            "",
++            "t=1",
++            "a&xywh=50,25,100,50",
++            "xywh=50,25,100,50&a",
++            "xywh=",
++            "xywh=50,25,100",
++            "xywh=50,25,100,50,",
++            "xywh=+50,25,100,50",
++            "xywh=50, 25,100,50",
++            "xywh=50.0,25,100,50",
++            "xywh=-1,25,100,50",
++            "xywh=Pixel:50,25,100,50",
++            "xywh=50,25,0,50",
++            "xywh=50,25,100,0",
++            "xywh=200,25,100,50",
++            "xywh=50,100,100,50",
++            "xywh=percent:60,0,50,100",
++            "xywh=percent:0,60,100,50",
++        ] {
++            assert_eq!(sized(fragment), None, "{fragment}");
++        }
++        let many = format!("xywh=50,25,{},50", "9".repeat(400));
++        assert_eq!(sized(&many), rect(50.0, 25.0, 150.0, 50.0));
++        assert_eq!(area(&many, None, None, None), None);
++        assert_eq!(
++            area("xywh=500,500,500,500", None, None, Some(1.0)),
++            rect(500.0, 500.0, 500.0, 500.0)
++        );
++        let half = "xywh=percent:50,50,50,50";
++        assert_eq!(area(half, None, None, None), rect(150.0, 75.0, 150.0, 75.0));
++        assert_eq!(
++            area(half, None, None, Some(1.0)),
++            rect(75.0, 75.0, 75.0, 75.0)
++        );
++        assert_eq!(
++            area(half, Some(20.0), None, None),
++            rect(10.0, 75.0, 10.0, 75.0)
++        );
++        assert_eq!(
++            area(half, Some(20.0), None, Some(0.5)),
++            rect(10.0, 20.0, 10.0, 20.0)
++        );
++        assert_eq!(area(half, Some(0.0), Some(0.0), None), None);
++    }
++
++    #[test]
++    fn spatial_fragment_replaces_the_root_view_box() {
++        let data = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" viewBox="0 0 10 40">
++            <rect width="10" height="40"/>
++        </svg>"#;
++        let opt = Options::default();
++        let drawn = |id| {
++            let tree =
++                Tree::from_data_with_fragment(data, &opt, &Resolvers::default(), None, Some(id))
++                    .unwrap();
++            assert_eq!(tree.size(), Size::from_wh(10.0, 40.0).unwrap());
++            tree.root().children()[0].abs_bounding_box()
++        };
++        assert_eq!(
++            drawn("xywh=percent:50,50,50,50"),
++            Rect::from_xywh(-10.0, -40.0, 20.0, 80.0)
++        );
++        // This starts outside the image, so nothing is selected.
++        assert_eq!(
++            drawn("xywh=10,0,5,5"),
++            Rect::from_xywh(0.0, 0.0, 10.0, 40.0)
++        );
++    }
++
+     #[test]
+     fn named_view_overrides_only_valid_parameters() {
+         let data = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">

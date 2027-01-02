@@ -1,0 +1,1 @@
+**Join punctuation across segment breaks in Japanese and Chinese text.** Use the language of the text run to handle East Asian punctuation beside narrow letters. This depends on the segment break change. Drop this patch when Servo handles these language-sensitive cases.

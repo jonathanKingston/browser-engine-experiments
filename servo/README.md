@@ -3630,22 +3630,31 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 ## Replay a patch
 
-Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The recorded builds used macOS arm64, Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
+Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The example uses Rust 1.99.1, Python 3.11 and a pair of stages that support GStreamer and libwebrtc. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
+
+Pass `--media-stack gstreamer --webrtc libwebrtc` to the build and the runner for every browser comparison. Both scripts still default to dummy media when the media flag is omitted. Check the backends on both builds and stop if either dependency is missing. Use synthetic camera and microphone sources for capture tests.
 
 ```sh
 out=.runs/servo-pair
 wpt=.runs/servo-wpt-tests
 export RUSTUP_TOOLCHAIN=1.99.1
-python3 scripts/replay_servo.py --out "$out" --through base --build
-python3 scripts/replay_servo.py --out "$out" --through selectors --build
-python3 scripts/servo_results.py --urls selectors > "$out/urls.txt"
-for stage in base selectors
+pair=$(python3 scripts/servo_results.py --pair texsuboffset) || exit 1
+before=${pair% *}
+after=${pair#* }
+for stage in "$before" "$after"
+do
+  python3 scripts/replay_servo.py --out "$out" --through "$stage" --build \
+    --media-stack gstreamer --webrtc libwebrtc || exit 1
+done
+python3 scripts/servo_results.py --urls "$after" > "$out/urls.txt" || exit 1
+for stage in "$before" "$after"
 do
   "$out/servo/.venv/bin/python" scripts/servo_wpt.py --out "$out" --wpt "$wpt" \
-    --stage "$stage" --urls "$out/urls.txt" --report "$out/$stage.json"
+    --media-stack gstreamer --webrtc libwebrtc \
+    --stage "$stage" --urls "$out/urls.txt" --report "$out/$stage.json" || exit 1
 done
-python3 scripts/servo_results.py --compare selectors "$out/base.json" "$out/selectors.json"
-python3 scripts/servo_results.py --changes selectors
+python3 scripts/servo_results.py --compare "$after" "$out/$before.json" "$out/$after.json" || exit 1
+python3 scripts/servo_results.py --changes "$after" || exit 1
 python3 scripts/servo_results.py --check
 ```
 
@@ -3653,7 +3662,9 @@ Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
-Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs, saved as `STAGE-gstreamer`, and give `servo_wpt.py` the same option. On macOS, `--gstreamer DIR` names an unpacked `GStreamer.framework/Versions/1.0` to use without installing it. From `rtclibnotices` on, builds use [libwebrtc](notes/webrtc-libwebrtc.md) for WebRTC. That downloads a prebuilt library, and on Linux `LIBWEBRTC_CXX` must name clang 21.1 or later. Add `--webrtc rtc` to build with `rtc` instead, saved as `STAGE-rtc`, and give `servo_wpt.py` the same option. Earlier stages, sanitizer builds and the build workflows still use `rtc`. Each report records libwebrtc, and a pair can’t mix the two, so a pair that starts before that stage needs `--webrtc rtc` for both. Add `--optimized` to build with Servo's own release settings, which takes longer, and save the binary as `STAGE-optimized`. Use it for timings. [`servo_profiled.py`](notes/profiled-builds.md) goes further and builds with a compiler profile, as other browsers do. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+Omit `--build` for a clean application check. On macOS, `--gstreamer DIR` on the build command selects a verified, unpacked `GStreamer.framework/Versions/1.0` without a system install. [libwebrtc](notes/webrtc-libwebrtc-platforms.md#default) uses a prebuilt library. On Linux, `LIBWEBRTC_CXX` must name clang 21.1 or later. Some stages before `rtclibnotices` lack support. Keep their historical results separate.
+
+For stages from `rtclibnotices` on, the example produces `STAGE-gstreamer`. Add `--optimized` for timings with Servo’s release settings, saved as `STAGE-gstreamer-optimized`. Keep [`servo_profiled.py`](notes/profiled-builds.md) out of new timings until it can select GStreamer for both builds. It currently uses dummy media for training and the final build. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
@@ -3661,14 +3672,16 @@ Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Patch files are named after their stage, as in `selectors.patch` and `selectors-stylo.patch`. Earlier files start with the stage's position too. Rename those if a rebase moves the stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`. Park the stage before opening a pull request.
 
-The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
+The [Servo build workflow](../.github/workflows/servo-build.yml), [full WPT workflow](../.github/workflows/servo-full.yml) and [site workflow](../.github/workflows/servo-sites.yml) currently select `rtc` and omit the GStreamer flag. Use the local commands above on a host with both dependencies. Do not trigger a workflow with the older configuration for a new browser comparison.
 
-For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
+The `servo-build` label checks the newest pair on Linux using the saved comparison’s URLs. Manual runs can name a different pair by its last stage. The workflow lists lost passes and newly crashed pages and keeps both reports for a week. Neither fails the run. Compare the two Linux builds with each other.
 
-The [full WPT workflow](../.github/workflows/servo-full.yml) runs all six shards on two versions of the series, on GitHub's Linux runners. It takes hours, so keep it for changes that focused pairs can't cover:
+For a local full run, keep both backend flags and replace `--urls` and its argument with `--multiprocess --shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
-* Add the `servo-full` label to a pull request that lands many stages. It compares the last stage on the target branch with the last one on the pull request. Pending entries are not built, so land them on the branch first. Remove the label and add it again to repeat the run after a push.
-* Every Sunday it compares the last stage of eight days ago with the newest on `main`. To start from another stage, or from `base`, start it by hand.
+The [full WPT workflow](../.github/workflows/servo-full.yml) runs all six shards on two versions of the series on GitHub’s Linux runners. It takes hours.
+
+* The `servo-full` label compares the last active stage on the target branch with the last one on the pull request. Pending entries are excluded.
+* The Sunday run compares the last stage of eight days ago with the newest on `main`. Manual runs can select a different starting stage.
 
 Weekly and labeled runs use `process-per-site`. A manual run can also choose `single-process` for the historical control. Both stages use the chosen mode throughout. The runner checks each build's options first, then observes the browser's flags and content processes. Each report names the mode and flag (`null` for the old single-process default). Pass `--process-mode` with that name to both `--lost` and `--compare` to check the reports, as CI does. The repeats start a fresh browser for each URL so a stuck browser can't carry over to the next page.
 
@@ -3690,7 +3703,7 @@ Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records
 
 Without a mode, `servo_wpt.py` keeps the historical single-process control. The existing `--multiprocess` option still runs pages in content processes. See the [multiprocess notes](notes/multiprocess.md) for known differences.
 
-For a small check on Linux, the [ten-page sample](bench/process-mode-urls.txt) covers six pages lost in the [stage 2978 comparison](#stage-2978-in-one-process-and-in-several) and four that passed both ways. The saved reports don't identify which individual losses repeated. Use the same `rtc` build and `h2flow` checkout throughout. This runs each page in a fresh browser twice per mode, reversing the order for the second pair. It leaves the scores alone.
+For a small check on Linux, the [ten-page sample](bench/process-mode-urls.txt) covers six pages lost in the [stage 2978 comparison](#stage-2978-in-one-process-and-in-several) and four that passed both ways. The saved reports don't identify which individual losses repeated. Use the same GStreamer and libwebrtc build and `h2flow` checkout throughout. This runs each page in a fresh browser twice per mode, reversing the order for the second pair. It leaves the scores alone.
 
 ```sh
 dir=$(mktemp -d)
@@ -3699,7 +3712,7 @@ for pass in 1 2; do
   if [ "$pass" = 2 ]; then modes="process-per-site single-process"; fi
   for mode in $modes; do
     timeout -k 10s 170s "$out/servo/.venv/bin/python" scripts/servo_wpt.py --out "$out" --wpt "$wpt" --harness h2flow \
-      --stage "$stage" --webrtc rtc --process-mode "$mode" --processes 1 --isolate \
+      --stage "$stage" --media-stack gstreamer --webrtc libwebrtc --process-mode "$mode" --processes 1 --isolate \
       --urls servo/bench/process-mode-urls.txt --raw-log "$dir/$mode-$pass.raw" --report "$dir/$mode-$pass.json" || exit 1
   done
 done
@@ -3820,6 +3833,27 @@ python3 scripts/servo_index.py --expected > .runs/expected.tsv
 
 Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
 
+## Prefer an upstream Servo fix
+
+Before opening or carrying a local patch, find the commit that landed the fix in Servo. Check the current pin and the candidate in a Servo checkout with the relevant history.
+
+```sh
+git merge-base --is-ancestor "$fix" "$pin"
+git merge-base --is-ancestor "$fix" "$target"
+```
+
+Exit status 0 confirms ancestry. Fetch missing history before relying on a negative result from a shallow checkout. Run the same regression on both revisions. If the pin already contains the fix, investigate any remaining failure there.
+
+When the candidate includes the fix, [refresh the series](#refresh-the-series) and move the pin. Replay every stage on clean sources. Build both revisions with and without the series, compare affected URLs and rerun the saved focused pairs for resolved stages. Compare [all six WPT shards](#record-full-runs) on matching setups and investigate losses before landing. The `servo-full` label compares stages on one pin, so it cannot establish a cross-revision result.
+
+Keep a short record in the PR.
+
+* Link the upstream fix and name the current and candidate revisions. Give the ancestry result or show equivalent behaviour with the regression test.
+* Identify the first failing stage, if any. Distinguish a failure to build the preceding stages from a patch that will not apply or a test that fails after the build.
+* Only for a temporary backport, explain the urgent user impact and the specific blocker that prevents moving the pin in time. Show the test failing before the patch and passing after it. State exactly when to remove the patch.
+
+A difficult rebase alone does not justify a backport. Use one only as a last resort, keep it minimal and preserve upstream credits and license notices. Continue the rebase and drop the backport once the verified pin covers it.
+
 ## Check drift from upstream
 
 ```sh
@@ -3842,12 +3876,13 @@ The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check 
 
 ### Refresh the series
 
-The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for crates outside the replay are copied.
 
 The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
 
 ```sh
-python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build \
+  --media-stack gstreamer --webrtc libwebrtc
 ```
 
 For a conflict, `series/conflict` holds the stage as a patch that applies after the series and leaves Git's conflict markers in the files. The first side of each marker is upstream with the earlier stages. The second is the stage as pinned. Resolve them, save the result as a patch under the stage's own file names in a separate directory, and name the same revisions again:
@@ -3857,6 +3892,19 @@ python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt RE
 ```
 
 A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
+
+A replacement for a crate still on its pinned revision also needs its source checkout. The survey checks the lock entry, replays the replacement and records the resulting trees only in the refreshed series. A moved crate still needs a verified target.
+
+For example, Taffy 0.17.0 at `c74da34971` discards a failed node write when built without `content_size`. The warning stops the baseline check. To carry [the writer fix](notes/taffy-write.patch) on the next rebase from Servo `158dd1a988`, keep the original stage 51 patch and its license, and append the fix in a new directory.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/patches"
+cat servo/patches/0051-revtrack-taffy.patch servo/notes/taffy-write.patch > "$work/patches/0051-revtrack-taffy.patch"
+python3 scripts/servo_drift.py --out "$work/drift" --servo REVISION --wpt REVISION --resolved "$work/patches"
+```
+
+Check that `revtrack` is listed as resolved. Use a fresh checkout for the changed series. Keep the `lanepack` to `revtrack` comparison in validation, and drop this example once the pin carries the fix.
 
 ### Rebase in progress
 
@@ -3890,7 +3938,7 @@ Restore both working trees with `git restore .` before replaying the longer seri
 ### Hand a stop to a model
 
 ```sh
-python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+python3 scripts/servo_resolve.py --out .runs/servo-resolve
 ```
 
 This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
@@ -3931,9 +3979,11 @@ The command's work is judged afterwards, whatever it reports:
 
 A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
 
-`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so another invocation waits for the last draft to merge.
+Omit `--pull-request` while the automatically applied `servo-rebase` label starts a build with dummy media and `rtc`. This legacy option needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so another invocation waits for the last draft to merge.
 
 ### Run it each night
+
+The following setup describes the legacy job. Its [validator](../scripts/servo_rebase_validate.py) selects `rtc` and defaults to dummy media. Do not start or schedule it for browser checks until the builds and runner use GStreamer and libwebrtc.
 
 [The nightly job](../scripts/servo_rebase_nightly.sh) fast-forwards a dedicated clone of this repository and runs [the rebase](../scripts/servo_rebase.py) at low priority. It picks the tip of Servo main, follows the Stylo revision in its lockfile and keeps the WPT pin. It does nothing when Servo is current or a manual `servo/rebase/target.json` exists on main. The separate [drift workflow](../.github/workflows/servo-drift.yml) still reports daily without writing to the repository.
 
@@ -3942,7 +3992,7 @@ A failure goes back to the command with the brief, up to `--attempts` times. Wor
 3. [Archive the measured sources](../scripts/servo_rebase_record.py), install the refreshed series and regenerate the score and comparison tables in a disposable checkout. Save the tested commit at `refs/servo-rebase/validated`.
 4. With `--publish`, push one `rebase/servo-REVISION-PINS` branch and open a pull request against main. A person reviews and merges it. The job never merges or pushes to main. It refuses a changed head and leaves a closed pull request closed. If the pins on main change before the merge, a later night opens a new pull request, so close the old one.
 
-Run `python3 scripts/servo_rebase.py` directly to stop after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and open pull requests, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
+In this configuration, `python3 scripts/servo_rebase.py` stops after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and open pull requests, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
 
 The job keeps its target, accepted patches, notes and `trials.jsonl` in `.runs/servo-rebase`. See `drift/affected.txt` for the selection and `validation/reports-*/` for the measurements and any `losses.json`. A retry uses the same target while the pins are unchanged. It can finish opening a tested PR without rebuilding. To set aside a blocked attempt, move that directory elsewhere while the job is idle. Check for an existing PR before starting another attempt.
 
@@ -3984,13 +4034,13 @@ A launchd agent in `~/Library/LaunchAgents` then runs the script from that clone
 <string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
 ```
 
-`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once now. Run it once that way before trusting the schedule: a launchd job starts with a bare path and none of a terminal's settings.
+`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once. A launchd job starts with a bare path and none of a terminal's settings.
 
 ### Check a manual resolution
 
-For a manual rebase, `servo_resolve.py --pull-request` still opens one draft at a time. Merge the draft to move on, or close it and delete the branch before retrying that stage.
+For a manual rebase, review the local resolution and open the draft without `servo-rebase`. Use the [local replay commands](#replay-a-patch) with both backend flags and the refreshed series. Check both sides on the same URLs before merging.
 
-Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
+The `servo-rebase` label triggers the legacy [Servo build workflow](../.github/workflows/servo-build.yml). It refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
 
 The runner is not the machine that saved the comparisons, and it differs from them on a few pages whatever the series. [Pages the hosted runner decides differently](notes/hosted-runner-differences.md) lists the ones with a known cause, by pair. Before blaming a resolution for a page, build the same stage without rebase mode and see whether the runner differs there too. Each build keeps its raw logs, which hold the screenshots of the reftests that failed. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
@@ -4005,7 +4055,7 @@ Pending entries keep the trees they were measured on. `land_servo.py --check NAM
 
 ## Look for memory errors and data races
 
-`replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
+Sanitizer builds default to `rtc` because they cannot instrument the prebuilt libwebrtc library. Keep their archived results separate from browser validation. `replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
 
 ## Time page loads on recorded sites
 
@@ -4015,14 +4065,13 @@ The sites are the 15 in the desktop page-load set of Firefox's raptor tests: Ama
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1
-python3 scripts/replay_servo.py --out .runs/servo-pageload --through svgimagesize --build --optimized
+python3 scripts/replay_servo.py --out .runs/servo-pageload --through texsuboffset --build --optimized \
+    --media-stack gstreamer --webrtc libwebrtc || exit 1
 python3 scripts/servo_pageload.py --run .runs/pageload/run.json \
-    --servo .runs/servo-pageload/servo/target/release/svgimagesize-optimized
-python3 scripts/servo_pageload.py --save .runs/pageload/run.json
-python3 scripts/servo_pageload.py --table
+    --servo .runs/servo-pageload/servo/target/release/texsuboffset-gstreamer-optimized
 ```
 
-The saved run times `svgimagesize`, the stage of the latest full run. Name another landed stage in both commands to time it. `--optimized` builds with Servo's own release settings. The quick build that the WPT runs use has a low optimization level, and `--save` refuses its timings. `--save` also checks that the run has every pinned site in all three browsers, then replaces [`results/pageload/run.json`](results/pageload/run.json). `--table` prints the medians of the saved run. Paste them into [`results/pageload/README.md`](results/pageload/README.md), with the machine and versions from `run.json`. A test fails while the page and the run differ.
+The saved run times `svgimagesize`. Keep it as historical evidence. For local timings, use a landed stage with both backends and `--optimized` in the build command. The recorder currently recognizes only the plain `STAGE-optimized` filename when checking release settings. Keep `STAGE-gstreamer-optimized` reports local until `--save` can verify them. `--table` prints the medians of the saved run. A saved run must cover every pinned site in all three browsers and agree with [`results/pageload/README.md`](results/pageload/README.md).
 
 The run needs Linux on x86-64 or macOS, Python 3.12, `chromedriver` and `geckodriver`, and network access to `tooltool.mozilla-releng.net`, which redirects to `net-mozaws-prod-tooltool.s3.amazonaws.com`, and to `raw.githubusercontent.com`. Chrome and Firefox come from `PATH` unless `--chrome` and `--firefox` name them. `--sites`, `--browsers` and `--rounds` make a shorter run. `--screenshots DIR` saves what each browser painted on its first load of each site, to check by eye. `--mitmdump VERSION=PATH` replays with another copy of mitmproxy on a machine that has no pinned release.
 
@@ -4051,7 +4100,7 @@ python3 scripts/blitz_overlap.py --check
 python3 scripts/servo_full.py --summary
 ```
 
-From `hyphensproperty` on, build full runs with `--media-stack gstreamer` and the default libwebrtc, so that pages with audio, video and calls can pass. The tests use fake cameras and microphones, never real ones. Before the first shard of a new GStreamer build, open a page that plays media in it and close it again. On macOS the first launch can freeze for about 16 seconds, which times out the first pages. Focused pairs can stay on dummy media, but only compare builds with the same backends.
+Use the [same GStreamer and libwebrtc settings](#replay-a-patch) for focused and full runs. The tests use fake cameras and microphones, never real ones. Before the first shard of a new GStreamer build, open a local page that plays media in it and close it again. On macOS the first launch can freeze for about 16 seconds, which times out the first pages.
 
 A full run can repeat the stage of the run before it when the setup changes: the WebRTC backend, the media backend or `--multiprocess`. The repeat is saved as the stage and what is new, such as `hyphensproperty-gstreamer`. The two runs share their patches, so their difference is what the setup alone changes. The dashboard marks the place on its chart. Older runs are not converted, because that needs a new build and run of each stage. Do this whenever the setup changes, before scoring new patches on it.
 
@@ -4066,7 +4115,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the same estimate beside the WPT shares, the Interop scores and the year of public runs, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with one figure for each part of the readiness checklist that has one: the URLs that Chrome and Safari both pass, the sampled sites, Speedometer, crashes, and how many checks are measured. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a burndown of the oldest failing URLs with a chart and table by the year each test joined WPT, a burndown of the crashes by full run, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the same estimate beside the WPT shares, the Interop scores and the year of public runs, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up, names a measure that `servo_dashboard.py` computes from a saved result, or gives a value and a link to one. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. View the [published dashboard](https://skim.here/dashboard/).
 
 The dashboard leaves out every URL with "tentative" in its path, for all browsers. WPT uses that word for tests that no agreed specification covers. The reports and tables in `results/` still count them, so their totals are higher than the dashboard's. The checks for flaky pages and for several processes keep them too, because their samples were drawn from all pages.
 
@@ -4104,7 +4153,7 @@ The dashboard's two real-site checks come from [`results/sites.json`](results/si
 
 `python3 scripts/servo_safari.py` loads the same 100 pages in Servo and in Safari's engine on a Mac, and compares where each element is. [The note](notes/safari-sites.md) has the figures and what still differs. The dashboard shows them from [`results/safari-sites.json`](results/safari-sites.json), under Readiness. No score uses them.
 
-The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
+The dashboard preserves a historical comparison of dummy media and GStreamer in `results/media.json.gz`. No score or estimate uses it. Leave that comparison intact.
 
 `python3 scripts/servo_devtools.py` tries 51 features of the developer tools through Servo's devtools server, with Firefox as the control, and keeps the answers in `results/devtools.json`. [The note](notes/developer-tools.md) has the figures and says what fails.
 

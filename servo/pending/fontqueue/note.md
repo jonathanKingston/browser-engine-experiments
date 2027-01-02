@@ -1,0 +1,1 @@
+**Use a web font only after the script during which it arrives (after `dashreach`).** The thread that fetches a font made it available even while layout was running, so one layout could have 1 box in the fallback font and 1,499 in the new one. It now waits until the script thread marks the text for a new layout. [Cause and checks](notes/fonts-during-layout.md).

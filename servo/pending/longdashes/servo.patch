@@ -1,0 +1,636 @@
+Subject: [PATCH] canvas: cut only the visible part of a path into dashes
+
+diff --git a/components/canvas/vello_cpu_backend.rs b/components/canvas/vello_cpu_backend.rs
+index dd44d1418903b15ea6cde94c12a191550f4fc557..fa998bd5f5a80c804e55a16e82705b26352a4caf 100644
+--- a/components/canvas/vello_cpu_backend.rs
++++ b/components/canvas/vello_cpu_backend.rs
+@@ -19,6 +19,7 @@ use servo_canvas_traits::canvas::{
+     CompositionOptions, CompositionOrBlending, CompositionStyle, FillOrStrokeStyle, FillRule,
+     GlyphAndPosition, LineOptions, Path, ShadowOptions, TextRun,
+ };
++use servo_canvas_traits::dashes::{dash_visible_part, has_too_many_dashes};
+ use servo_config::pref;
+ use skrifa::bitmap::{BitmapData, BitmapFormat};
+ use skrifa::instance::Size;
+@@ -38,6 +39,13 @@ use crate::canvas_data::Filter;
+ const GRADIENT_ALPHA_SPACE: peniko::InterpolationAlphaSpace =
+     peniko::InterpolationAlphaSpace::Unpremultiplied;
+ 
++/// How long the outline of a glyph can be, in sizes of its font. This doesn't have to be exact, as
++/// it is only for telling whether there are far too many dashes.
++const MAX_GLYPH_OUTLINE: f64 = 16.0;
++
++/// How far from the canvas something can be drawn and still show, by the blur of its shadow.
++const MAX_BLUR_REACH: f64 = 400.0;
++
+ /// The most that the lines that approximate a curve can be off, in pixels of the canvas. The
+ /// rasterizer allows a quarter of a pixel, which is visible where the curve ends inside a pixel.
+ const CURVE_TOLERANCE: f64 = 0.05;
+@@ -229,6 +237,12 @@ impl VelloCPUDrawTarget {
+         self.pixmap.data_as_u8_slice()
+     }
+ 
++    /// The part of the coordinate space of the canvas where drawing can show.
++    fn visible_rect(&self) -> kurbo::Rect {
++        kurbo::Rect::from_origin_size((0., 0.), self.size().cast())
++            .inflate(MAX_BLUR_REACH, MAX_BLUR_REACH)
++    }
++
+     fn prepare_shadow_blur(&mut self, blur: f64, bounds: &Rect<f64>) -> f32 {
+         // Vello CPU 0.4 uses 4×4 tiles and u16 coordinates. It pads the
+         // viewport on both sides by 3σ, then further expands the layer's
+@@ -698,16 +712,18 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         self.with_composition(composition_options.composition_operation, |self_| {
+             self_.ctx.set_transform(transform.cast().into());
+             self_.set_style(style, composition_options.alpha);
+-            let stroke: kurbo::Stroke = line_options.convert();
+-            match curve_tolerance(&path.0, stroke.width, transform) {
++            let mut stroke: kurbo::Stroke = line_options.convert();
++            let dashes = dash_visible_part(&path.0, &mut stroke, self_.visible_rect(), transform);
++            let path = dashes.as_ref().unwrap_or(&path.0);
++            match curve_tolerance(path, stroke.width, transform) {
+                 Some(tolerance) => {
+                     let outline =
+-                        kurbo::stroke(path.0.iter(), &stroke, &Default::default(), tolerance);
++                        kurbo::stroke(path.iter(), &stroke, &Default::default(), tolerance);
+                     self_.ctx.fill_path(&flatten_curves(&outline, tolerance));
+                 },
+                 None => {
+                     self_.ctx.set_stroke(stroke);
+-                    self_.ctx.stroke_path(&path.0);
++                    self_.ctx.stroke_path(path);
+                 },
+             }
+             self_.ctx.reset_paint_transform();
+@@ -726,7 +742,16 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         let alpha = composition_options.alpha;
+         let text_color = layered_text_color(&style);
+         self.set_style(style, alpha);
+-        self.ctx.set_stroke(line_options.convert());
++        let mut stroke: kurbo::Stroke = line_options.convert();
++        let length = text_runs
++            .iter()
++            .map(|run| run.glyphs_and_positions.len() as f64 * f64::from(run.pt_size))
++            .sum::<f64>() *
++            MAX_GLYPH_OUTLINE;
++        if has_too_many_dashes(&stroke, length) {
++            stroke.dash_pattern.clear();
++        }
++        self.ctx.set_stroke(stroke);
+         self.ctx.set_transform(transform.cast().into());
+         self.with_composition(composition_options.composition_operation, |self_| {
+             for text_run in text_runs {
+@@ -780,8 +805,19 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         self.with_composition(composition_options.composition_operation, |self_| {
+             self_.ctx.set_transform(transform.cast().into());
+             self_.set_style(style, composition_options.alpha);
+-            self_.ctx.set_stroke(line_options.convert());
+-            self_.ctx.stroke_rect(&rect.cast().into());
++            let mut stroke: kurbo::Stroke = line_options.convert();
++            let rect: kurbo::Rect = rect.cast().into();
++            let dashes = dash_visible_part(
++                &rect.to_path(0.1),
++                &mut stroke,
++                self_.visible_rect(),
++                transform,
++            );
++            self_.ctx.set_stroke(stroke);
++            match &dashes {
++                Some(dashes) => self_.ctx.stroke_path(dashes),
++                None => self_.ctx.stroke_rect(&rect),
++            }
+             self_.ctx.reset_paint_transform();
+         })
+     }
+diff --git a/components/shared/canvas/canvas.rs b/components/shared/canvas/canvas.rs
+index 73331115385467f20eba4744419850a55c860a00..a3d51a4d1b4f9fd211feef3be4999d980c76b7ec 100644
+--- a/components/shared/canvas/canvas.rs
++++ b/components/shared/canvas/canvas.rs
+@@ -22,6 +22,8 @@ use strum::{Display, EnumString};
+ use style::color::AbsoluteColor;
+ use webrender_api::ImageKey;
+ 
++use crate::dashes::dash_part;
++
+ #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+ pub struct Path(pub BezPath);
+ 
+@@ -635,12 +637,9 @@ impl Path {
+         }
+ 
+         let mut stroke = kurbo::Stroke::from(line_options);
+-        let period: f64 = stroke.dash_pattern.iter().sum();
+-        let length_bound = self.0.elements().len() as f64 * (bounds.width() + bounds.height());
+-        // Dashes that are too short to see would only take time and memory.
+-        if period <= length_bound / MAX_HIT_TEST_DASHES {
+-            stroke.dash_pattern.clear();
+-        }
++        let point = kurbo::Rect::from_points(p, p);
++        let dashes = dash_part(&self.0, &mut stroke, point);
++        let path = dashes.as_ref().unwrap_or(&self.0);
+ 
+         // Aim for a hundredth of a canvas pixel, within what makes sense for this path.
+         let [a, b, c, d, _, _] = kurbo::Affine::from(transform).as_coeffs();
+@@ -648,7 +647,7 @@ impl Path {
+         let size = bounds.width().max(bounds.height()).max(stroke.width);
+         let tolerance = (0.01 / scale).clamp(size * 1e-6, size * 1e-2);
+         kurbo::stroke(
+-            self.0.iter(),
++            path.iter(),
+             &stroke,
+             &kurbo::StrokeOpts::default(),
+             tolerance,
+@@ -662,14 +661,11 @@ impl Path {
+     }
+ }
+ 
+-/// The most dashes that hit testing a stroke cuts a path into.
+-const MAX_HIT_TEST_DASHES: f64 = 100_000.0;
+-
+ /// The inverse of `transform`, or `None` if it has none.
+ ///
+ /// The determinant of a transform with very large or small factors is not finite or is zero, so
+ /// take the common scale out of it first.
+-fn invert(transform: Transform2D<f64>) -> Option<kurbo::Affine> {
++pub(crate) fn invert(transform: Transform2D<f64>) -> Option<kurbo::Affine> {
+     let [a, b, c, d, e, f] = kurbo::Affine::from(transform).as_coeffs();
+     let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+     if scale == 0.0 || !scale.is_finite() {
+diff --git a/components/shared/canvas/dashes.rs b/components/shared/canvas/dashes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1839e9f960b7b5798e8e9b740137e140ee6b873
+--- /dev/null
++++ b/components/shared/canvas/dashes.rs
+@@ -0,0 +1,460 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Cuts paths into dashes, but only where the dashes can be seen.
++
++use euclid::default::Transform2D;
++use kurbo::{
++    BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point, QuadBez, Rect,
++    Stroke,
++};
++
++use crate::canvas::invert;
++
++/// With more dashes than this, only those that can be seen are drawn.
++const MAX_UNCUT_DASHES: f64 = 10_000.0;
++
++/// The most dashes that a stroke is cut into, like in Skia. The line is solid if there are more,
++/// as they would take a lot of time and memory.
++const MAX_DASHES: f64 = 1_000_000.0;
++
++/// How often a long curve is cut in halves.
++const MAX_SPLITS: usize = 32;
++
++/// How far off the start of a dash can be by rounding, as a part of the length of the subpath.
++const MAX_ROUNDING: f64 = 1e-10;
++
++/// About how many dashes the pattern of `stroke` gives for a path that is up to `length` long.
++fn number_of_dashes(stroke: &Stroke, length: f64) -> f64 {
++    let period: f64 = stroke.dash_pattern.iter().sum();
++    length / period * (stroke.dash_pattern.len() as f64 / 2.0)
++}
++
++/// Whether the pattern of `stroke` gives too many dashes for a path that is up to `length` long.
++pub fn has_too_many_dashes(stroke: &Stroke, length: f64) -> bool {
++    let dashes = number_of_dashes(stroke, length);
++    !stroke.dash_pattern.is_empty() && (dashes.is_nan() || dashes > MAX_DASHES)
++}
++
++/// Like [`dash_part`], for a path in the coordinate space that `transform` maps to that of
++/// `visible`.
++pub fn dash_visible_part(
++    path: &BezPath,
++    stroke: &mut Stroke,
++    visible: Rect,
++    transform: Transform2D<f64>,
++) -> Option<BezPath> {
++    if stroke.dash_pattern.is_empty() {
++        return None;
++    }
++    // Nothing can be seen if there is no inverse.
++    let visible =
++        invert(transform).map_or(Rect::ZERO, |inverse| inverse.transform_rect_bbox(visible));
++    dash_part(path, stroke, visible)
++}
++
++/// If the stroke of `path` has many dashes, take the pattern out of `stroke`, and return the
++/// dashes that can be seen in `visible`. This is `None` if the path can be used as it is.
++///
++/// Both the path and `visible` are in the coordinates of the path.
++pub fn dash_part(path: &BezPath, stroke: &mut Stroke, visible: Rect) -> Option<BezPath> {
++    if stroke.dash_pattern.is_empty() {
++        return None;
++    }
++    let dashes = number_of_dashes(stroke, control_length(path));
++    if dashes <= MAX_UNCUT_DASHES {
++        return None;
++    }
++    if !dashes.is_finite() {
++        stroke.dash_pattern.clear();
++        return None;
++    }
++
++    // Joins and caps reach beyond the path.
++    let reach = stroke.width / 2.0 * stroke.miter_limit.max(std::f64::consts::SQRT_2);
++    let visible = visible.inflate(reach, reach);
++    if dashes <= MAX_DASHES && visible.contains_rect(path.control_box()) {
++        return None;
++    }
++    let subpaths = Cutter::cut(path, visible);
++    let length = subpaths
++        .iter()
++        .flat_map(|subpath| &subpath.parts)
++        .map(|part| control_length(&part.path))
++        .sum();
++    if has_too_many_dashes(stroke, length) {
++        stroke.dash_pattern.clear();
++        return None;
++    }
++
++    let mut dashes = BezPath::new();
++    for subpath in subpaths {
++        let mut dashed_parts: Vec<Vec<PathEl>> = subpath
++            .parts
++            .iter()
++            .map(|part| {
++                kurbo::dash(
++                    part.path.iter(),
++                    stroke.dash_offset + part.distance,
++                    &stroke.dash_pattern,
++                )
++                .collect()
++            })
++            .collect();
++        if let Some((start, length)) = subpath.closed_at &&
++            let [first, .., last] = &mut dashed_parts[..]
++        {
++            join_dashes(first, last, start, length * MAX_ROUNDING);
++        }
++        dashes.extend(dashed_parts.into_iter().flatten());
++    }
++    stroke.dash_pattern.clear();
++    Some(dashes)
++}
++
++/// A part of a subpath, and how far along the subpath it starts.
++struct Part {
++    path: BezPath,
++    distance: f64,
++}
++
++#[derive(Default)]
++struct Subpath {
++    parts: Vec<Part>,
++    /// Where the subpath starts and ends and how long it is, if it is closed and is cut into parts.
++    closed_at: Option<(Point, f64)>,
++}
++
++/// Cuts out the lines and curves of a path that are outside of `visible`.
++struct Cutter {
++    visible: Rect,
++    subpaths: Vec<Subpath>,
++    subpath: Subpath,
++    /// Where the subpath starts.
++    start: Point,
++    /// Where the last segment ends.
++    last: Point,
++    /// How long the subpath is up to there.
++    distance: f64,
++    /// Whether the last part of the subpath goes up to there.
++    continues: bool,
++}
++
++impl Cutter {
++    fn cut(path: &BezPath, visible: Rect) -> Vec<Subpath> {
++        let mut cutter = Self {
++            visible,
++            subpaths: Vec::new(),
++            subpath: Subpath::default(),
++            start: Point::ZERO,
++            last: Point::ZERO,
++            distance: 0.0,
++            continues: false,
++        };
++        for element in path.iter() {
++            match element {
++                PathEl::MoveTo(point) => cutter.start_subpath(point),
++                PathEl::LineTo(p1) => cutter.add(PathSeg::Line(Line::new(cutter.last, p1))),
++                PathEl::QuadTo(p1, p2) => {
++                    cutter.add(PathSeg::Quad(QuadBez::new(cutter.last, p1, p2)))
++                },
++                PathEl::CurveTo(p1, p2, p3) => {
++                    cutter.add(PathSeg::Cubic(CubicBez::new(cutter.last, p1, p2, p3)))
++                },
++                PathEl::ClosePath => cutter.close(),
++            }
++        }
++        cutter.start_subpath(Point::ZERO);
++        cutter.subpaths
++    }
++
++    fn start_subpath(&mut self, point: Point) {
++        self.subpaths.push(std::mem::take(&mut self.subpath));
++        self.start = point;
++        self.last = point;
++        // The pattern starts again in each subpath.
++        self.distance = 0.0;
++        self.continues = false;
++    }
++
++    fn close(&mut self) {
++        if self.last != self.start {
++            self.add(PathSeg::Line(Line::new(self.last, self.start)));
++        }
++        let starts_at_start = |part: &Part| part.distance == 0.0;
++        if self.continues && self.subpath.parts.first().is_some_and(starts_at_start) {
++            match &mut self.subpath.parts[..] {
++                [part] => part.path.close_path(),
++                _ => self.subpath.closed_at = Some((self.start, self.distance)),
++            }
++        }
++        self.start_subpath(self.start);
++    }
++
++    fn add(&mut self, segment: PathSeg) {
++        self.add_split(segment, MAX_SPLITS);
++    }
++
++    fn add_split(&mut self, segment: PathSeg, splits: usize) {
++        // Lines are cut below. Long curves are cut in halves, of which most are not visible.
++        let long = 4.0 * (self.visible.width() + self.visible.height());
++        if splits > 0 &&
++            !matches!(segment, PathSeg::Line(_)) &&
++            control_length_of_segment(&segment) > long &&
++            self.visible_range(&segment).is_some()
++        {
++            let (first, second) = segment.subdivide();
++            self.add_split(first, splits - 1);
++            self.add_split(second, splits - 1);
++            return;
++        }
++
++        let length = segment.arclen(control_length_of_segment(&segment).max(1.0) * 1e-9);
++        let range = self.visible_range(&segment);
++        if let Some((from, to)) = range {
++            if !self.continues || from > 0.0 {
++                let mut path = BezPath::new();
++                path.move_to(segment.eval(from));
++                self.subpath.parts.push(Part {
++                    path,
++                    distance: self.distance + from * length,
++                });
++            }
++            if let Some(part) = self.subpath.parts.last_mut() {
++                part.path.push(match segment {
++                    PathSeg::Line(line) if to < 1.0 => PathEl::LineTo(line.eval(to)),
++                    PathSeg::Line(line) => PathEl::LineTo(line.p1),
++                    PathSeg::Quad(quad) => PathEl::QuadTo(quad.p1, quad.p2),
++                    PathSeg::Cubic(cubic) => PathEl::CurveTo(cubic.p1, cubic.p2, cubic.p3),
++                });
++            }
++        }
++        self.continues = range.is_some_and(|(_, to)| to == 1.0);
++        self.distance += length;
++        self.last = segment.end();
++    }
++
++    /// The part of a segment that can be visible. This is all or nothing for a curve.
++    fn visible_range(&self, segment: &PathSeg) -> Option<(f64, f64)> {
++        let PathSeg::Line(line) = segment else {
++            let cubic = segment.to_cubic();
++            let bounds = Rect::from_points(cubic.p0, cubic.p1)
++                .union_pt(cubic.p2)
++                .union_pt(cubic.p3);
++            return bounds.overlaps(self.visible).then_some((0.0, 1.0));
++        };
++        let (mut from, mut to) = (0.0_f64, 1.0_f64);
++        for (start, end, min, max) in [
++            (line.p0.x, line.p1.x, self.visible.x0, self.visible.x1),
++            (line.p0.y, line.p1.y, self.visible.y0, self.visible.y1),
++        ] {
++            if start == end {
++                if start < min || start > max {
++                    return None;
++                }
++                continue;
++            }
++            let enter = (min - start) / (end - start);
++            let leave = (max - start) / (end - start);
++            from = from.max(enter.min(leave));
++            to = to.min(enter.max(leave));
++        }
++        (from <= to).then_some((from, to))
++    }
++}
++
++/// The dash that ends where a closed subpath starts goes on in the first one, with a join.
++fn join_dashes(first: &mut Vec<PathEl>, last: &mut Vec<PathEl>, start: Point, rounding: f64) {
++    let is_move = |element: &PathEl| matches!(element, PathEl::MoveTo(_));
++    let at_start = |point: Point| point.distance(start) <= rounding;
++    // The first dash of a path is not always the first in the list, nor the last one the last.
++    let Some(end) = (1..=last.len()).find(|end| {
++        last[end - 1].end_point().is_some_and(at_start) &&
++            !is_move(&last[end - 1]) &&
++            last.get(*end).is_none_or(is_move)
++    }) else {
++        return;
++    };
++    // With a whole number of dashes there is no such dash, but rounding can make a tiny one.
++    if let Some(PathEl::MoveTo(point)) = end.checked_sub(2).map(|from| last[from]) &&
++        at_start(point)
++    {
++        last.drain(end - 2..end);
++        return;
++    }
++    let Some(from) = first
++        .iter()
++        .position(|element| *element == PathEl::MoveTo(start))
++    else {
++        return;
++    };
++    let to = first[from + 1..]
++        .iter()
++        .position(is_move)
++        .map_or(first.len(), |length| from + 1 + length);
++    last.splice(end..end, first.drain(from..to).skip(1));
++}
++
++/// The length of a path if its curves were lines through their control points, so at least that of
++/// the path.
++pub fn control_length(path: &BezPath) -> f64 {
++    path.segments()
++        .map(|segment| control_length_of_segment(&segment))
++        .sum()
++}
++
++fn control_length_of_segment(segment: &PathSeg) -> f64 {
++    match segment {
++        PathSeg::Line(line) => line.p0.distance(line.p1),
++        PathSeg::Quad(quad) => quad.p0.distance(quad.p1) + quad.p1.distance(quad.p2),
++        PathSeg::Cubic(cubic) => {
++            cubic.p0.distance(cubic.p1) + cubic.p1.distance(cubic.p2) + cubic.p2.distance(cubic.p3)
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use kurbo::{Affine, Cap, Shape, StrokeOpts};
++
++    use super::*;
++
++    const VISIBLE: Rect = Rect::new(0.0, 0.0, 300.0, 100.0);
++
++    /// How often dashing only the visible part gives another answer for a point than dashing all.
++    fn differences(path: &BezPath, stroke: &Stroke) -> usize {
++        let mut solid = stroke.clone();
++        let dashes = dash_part(path, &mut solid, VISIBLE).expect("too few dashes");
++        let options = StrokeOpts::default();
++        let cut = kurbo::stroke(dashes.iter(), &solid, &options, 0.01);
++        let uncut = kurbo::dash(path.iter(), stroke.dash_offset, &stroke.dash_pattern);
++        // Outlines of dashes far away only take time.
++        let near = VISIBLE.inflate(100.0, 100.0);
++        let mut elements = Vec::<PathEl>::new();
++        let mut uncut_dashes = BezPath::new();
++        let mut finish = |elements: &mut Vec<PathEl>| {
++            let dash = BezPath::from_vec(std::mem::take(elements));
++            if dash.control_box().overlaps(near) {
++                uncut_dashes.extend(dash);
++            }
++        };
++        for element in uncut {
++            if matches!(element, PathEl::MoveTo(_)) && !elements.is_empty() {
++                finish(&mut elements);
++            }
++            elements.push(element);
++        }
++        finish(&mut elements);
++        let uncut = kurbo::stroke(uncut_dashes, &solid, &options, 0.01);
++        let point = |index: usize| {
++            Point::new(
++                (index % 60) as f64 * 5.0 + 0.3,
++                (index / 60) as f64 * 5.0 + 0.4,
++            )
++        };
++        (0..60 * 20)
++            .filter(|index| {
++                (cut.winding(point(*index)) != 0) != (uncut.winding(point(*index)) != 0)
++            })
++            .count()
++    }
++
++    fn strokes() -> Vec<Stroke> {
++        let mut strokes = Vec::new();
++        for pattern in [vec![10.0, 10.0], vec![17.0, 3.0, 1.0, 5.0], vec![1.0, 12.0]] {
++            for offset in [0.0, 7.5, -1234.5] {
++                for cap in [Cap::Butt, Cap::Round, Cap::Square] {
++                    strokes.push(
++                        Stroke::new(12.0)
++                            .with_caps(cap)
++                            .with_dashes(offset, pattern.clone()),
++                    );
++                }
++            }
++        }
++        strokes
++    }
++
++    #[test]
++    fn long_strokes_are_the_same() {
++        let long = 60_000.0;
++        let mut paths = vec![
++            "M-150000 50H150000",
++            "M-150000 -149900L150000 150100",
++            "M-150000 20H200V80H-150000",
++            "M50 50H150000V150000H50Z",
++            "M50 150000V50H150000V150000Z",
++            "M50 50L150000 60V150000L40 60L50 50Z",
++            "M-150000 50H150000M20 -150000V150000Z",
++            "M-150000 150050C-150000 -50 150000 -50 150000 150050",
++            "M-150000 90Q0 -10 150000 80",
++            "M-150000 -149900C150000 150100 150000 150100 150 20L-150000 90Z",
++            "M-150000 50H20C60 -50 100 150 200 50H150000",
++        ]
++        .into_iter()
++        .map(|path| BezPath::from_svg(path).unwrap())
++        .collect::<Vec<_>>();
++        // A whole number of dashes of 10. Another corner is cut to a part that isn't exact.
++        for start in [Point::new(50.0, 30.0), Point::new(20.1, 30.3)] {
++            paths.push(Rect::from_origin_size(start, (long, long)).to_path(0.1));
++        }
++        // Not a whole number, as rounding tells whether there is one more dash if none is cut.
++        let mut turned = Rect::new(0.0, 0.0, long, long + 3.0).to_path(0.1);
++        turned.apply_affine(Affine::translate((150.0, 20.0)) * Affine::rotate(0.7));
++        paths.push(turned);
++        let circle = kurbo::Circle::new((150.0, 60_020.0), 60_000.0);
++        paths.push(circle.to_path(1e-3));
++        for path in &paths {
++            for stroke in strokes() {
++                let different = differences(path, &stroke);
++                // The length of a curve is not exact, so a point can be at the end of a dash.
++                let is_line = |segment| matches!(segment, PathSeg::Line(_));
++                let allowed = if path.segments().all(is_line) { 0 } else { 2 };
++                assert!(different <= allowed, "{different} for {path:?} {stroke:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn other_strokes_stay() {
++        let path = BezPath::from_svg("M0 50H300").unwrap();
++        for mut stroke in [
++            Stroke::new(1.0),
++            Stroke::new(1.0).with_dashes(0.0, [10.0, 10.0]),
++            Stroke::new(1.0).with_dashes(0.0, [0.01, 0.01]),
++        ] {
++            let pattern = stroke.dash_pattern.clone();
++            assert!(dash_part(&path, &mut stroke, VISIBLE).is_none());
++            assert_eq!(stroke.dash_pattern, pattern);
++        }
++    }
++
++    #[test]
++    fn too_many_dashes_are_solid() {
++        let path = BezPath::from_svg("M0 50H1000").unwrap();
++        for pattern in [[1e-6, 1e-6], [0.0, 0.0], [1e-300, 0.0]] {
++            let mut stroke = Stroke::new(1.0).with_dashes(0.0, pattern);
++            assert!(dash_part(&path, &mut stroke, VISIBLE).is_none());
++            assert!(stroke.dash_pattern.is_empty());
++        }
++    }
++
++    #[test]
++    fn huge_strokes_end() {
++        for size in [1e9, 1e20, 1e38, 1e300, f64::MAX] {
++            let mut path = BezPath::new();
++            path.move_to((-size, 50.0));
++            path.line_to((size, 50.0));
++            path.line_to((size, size));
++            path.close_path();
++            let circle = kurbo::Circle::new((150.0, 50.0 + size), size);
++            for path in [path, circle.to_path(size * 1e-7)] {
++                let mut stroke = Stroke::new(1.0).with_dashes(3.0, [10.0, 10.0]);
++                let dashes = dash_part(&path, &mut stroke, VISIBLE);
++                assert!(dashes.is_none_or(|dashes| dashes.elements().len() < 1000));
++                assert!(stroke.dash_pattern.is_empty());
++            }
++        }
++    }
++}
+diff --git a/components/shared/canvas/lib.rs b/components/shared/canvas/lib.rs
+index 439c6748b8578bbaf53ad2c53d1d143905638739..3df12e94c944046af8bffba9bb23eed9e7b4fd06 100644
+--- a/components/shared/canvas/lib.rs
++++ b/components/shared/canvas/lib.rs
+@@ -14,6 +14,7 @@ use profile_traits::mem::ReportsChan;
+ use crate::canvas::CanvasId;
+ 
+ pub mod canvas;
++pub mod dashes;
+ #[macro_use]
+ pub mod webgl;
+ 

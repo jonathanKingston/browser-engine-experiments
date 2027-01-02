@@ -1,0 +1,541 @@
+Subject: [PATCH] servo: Resolve shared node arguments in the target document
+
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 83f973beebce13e74609588081422d56400d4f6a..8bbe9be6aee4080bcb49eeac26046b8fbefc3dd7 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -2373,7 +2373,6 @@ impl Node {
+     }
+ 
+     /// Returns the node's `unique_id` if it has been computed before and `None` otherwise.
+-    #[cfg(feature = "devtools")]
+     pub(crate) fn unique_id_if_already_present(&self) -> Option<String> {
+         Ref::filter_map(self.rare_data.borrow(), |rare_data| {
+             rare_data
+@@ -2389,7 +2388,7 @@ impl Node {
+ 
+         if rare_data.unique_id.is_none() {
+             let node_id = Uuid::new_v4();
+-            ScriptThread::save_node_id(pipeline, node_id.simple().to_string());
++            ScriptThread::save_node_id(pipeline, node_id.simple().to_string(), self);
+             rare_data.unique_id = Some(node_id);
+         }
+         rare_data.unique_id.as_ref().unwrap().simple().to_string()
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index def531e13bf1511fb78b3edd4dc24f04eb0f6c14..091a5979b3b84edbf6a967650fcb989c72ff9aac 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -235,7 +235,16 @@ pub(crate) struct IncompleteParserContexts(RefCell<Vec<(PipelineId, ParserContex
+ 
+ unsafe_no_jsmanaged_fields!(TaskQueue<MainThreadScriptMsg>);
+ 
+-type NodeIdSet = HashSet<String>;
++/// A detached node can still be identified as the wrong kind of
++/// WebDriver reference. Never retain a document just to remember its type.
++#[derive(Clone, Copy, PartialEq)]
++pub(crate) enum KnownNodeKind {
++    Element,
++    ShadowRoot,
++    Other,
++}
++
++type KnownNodeIds = FxHashMap<String, (PipelineId, KnownNodeKind)>;
+ 
+ /// A simple guard structure that restore the user interacting state when dropped
+ #[derive(Default)]
+@@ -469,7 +478,7 @@ pub struct ScriptThread {
+     /// The node IDs that each browsing context has given out. These include nodes of documents that
+     /// it has unloaded, which WebDriver reports as stale rather than unknown.
+     #[no_trace]
+-    node_ids: DomRefCell<FxHashMap<BrowsingContextId, NodeIdSet>>,
++    node_ids: DomRefCell<FxHashMap<BrowsingContextId, KnownNodeIds>>,
+ 
+     /// Code is running as a consequence of a user interaction
+     is_user_interacting: Rc<Cell<bool>>,
+@@ -1035,7 +1044,14 @@ impl ScriptThread {
+         })
+     }
+ 
+-    pub(crate) fn save_node_id(pipeline: PipelineId, node_id: String) {
++    pub(crate) fn save_node_id(pipeline: PipelineId, node_id: String, node: &Node) {
++        let kind = if node.is::<Element>() {
++            KnownNodeKind::Element
++        } else if node.is::<crate::dom::types::ShadowRoot>() {
++            KnownNodeKind::ShadowRoot
++        } else {
++            KnownNodeKind::Other
++        };
+         with_script_thread(|script_thread| {
+             let Some(browsing_context_id) = script_thread.browsing_context_id(pipeline) else {
+                 return;
+@@ -1045,7 +1061,7 @@ impl ScriptThread {
+                 .borrow_mut()
+                 .entry(browsing_context_id)
+                 .or_default()
+-                .insert(node_id);
++                .insert(node_id, (pipeline, kind));
+         })
+     }
+ 
+@@ -1054,7 +1070,11 @@ impl ScriptThread {
+         Some(document.browsing_context()?.browsing_context_id())
+     }
+ 
+-    pub(crate) fn has_node_id(pipeline: PipelineId, node_id: &str) -> bool {
++    pub(crate) fn has_node_id(
++        pipeline: PipelineId,
++        node_id: &str,
++        expected: Option<KnownNodeKind>,
++    ) -> bool {
+         with_script_thread(|script_thread| {
+             let Some(browsing_context_id) = script_thread.browsing_context_id(pipeline) else {
+                 return false;
+@@ -1063,7 +1083,11 @@ impl ScriptThread {
+                 .node_ids
+                 .borrow()
+                 .get(&browsing_context_id)
+-                .is_some_and(|node_ids| node_ids.contains(node_id))
++                .and_then(|node_ids| node_ids.get(node_id))
++                .is_some_and(|(owner, kind)| {
++                    // Keep the stale/detached check for a former document.
++                    *owner != pipeline || expected.is_none_or(|target| target == *kind)
++                })
+         })
+     }
+ 
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index f1102cbabe3e061b855dc43e84ac18135b7800ef..7211587a17313ab3295ee36dc68e9d4834befd70 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -121,7 +121,7 @@ use crate::dom::validitystate::ValidationFlags;
+ use crate::dom::window::Window;
+ use crate::dom::xmlserializer::XMLSerializer;
+ use crate::event_loop::document_collection::DocumentCollection;
+-use crate::event_loop::script_thread::ScriptThread;
++use crate::event_loop::script_thread::{KnownNodeKind, ScriptThread};
+ use crate::realms::enter_auto_realm;
+ 
+ /// <https://w3c.github.io/webdriver/#dfn-is-stale>
+@@ -219,7 +219,7 @@ fn get_known_shadow_root(
+         .ok_or(ErrorStatus::NoSuchWindow)?;
+     // Step 1. If not node reference is known with session, session's current browsing context,
+     // and reference return error with error code no such shadow root.
+-    if !ScriptThread::has_node_id(pipeline, &node_id) {
++    if !ScriptThread::has_node_id(pipeline, &node_id, Some(KnownNodeKind::ShadowRoot)) {
+         return Err(ErrorStatus::NoSuchShadowRoot);
+     }
+ 
+@@ -274,7 +274,7 @@ fn get_known_element(
+         .ok_or(ErrorStatus::NoSuchWindow)?;
+     // Step 1. If not node reference is known with session, session's current browsing context,
+     // and reference return error with error code no such element.
+-    if !ScriptThread::has_node_id(pipeline, &node_id) {
++    if !ScriptThread::has_node_id(pipeline, &node_id, Some(KnownNodeKind::Element)) {
+         return Err(ErrorStatus::NoSuchElement);
+     }
+     // Step 2.Let node be the result of get a node with session,
+@@ -721,8 +721,16 @@ fn bidi_node(
+         return Err(ErrorStatus::UnsupportedOperation);
+     }
+     *remaining -= 1;
++    // Adoption preserves a node's ID. Register it with the receiving context
++    // when the node is serialized there, without creating IDs during lookup.
++    let shared_id = if let Some(id) = node.unique_id_if_already_present() {
++        ScriptThread::save_node_id(pipeline, id.clone(), node);
++        id
++    } else {
++        node.unique_id(pipeline)
++    };
+     let mut result = embedder_traits::WebDriverBiDiNode {
+-        shared_id: node.unique_id(pipeline),
++        shared_id,
+         node_type: node.NodeType(),
+         node_value: node.GetNodeValue().map(|v| v.to_string()),
+         child_count: node.children_count(),
+@@ -1282,7 +1290,7 @@ impl Callback for BiDiPromiseHandler {
+ pub(crate) fn evaluate_bidi(
+     cx: &mut JSContext,
+     window: Option<DomRoot<Window>>,
+-    source: String,
++    source: embedder_traits::WebDriverBiDiSource,
+     await_promise: bool,
+     options: embedder_traits::WebDriverDomOptions,
+     callback: GenericCallback<WebDriverBiDiResult>,
+@@ -1301,11 +1309,81 @@ pub(crate) fn evaluate_bidi(
+     let mut realm = enter_auto_realm(cx, global);
+     let mut current = realm.current_realm();
+     let cx = &mut current;
++    // Resolve every ID before evaluating a declaration. A reference must
++    // belong to this browsing context and be present in its current document.
++    rooted_vec!(let mut nodes);
++    if !source.nodes.is_empty() {
++        use js::conversions::ToJSValConvertible;
++        let pipeline = window.pipeline_id();
++        let document = window.Document();
++        // Resolve duplicate slots together in a single walk without
++        // allocating WebDriver identities for unrelated nodes.
++        let mut pending = std::collections::HashMap::<String, Vec<usize>>::new();
++        for (slot, id) in source.nodes.into_iter().enumerate() {
++            if !ScriptThread::has_node_id(pipeline, &id, None) {
++                reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
++                return;
++            }
++            nodes.push(UndefinedValue());
++            pending.entry(id).or_default().push(slot);
++        }
++        for node in document
++            .upcast::<Node>()
++            .traverse_preorder(ShadowIncluding::Yes)
++        {
++            let Some(id) = node.unique_id_if_already_present() else {
++                continue;
++            };
++            let Some(slots) = pending.remove(&id) else {
++                continue;
++            };
++            rooted!(&in(cx) let mut value=UndefinedValue());
++            node.to_jsval(cx, value.handle_mut());
++            for slot in slots {
++                nodes[slot] = value.get();
++            }
++            if pending.is_empty() {
++                break;
++            }
++        }
++        if !pending.is_empty() {
++            reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
++            return;
++        }
++    }
+     rooted!(&in(cx) let mut value = UndefinedValue());
+-    if let Err(error) = global.evaluate_bidi_command(cx, source.into(), value.handle_mut()) {
++    if let Err(error) = global.evaluate_bidi_command(cx, source.text.into(), value.handle_mut()) {
+         reply.send(Err(error));
+         return;
+     }
++    if !nodes.is_empty() {
++        rooted!(&in(cx) let this=UndefinedValue());
++        rooted!(&in(cx) let wrapper=value.get());
++        let run = run_a_script::<DomTypeHolder, _, _>(cx, global, |cx| {
++            // SAFETY: the private wrapper and the complete vector of
++            // arguments are rooted for the lifetime of the call.
++            #[expect(unsafe_code)]
++            if unsafe {
++                js::rust::wrappers2::Call(
++                    cx,
++                    this.handle(),
++                    wrapper.handle(),
++                    &HandleValueArray::from(&nodes),
++                    value.handle_mut(),
++                )
++            } {
++                Ok(())
++            } else {
++                Err(JavaScriptEvaluationError::EvaluationFailure(
++                    GlobalScope::take_bidi_exception(cx),
++                ))
++            }
++        });
++        if let Err(error) = run {
++            reply.send(Err(error));
++            return;
++        }
++    }
+     if !await_promise {
+         reply.send(bidi_value(cx, value.handle(), options).map(WebDriverBiDiValue::Data));
+         return;
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index acffd2b9200a3d03182d82c09fe1bd9ae07cb252..ce88f01563dec4487b7dea47b8c7692013dd7061 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -299,6 +299,13 @@ pub struct WebDriverSendKeysReply {
+     pub focus: GenericSender<bool>,
+ }
+ 
++/// Script data remains separate from known node identities.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct WebDriverBiDiSource {
++    pub text: String,
++    pub nodes: Vec<String>,
++}
++
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverScriptCommand {
+     /// A fragment or frame reload must be carried out in the expected document.
+@@ -334,7 +341,7 @@ pub enum WebDriverScriptCommand {
+     ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
+     EvaluateBiDi(
+         PipelineId,
+-        String,
++        WebDriverBiDiSource,
+         bool,
+         WebDriverDomOptions,
+         GenericCallback<WebDriverBiDiResult>,
+@@ -442,6 +449,7 @@ pub type WebDriverJSResult = Result<JSValue, JavaScriptEvaluationError>;
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverBiDiValue {
++    NoSuchNode,
+     Data(Vec<WebDriverRemoteEntry>),
+     Rejection(Vec<WebDriverRemoteEntry>, String),
+ }
+diff --git a/components/webdriver_server/bidi/script.rs b/components/webdriver_server/bidi/script.rs
+index b5729089e5258241a3c9b5e6fccccaaab582bb81..c5c4e3952db4ba86212d7ff55a16213e45ba2406 100644
+--- a/components/webdriver_server/bidi/script.rs
++++ b/components/webdriver_server/bidi/script.rs
+@@ -197,18 +197,90 @@ pub(super) fn remote(value: JSValue, depth: u64) -> Value {
+     }
+ }
+ 
++/// Check the calendar and clock fields before resolving a receiver.
++fn valid_date(text: &str) -> Option<()> {
++    fn two(s: &str) -> Option<u8> {
++        (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()))
++            .then(|| s.parse().ok())
++            .flatten()
++    }
++    let (date, clock) = text
++        .split_once('T')
++        .map_or((text, None), |(a, b)| (a, Some(b)));
++    let (sign, year_len, rest) = if let Some(rest) = date.strip_prefix('-') {
++        (-1, 6, rest)
++    } else if let Some(rest) = date.strip_prefix('+') {
++        (1, 6, rest)
++    } else {
++        (1, 4, date)
++    };
++    let mut parts = rest.split('-');
++    let year = parts.next()?;
++    if year.len() != year_len || !year.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    let year = sign * year.parse::<i32>().ok()?;
++    if sign < 0 && year == 0 {
++        return None;
++    }
++    let month = time::Month::try_from(two(parts.next().unwrap_or("01"))?).ok()?;
++    let day = two(parts.next().unwrap_or("01"))?;
++    let date = time::Date::from_calendar_date(year, month, day).ok()?;
++    if parts.next().is_some() {
++        return None;
++    }
++    let Some(clock) = clock else { return Some(()) };
++    let clock = if let Some(utc) = clock.strip_suffix('Z') {
++        utc
++    } else if let Some((time, zone)) = clock.split_once(['+', '-']) {
++        let (hour, minute) = zone.split_once(':')?;
++        if two(hour)? > 23 || two(minute)? > 59 {
++            return None;
++        }
++        time
++    } else {
++        clock
++    };
++    let mut parts = clock.split(':');
++    let hour = two(parts.next()?)?;
++    let minute = two(parts.next()?)?;
++    let seconds = parts.next().unwrap_or("00");
++    if parts.next().is_some() {
++        return None;
++    }
++    let (second, ms) = if let Some((s, ms)) = seconds.split_once('.') {
++        if ms.len() != 3 || !ms.bytes().all(|b| b.is_ascii_digit()) {
++            return None;
++        }
++        (two(s)?, ms.parse::<u16>().ok()?)
++    } else {
++        (two(seconds)?, 0)
++    };
++    if hour == 24 && minute == 0 && second == 0 && ms == 0 {
++        date.next_day()?;
++    } else {
++        time::Time::from_hms_milli(hour, minute, second, ms).ok()?;
++    }
++    Some(())
++}
++
+ /// Only the declaration is JavaScript source. Data strings, including object keys,
+ /// must be quoted by the JSON encoder, never spliced into source as expressions.
+-fn argument(v: &Value) -> Result<String> {
++fn argument_at(v: &Value, nodes: &mut Vec<String>) -> Result<String> {
+     let p = v.as_object().ok_or(INVALID)?;
++    if let Some(id) = p.get("sharedId") {
++        let id = id.as_str().ok_or(INVALID)?;
++        let index = nodes.len();
++        if index >= 4096 {
++            return Err(UNAVAILABLE);
++        }
++        nodes.push(id.to_owned());
++        return Ok(format!("arguments[{index}]"));
++    }
+     if let Some(handle) = p.get("handle") {
+         handle.as_str().ok_or(INVALID)?;
+         return Err(Error("no such handle", "Unknown remote handle"));
+     }
+-    if let Some(id) = p.get("sharedId") {
+-        id.as_str().ok_or(INVALID)?;
+-        return Err(UNSUPPORTED);
+-    }
+     let kind = string(p, "type")?;
+     let value = p.get("value");
+     match (kind, value) {
+@@ -229,7 +301,10 @@ fn argument(v: &Value) -> Result<String> {
+             }
+             Ok(format!("BigInt({v})"))
+         },
+-        ("date", Some(v @ Value::String(_))) => Ok(format!("new Date({v})")),
++        ("date", Some(v @ Value::String(text))) => {
++            valid_date(text).ok_or(INVALID)?;
++            Ok(format!("new Date({v})"))
++        },
+         ("regexp", Some(Value::Object(pattern))) => {
+             let source = json!(string(pattern, "pattern")?);
+             let flags = json!(string(pattern, "flags")?);
+@@ -238,7 +313,7 @@ fn argument(v: &Value) -> Result<String> {
+         ("array" | "set", Some(Value::Array(a))) => {
+             let items = a
+                 .iter()
+-                .map(argument)
++                .map(|item| argument_at(item, nodes))
+                 .collect::<Result<Vec<_>>>()?
+                 .join(",");
+             if kind == "array" {
+@@ -256,11 +331,11 @@ fn argument(v: &Value) -> Result<String> {
+                 let key = if k.is_string() {
+                     k.to_string()
+                 } else if kind == "map" {
+-                    argument(k)?
++                    argument_at(k, nodes)?
+                 } else {
+                     return Err(INVALID);
+                 };
+-                let value = argument(v)?;
++                let value = argument_at(v, nodes)?;
+                 items.push(if kind == "map" {
+                     format!("[{key},{value}]")
+                 } else {
+@@ -278,26 +353,28 @@ fn argument(v: &Value) -> Result<String> {
+     }
+ }
+ 
+-pub(super) fn function(p: &Params) -> Result<String> {
++fn function(p: &Params, nodes: &mut Vec<String>) -> Result<String> {
+     let declaration = string(p, "functionDeclaration")?;
+-    let this = p
+-        .get("this")
+-        .map(argument)
+-        .transpose()?
+-        .unwrap_or_else(|| "void 0".into());
+-    let arguments = p
++    let args = p
+         .get("arguments")
+         .map(|v| v.as_array().ok_or(INVALID))
+-        .transpose()?;
+-    let args = arguments
++        .transpose()?
+         .into_iter()
+         .flatten()
+-        .map(argument)
++        .map(|v| argument_at(v, nodes))
+         .collect::<Result<Vec<_>>>()?
+         .join(",");
+-    Ok(format!(
+-        "Reflect.apply((\n{declaration}\n), {this}, [{args}])"
+-    ))
++    let receiver = p
++        .get("this")
++        .map(|v| argument_at(v, nodes))
++        .transpose()?
++        .unwrap_or_else(|| "void 0".into());
++    let call = format!("Reflect.apply((\n{declaration}\n), {receiver}, [{args}])");
++    if nodes.is_empty() {
++        return Ok(call);
++    }
++    // Shared references are positional JS values, never part of the source.
++    Ok(format!("(function() {{ return {call}; }})"))
+ }
+ 
+ fn exception(realm: &str, message: &str, value: Value, line: u64, column: u64) -> Value {
+@@ -368,10 +445,11 @@ impl Client {
+                 _ => return Err(INVALID),
+             },
+         };
++        let mut nodes = Vec::new();
+         let source = if method == "script.evaluate" {
+             string(p, "expression")?.to_owned()
+         } else {
+-            function(p)?
++            function(p, &mut nodes)?
+         };
+         let c = self.browser.target(p).await?;
+         if activate || own {
+@@ -398,7 +476,10 @@ impl Client {
+             c.id,
+             WebDriverScriptCommand::EvaluateBiDi(
+                 c.pipeline_id,
+-                source,
++                embedder_traits::WebDriverBiDiSource {
++                    text: source,
++                    nodes,
++                },
+                 await_promise,
+                 dom_options(p, depth),
+                 callback,
+@@ -444,6 +525,9 @@ impl Client {
+         }).await.map_err(|_| Error("timeout", "Script did not complete"))??;
+         let id = realm(&c);
+         let result = match reply {
++            Ok(WebDriverBiDiValue::NoSuchNode) => {
++                return Err(Error("no such node", "Unknown node in target document"));
++            },
+             Ok(WebDriverBiDiValue::Data(v)) => graph(v)?,
+             Ok(WebDriverBiDiValue::Rejection(v, text)) => {
+                 return Ok(exception(&id, &text, graph(v)?, 0, 0));
+@@ -526,6 +610,47 @@ mod tests {
+         );
+     }
+ 
++    fn argument(v: &Value) -> Result<String> {
++        argument_at(v, &mut vec![])
++    }
++
++    #[test]
++    fn arguments_and_receiver_have_distinct_node_slots() {
++        let p = json!({"functionDeclaration":"function(data){return data[0]===this}",
++            "arguments":[{"type":"array","value":[{"sharedId":"first"}]}],
++            "this":{"sharedId":"second"}});
++        let mut nodes = Vec::new();
++        let text = function(p.as_object().unwrap(), &mut nodes).unwrap();
++        assert_eq!(nodes, ["first", "second"]);
++        assert!(!text.contains("first") && !text.contains("second"));
++        assert!(text.contains("arguments[1], [[arguments[0]]]"));
++    }
++
++    #[test]
++    fn validate_calendar_data_before_deserializing_the_receiver() {
++        let p = json!({"functionDeclaration":"function(){}",
++            "arguments":[{"type":"date","value":"2025-02-29"}],
++            "this":{"sharedId":"absent"}});
++        let mut nodes = Vec::new();
++        assert_eq!(function(p.as_object().unwrap(), &mut nodes), Err(INVALID));
++        assert!(nodes.is_empty());
++        for text in [
++            "2024-02-29",
++            "2024-02-29T10:20:00.123Z",
++            "2024-02-29T10:20+01:30",
++        ] {
++            assert!(valid_date(text).is_some());
++        }
++        for text in [
++            "invalid",
++            "2024-02-29T25:20",
++            "2024-02-30",
++            "2024-02-29T01:00+00:60",
++        ] {
++            assert!(valid_date(text).is_none());
++        }
++    }
++
+     #[test]
+     fn data_arguments_are_literals() {
+         let text = "'); throw new Error(1); //";

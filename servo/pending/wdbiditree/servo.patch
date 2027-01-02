@@ -1,0 +1,426 @@
+Subject: [PATCH] servo: Read the active browsing context tree over WebDriver BiDi
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index b05a543cbfaf212d81c097bdc8eca22ecb614d3b..36a69e8e5630c0944c2b013d7fe96925d6ff4c2f 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -118,8 +118,8 @@ use embedder_traits::{
+     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
+     MediaCaptureState, MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState,
+     MouseButtonAction, MouseButtonEvent, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId,
+-    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverCommandMsg, WebDriverLoadStatus,
+-    WebDriverLoadStatusMessage, WebDriverScriptCommand,
++    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverBrowsingContext, WebDriverCommandMsg,
++    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+ };
+ use euclid::default::Size2D as UntypedSize2D;
+ use fonts::SystemFontServiceProxy;
+@@ -8629,6 +8629,39 @@ where
+                     response_sender,
+                 ));
+             },
++            WebDriverCommandMsg::GetBrowsingContexts(webviews, sender) => {
++                let mut contexts = Vec::new();
++                for webview_id in webviews {
++                    let Some(webview) = self.webviews.get(&webview_id) else {
++                        continue;
++                    };
++                    for context in self.fully_active_browsing_contexts_iter(webview_id) {
++                        let Some(pipeline) = self.pipelines.get(&context.pipeline_id) else {
++                            continue;
++                        };
++                        let parent = context
++                            .parent_pipeline_id
++                            .and_then(|id| self.pipelines.get(&id))
++                            .map(|parent| parent.browsing_context_id);
++                        let opener = pipeline
++                            .opener
++                            .and_then(|id| self.browsing_contexts.get(&id))
++                            .map(|opener| opener.webview_id);
++                        contexts.push(WebDriverBrowsingContext {
++                            id: context.id,
++                            webview_id,
++                            parent,
++                            opener,
++                            url: pipeline.url.to_string(),
++                            has_planned_navigation: webview
++                                .pending_changes
++                                .iter()
++                                .any(|change| change.browsing_context_id == context.id),
++                        });
++                    }
++                }
++                let _ = sender.send(contexts);
++            },
+             WebDriverCommandMsg::GetDisplayListEpochs(webview_id, response_sender) => {
+                 for browsing_context in self.fully_active_browsing_contexts_iter(webview_id) {
+                     let pipeline_id = browsing_context.pipeline_id;
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 53676d733c5347d98ce3d619ad71d1ffc7fcee67..f891d66075f936135a2f93f1716eadb30bfff111 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -14,7 +14,7 @@ use malloc_size_of_derive::MallocSizeOf;
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::Epoch;
+-use servo_base::generic_channel::{GenericOneshotSender, GenericSender};
++use servo_base::generic_channel::{GenericCallback, GenericOneshotSender, GenericSender};
+ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentPixel};
+ use style_traits::CSSPixel;
+@@ -86,6 +86,17 @@ pub enum NewWindowTypeHint {
+     Window,
+ }
+ 
++/// A fully active context from a single snapshot of the WebDriver browsing context tree.
++#[derive(Debug, Deserialize, Serialize)]
++pub struct WebDriverBrowsingContext {
++    pub id: BrowsingContextId,
++    pub webview_id: WebViewId,
++    pub parent: Option<BrowsingContextId>,
++    pub opener: Option<WebViewId>,
++    pub url: String,
++    pub has_planned_navigation: bool,
++}
++
+ /// Messages to the constellation originating from the WebDriver server.
+ #[derive(Debug)]
+ pub enum WebDriverCommandMsg {
+@@ -150,6 +161,11 @@ pub enum WebDriverCommandMsg {
+     GetWebViewSelectedForInteraction(GenericOneshotSender<Option<WebViewId>>),
+     /// Get webviews state
+     GetAllWebViews(GenericOneshotSender<Vec<WebViewId>>),
++    /// The embedder supplies its open WebViews before forwarding to the constellation.
++    GetBrowsingContexts(
++        Vec<WebViewId>,
++        GenericCallback<Vec<WebDriverBrowsingContext>>,
++    ),
+     /// Check whether top-level browsing context is open.
+     IsWebViewOpen(WebViewId, GenericOneshotSender<bool>),
+     /// Check whether browsing context is open.
+diff --git a/components/webdriver_server/bidi.rs b/components/webdriver_server/bidi.rs
+index 468d4740c9cf08056e3987cdb85f6f274a5882df..3a0fac0cf65d3cb483c7f9747d21785d47771c88 100644
+--- a/components/webdriver_server/bidi.rs
++++ b/components/webdriver_server/bidi.rs
+@@ -6,19 +6,25 @@
+ //! <https://w3c.github.io/webdriver-bidi/#establishing>
+ use std::io;
+ use std::net::Ipv4Addr;
++use std::sync::Arc;
+ use std::thread::{self, JoinHandle};
+ use std::time::Duration;
+ 
+ use async_tungstenite::tokio::accept_hdr_async;
+ use async_tungstenite::tungstenite::Message;
+ use async_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
++use crossbeam_channel::Sender;
++use embedder_traits::{EventLoopWaker, WebDriverBrowsingContext, WebDriverCommandMsg};
+ use futures_util::StreamExt;
+ use http::StatusCode;
+ use http::header::{HOST, ORIGIN};
++use rustc_hash::FxHashMap;
+ use serde_json::{Value, json};
++use servo_base::generic_channel::GenericCallback;
++use servo_base::id::{BrowsingContextId, PainterId};
+ use tokio::net::{TcpListener, TcpStream};
+ use tokio::runtime::Builder;
+-use tokio::sync::watch;
++use tokio::sync::{oneshot, watch};
+ use tokio::task::JoinSet;
+ use tokio::time::timeout;
+ use uuid::Uuid;
+@@ -35,7 +41,12 @@ pub(super) struct Listener {
+ }
+ 
+ impl Listener {
+-    pub(super) fn start(id: Uuid) -> io::Result<(Self, String)> {
++    pub(super) fn start(
++        id: Uuid,
++        sender: Sender<WebDriverCommandMsg>,
++        waker: Box<dyn EventLoopWaker>,
++    ) -> io::Result<(Self, String)> {
++        let browser = Arc::new(Browser { sender, waker });
+         let runtime = Builder::new_current_thread()
+             .enable_io()
+             .enable_time()
+@@ -60,7 +71,7 @@ impl Listener {
+                                 // Include pending handshakes in the per-session limit.
+                                 if connections.len() < MAX_CONNECTIONS {
+                                     connections.spawn(serve(
+-                                        stream, host.clone(), resource.clone(), stopped.clone(),
++                                        stream, host.clone(), resource.clone(), stopped.clone(), browser.clone(),
+                                     ));
+                                 }
+                             }
+@@ -112,6 +123,7 @@ async fn serve(
+     host: String,
+     resource: String,
+     mut stopped: watch::Receiver<()>,
++    browser: Arc<Browser>,
+ ) {
+     let handshake = accept_hdr_async(stream, |request: &Request, response: Response| {
+         if allowed(request, &host, &resource) {
+@@ -145,8 +157,13 @@ async fn serve(
+             Some(Ok(_)) => continue,
+             _ => return,
+         };
++        let response = tokio::select! {
++            biased;
++            _ = stopped.changed() => return,
++            response = reply(command, browser.contexts()) => response,
++        };
+         if socket
+-            .send(Message::text(reply(command).to_string()))
++            .send(Message::text(response.to_string()))
+             .await
+             .is_err()
+         {
+@@ -155,8 +172,106 @@ async fn serve(
+     }
+ }
+ 
++struct Browser {
++    sender: Sender<WebDriverCommandMsg>,
++    waker: Box<dyn EventLoopWaker>,
++}
++
++impl Browser {
++    /// Wait asynchronously so another connection can still issue session.status.
++    async fn contexts(&self) -> Option<Vec<WebDriverBrowsingContext>> {
++        let (sender, receiver) = oneshot::channel();
++        let mut sender = Some(sender);
++        let callback = GenericCallback::new(move |result| {
++            if let Some(sender) = sender.take() {
++                let _ = sender.send(result);
++            }
++        })
++        .ok()?;
++        self.sender
++            .send(WebDriverCommandMsg::GetBrowsingContexts(
++                Vec::new(),
++                callback,
++            ))
++            .ok()?;
++        self.waker.wake();
++        timeout(Duration::from_secs(5), receiver)
++            .await
++            .ok()?
++            .ok()?
++            .ok()
++    }
++}
++
++/// <https://w3c.github.io/webdriver-bidi/#command-browsingContext-getTree>
++fn context_tree(
++    contexts: Vec<WebDriverBrowsingContext>,
++    root: Option<&str>,
++    max_depth: u64,
++) -> Vec<Value> {
++    // The constellation walks parents before children, with siblings in reverse order.
++    // Use Classic handles for top-level contexts, including when reporting a frame's parent.
++    let mut depths = FxHashMap::default();
++    let mut selected = Vec::new();
++    for context in contexts {
++        let handle = |id: BrowsingContextId| {
++            if id == context.webview_id {
++                context.webview_id.to_string()
++            } else {
++                id.to_string()
++            }
++        };
++        let id = handle(context.id);
++        let depth = if root.map_or(context.parent.is_none(), |root| root == id) {
++            0
++        } else if let Some(depth) = context.parent.and_then(|parent| depths.get(&parent)) {
++            depth + 1
++        } else {
++            continue;
++        };
++        if depth > max_depth {
++            continue;
++        }
++        depths.insert(context.id, depth);
++        let mut info = json!({
++            "context": id,
++            "url": context.url,
++            "clientWindow": PainterId::from(context.webview_id).to_string(),
++            "userContext": "default",
++            "originalOpener": context.opener.map(|opener| opener.to_string()),
++            "hasPlannedNavigation": context.has_planned_navigation,
++            "children": null,
++        });
++        if depth == 0 {
++            info["parent"] = json!(context.parent.map(handle));
++        }
++        selected.push((context.id, context.parent, depth, info));
++    }
++
++    // Build bottom-up without recursion or allocating a stack based on maxDepth.
++    let mut children = FxHashMap::default();
++    let mut roots = Vec::new();
++    for (id, parent, depth, mut info) in selected.into_iter().rev() {
++        if depth < max_depth {
++            info["children"] = Value::Array(children.remove(&id).unwrap_or_default());
++        }
++        if depth != 0 &&
++            let Some(parent) = parent
++        {
++            children.entry(parent).or_insert_with(Vec::new).push(info);
++        } else {
++            roots.push(info);
++        }
++    }
++    roots.reverse();
++    roots
++}
++
+ /// <https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message>
+-fn reply(command: Value) -> Value {
++async fn reply(
++    command: Value,
++    contexts: impl Future<Output = Option<Vec<WebDriverBrowsingContext>>>,
++) -> Value {
+     let id = command
+         .get("id")
+         .and_then(Value::as_u64)
+@@ -179,6 +294,33 @@ fn reply(command: Value) -> Value {
+         },
+         "session.new" => error("session not created", "Session already created"),
+         "session.end" => error("unsupported operation", "Use HTTP Delete Session"),
++        "browsingContext.getTree" => {
++            let root = match params.get("root") {
++                None => None,
++                Some(Value::String(id)) => Some(id.as_str()),
++                _ => return error("invalid argument", "Expected a browsing context ID"),
++            };
++            let max_depth = match params.get("maxDepth") {
++                None => MAXIMUM_SAFE_INTEGER,
++                Some(value) => {
++                    let Some(depth) = value
++                        .as_u64()
++                        .filter(|depth| *depth <= MAXIMUM_SAFE_INTEGER)
++                    else {
++                        return error("invalid argument", "Expected an unsigned maximum depth");
++                    };
++                    depth
++                },
++            };
++            let Some(contexts) = contexts.await else {
++                return error("unknown error", "Could not retrieve browsing contexts");
++            };
++            let tree = context_tree(contexts, root, max_depth);
++            if root.is_some() && tree.is_empty() {
++                return error("no such frame", "Unknown browsing context");
++            }
++            json!({"type": "success", "id": id, "result": {"contexts": tree}})
++        },
+         _ => error("unknown command", "Unknown BiDi command"),
+     }
+ }
+@@ -205,13 +347,63 @@ mod tests {
+         assert!(!allowed(&request, host, resource));
+     }
+ 
+-    #[test]
+-    fn invalid_commands_do_not_report_success() {
+-        let invalid = reply(json!({"id": 1, "method": "session.status", "params": null}));
++    #[tokio::test(flavor = "current_thread")]
++    async fn invalid_commands_do_not_report_success() {
++        let invalid = reply(
++            json!({"id": 1, "method": "session.status", "params": null}),
++            std::future::ready(None),
++        )
++        .await;
+         assert_eq!(invalid["id"], 1);
+         assert_eq!(invalid["error"], "invalid argument");
+-        let invalid = reply(json!({"id": -1, "method": "session.status", "params": {}}));
++        let invalid = reply(
++            json!({"id": -1, "method": "session.status", "params": {}}),
++            std::future::ready(None),
++        )
++        .await;
+         assert!(invalid["id"].is_null());
+         assert_eq!(invalid["error"], "invalid argument");
+     }
++
++    #[test]
++    fn context_tree_preserves_siblings_and_limits_the_requested_subtree() {
++        use servo_base::id::{Index, PipelineNamespaceId, WebViewId};
++        let id = |n| BrowsingContextId {
++            namespace_id: PipelineNamespaceId(1),
++            index: Index::new(n).unwrap(),
++        };
++        let webview = WebViewId::mock_for_testing(id(1));
++        let context = |n, parent| WebDriverBrowsingContext {
++            id: id(n),
++            webview_id: webview,
++            parent,
++            opener: None,
++            url: "about:blank".into(),
++            has_planned_navigation: false,
++        };
++        let snapshot = || {
++            vec![
++                context(1, None),
++                context(3, Some(id(1))),
++                context(2, Some(id(1))),
++                context(4, Some(id(2))),
++            ]
++        };
++        let roots = context_tree(snapshot(), None, 1);
++        assert_eq!(roots.len(), 1);
++        assert_eq!(roots[0]["context"], webview.to_string());
++        assert!(roots[0]["parent"].is_null());
++        let children = roots[0]["children"].as_array().unwrap();
++        assert_eq!(children.len(), 2);
++        assert_eq!(children[0]["context"], id(2).to_string());
++        assert_eq!(children[1]["context"], id(3).to_string());
++        assert!(children[0].get("parent").is_none());
++        assert!(children[0]["children"].is_null());
++        let subtree = context_tree(snapshot(), Some(&id(2).to_string()), MAXIMUM_SAFE_INTEGER);
++        assert_eq!(subtree.len(), 1);
++        assert_eq!(subtree[0]["parent"], webview.to_string());
++        assert_eq!(subtree[0]["children"][0]["context"], id(4).to_string());
++        assert_eq!(subtree[0]["children"][0]["children"], json!([]));
++        assert!(context_tree(snapshot(), Some("missing"), 0).is_empty());
++    }
+ }
+diff --git a/components/webdriver_server/session.rs b/components/webdriver_server/session.rs
+index 084efeef2ed3c60bd606c2dc9b545876a450ca69..0010fc5ab2f825a975b08e4cd4415a51a882088a 100644
+--- a/components/webdriver_server/session.rs
++++ b/components/webdriver_server/session.rs
+@@ -293,7 +293,12 @@ impl Handler {
+ 
+         // Only advertise a WebSocket URL after binding the session's listener.
+         if let Some(value @ Value::Bool(true)) = capabilities.get_mut("webSocketUrl") {
+-            let (listener, url) = bidi::Listener::start(session.id).map_err(|error| {
++            let (listener, url) = bidi::Listener::start(
++                session.id,
++                self.embedder_sender.clone(),
++                self.event_loop_waker.clone(),
++            )
++            .map_err(|error| {
+                 WebDriverError::new(
+                     ErrorStatus::SessionNotCreated,
+                     format!("Cannot start WebDriver BiDi listener: {error}"),
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index e7625b7e75ccb22d220aab56cd6d4e41ac725159..62ddb2562e1fb2248259b4a4f2995654875fd9ff 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -212,6 +212,16 @@ impl RunningAppState {
+                     let window = self.window_for_webview(&webview);
+                     window.activate_webview(webview_id);
+                 },
++                WebDriverCommandMsg::GetBrowsingContexts(_, sender) => {
++                    let ids = self
++                        .windows()
++                        .iter()
++                        .flat_map(|window| window.webview_ids())
++                        .collect();
++                    self.servo().execute_webdriver_command(
++                        WebDriverCommandMsg::GetBrowsingContexts(ids, sender),
++                    );
++                },
+                 WebDriverCommandMsg::GetAllWebViews(response_sender) => {
+                     let webviews = self
+                         .windows()

@@ -1,0 +1,1 @@
+**Keep the text after nested lists (after `fittinglines`).** `outdent` and `indent` in an editable list removed what came after a nested list in the item, and crashed if the caret was in it. The commands made a new `<li>` for it, but never inserted that. [Cause and checks](notes/text-after-sublists.md). Drop this when upstream inserts the new item.

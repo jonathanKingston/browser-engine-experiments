@@ -1,0 +1,1 @@
+**Build boxes again when their zoom changes (after `unvisitedboxes`).** An image, canvas or frame kept its old natural size when `zoom` changed and the font size was 0. Its box holds the size with the zoom, and only a changed font size built it again. [Cause and checks](notes/zoomed-contents.md). Keep this with `naturalzoom`.

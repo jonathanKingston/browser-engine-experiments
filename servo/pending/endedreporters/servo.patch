@@ -1,0 +1,155 @@
+Subject: [PATCH] profile: forget the reporters of processes that ended
+
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index babd31e99140a946af40f6f5ccd9451785cb8810..1866f44f7ddc2838643d39dab12e54a824fbdf24 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -125,11 +125,6 @@ impl ProcessManager {
+     pub(crate) fn reap(&self, mut process: Process) -> Option<u32> {
+         let pid = process.pid()?;
+         debug!("Removing process pid={pid}");
+-        // Unregister this process system memory profiler
+-        self.mem_profiler_chan
+-            .send(ProfilerMsg::UnregisterReporter(format!(
+-                "system-content-{pid}"
+-            )));
+         // A process that crashed could not close its databases. Its id can only be used again
+         // after the wait below.
+         for storage_threads in &self.storage_threads {
+@@ -141,6 +136,9 @@ impl ProcessManager {
+             }
+         }
+         process.wait();
++        // A process that crashed could not unregister its memory reporters.
++        self.mem_profiler_chan
++            .send(ProfilerMsg::ClientProcessEnded(pid));
+         Some(pid)
+     }
+ }
+diff --git a/components/profile/mem.rs b/components/profile/mem.rs
+index 4631b2b72795a2d5a7a6c127b1c8d869033fa628..5c2e3bd8968dbc576b2a860e68399c22b232abea 100644
+--- a/components/profile/mem.rs
++++ b/components/profile/mem.rs
+@@ -24,8 +24,8 @@ pub struct Profiler {
+     /// The port through which messages are received.
+     pub port: GenericReceiver<ProfilerMsg>,
+ 
+-    /// Registered memory reporters.
+-    reporters: HashMap<String, Reporter>,
++    /// Registered memory reporters, with the id of the process that each is in.
++    reporters: HashMap<String, (u32, Reporter)>,
+ }
+ 
+ impl Profiler {
+@@ -59,6 +59,7 @@ impl Profiler {
+         .expect("Could not create system reporter callback");
+         mem_profiler_chan.send(ProfilerMsg::RegisterReporter(
+             "system-main".to_owned(),
++            std::process::id(),
+             Reporter(callback),
+         ));
+ 
+@@ -82,11 +83,11 @@ impl Profiler {
+ 
+     fn handle_msg(&mut self, msg: ProfilerMsg) -> bool {
+         match msg {
+-            ProfilerMsg::RegisterReporter(name, reporter) => {
++            ProfilerMsg::RegisterReporter(name, process_id, reporter) => {
+                 debug!("Registering memory reporter: {}", name);
+                 // Panic if it has already been registered.
+                 let name_clone = name.clone();
+-                match self.reporters.insert(name, reporter) {
++                match self.reporters.insert(name, (process_id, reporter)) {
+                     None => true,
+                     Some(_) => panic!("RegisterReporter: '{}' name is already in use", name_clone),
+                 }
+@@ -94,14 +95,18 @@ impl Profiler {
+ 
+             ProfilerMsg::UnregisterReporter(name) => {
+                 debug!("Unregistering memory reporter: {}", name);
+-                // The constellation unregisters every content process that ends. Those of workers
+-                // have no reporter, and others can end before they register one.
+                 if self.reporters.remove(&name).is_none() {
+                     debug!("UnregisterReporter: '{}' name is unknown", name);
+                 }
+                 true
+             },
+ 
++            ProfilerMsg::ClientProcessEnded(process_id) => {
++                debug!("Unregistering memory reporters of process {process_id}");
++                self.reporters.retain(|_, (owner, _)| *owner != process_id);
++                true
++            },
++
+             ProfilerMsg::Report(sender) => {
+                 let main_pid = std::process::id();
+ 
+@@ -138,7 +143,7 @@ impl Profiler {
+     fn collect_reports(&self) -> HashMap<u32, Vec<Report>> {
+         let mut result = HashMap::new();
+ 
+-        for reporter in self.reporters.values() {
++        for (_, reporter) in self.reporters.values() {
+             let (chan, port) = generic_channel::channel().unwrap();
+             reporter.collect_reports(ReportsChan(chan));
+             if let Ok(mut reports) = port.recv() {
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 9090f4781ce5597d570372b76072af0afd5b8b0a..049ef122d61979394b89c44cb5b42ec356cacdd0 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1922,6 +1922,7 @@ fn register_system_memory_reporter_for_event_loop(
+         .memory_profiler_sender
+         .send(ProfilerMsg::RegisterReporter(
+             format!("system-content-{}", std::process::id()),
++            std::process::id(),
+             Reporter(callback),
+         ));
+ }
+diff --git a/components/shared/profile/mem.rs b/components/shared/profile/mem.rs
+index d99162f4f8e2c1d2c6ef6adf74c8a6b9e8e6d595..801b0188fbe2acebb9f9cbd20a01fe923593c8f8 100644
+--- a/components/shared/profile/mem.rs
++++ b/components/shared/profile/mem.rs
+@@ -116,6 +116,7 @@ impl ProfilerChan {
+         .expect("Could not create memory reporting callback");
+         self.send(ProfilerMsg::RegisterReporter(
+             reporter_name.clone(),
++            std::process::id(),
+             Reporter(callback),
+         ));
+ 
+@@ -241,9 +242,12 @@ pub struct ReporterRequest {
+ pub struct Reporter(pub GenericCallback<ReporterRequest>);
+ 
+ impl Reporter {
+-    /// Collect one or more memory reports. Returns true on success, and false on failure.
++    /// Collect one or more memory reports. If this fails, the channel for them is closed.
+     pub fn collect_reports(&self, reports_channel: ReportsChan) {
+-        self.0.send(ReporterRequest { reports_channel }).unwrap()
++        // The process of this reporter can have crashed.
++        if let Err(error) = self.0.send(ReporterRequest { reports_channel }) {
++            warn!("Could not ask for a memory report: {error}");
++        }
+     }
+ }
+ 
+@@ -280,14 +284,18 @@ pub struct MemoryReport {
+ pub enum ProfilerMsg {
+     /// Register a Reporter with the memory profiler. The String is only used to identify the
+     /// reporter so it can be unregistered later. The String must be distinct from that used by any
+-    /// other registered reporter otherwise a panic will occur.
+-    RegisterReporter(String, Reporter),
++    /// other registered reporter otherwise a panic will occur. The number is the id of the process
++    /// that registers it.
++    RegisterReporter(String, u32, Reporter),
+ 
+     /// Unregister a Reporter with the memory profiler. The String must match the name given when
+     /// the reporter was registered. If the String does not match the name of a registered reporter
+     /// a panic will occur.
+     UnregisterReporter(String),
+ 
++    /// Unregister all reporters of a content process that is gone.
++    ClientProcessEnded(u32),
++
+     /// Tells the memory profiler to shut down.
+     Exit,
+ 

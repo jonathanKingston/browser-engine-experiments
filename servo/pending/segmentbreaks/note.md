@@ -1,0 +1,1 @@
+**Collapse segment breaks between wide characters within a text run.** Check the surrounding characters, skipping adjacent collapsible whitespace and default ignorables. Keep word spacing for Hangul. Drop this patch when Servo handles [segment break transformation](https://drafts.csswg.org/css-text-3/#line-break-transform) in these cases.
