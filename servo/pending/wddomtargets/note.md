@@ -1,0 +1,1 @@
+**WebDriver DOM targets.** Resolve already-issued attribute references from their current owner in the active document. Reject removed, replaced and unissued attributes before calling page code. Select an eligible document element as the actual Element Send Keys target. Preserve ordinary script focus, explicit tabindex and visibility rules. Add no tab stop or DOM attribute.

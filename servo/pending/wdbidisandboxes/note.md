@@ -1,0 +1,1 @@
+**Named WebDriver realms.** Allocate a separate JavaScript global for each sandbox in an active document. Share the owning document and its script settings. Preserve named realm identity in script results, listings, lifecycle and console events. This experimental subset does not implement the complete Window surface.
