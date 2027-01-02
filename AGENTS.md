@@ -20,6 +20,8 @@ Before opening or carrying a Servo backport, [check the upstream fix and the pin
 
 ## Testing a batch
 
+Use GStreamer and libwebrtc for every browser build, including local headless checks, focused and full WPT runs, site compatibility tests and benchmarks. Pass `--media-stack gstreamer --webrtc libwebrtc` to both `scripts/replay_servo.py` and `scripts/servo_wpt.py`. Verify both backends on each build. If either is unavailable, stop the browser test and report the missing dependency. Never fall back to dummy media or `rtc`. Keep using synthetic camera and microphone inputs.
+
 Start with fast local headless tests where they cover the behavior. Record the source trees, binary hashes, build options and test revision. Use fresh profiles and match settings across builds. Wait for the test’s completion signal and record it. For visual tests, wait for the final frame after all required resources load. Verify that each capture belongs to the expected page and frame, including the reference. Missing or unsupported checks do not count as passes.
 
 Once the focused checks pass, combine compatible patches on the same pins. Record the patch order and exact combined tree. Run the combined set of focused tests against that tree and the unchanged baseline. Split the batch to isolate any regression.
