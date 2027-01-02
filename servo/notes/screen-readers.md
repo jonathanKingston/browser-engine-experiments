@@ -1,5 +1,7 @@
 # What a screen reader receives
 
+The table below covers the earlier tree-only measurement through stage 1504. A separate [Orca entry trial at stage 3110](reader-entry.md) follows keyboard focus into one labeled field.
+
 Servo can build an accessibility tree and hand it to screen readers on Linux, but it ships with this off. With it switched on, our patch series passes 36 of 155 checks on a small set of pages. Chrome 159 passes all 155. The series changes nothing here: an upstream nightly misses exactly the same checks.
 
 | Build | Checks passed | Roles | Names | States | Other |
