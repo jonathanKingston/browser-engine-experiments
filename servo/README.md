@@ -3664,7 +3664,7 @@ The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It nee
 
 Omit `--build` for a clean application check. On macOS, `--gstreamer DIR` on the build command selects a verified, unpacked `GStreamer.framework/Versions/1.0` without a system install. [libwebrtc](notes/webrtc-libwebrtc-platforms.md#default) uses a prebuilt library. On Linux, `LIBWEBRTC_CXX` must name clang 21.1 or later. Some stages before `rtclibnotices` lack support. Keep their historical results separate.
 
-For stages from `rtclibnotices` on, the example produces `STAGE-gstreamer`. Add `--optimized` for timings with Servo’s release settings, saved as `STAGE-gstreamer-optimized`. [`servo_profiled.py`](notes/profiled-builds.md) goes further and builds with a compiler profile, as other browsers do. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+For stages from `rtclibnotices` on, the example produces `STAGE-gstreamer`. Add `--optimized` for timings with Servo’s release settings, saved as `STAGE-gstreamer-optimized`. Keep [`servo_profiled.py`](notes/profiled-builds.md) out of new timings until it can select GStreamer for both builds. It currently uses dummy media for training and the final build. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
@@ -3938,7 +3938,7 @@ Restore both working trees with `git restore .` before replaying the longer seri
 ### Hand a stop to a model
 
 ```sh
-python3 scripts/servo_resolve.py --out .runs/servo-resolve --pull-request
+python3 scripts/servo_resolve.py --out .runs/servo-resolve
 ```
 
 This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
@@ -3979,9 +3979,11 @@ The command's work is judged afterwards, whatever it reports:
 
 A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
 
-`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so another invocation waits for the last draft to merge.
+Omit `--pull-request` while the automatically applied `servo-rebase` label starts a build with dummy media and `rtc`. This legacy option needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so another invocation waits for the last draft to merge.
 
 ### Run it each night
+
+The following setup describes the legacy job. Its [validator](../scripts/servo_rebase_validate.py) selects `rtc` and defaults to dummy media. Do not start or schedule it for browser checks until the builds and runner use GStreamer and libwebrtc.
 
 [The nightly job](../scripts/servo_rebase_nightly.sh) fast-forwards a dedicated clone of this repository and runs [the rebase](../scripts/servo_rebase.py) at low priority. It picks the tip of Servo main, follows the Stylo revision in its lockfile and keeps the WPT pin. It does nothing when Servo is current or a manual `servo/rebase/target.json` exists on main. The separate [drift workflow](../.github/workflows/servo-drift.yml) still reports daily without writing to the repository.
 
@@ -3990,7 +3992,7 @@ A failure goes back to the command with the brief, up to `--attempts` times. Wor
 3. [Archive the measured sources](../scripts/servo_rebase_record.py), install the refreshed series and regenerate the score and comparison tables in a disposable checkout. Save the tested commit at `refs/servo-rebase/validated`.
 4. With `--publish`, push one `rebase/servo-REVISION-PINS` branch and open a pull request against main. A person reviews and merges it. The job never merges or pushes to main. It refuses a changed head and leaves a closed pull request closed. If the pins on main change before the merge, a later night opens a new pull request, so close the old one.
 
-Run `python3 scripts/servo_rebase.py` directly to stop after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and open pull requests, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
+In this configuration, `python3 scripts/servo_rebase.py` stops after the local commit. The scheduled shell script supplies `--publish`. It needs GitHub CLI access to push to this repository and open pull requests, a Git identity that works unattended, Python 3.11 or newer and the usual Servo build and WPT prerequisites. It uses the existing model server at `127.0.0.1:8765` or starts and stops its own. Set `MUSE_INFERENCE`, `MUSE_PORT` and `MUSE_MODEL` to change the executable, port and model.
 
 The job keeps its target, accepted patches, notes and `trials.jsonl` in `.runs/servo-rebase`. See `drift/affected.txt` for the selection and `validation/reports-*/` for the measurements and any `losses.json`. A retry uses the same target while the pins are unchanged. It can finish opening a tested PR without rebuilding. To set aside a blocked attempt, move that directory elsewhere while the job is idle. Check for an existing PR before starting another attempt.
 
@@ -4032,13 +4034,13 @@ A launchd agent in `~/Library/LaunchAgents` then runs the script from that clone
 <string>/Users/NAME/Library/Logs/servo-rebase-nightly.log</string>
 ```
 
-`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once now. Run it once that way before trusting the schedule: a launchd job starts with a bare path and none of a terminal's settings.
+`launchctl bootstrap gui/$(id -u) FILE` loads it, and `launchctl kickstart gui/$(id -u)/local.servo-rebase-nightly` runs it once. A launchd job starts with a bare path and none of a terminal's settings.
 
 ### Check a manual resolution
 
-For a manual rebase, `servo_resolve.py --pull-request` still opens one draft at a time. Merge the draft to move on, or close it and delete the branch before retrying that stage.
+For a manual rebase, review the local resolution and open the draft without `servo-rebase`. Use the [local replay commands](#replay-a-patch) with both backend flags and the refreshed series. Check both sides on the same URLs before merging.
 
-Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
+The `servo-rebase` label triggers the legacy [Servo build workflow](../.github/workflows/servo-build.yml). It refreshes the series, builds both sides of a comparison and runs that comparison's saved URLs on the pinned WPT revision. On a `rebase/STAGE` branch it runs that stage's own comparison, if it has one. Otherwise it runs the newest comparison the series reaches, which says little about an earlier stage: the first build of `orthogonal` passed on the next stage's 165 URLs, and its own 1,332 then showed a page that the resolution had broken.
 
 The runner is not the machine that saved the comparisons, and it differs from them on a few pages whatever the series. [Pages the hosted runner decides differently](notes/hosted-runner-differences.md) lists the ones with a known cause, by pair. Before blaming a resolution for a page, build the same stage without rebase mode and see whether the runner differs there too. Each build keeps its raw logs, which hold the screenshots of the reftests that failed. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
@@ -4053,7 +4055,7 @@ Pending entries keep the trees they were measured on. `land_servo.py --check NAM
 
 ## Look for memory errors and data races
 
-`replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
+Sanitizer builds default to `rtc` because they cannot instrument the prebuilt libwebrtc library. Keep their archived results separate from browser validation. `replay_servo.py --sanitizer asan` and `servo_wpt.py --sanitizer asan` build a stage with AddressSanitizer and run it. `tsan` does the same with ThreadSanitizer. `scripts/servo_sanitizer.py` counts the distinct reports of those runs and of the fuzzer's. The [sanitizer notes](notes/sanitizer-builds.md) have the commands, the results and the time each step takes.
 
 ## Time page loads on recorded sites
 
