@@ -10,7 +10,16 @@ On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was alre
 
 The [page list](twelve-fixes-3213.tsv) contains 46 distinct URLs. Of the 45 gains reported in all three repeats, 43 belong to these twelve changes and two to the earlier `imagemaphover` patch. The remaining SVG hover case depends on test order. The single run gained 43 pages net. These counts describe different comparisons.
 
-The eleven individual comparisons outside `shortmedia` cover 19,704 distinct URLs, one more than the reported combined run. The original combined URL list is needed to reconcile the difference. The table describes the reported selection only. The TSV lists only changed pages.
+## Every page in the run
+
+| File | Contents | SHA-256 of the uncompressed file |
+| --- | --- | --- |
+| [Combined run](../results/batches/twelve-fixes-3213.tsv.gz) | All 19,703 URLs with their start order, status and assertions on both builds | `8897dd5e56e4cf68638c5a1e862b29690851ea1b3d8ce9d4b58036e1dbee1e74` |
+| [Repeats](../results/batches/twelve-fixes-3213-repeats.tsv.gz) | Each run after it, with every page that changed and the runs of `use-instance-hover.html` | `3e30a7478a3c5e8e3b465070225444e47e7ba3bb9da1fb26dc003c7ebc050635` |
+
+The eleven individual comparisons outside `shortmedia` cover 19,704 distinct URLs. The run left out one of them, `svg/types/scripted/SVGLength-px-with-context.html`, because it was on a list of pages that change between runs of one build. It doesn't change in the comparison of `svguserules`, which is older than its place on that list. Nothing else was left out or replaced. URLs keep their query strings. The TSV lists only changed pages.
+
+Six browsers ran at a time, so the start order mixes them. The log doesn't say which browser ran a page. `use-instance-hover.html` was the 13,257th page to start on the control and the 18,546th on the combined build. `filterable-select-appearance.tentative.html` started 180 pages before it on the control and 5,995 before it on the combined build.
 
 ## How the estimate counts these changes
 
