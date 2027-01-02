@@ -1,0 +1,1005 @@
+Subject: [PATCH] servo: Retain and release remote BiDi values within their target realms
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 2f2d96cb7b13d94188a2f7f4d2523b1765a06458..519687bf993e41b3028cb257a723ee694bc95412 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -393,6 +393,14 @@ pub(crate) struct GlobalScope {
+     // (that is, they cannot be moved).
+     finalization_registry_cleanups: DomRefCell<Vec<FinalizationRegistryCleanup>>,
+ 
++    // The JS global, rather than its shared HTML settings object, owns
++    // remote values. Keep each Heap at a stable address for the GC.
++    #[no_trace]
++    #[ignore_malloc_size_of = "inline owner ID"]
++    webdriver_owner: Cell<Option<Uuid>>,
++    #[ignore_malloc_size_of = "mozjs"]
++    webdriver_roots: DomRefCell<HashMap<String, Box<Heap<JSVal>>>>,
++
+     /// Errors of response bodies that WebAssembly was reading, by the error code given to
+     /// SpiderMonkey, until it rejects the promise with them.
+     #[ignore_malloc_size_of = "mozjs"]
+@@ -624,6 +632,8 @@ impl GlobalScope {
+             uncaught_rejections: Default::default(),
+             consumed_rejections: Default::default(),
+             finalization_registry_cleanups: Default::default(),
++            webdriver_owner: Cell::new(None),
++            webdriver_roots: Default::default(),
+             wasm_stream_errors: Default::default(),
+             last_wasm_stream_error: Default::default(),
+             #[cfg(feature = "webgpu")]
+@@ -2676,6 +2686,66 @@ impl GlobalScope {
+         });
+     }
+ 
++    /// Reserve before executing script, including while awaiting a promise.
++    /// Never evict a live reference to make room for a later command.
++    pub(crate) fn reserve_webdriver_root(&self, owner: Uuid, id: &str) -> bool {
++        if self
++            .webdriver_owner
++            .get()
++            .is_some_and(|current| current != owner)
++        {
++            return false;
++        }
++        let mut roots = self.webdriver_roots.borrow_mut();
++        if roots.len() >= 4096 || roots.get(id).is_some() {
++            return false;
++        }
++        self.webdriver_owner.set(Some(owner));
++        roots.insert(id.to_owned(), Heap::boxed(UndefinedValue()));
++        true
++    }
++
++    /// Undefined is an internal reservation, not a handle. A late callback
++    /// cannot recreate a released slot or insert a value in another realm.
++    pub(crate) fn finish_webdriver_root(
++        &self,
++        id: &str,
++        value: HandleValue,
++    ) -> Result<Option<String>, JavaScriptEvaluationError> {
++        let mut roots = self.webdriver_roots.borrow_mut();
++        let Some(slot) = roots.get(id) else {
++            return Err(JavaScriptEvaluationError::WebViewNotReady);
++        };
++        if !slot.get().is_undefined() {
++            return Err(JavaScriptEvaluationError::InternalError);
++        }
++        if !value.is_object() && !value.is_symbol() {
++            roots.remove(id);
++            return Ok(None);
++        }
++        slot.set(value.get());
++        Ok(Some(id.to_owned()))
++    }
++
++    pub(crate) fn webdriver_root(&self, owner: Uuid, id: &str) -> Option<JSVal> {
++        if self.webdriver_owner.get() != Some(owner) {
++            return None;
++        }
++        let value = self.webdriver_roots.borrow().get(id)?.get();
++        (!value.is_undefined()).then_some(value)
++    }
++
++    pub(crate) fn disown_webdriver_root(&self, owner: Uuid, id: &str) {
++        if self.webdriver_owner.get() == Some(owner) {
++            self.webdriver_roots.borrow_mut().remove(id);
++        }
++    }
++
++    pub(crate) fn clear_webdriver_roots(&self) {
++        self.webdriver_owner.set(None);
++        *self.webdriver_roots.borrow_mut() = Default::default();
++    }
++
+     /// Keep the error of a response body, and return the error code to give to SpiderMonkey.
+     pub(crate) fn add_wasm_stream_error(&self, error: HandleValue) -> usize {
+         let error_code = self.last_wasm_stream_error.get().wrapping_add(1);
+@@ -3627,12 +3697,12 @@ impl GlobalScope {
+ 
+             if compiled_script.is_null() {
+                 debug!("error compiling Dom string");
+-                if bidi_exception.is_none() {
+-                    report_pending_exception(cx);
+-                } else {
+-                    // SAFETY: discard only the compilation exception for this command.
+-                    unsafe { js::rust::wrappers2::JS_ClearPendingException(cx) };
++                if let Some(thrown) = bidi_exception {
++                    return Err(JavaScriptEvaluationError::EvaluationFailure(
++                        Self::take_bidi_exception(cx, thrown),
++                    ));
+                 }
++                report_pending_exception(cx);
+                 return Err(JavaScriptEvaluationError::CompilationFailure);
+             }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 6417b657757f4d1b95b767bb4955a9f9bb40fc5f..c86a2c256ade1c4e0625415a3cdfb0a721ff5cde 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -770,7 +770,33 @@ impl Window {
+         self.exists_mut_observer.set(true);
+     }
+ 
++    pub(crate) fn cancel_webdriver_root(&self, sandbox: Option<&str>, owner: uuid::Uuid, id: &str) {
++        // Cancellation must not instantiate a missing or retired sandbox.
++        if let Some(realm) = sandbox {
++            if let Some(global) = self
++                .webdriver_sandboxes
++                .borrow()
++                .iter()
++                .find(|s| s.realm_id() == realm)
++            {
++                global
++                    .upcast::<GlobalScope>()
++                    .disown_webdriver_root(owner, id);
++            }
++        } else {
++            self.as_global_scope().disown_webdriver_root(owner, id);
++        }
++    }
++
++    fn clear_webdriver_roots(&self) {
++        self.as_global_scope().clear_webdriver_roots();
++        for sandbox in self.webdriver_sandboxes.borrow().iter() {
++            sandbox.upcast::<GlobalScope>().clear_webdriver_roots();
++        }
++    }
++
+     pub(crate) fn clear_webdriver_sandboxes(&self) {
++        self.clear_webdriver_roots();
+         self.webdriver_sandboxes.borrow_mut().clear();
+     }
+ 
+@@ -5221,6 +5247,8 @@ impl Window {
+ 
+     /// `is_active` is whether the document is still the active document of its navigable.
+     pub(crate) fn suspend(&self, cx: &mut JSContext, is_active: bool) {
++        // A navigated-away document may outlive its WebDriver realm.
++        self.clear_webdriver_roots();
+         self.update_service_worker_use(cx, false);
+ 
+         // Suspend timer events.
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index c46520b8d87deb50b89cfdbe80b061df993cadfc..3d6b90ffb204a43be82c6defb38670853bb2eec2 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3547,6 +3547,13 @@ impl ScriptThread {
+                 drop(documents);
+                 webdriver_handlers::handle_execute_script(cx, window, script, reply);
+             },
++            WebDriverScriptCommand::CancelBiDiRoot(expected, sandbox, owner, id) => {
++                if pipeline_id == expected &&
++                    let Some(window) = documents.find_window(pipeline_id)
++                {
++                    window.cancel_webdriver_root(sandbox.as_deref(), owner, &id);
++                }
++            },
+             WebDriverScriptCommand::EvaluateBiDi(
+                 expected,
+                 source,
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 7621062efb618bc11eb1bd3bc7097fb8989f5071..d613b3c5b37b6c63af5e6d39baee6477399baf68 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -88,7 +88,7 @@ use crate::dom::bindings::error::{
+ };
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
+ use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
+ use crate::dom::document::Document;
+@@ -1239,6 +1239,7 @@ pub(crate) fn bidi_log_arguments(
+ /// when a pending promise settles on a later turn. Never wait on Script.
+ #[derive(Clone, MallocSizeOf)]
+ struct BiDiReply {
++    root: Option<String>,
+     callback: GenericCallback<WebDriverBiDiResult>,
+     options: embedder_traits::WebDriverDomOptions,
+     flush: Option<(
+@@ -1248,18 +1249,32 @@ struct BiDiReply {
+ }
+ 
+ impl BiDiReply {
++    fn serialize(
++        &self,
++        cx: &mut CurrentRealm,
++        owner: &GlobalScope,
++        value: HandleValue,
++    ) -> Result<(Vec<WebDriverRemoteEntry>, Option<String>), JavaScriptEvaluationError> {
++        let graph = bidi_value(cx, value, self.options)?;
++        let handle = if let Some(id) = &self.root {
++            owner.finish_webdriver_root(id, value)?
++        } else {
++            None
++        };
++        Ok((graph, handle))
++    }
++
+     fn exception(
+         &self,
+         cx: &mut CurrentRealm,
++        owner: &GlobalScope,
+         error: JavaScriptEvaluationError,
+         thrown: HandleValue,
+     ) {
+-        if !thrown.is_object() &&
+-            let JavaScriptEvaluationError::EvaluationFailure(Some(info)) = error
+-        {
++        if let JavaScriptEvaluationError::EvaluationFailure(Some(info)) = error {
+             self.send(
+-                bidi_value(cx, thrown, self.options)
+-                    .map(|value| WebDriverBiDiValue::Thrown(value, info)),
++                self.serialize(cx, owner, thrown)
++                    .map(|(value, handle)| WebDriverBiDiValue::Thrown(value, handle, info)),
+             );
+         } else {
+             self.send(Err(error));
+@@ -1285,7 +1300,11 @@ impl BiDiReply {
+ }
+ 
+ #[derive(MallocSizeOf, JSTraceable)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ struct BiDiPromiseHandler {
++    // Promise reactions use the owner's settings object. Retain the actual
++    // command target separately, including named sandbox globals.
++    owner: Dom<GlobalScope>,
+     #[no_trace]
+     reply: BiDiReply,
+     rejected: bool,
+@@ -1296,10 +1315,13 @@ impl Callback for BiDiPromiseHandler {
+         let result = if self.rejected {
+             let info = ErrorInfo::from_value(cx, value);
+             let error = javascript_error_info_from_error_info(cx, &info, value);
+-            bidi_value(cx, value, self.reply.options)
+-                .map(|v| WebDriverBiDiValue::Rejection(v, error.message))
++            self.reply
++                .serialize(cx, &self.owner, value)
++                .map(|(v, handle)| WebDriverBiDiValue::Rejection(v, handle, error.message))
+         } else {
+-            bidi_value(cx, value, self.reply.options).map(WebDriverBiDiValue::Data)
++            self.reply
++                .serialize(cx, &self.owner, value)
++                .map(|(v, handle)| WebDriverBiDiValue::Data(v, handle))
+         };
+         self.reply.send(result);
+     }
+@@ -1319,95 +1341,133 @@ pub(crate) fn evaluate_bidi(
+         return;
+     };
+     let global = window.as_global_scope();
+-    let reply = BiDiReply {
++    use embedder_traits::{
++        WebDriverBiDiOperation as Operation, WebDriverBiDiReference as Reference,
++    };
++    let mut reply = BiDiReply {
+         callback,
+         options,
++        root: None,
+         flush: flush.map(|id| (global.script_to_constellation_chan(), id)),
+     };
+-    let mut realm = if let Some(id) = source.sandbox {
++    let owner = if let Some(id) = source.sandbox {
+         let Some(sandbox) = window.webdriver_sandbox(cx, id) else {
+             reply.send(Err(JavaScriptEvaluationError::WebViewNotReady));
+             return;
+         };
+-        enter_auto_realm(cx, &*sandbox)
++        DomRoot::upcast::<GlobalScope>(sandbox)
+     } else {
+-        enter_auto_realm(cx, global)
++        DomRoot::from_ref(global)
++    };
++    let (text, references) = match source.operation {
++        Operation::Disown(ids) => {
++            for id in ids {
++                owner.disown_webdriver_root(source.owner, &id);
++            }
++            reply.send(Ok(WebDriverBiDiValue::Disowned));
++            return;
++        },
++        Operation::Evaluate {
++            text,
++            references,
++            root,
++        } => {
++            if let Some(id) = &root &&
++                !owner.reserve_webdriver_root(source.owner, id)
++            {
++                reply.send(Err(JavaScriptEvaluationError::InternalError));
++                return;
++            }
++            reply.root = root;
++            (text, references)
++        },
+     };
++    let mut realm = enter_auto_realm(cx, &*owner);
+     let mut current = realm.current_realm();
+     let cx = &mut current;
+     // Resolve every ID before evaluating a declaration. A reference must
+     // belong to this browsing context and be present in its current document.
+-    rooted_vec!(let mut nodes);
+-    if !source.nodes.is_empty() {
++    rooted_vec!(let mut slots);
++    if !references.is_empty() {
+         use js::conversions::ToJSValConvertible;
+         let pipeline = window.pipeline_id();
+         let document = window.Document();
+         // Resolve duplicate slots together in a single walk without
+         // allocating WebDriver identities for unrelated nodes.
+         let mut pending = std::collections::HashMap::<String, Vec<usize>>::new();
+-        for (slot, id) in source.nodes.into_iter().enumerate() {
++        for (slot, reference) in references.into_iter().enumerate() {
++            let id = match reference {
++                Reference::Handle(id) => {
++                    let Some(value) = owner.webdriver_root(source.owner, &id) else {
++                        reply.send(Ok(WebDriverBiDiValue::NoSuchHandle));
++                        return;
++                    };
++                    slots.push(value);
++                    continue;
++                },
++                Reference::Node(id) => id,
++            };
+             if !ScriptThread::has_node_id(pipeline, &id, None) {
+                 reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
+                 return;
+             }
+-            nodes.push(UndefinedValue());
++            slots.push(UndefinedValue());
+             pending.entry(id).or_default().push(slot);
+         }
+-        let mut resolved = Vec::with_capacity(pending.len());
+-        let mut lookup = |node: &Node| {
+-            if let Some(id) = node.unique_id_if_already_present() &&
+-                let Some(slots) = pending.remove(&id)
++        if !pending.is_empty() {
++            let mut resolved = Vec::with_capacity(pending.len());
++            let mut lookup = |node: &Node| {
++                if let Some(id) = node.unique_id_if_already_present() &&
++                    let Some(slots) = pending.remove(&id)
++                {
++                    resolved.push((DomRoot::from_ref(node), slots));
++                }
++                pending.is_empty()
++            };
++            'search: for node in document
++                .upcast::<Node>()
++                .traverse_preorder(ShadowIncluding::Yes)
+             {
+-                resolved.push((DomRoot::from_ref(node), slots));
+-            }
+-            pending.is_empty()
+-        };
+-        'search: for node in document
+-            .upcast::<Node>()
+-            .traverse_preorder(ShadowIncluding::Yes)
+-        {
+-            if lookup(&node) {
+-                break;
+-            }
+-            // Attr nodes are not descendants of their owner. Only inspect
+-            // existing DOM objects in the live element's attribute list.
+-            if let Some(element) = node.downcast::<Element>() {
+-                for entry in element.attrs().borrow().iter() {
+-                    if let Some(attr) = entry.as_attr() &&
+-                        attr.owner().as_deref() == Some(element) &&
+-                        attr.upcast::<Node>().owner_doc() == document &&
+-                        lookup(attr.upcast())
+-                    {
+-                        break 'search;
++                if lookup(&node) {
++                    break;
++                }
++                // Attr nodes are not descendants of their owner. Only inspect
++                // existing DOM objects in the live element's attribute list.
++                if let Some(element) = node.downcast::<Element>() {
++                    for entry in element.attrs().borrow().iter() {
++                        if let Some(attr) = entry.as_attr() &&
++                            attr.owner().as_deref() == Some(element) &&
++                            attr.upcast::<Node>().owner_doc() == document &&
++                            lookup(attr.upcast())
++                        {
++                            break 'search;
++                        }
+                     }
+                 }
+             }
+-        }
+-        if !pending.is_empty() {
+-            reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
+-            return;
+-        }
+-        // Release attribute-list borrows before entering JavaScript.
+-        for (node, slots) in resolved {
+-            rooted!(&in(cx) let mut value=UndefinedValue());
+-            node.to_jsval(cx, value.handle_mut());
+-            for slot in slots {
+-                nodes[slot] = value.get();
++            if !pending.is_empty() {
++                reply.send(Ok(WebDriverBiDiValue::NoSuchNode));
++                return;
++            }
++            // Release attribute-list borrows before entering JavaScript.
++            for (node, indices) in resolved {
++                rooted!(&in(cx) let mut value=UndefinedValue());
++                node.to_jsval(cx, value.handle_mut());
++                for slot in indices {
++                    slots[slot] = value.get();
++                }
+             }
+         }
+     }
+     rooted!(&in(cx) let mut value = UndefinedValue());
+     rooted!(&in(cx) let mut thrown=UndefinedValue());
+-    if let Err(error) = global.evaluate_bidi_command(
+-        cx,
+-        source.text.into(),
+-        value.handle_mut(),
+-        thrown.handle_mut(),
+-    ) {
+-        reply.exception(cx, error, thrown.handle());
++    if let Err(error) =
++        global.evaluate_bidi_command(cx, text.into(), value.handle_mut(), thrown.handle_mut())
++    {
++        reply.exception(cx, &owner, error, thrown.handle());
+         return;
+     }
+-    if !nodes.is_empty() {
++    if !slots.is_empty() {
+         rooted!(&in(cx) let this=UndefinedValue());
+         rooted!(&in(cx) let wrapper=value.get());
+         let run = run_a_script::<DomTypeHolder, _, _>(cx, global, |cx| {
+@@ -1419,7 +1479,7 @@ pub(crate) fn evaluate_bidi(
+                     cx,
+                     this.handle(),
+                     wrapper.handle(),
+-                    &HandleValueArray::from(&nodes),
++                    &HandleValueArray::from(&slots),
+                     value.handle_mut(),
+                 )
+             } {
+@@ -1431,12 +1491,16 @@ pub(crate) fn evaluate_bidi(
+             }
+         });
+         if let Err(error) = run {
+-            reply.exception(cx, error, thrown.handle());
++            reply.exception(cx, &owner, error, thrown.handle());
+             return;
+         }
+     }
+     if !await_promise {
+-        reply.send(bidi_value(cx, value.handle(), options).map(WebDriverBiDiValue::Data));
++        reply.send(
++            reply
++                .serialize(cx, &owner, value.handle())
++                .map(|(v, handle)| WebDriverBiDiValue::Data(v, handle)),
++        );
+         return;
+     }
+     let promise = Promise::new_resolved(cx, global, value.handle());
+@@ -1444,10 +1508,12 @@ pub(crate) fn evaluate_bidi(
+         cx,
+         global,
+         Some(Box::new(BiDiPromiseHandler {
++            owner: Dom::from_ref(&*owner),
+             reply: reply.clone(),
+             rejected: false,
+         })),
+         Some(Box::new(BiDiPromiseHandler {
++            owner: Dom::from_ref(&*owner),
+             reply,
+             rejected: true,
+         })),
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 1c852e6983f92fd89b7412f358ba49139fe7d656..1c5a19d5439559f8393365763fc817d0a7d96a7d 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -302,12 +302,28 @@ pub struct WebDriverSendKeysReply {
+     pub focus: GenericSender<bool>,
+ }
+ 
+-/// Script data remains separate from known node identities.
++/// References stay out of the source text. Only Script has the actual JS values.
++#[derive(Debug, Deserialize, Serialize, PartialEq)]
++pub enum WebDriverBiDiReference {
++    Node(String),
++    Handle(String),
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++pub enum WebDriverBiDiOperation {
++    Evaluate {
++        text: String,
++        references: Vec<WebDriverBiDiReference>,
++        root: Option<String>,
++    },
++    Disown(Vec<String>),
++}
++
+ #[derive(Debug, Deserialize, Serialize)]
+ pub struct WebDriverBiDiSource {
++    pub owner: uuid::Uuid,
+     pub sandbox: Option<String>,
+-    pub text: String,
+-    pub nodes: Vec<String>,
++    pub operation: WebDriverBiDiOperation,
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -343,6 +359,7 @@ pub enum WebDriverScriptCommand {
+     /// Make the document element fullscreen, and reply when that is done.
+     Fullscreen(GenericSender<Result<(), ErrorStatus>>),
+     ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
++    CancelBiDiRoot(PipelineId, Option<String>, uuid::Uuid, String),
+     EvaluateBiDi(
+         PipelineId,
+         WebDriverBiDiSource,
+@@ -454,9 +471,15 @@ pub type WebDriverJSResult = Result<JSValue, JavaScriptEvaluationError>;
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverBiDiValue {
+     NoSuchNode,
+-    Data(Vec<WebDriverRemoteEntry>),
+-    Rejection(Vec<WebDriverRemoteEntry>, String),
+-    Thrown(Vec<WebDriverRemoteEntry>, crate::JavaScriptErrorInfo),
++    NoSuchHandle,
++    Disowned,
++    Data(Vec<WebDriverRemoteEntry>, Option<String>),
++    Rejection(Vec<WebDriverRemoteEntry>, Option<String>, String),
++    Thrown(
++        Vec<WebDriverRemoteEntry>,
++        Option<String>,
++        crate::JavaScriptErrorInfo,
++    ),
+ }
+ 
+ pub type WebDriverBiDiResult = Result<WebDriverBiDiValue, JavaScriptEvaluationError>;
+diff --git a/components/webdriver_server/bidi.rs b/components/webdriver_server/bidi.rs
+index da862e5c6ea7b62c7453e28e489bf473c92ef474..b15dd9725f625986691a9442fb156068d0fef741 100644
+--- a/components/webdriver_server/bidi.rs
++++ b/components/webdriver_server/bidi.rs
+@@ -82,6 +82,7 @@ impl Listener {
+         let (events, _) = broadcast::channel(512);
+         let sandboxes = Arc::new(sandboxes::Sandboxes::default());
+         let browser = Arc::new(Browser {
++            ownership: Uuid::new_v4(),
+             sandboxes: sandboxes.clone(),
+             sender,
+             waker,
+@@ -249,6 +250,8 @@ struct Client {
+ }
+ 
+ struct Browser {
++    // Shared by the session's sockets. Never expose the HTTP session ID to Script.
++    ownership: Uuid,
+     sandboxes: Arc<sandboxes::Sandboxes>,
+     sender: Sender<WebDriverCommandMsg>,
+     waker: Box<dyn EventLoopWaker>,
+@@ -438,7 +441,9 @@ impl Client {
+             "session.new" => Err(Error("session not created", "Session already created")),
+             "session.end" => Err(Error("unsupported operation", "Use HTTP Delete Session")),
+             "script.getRealms" => self.browser.realms(params).await,
+-            "script.evaluate" | "script.callFunction" => self.evaluate(method, params).await,
++            "script.evaluate" | "script.callFunction" | "script.disown" => {
++                self.evaluate(method, params).await
++            },
+             "session.subscribe" => self.subscribe(params, messages).await,
+             "session.unsubscribe" => self.unsubscribe(params).await,
+             "browser.getUserContexts" => Ok(json!({"userContexts":[{"userContext":"default"}]})),
+diff --git a/components/webdriver_server/bidi/script.rs b/components/webdriver_server/bidi/script.rs
+index 9d10cf8e146f64955b48236d4a2dc1cce8ae7dfa..e662e6e81e684eb983e717fd6345844548290ab6 100644
+--- a/components/webdriver_server/bidi/script.rs
++++ b/components/webdriver_server/bidi/script.rs
+@@ -3,7 +3,8 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use embedder_traits::{
+-    JSValue, JavaScriptEvaluationError, WebDriverBiDiValue, WebDriverScriptCommand,
++    JSValue, JavaScriptEvaluationError, WebDriverBiDiOperation as Operation,
++    WebDriverBiDiReference as Reference, WebDriverBiDiValue, WebDriverScriptCommand,
+ };
+ 
+ use super::contexts::{handle, realm};
+@@ -266,21 +267,24 @@ fn valid_date(text: &str) -> Option<()> {
+ 
+ /// Only the declaration is JavaScript source. Data strings, including object keys,
+ /// must be quoted by the JSON encoder, never spliced into source as expressions.
+-fn argument_at(v: &Value, nodes: &mut Vec<String>) -> Result<String> {
++fn argument_at(v: &Value, slots: &mut Vec<Reference>) -> Result<String> {
+     let p = v.as_object().ok_or(INVALID)?;
+-    if let Some(id) = p.get("sharedId") {
+-        let id = id.as_str().ok_or(INVALID)?;
+-        let index = nodes.len();
++    // A sharedId takes precedence even when a handle is present.
++    let reference = if let Some(id) = p.get("sharedId") {
++        Some(Reference::Node(id.as_str().ok_or(INVALID)?.to_owned()))
++    } else if let Some(id) = p.get("handle") {
++        Some(Reference::Handle(id.as_str().ok_or(INVALID)?.to_owned()))
++    } else {
++        None
++    };
++    if let Some(reference) = reference {
++        let index = slots.len();
+         if index >= 4096 {
+             return Err(UNAVAILABLE);
+         }
+-        nodes.push(id.to_owned());
++        slots.push(reference);
+         return Ok(format!("arguments[{index}]"));
+     }
+-    if let Some(handle) = p.get("handle") {
+-        handle.as_str().ok_or(INVALID)?;
+-        return Err(Error("no such handle", "Unknown remote handle"));
+-    }
+     let kind = string(p, "type")?;
+     let value = p.get("value");
+     match (kind, value) {
+@@ -313,7 +317,7 @@ fn argument_at(v: &Value, nodes: &mut Vec<String>) -> Result<String> {
+         ("array" | "set", Some(Value::Array(a))) => {
+             let items = a
+                 .iter()
+-                .map(|item| argument_at(item, nodes))
++                .map(|item| argument_at(item, slots))
+                 .collect::<Result<Vec<_>>>()?
+                 .join(",");
+             if kind == "array" {
+@@ -331,11 +335,11 @@ fn argument_at(v: &Value, nodes: &mut Vec<String>) -> Result<String> {
+                 let key = if k.is_string() {
+                     k.to_string()
+                 } else if kind == "map" {
+-                    argument_at(k, nodes)?
++                    argument_at(k, slots)?
+                 } else {
+                     return Err(INVALID);
+                 };
+-                let value = argument_at(v, nodes)?;
++                let value = argument_at(v, slots)?;
+                 items.push(if kind == "map" {
+                     format!("[{key},{value}]")
+                 } else {
+@@ -353,7 +357,7 @@ fn argument_at(v: &Value, nodes: &mut Vec<String>) -> Result<String> {
+     }
+ }
+ 
+-fn function(p: &Params, nodes: &mut Vec<String>) -> Result<String> {
++fn function(p: &Params, slots: &mut Vec<Reference>) -> Result<String> {
+     let declaration = string(p, "functionDeclaration")?;
+     let args = p
+         .get("arguments")
+@@ -361,19 +365,19 @@ fn function(p: &Params, nodes: &mut Vec<String>) -> Result<String> {
+         .transpose()?
+         .into_iter()
+         .flatten()
+-        .map(|v| argument_at(v, nodes))
++        .map(|v| argument_at(v, slots))
+         .collect::<Result<Vec<_>>>()?
+         .join(",");
+     let receiver = p
+         .get("this")
+-        .map(|v| argument_at(v, nodes))
++        .map(|v| argument_at(v, slots))
+         .transpose()?
+         .unwrap_or_else(|| "void 0".into());
+     let call = format!("Reflect.apply((\n{declaration}\n), {receiver}, [{args}])");
+-    if nodes.is_empty() {
++    if slots.is_empty() {
+         return Ok(call);
+     }
+-    // Shared references are positional JS values, never part of the source.
++    // References are positional JS values, never part of the source.
+     Ok(format!("(function() {{ return {call}; }})"))
+ }
+ 
+@@ -384,6 +388,15 @@ fn exception(realm: &str, message: &str, value: Value, line: u64, column: u64) -
+     }})
+ }
+ 
++// A ContextTarget can carry extension fields such as realm. Resolve
++// its context (and optional sandbox) first, for all three commands.
++fn explicit_realm(target: &Params) -> Result<Option<&str>> {
++    if target.contains_key("context") {
++        return Ok(None);
++    }
++    string(target, "realm").map(Some)
++}
++
+ impl Browser {
+     pub(super) async fn realms(&self, p: &Params) -> Result<Value> {
+         let mut contexts = self.contexts().await?;
+@@ -414,8 +427,7 @@ impl Browser {
+ 
+     async fn target(&self, p: &Params) -> Result<(Context, Option<String>)> {
+         let target = p.get("target").and_then(Value::as_object).ok_or(INVALID)?;
+-        if let Some(id) = target.get("realm") {
+-            let id = id.as_str().ok_or(INVALID)?;
++        if let Some(id) = explicit_realm(target)? {
+             for c in self.contexts().await? {
+                 if realm(&c) == id {
+                     return Ok((c, None));
+@@ -444,31 +456,92 @@ impl Browser {
+     }
+ }
+ 
++fn disown_handles(p: &Params) -> Result<Vec<String>> {
++    p.get("handles")
++        .and_then(Value::as_array)
++        .ok_or(INVALID)?
++        .iter()
++        .map(|id| id.as_str().map(str::to_owned).ok_or(INVALID))
++        .collect()
++}
++
++fn owned_graph(
++    entries: Vec<embedder_traits::WebDriverRemoteEntry>,
++    handle: Option<String>,
++) -> Result<Value> {
++    let mut value = graph(entries)?;
++    if let Some(handle) = handle {
++        value["handle"] = Value::String(handle);
++    }
++    Ok(value)
++}
++
++// The command may time out, lose its realm or be cancelled while a promise
++// is outstanding. Release its reservation without waiting on Script. A late
++// callback cannot restore an entry that was removed.
++struct PendingRoot<'a> {
++    browser: &'a Browser,
++    context: &'a Context,
++    sandbox: Option<String>,
++    token: Option<String>,
++}
++
++impl Drop for PendingRoot<'_> {
++    fn drop(&mut self) {
++        if let Some(id) = self.token.take() {
++            let _ = self.browser.send(WebDriverCommandMsg::ScriptCommand(
++                self.context.id,
++                WebDriverScriptCommand::CancelBiDiRoot(
++                    self.context.pipeline_id,
++                    self.sandbox.take(),
++                    self.browser.ownership,
++                    id,
++                ),
++            ));
++        }
++    }
++}
++
+ impl Client {
+     pub(super) async fn evaluate(&self, method: &str, p: &Params) -> Result<Value> {
+-        let await_promise = p
+-            .get("awaitPromise")
+-            .and_then(Value::as_bool)
+-            .ok_or(INVALID)?;
+-        let depth = depth(p)?;
+-        let activate = boolean(p, "userActivation", false)?;
+-        let own = match p.get("resultOwnership") {
+-            None => false,
+-            Some(v) => match v.as_str() {
+-                Some("none") => false,
+-                Some("root") => true,
+-                _ => return Err(INVALID),
+-            },
+-        };
+-        let mut nodes = Vec::new();
+-        let source = if method == "script.evaluate" {
+-            string(p, "expression")?.to_owned()
++        let (operation, await_promise, options, token) = if method == "script.disown" {
++            let handles = disown_handles(p)?;
++            (Operation::Disown(handles), false, dom_options(p, 0), None)
+         } else {
+-            function(p, &mut nodes)?
++            let await_promise = p
++                .get("awaitPromise")
++                .and_then(Value::as_bool)
++                .ok_or(INVALID)?;
++            let options = dom_options(p, depth(p)?);
++            let activate = boolean(p, "userActivation", false)?;
++            let root = match p.get("resultOwnership") {
++                None => None,
++                Some(v) => match v.as_str() {
++                    Some("none") => None,
++                    Some("root") => Some(Uuid::new_v4().to_string()),
++                    _ => return Err(INVALID),
++                },
++            };
++            let mut references = Vec::new();
++            let text = if method == "script.evaluate" {
++                string(p, "expression")?.to_owned()
++            } else {
++                function(p, &mut references)?
++            };
++            if activate {
++                return Err(UNSUPPORTED);
++            }
++            (
++                Operation::Evaluate {
++                    text,
++                    references,
++                    root: root.clone(),
++                },
++                await_promise,
++                options,
++                root,
++            )
+         };
+-        if activate || own {
+-            return Err(UNSUPPORTED);
+-        }
+         let (c, sandbox) = self.browser.target(p).await?;
+         let id = sandbox.clone().unwrap_or_else(|| realm(&c));
+         let (tx, mut rx) = oneshot::channel();
+@@ -488,17 +561,23 @@ impl Client {
+                 .then(|| Uuid::new_v4().to_string())
+         };
+         let mut events = self.browser.events.subscribe();
++        let mut pending = PendingRoot {
++            browser: &self.browser,
++            context: &c,
++            sandbox: sandbox.clone(),
++            token,
++        };
+         self.browser.send(WebDriverCommandMsg::ScriptCommand(
+             c.id,
+             WebDriverScriptCommand::EvaluateBiDi(
+                 c.pipeline_id,
+                 embedder_traits::WebDriverBiDiSource {
++                    owner: self.browser.ownership,
+                     sandbox,
+-                    text: source,
+-                    nodes,
++                    operation,
+                 },
+                 await_promise,
+-                dom_options(p, depth),
++                options,
+                 callback,
+                 marker.clone(),
+             ),
+@@ -541,21 +620,29 @@ impl Client {
+             }
+         }).await.map_err(|_| Error("timeout", "Script did not complete"))??;
+         let result = match reply {
++            Ok(WebDriverBiDiValue::NoSuchHandle) => {
++                return Err(Error("no such handle", "Unknown remote handle"));
++            },
++            Ok(WebDriverBiDiValue::Disowned) => return Ok(json!({})),
+             Ok(WebDriverBiDiValue::NoSuchNode) => {
+                 return Err(Error("no such node", "Unknown node in target document"));
+             },
+-            Ok(WebDriverBiDiValue::Data(v)) => graph(v)?,
+-            Ok(WebDriverBiDiValue::Thrown(v, info)) => {
++            Ok(WebDriverBiDiValue::Data(v, handle)) => owned_graph(v, handle)?,
++            Ok(WebDriverBiDiValue::Thrown(v, handle, info)) => {
++                let value = owned_graph(v, handle)?;
++                pending.token = None;
+                 return Ok(exception(
+                     &id,
+                     &info.message,
+-                    graph(v)?,
++                    value,
+                     info.line_number.saturating_sub(1),
+                     info.column.saturating_sub(1),
+                 ));
+             },
+-            Ok(WebDriverBiDiValue::Rejection(v, text)) => {
+-                return Ok(exception(&id, &text, graph(v)?, 0, 0));
++            Ok(WebDriverBiDiValue::Rejection(v, handle, text)) => {
++                let value = owned_graph(v, handle)?;
++                pending.token = None;
++                return Ok(exception(&id, &text, value, 0, 0));
+             },
+             Err(
+                 JavaScriptEvaluationError::DocumentNotFound |
+@@ -584,6 +671,7 @@ impl Client {
+             },
+             Err(_) => return Err(UNAVAILABLE),
+         };
++        pending.token = None;
+         Ok(json!({"type":"success","realm":id,"result":result}))
+     }
+ }
+@@ -646,11 +734,99 @@ mod tests {
+             "this":{"sharedId":"second"}});
+         let mut nodes = Vec::new();
+         let text = function(p.as_object().unwrap(), &mut nodes).unwrap();
+-        assert_eq!(nodes, ["first", "second"]);
++        assert_eq!(
++            nodes,
++            [
++                Reference::Node("first".into()),
++                Reference::Node("second".into())
++            ]
++        );
+         assert!(!text.contains("first") && !text.contains("second"));
+         assert!(text.contains("arguments[1], [[arguments[0]]]"));
+     }
+ 
++    #[test]
++    fn handle_slots_do_not_embed_ids_or_override_shared_nodes() {
++        let p = json!({"functionDeclaration":"function(a){return a}","arguments":[{"handle":"remote-token"},{"handle":"ignored","sharedId":"node-token"}],"this":{"handle":"receiver-token"}});
++        let mut slots = Vec::new();
++        let source = function(p.as_object().unwrap(), &mut slots).unwrap();
++        assert_eq!(
++            slots,
++            [
++                Reference::Handle("remote-token".into()),
++                Reference::Node("node-token".into()),
++                Reference::Handle("receiver-token".into())
++            ]
++        );
++        assert!(!source.contains("token") && !source.contains("ignored"));
++        assert_eq!(argument(&json!({"handle":0})), Err(INVALID));
++        assert_eq!(
++            argument(&json!({"sharedId":false,"handle":"valid"})),
++            Err(INVALID)
++        );
++        let mut full = (0..4096).map(|_| Reference::Handle("x".into())).collect();
++        assert_eq!(
++            argument_at(&json!({"handle":"x"}), &mut full),
++            Err(UNAVAILABLE)
++        );
++    }
++
++    #[test]
++    fn context_target_takes_priority_for_scripts_and_release() {
++        let mixed = json!({"context":"child","realm":"parent","sandbox":"local"});
++        assert_eq!(explicit_realm(mixed.as_object().unwrap()), Ok(None));
++        let standalone = json!({"realm":"standalone"});
++        assert_eq!(
++            explicit_realm(standalone.as_object().unwrap()),
++            Ok(Some("standalone"))
++        );
++        assert_eq!(
++            explicit_realm(json!({"realm":false}).as_object().unwrap()),
++            Err(INVALID)
++        );
++        assert_eq!(explicit_realm(&Params::new()), Err(INVALID));
++    }
++
++    #[test]
++    fn release_lists_validate_before_dispatch() {
++        for invalid in [
++            json!({}),
++            json!({"handles":"x"}),
++            json!({"handles":["x",null]}),
++        ] {
++            assert_eq!(disown_handles(invalid.as_object().unwrap()), Err(INVALID));
++        }
++        assert!(
++            disown_handles(json!({"handles":[]}).as_object().unwrap())
++                .unwrap()
++                .is_empty()
++        );
++        assert_eq!(
++            disown_handles(json!({"handles":["x","x"]}).as_object().unwrap()).unwrap(),
++            ["x", "x"]
++        );
++    }
++
++    #[test]
++    fn root_ownership_is_not_recursive() {
++        use embedder_traits::WebDriverRemoteEntry as Entry;
++        let entries = || {
++            vec![
++                Entry::Collection("array".into(), vec![1]),
++                Entry::Tag("object".into()),
++            ]
++        };
++        let owned = owned_graph(entries(), Some("root".into())).unwrap();
++        assert_eq!(owned["handle"], "root");
++        assert!(owned["value"][0].get("handle").is_none());
++        assert!(
++            owned_graph(entries(), None)
++                .unwrap()
++                .get("handle")
++                .is_none()
++        );
++    }
++
+     #[test]
+     fn validate_calendar_data_before_deserializing_the_receiver() {
+         let p = json!({"functionDeclaration":"function(){}",
