@@ -5,10 +5,12 @@ On 1 January 2027, a build with twelve fixes and `imagemaphover`, which was alre
 | | Stage 3213 | Combined |
 | --- | ---: | ---: |
 | Pages | 19,703 | 19,703 |
-| Passing pages, one run | 16,877 | 16,920 |
-| Pages reported passing only on this build in all three repeats | 0 | 45 |
+| Passing pages, one run | 16,876 | 16,919 |
+| Exclusive passes in all three repeats (54 pages) | 0 | 45 |
 
-The [page list](twelve-fixes-3213.tsv) contains 46 distinct URLs. Of the 45 gains reported in all three repeats, 43 belong to these twelve changes and two to the earlier `imagemaphover` patch. The remaining SVG hover case depends on test order. The single run gained 43 pages net. These counts describe different comparisons.
+The combined build gained 48 passes and lost five in the first run, for a net gain of 43. The [scoring rule](../../scripts/parity.py) requires at least one assertion for a test with status `OK`, and all assertions must pass. Both builds reported `OK` with zero assertions for `cookies/third-party-cookies/third-party-cookies.tentative.https.html`. That page stays in the denominator and earns neither build a pass.
+
+Of the 54 pages whose status or assertion counts changed, 45 passed only on the combined build in all three repeats. These include 42 individual gains, the caret page that passed in the combined run but failed each individual comparison, and two gains from the earlier `imagemaphover` patch. None of the three repeats lost a pass. The [list of 46 gains](twelve-fixes-3213.tsv) also includes an order-sensitive SVG hover result.
 
 ## Every page in the run
 
@@ -17,7 +19,7 @@ The [page list](twelve-fixes-3213.tsv) contains 46 distinct URLs. Of the 45 gain
 | [Combined run](../results/batches/twelve-fixes-3213.tsv.gz) | All 19,703 URLs with their start order, status and assertions on both builds | `8897dd5e56e4cf68638c5a1e862b29690851ea1b3d8ce9d4b58036e1dbee1e74` |
 | [Repeats](../results/batches/twelve-fixes-3213-repeats.tsv.gz) | Each run after it, with every page that changed and the runs of `use-instance-hover.html` | `3e30a7478a3c5e8e3b465070225444e47e7ba3bb9da1fb26dc003c7ebc050635` |
 
-The eleven individual comparisons outside `shortmedia` cover 19,704 distinct URLs. The run left out one of them, `svg/types/scripted/SVGLength-px-with-context.html`, because it was on a list of pages that change between runs of one build. It doesn't change in the comparison of `svguserules`, which is older than its place on that list. Nothing else was left out or replaced. URLs keep their query strings. The TSV lists only changed pages.
+The eleven individual comparisons outside `shortmedia` cover 19,704 distinct URLs. The run left out one of them, `svg/types/scripted/SVGLength-px-with-context.html`, because it was on a list of pages that change between runs of one build. It doesn't change in the comparison of `svguserules`, which is older than its place on that list. Nothing else was left out or replaced. URLs keep their query strings. The combined run covers 43 of the 44 individual gains. The remaining URL, `media-source/last-frame-dimensions.html`, belongs to the separate GStreamer comparison.
 
 Six browsers ran at a time, so the start order mixes them. The log doesn't say which browser ran a page. `use-instance-hover.html` was the 13,257th page to start on the control and the 18,546th on the combined build. `filterable-select-appearance.tentative.html` started 180 pages before it on the control and 5,995 before it on the combined build.
 
@@ -29,7 +31,7 @@ The tentative `shadow-dom/Document-caretPositionFromPoint.tentative.html` page p
 
 ## What doesn't repeat
 
-* `use-instance-hover.html` is the 46th page. It passes 6 of 6 times among 32 other pages and 8 of 8 alone, and the control never passes it. It times out on both builds if it runs right after `filterable-select-appearance.tentative.html` in the same browser. The pointer action then fails with "invalid argument". This bug is older than these entries and has no fix yet.
+* `use-instance-hover.html` timed out twice and passed once on the combined build in the three repeats. It passed six times among 32 other pages and eight times alone. The solo runs tested only the combined build. It times out on both builds if it runs right after `filterable-select-appearance.tentative.html` in the same browser. The pointer action then fails with "invalid argument". This bug is older than these entries and has no fix yet.
 * Four WebSocket pages over HTTP/2 timed out once on the combined build and one on the control. All five passed in three repeats on both.
 * `prefetch-document.html` and `single-download-preload.html` change between runs on both builds.
 * `filterable-select-appearance.tentative.html` fails on both. It timed out once.
