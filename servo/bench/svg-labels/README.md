@@ -10,6 +10,12 @@ at `servo/bench/svg-labels`. Pass `--repo PATH` to select an explicit checkout.
 Run the commands below from the repository root; uppercase binary, identity,
 stage and directory names are placeholders for your owned build outputs.
 
+For fresh comparisons, use optimized builds with GStreamer and libwebrtc.
+[Pass both flags](../../README.md#replay-a-patch) when building and
+verify both backends in each build record. If either is missing, stop the
+comparison. Use fresh profiles and synthetic capture devices. The archived
+timings used dummy media. Keep them separate from new measurements.
+
 Use a Python environment containing Pillow, and an optimized binary with the
 existing `svgkeptdrawings` and `svgdirectspeed` stages already applied to the
 baseline. The measured baseline also includes `paintonlystyles`; the full
@@ -173,8 +179,8 @@ exact source and binary identities with the resulting reports. `BASE_STAGE`,
 stages and the owned replay/WPT directories:
 
 ```sh
-python scripts/servo_wpt.py --out REPLAY --wpt WPT --stage BASE_STAGE --urls servo/bench/svg-labels/wpt-controls.txt --process-mode process-per-site --processes 2 --report before.json --raw-log before-raw.log
-python scripts/servo_wpt.py --out REPLAY --wpt WPT --stage PATCH_STAGE --urls servo/bench/svg-labels/wpt-controls.txt --process-mode process-per-site --processes 2 --report after.json --raw-log after-raw.log
+python scripts/servo_wpt.py --media-stack gstreamer --webrtc libwebrtc --out REPLAY --wpt WPT --stage BASE_STAGE --urls servo/bench/svg-labels/wpt-controls.txt --process-mode process-per-site --processes 2 --report before.json --raw-log before-raw.log
+python scripts/servo_wpt.py --media-stack gstreamer --webrtc libwebrtc --out REPLAY --wpt WPT --stage PATCH_STAGE --urls servo/bench/svg-labels/wpt-controls.txt --process-mode process-per-site --processes 2 --report after.json --raw-log after-raw.log
 ```
 
 Use the same harness, media/backend, environment and process settings on both

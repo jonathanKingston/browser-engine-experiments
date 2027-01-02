@@ -16,7 +16,7 @@ Owned strings avoid address/version reuse. The existing XML character validator 
 
 ## Timings and limits
 
-[Reproduction commands](../bench/svg-labels/README.md) use the existing browser driver. Each native job takes the shared advisory lock. Browser order and case order reverse on alternate rounds. Values are medians of launch medians, with seven samples after four warmups per launch. Setter, synchronous flush, engine preparation, raster and screenshot-completion measurements remain separate. Log byte offsets bracket samples because console markers arrive asynchronously.
+[Reproduction commands](../bench/svg-labels/README.md) use the existing browser driver. Each native job takes the shared advisory lock. Browser order and case order reverse on alternate rounds. Values are medians of launch medians. Each launch had four warmups, followed by three samples for the two smoke pairs and seven for every other pair. Setter, synchronous flush, engine preparation, raster and screenshot-completion measurements remain separate. Log byte offsets bracket samples because console markers arrive asynchronously.
 
 | 200-label case | Launch pairs | Before preparation | After preparation | Paired reduction |
 |---|---:|---:|---:|---:|
