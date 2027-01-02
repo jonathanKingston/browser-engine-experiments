@@ -1,0 +1,1 @@
+**Keep fades to transparent from darkening in SVG images.** When writing an HTML gradient into an SVG image, give a fully transparent first or last stop the color of its visible neighbor. Keep its opacity and offset and leave interior stops alone. Drop this when the image path interpolates premultiplied colors directly.

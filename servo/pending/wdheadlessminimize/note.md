@@ -1,0 +1,1 @@
+**Restore headless window geometry on minimize.** Save the normal rectangle on the first maximize and restore it before WebDriver hides the webview. A move or resize clears the saved rectangle. Fullscreen keeps its own restore state. Drop this patch when upstream restores the normal rectangle on minimize.

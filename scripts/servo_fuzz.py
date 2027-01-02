@@ -20,6 +20,7 @@ import servo_sanitizer
 
 DONE = "FUZZ-DONE"
 DIFF = "FUZZ-DIFF"
+AGAIN = "FUZZ-AGAIN"
 STALE = "stale layout"
 # A log is read up to this size. The first failure names the page.
 LOG_LIMIT = 64 << 20
@@ -342,7 +343,7 @@ class Gen:
                 lambda: f"{{let d=new DOMParser().parseFromString('<a xmlns=\"http://www.w3.org/1999/xhtml\"><script/><b>','{self.pick(['text/html', 'text/xml', 'image/svg+xml'])}');{el}.append(d.documentElement)}}",
                 lambda: f"document.implementation.createHTMLDocument('').adoptNode({el})", lambda: f"{el}.contentDocument.body.append({other})", lambda: f"{el}.contentWindow.stop();{el}.src='about:blank'",
                 lambda: f"new MutationObserver(()=>{{{other}.remove()}}).observe({el},{{childList:true,subtree:true,attributes:true}})", lambda: f"new ResizeObserver(()=>{{if(!V.still){other}.style.width=Math.random()+'px'}}).observe({el})",
-                lambda: f"new IntersectionObserver(()=>{el}.remove()).observe({other})", lambda: f"{el}.showPopover();{el}.showModal()", lambda: f"{el}.length={self.pick(['0', '3', '100001', '4294967295'])}",
+                lambda: f"new IntersectionObserver(()=>{{if(!V.still){el}.remove()}}).observe({other})", lambda: f"{el}.showPopover();{el}.showModal()", lambda: f"{el}.length={self.pick(['0', '3', '100001', '4294967295'])}",
                 lambda: f"{{let c=new MessageChannel;c.port1.postMessage({{get a(){{c.port2.close();return 1}}}},[c.port2]);}}", lambda: f"{el}.checkValidity()",
                 lambda: f"{{let w=document.createTreeWalker({el});{other}.remove();w.nextNode();w.previousNode()}}", lambda: f"document.open();document.write('<p id=e1>x<script>document.body.remove()</scr'+'ipt>')",
             ],
@@ -445,10 +446,14 @@ RELAYOUT = RELAYOUT_MARKER + """
   // Showing or skipping contents moves others, which can take some more frames to settle.
   if(auto)for(let n=0;n<5;n++){await F();reset()}
   // An image can also finish or fail between the two layouts. They then show different contents.
+  // Wait for those still on their way. A lazy one may never start.
+  for(const end=performance.now()+1000;performance.now()<end&&all.some(e=>e instanceof HTMLImageElement&&e.loading!='lazy'&&!e.complete);)await F();
+  reset();
   let late=0,before,after;
   for(const k of ['load','error'])document.addEventListener(k,()=>late++,true);
   const root=document.documentElement;
   for(let n=0,seen;n<5&&late!==seen;n++){
+    if(n)console.log('FUZZ-AGAIN');
     seen=late;L();before=snap();
     root.style.display='none';L();if(!auto)await F();root.style.display='';L();reset();scrollTo(0,0);L();
     after=snap();
@@ -728,18 +733,24 @@ def main():
         if found:
             write(args.out / f"{kind}-{seed}.html", html)
             write(args.out / f"{kind}-{seed}.log", log)
-        return {"kind": kind, "seed": seed, "outcome": outcome, "signature": found}
+        result = {"kind": kind, "seed": seed, "outcome": outcome, "signature": found}
+        again = log.count(AGAIN)
+        return {**result, "again": again} if again else result
 
     jobs = [(seed, kind) for seed in range(args.start, args.start + args.count) for kind in args.kinds]
-    buckets, examples = Counter(), {}
+    buckets, examples, again = Counter(), {}, []
     with ThreadPoolExecutor(args.jobs) as pool, (args.out / "runs.jsonl").open("a", buffering=1) as record:
         for result in pool.map(one, jobs):
             record.write(json.dumps(result) + "\n")
             key = result["signature"] or "OK"
             buckets[key] += 1
             examples.setdefault(key, []).append(f"{result['kind']}-{result['seed']}")
+            if "again" in result:
+                again.append(f"{result['kind']}-{result['seed']}")
     for key, total in buckets.most_common():
         print(total, key, *(examples[key][:5] if key != "OK" else ()), sep="\t")
+    if again:
+        print(len(again), "compared again after something loaded", *again[:5], sep="\t")
 
 
 if __name__ == "__main__":

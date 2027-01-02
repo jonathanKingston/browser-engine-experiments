@@ -29,7 +29,7 @@ The scripts, documentation and results use the [MIT License](LICENSE). Each patc
 
 * Patches to Servo and [Stylo](stylo/patches), including `*-stylo.patch` and `*-webrender.patch` in the [Servo series](servo/patches), use the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The [ready-made counter styles](servo/patches/0023-international.patch) keep their W3C license.
 * [Taffy patches](taffy/patches), including `*-taffy.patch` in the Servo series, use Taffy’s MIT License.
-* In the Servo series, `*-csp.patch`, `*-http.patch`, `*-httparse.patch`, `*-keyboard-types.patch`, `*-rtc.patch`, `*-rtc-ice.patch`, `*-rtc-sctp.patch`, `*-url.patch`, `*-usvg.patch` and `*-xml5ever.patch` use MIT OR Apache-2.0. The `*-hyper.patch` and `*-urlpattern.patch` files use MIT. The `*-surfman.patch` files use MIT OR Apache-2.0 OR MPL-2.0.
+* In the Servo series, `*-csp.patch`, `*-http.patch`, `*-httparse.patch`, `*-keyboard-types.patch`, `*-rtc.patch`, `*-rtc-ice.patch`, `*-rtc-sctp.patch`, `*-url.patch`, `*-usvg.patch`, `*-svgtypes.patch` and `*-xml5ever.patch` use MIT OR Apache-2.0. The `*-hyper.patch` and `*-urlpattern.patch` files use MIT. The `*-surfman.patch` files use MIT OR Apache-2.0 OR MPL-2.0.
 * [Blitz patches](blitz/patches) use MIT OR Apache-2.0. Three exceptions keep MPL 2.0.
   * Changes to `default.css`.
   * The Servo-derived table files `servo_columns.rs`, `collapsed.rs`, `servo_rows.rs` and `anonymous.rs`, including later edits.

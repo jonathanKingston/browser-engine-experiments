@@ -165,6 +165,47 @@ class CrateTargetsTests(unittest.TestCase):
                     crate_revision(crate)
 
 
+class PinWatchTests(unittest.TestCase):
+    def test_metadata_keeps_pending_and_active_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            for name in ("one", "two"):
+                entry = data / "pending" / name
+                entry.mkdir(parents=True)
+                (entry / "servo.patch").write_bytes(b"diff --git a/src/a b/src/a\n")
+            (entry / "stylo.patch").write_bytes(b"diff --git a/src/b b/src/b\n")
+            (entry / "taffy.patch").write_bytes(b"diff --git a/src/c b/src/c\n")
+            (data / "harness").mkdir()
+            (data / "harness/h2flow.json").write_text(json.dumps({"wpt": "a" * 40}))
+            (data / "mozjs-library.json").write_text(json.dumps({"tree": "b" * 40, "system": "test"}))
+            crate = locked_crate("mozjs")
+            lock = crate.header() + crate.source()
+            with patch.object(servo_drift, "DATA", data), patch("servo_releases.tags",
+                    return_value={"v0.9.9", "v0.10.0", "v1.0.0-rc1", "nightly"}):
+                watch = servo_drift.pin_watch(lock, {"servo": {"src/a": "M"}, "stylo": {}})
+        self.assertEqual(watch["release"], "v0.10.0")
+        self.assertEqual(watch["pending_overlap"], {"servo": {"src/a": ["one", "two"]}})
+        self.assertEqual(watch["pending_unexamined"], {"taffy": ["two"]})
+        self.assertTrue(watch["crates"]["mozjs"]["exact_in_upstream_lock"])
+        self.assertFalse(watch["crates"]["taffy"]["exact_in_upstream_lock"])
+        report = {"pin_watch": watch, "toolchain": ["1.0", "1.1"], "upstream": {"servo": "e" * 40},
+                  "pins": {"wpt": "d" * 40}}
+        lines = "\n".join(servo_drift.render_watch(report))
+        for expected in ("v0.10.0", "one, two", "No path comparison for taffy",
+                         "No new browser results", "differs from", "mozjs_sys", "1.1"):
+            self.assertIn(expected, lines)
+
+    def test_lock_identity_and_local_build_inputs(self):
+        crate = locked_crate("mozjs")
+        for version in (crate._replace(checksum="0" * 64), crate._replace(version="0.0.0")):
+            with patch("servo_releases.tags", return_value=set()):
+                watch = servo_drift.pin_watch(version.header() + version.source(), {})
+            self.assertFalse(watch["crates"]["mozjs"]["exact_in_upstream_lock"])
+            self.assertIsNone(watch["release"])
+            self.assertEqual(watch["crates"]["mozjs"]["revision"], servo_drift.PINS["mozjs"])
+            self.assertEqual(watch["inventory_sha256"], servo_drift.PINS["inventory_sha256"])
+
+
 class DriftTests(Fixture):
     def test_series_on_its_own_pins_is_unchanged(self):
         results = self.replay(self.pins)

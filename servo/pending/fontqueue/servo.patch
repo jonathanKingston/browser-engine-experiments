@@ -1,0 +1,193 @@
+Subject: [PATCH] fonts: use a web font only once the script thread has heard of it
+
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 129d8525529d5dfd8219df60d5ed3b0b027c8729..4e54c0a1b33b7c0b9c472b9783a34d930fead41b 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -343,9 +343,26 @@ impl FontContext {
+         self.number_of_loading_web_fonts.load(Ordering::SeqCst)
+     }
+ 
+-    /// Takes all finished `@font-face` loads, leaving the list empty.
++    /// Takes all finished `@font-face` loads, leaving the list empty, and starts to use their fonts.
++    /// If any of them succeeded, the text of the document needs a new layout.
+     pub fn take_finished_web_font_loads(&self) -> Vec<FinishedWebFontLoad> {
+-        std::mem::take(&mut *self.finished_web_font_loads.lock())
++        let mut finished_loads = std::mem::take(&mut *self.finished_web_font_loads.lock());
++        let mut have_new_templates = false;
++        for finished_load in &mut finished_loads {
++            // The rule might have been removed since its font arrived.
++            if let Some((family_name, new_template)) = finished_load.new_template.take() &&
++                self.is_font_active(&finished_load.font_face_rule)
++            {
++                self.web_fonts
++                    .write()
++                    .add_new_template(family_name, new_template);
++                have_new_templates = true;
++            }
++        }
++        if have_new_templates {
++            self.invalidate_font_groups_after_web_font_change();
++        }
++        finished_loads
+     }
+ 
+     fn get_font_data(&self, identifier: &FontIdentifier) -> Option<FontData> {
+@@ -902,6 +919,8 @@ pub(crate) struct WebFontDownloadState {
+     document_context: WebFontDocumentContext,
+     #[ignore_malloc_size_of = "Has no heap allocations"]
+     start_time: Instant,
++    /// Whether any of the sources needed a download, so that this may finish on another thread.
++    has_started_download: bool,
+ }
+ 
+ impl WebFontDownloadState {
+@@ -923,6 +942,7 @@ impl WebFontDownloadState {
+             initiator,
+             document_context,
+             start_time: Instant::now(),
++            has_started_download: false,
+         }
+     }
+ 
+@@ -968,13 +988,18 @@ impl WebFontDownloadState {
+                     return;
+                 }
+ 
++                // Layout may be running now, and would only use the font for the rest of the text. So
++                // the font waits until the script thread takes the finished loads. Only a `local()`
++                // font that didn't wait for a download can be used at once, as this is still the
++                // thread that starts layout.
++                let mut waiting_template = None;
+                 if !is_too_late_to_display {
+-                    self.font_context
+-                        .web_fonts
+-                        .write()
+-                        .add_new_template(family_name, new_template);
+-                    self.font_context
+-                        .invalidate_font_groups_after_web_font_change();
++                    if self.has_started_download {
++                        waiting_template = Some((family_name, new_template));
++                    } else {
++                        self.font_context
++                            .add_template_to_font_context(family_name, new_template);
++                    }
+                 }
+ 
+                 // Record which rule finished so that script can update its `FontFace`. This must
+@@ -985,6 +1010,7 @@ impl WebFontDownloadState {
+                     .push(FinishedWebFontLoad {
+                         font_face_rule: initiator.font_face_rule.clone(),
+                         succeeded: true,
++                        new_template: waiting_template,
+                     });
+ 
+                 if self.font_context.is_for_image.load(Ordering::Relaxed) {
+@@ -1016,6 +1042,7 @@ impl WebFontDownloadState {
+                     .push(FinishedWebFontLoad {
+                         font_face_rule: initiator.font_face_rule.clone(),
+                         succeeded: false,
++                        new_template: None,
+                     });
+ 
+                 self.font_context.decrement_count_of_loading_fonts_by_one();
+@@ -1257,6 +1284,7 @@ impl FontContext {
+ 
+         // Lock everything to prevent adding new fonts while we are cleaning up the old ones.
+         let web_fonts = self.web_fonts.write();
++        let finished_web_font_loads = self.finished_web_font_loads.lock();
+         let mut font_data = self.font_data.write();
+         let _fonts = self.fonts.write();
+         let _font_groups = self.resolved_font_groups.write();
+@@ -1271,6 +1299,11 @@ impl FontContext {
+                 unused_identifiers.remove(identifier);
+             });
+         }
++        for finished_load in finished_web_font_loads.iter() {
++            if let Some((_, new_template)) = &finished_load.new_template {
++                unused_identifiers.remove(&new_template.identifier);
++            }
++        }
+ 
+         font_data.retain(|font_identifier, _| !unused_identifiers.contains(font_identifier));
+         skrifa_web_font_cache
+@@ -1720,7 +1753,7 @@ impl RemoteWebFontDownloader {
+         url_source: UrlSource,
+         font_context: Arc<FontContext>,
+         web_font_family_name: LowercaseFontFamilyName,
+-        state: WebFontDownloadState,
++        mut state: WebFontDownloadState,
+     ) {
+         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
+         let url = match url_source.url.url() {
+@@ -1732,6 +1765,7 @@ impl RemoteWebFontDownloader {
+             _ => return font_context.process_next_web_font_source(state),
+         };
+ 
++        state.has_started_download = true;
+         let webview_id = state.webview_id;
+         let document_context = state.document_context.clone();
+         if !font_context.handle_web_font_request_started(url.clone().into(), state) {
+@@ -1971,6 +2005,8 @@ pub struct FinishedWebFontLoad {
+     #[conditional_malloc_size_of]
+     pub font_face_rule: ServoArc<FontFaceRuleInfo>,
+     pub succeeded: bool,
++    /// The font, if it isn't used yet. See [`FontContext::take_finished_web_font_loads`].
++    new_template: Option<(LowercaseFontFamilyName, FontTemplate)>,
+ }
+ 
+ #[derive(Clone, MallocSizeOf)]
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index fe8844f90207116adf17e974a354521933b4eca0..cd6c01c2c3256ccd999eacd422cb6204c22a463f 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2455,7 +2455,7 @@ impl ScriptThread {
+                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
+                 // of processing this message, so there's nothing more to do.
+                 if event == WebFontLoadEvent::LoadedSuccessfully {
+-                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
++                    self.handle_web_font_loaded(pipeline_id)
+                 }
+ 
+                 // This may have been the last thing that was delaying the load event.
+@@ -4505,8 +4505,8 @@ impl ScriptThread {
+         });
+     }
+ 
+-    /// Updates the `FontFace`s of `@font-face` rules whose fonts finished loading, so that their
+-    /// status and `loaded` promise reflect the result of the load.
++    /// Starts to use the fonts of `@font-face` rules that finished loading, and updates the
++    /// `FontFace`s, so that their status and `loaded` promise reflect the result of the load.
+     fn handle_finished_web_font_loads(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+             return;
+@@ -4520,21 +4520,24 @@ impl ScriptThread {
+             return;
+         }
+ 
++        if finished_loads.iter().any(|load| load.succeeded) {
++            // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
++            document.dirty_all_nodes_after_font_change(cx.no_gc());
++        }
++
+         document
+             .Fonts(cx)
+             .handle_finished_web_font_loads(cx, finished_loads);
+     }
+ 
+-    /// Handles a Web font being loaded. Does nothing if the page no longer exists.
+-    fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
++    /// Handles a Web font being loaded, after [`Self::handle_finished_web_font_loads`]. Does nothing
++    /// if the page no longer exists.
++    fn handle_web_font_loaded(&self, pipeline_id: PipelineId) {
+         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+             warn!("Web font loaded in closed pipeline {}.", pipeline_id);
+             return;
+         };
+ 
+-        // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
+-        document.dirty_all_nodes_after_font_change(no_gc);
+-
+         document
+             .window()
+             .font_context()

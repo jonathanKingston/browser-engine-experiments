@@ -1,0 +1,158 @@
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 19020db253b84300c9be9ac3296f430a1b95590f..5ee0035a771bccb35700a6c56c8634585ddab1bd 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -264,6 +264,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// See <https://drafts.csswg.org/css-backgrounds/#body-background>.
+     paint_body_background: bool,
+ 
++    /// Clips in layout coordinates, before creating the WebRender clip chains.
++    layout_clips: &'a [Clip],
++
+     /// A mapping from [`ClipId`] To WebRender [`ClipChainId`] used when building this WebRender
+     /// display list.
+     clip_map: Vec<ClipChainId>,
+@@ -478,6 +481,7 @@ impl DisplayListBuilder<'_> {
+             previous_hit_test_items: Default::default(),
+             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
+             paint_body_background: true,
++            layout_clips: &stacking_context_tree.clip_store.0,
+             clip_map: Default::default(),
+             unapplied_masks: Default::default(),
+             shared_masks: Default::default(),
+@@ -5830,13 +5834,45 @@ impl TextFragment {
+ 
+         let fragment_rect = self.base.rect().translate(state.origin.to_vector());
+         let inline_offset = self.inline_advance_of_caret(selection_offset);
+-        let caret_rect = self.text_selection_rectangle(
++        let mut caret_rect = self.text_selection_rectangle(
+             state,
+             inline_offset,
+             inline_offset + INSERTION_POINT_LOGICAL_WIDTH,
+             &fragment_rect,
+         );
+ 
++        // <https://drafts.csswg.org/css-ui-4/#caret-shape>
++        // At a clipped line end, draw the bar just inside the edge. Use the
++        // scrolling area's edge for scrollers so an offscreen caret stays there.
++        if selection_offset == self.character_range_in_dom_node.end {
++            let scroll_tree = &builder.paint_info.scroll_tree;
++            let edge = if let Some(clip) = builder.layout_clips.get(state.clip_id.0) &&
++                clip.parent_scroll_node_id == state.spatial_id &&
++                clip.mask.is_none() &&
++                clip.mask_image.is_none()
++            {
++                Some(clip.rect)
++            } else if let SpatialTreeNodeInfo::Scroll(info) =
++                &scroll_tree.get_node(state.spatial_id).info
++            {
++                Some(info.content_rect)
++            } else {
++                None
++            };
++            if edge.is_some_and(|edge| match self.orientation {
++                TypesetOrientation::Horizontal => caret_rect.min.x == edge.max.x,
++                TypesetOrientation::VerticalSidewaysLeft => caret_rect.max.y == edge.min.y,
++                _ => caret_rect.min.y == edge.max.y,
++            }) {
++                caret_rect = self.text_selection_rectangle(
++                    state,
++                    inline_offset - INSERTION_POINT_LOGICAL_WIDTH,
++                    inline_offset,
++                    &fragment_rect,
++                );
++            }
++        }
++
+         let style = &self.style();
+         let caret_color = style.visited_dependent_color(|style| match style.get_caret_color().0 {
+             ColorOrAuto::Color(ref caret_color) => style.resolve_color(caret_color),
+diff --git a/components/script/dom/document/focus.rs b/components/script/dom/document/focus.rs
+index e7793c2c013d38b580cb36e9aaa6530770216aac..0d729f02f6ecf9b338c664fb45a7da9b371a74c3 100644
+--- a/components/script/dom/document/focus.rs
++++ b/components/script/dom/document/focus.rs
+@@ -382,6 +382,13 @@ impl DocumentFocusHandler {
+         fn recursively_set_focus_status(no_gc: &NoGC, element: &Element, new_state: bool) {
+             element.set_focus_state(no_gc, new_state);
+ 
++            // An editing host can gain or lose its caret without a change of range.
++            if element.upcast::<Node>().is_editing_host() &&
++                let Some(selection) = element.owner_document().selection()
++            {
++                selection.set_visible_selection_dirty();
++            }
++
+             let Some(shadow_root) = element.containing_shadow_root() else {
+                 return;
+             };
+diff --git a/components/script/dom/selection.rs b/components/script/dom/selection.rs
+index 94f81391e25d5052b769e24d871add28b2c94b4a..c64276fff64704fe290acff87bee329ab032a0ac 100644
+--- a/components/script/dom/selection.rs
++++ b/components/script/dom/selection.rs
+@@ -43,6 +43,7 @@ use crate::dom::document::Document;
+ use crate::dom::editing::EditingContext;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::iterators::{PrePostIteration, UnrootedFollowingFlatTreeNodesTraversal};
++use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::range::Range;
+ use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
+ use crate::dom::staticrange::StaticRange;
+@@ -786,6 +787,15 @@ impl Selection {
+         let Some(range) = &mut *range_borrow else {
+             return;
+         };
++        // Editing the final text run moves a caret anchored after that child,
++        // even though the DOM boundary on the editing host stays the same.
++        if self.paints_caret.get() &&
++            node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
++            range.start.container.is_editing_host()
++        {
++            self.set_visible_selection_dirty();
++        }
++
+         // Step 8: For each live range whose start node is node and start offset is
+         // greater than offset but less than or equal to offset + count: set its start
+         // offset to offset.
+@@ -1459,6 +1469,18 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
+         // Step 7. Set this's direction to forwards.
+         self.direction.set(Direction::Forwards);
+ 
++        // Selecting an editing host from the focused viewport can establish an insertion
++        // point there. Run the usual focusing steps without displacing another control.
++        // Focus events can change the selection, so do this after setting the range.
++        let focus_handler = self.document.focus_handler();
++        if servo_config::pref!(dom_exec_command_enabled) &&
++            node.is_editing_host() &&
++            focus_handler.has_focus() &&
++            focus_handler.focused_area().element().is_none()
++        {
++            node.run_the_focusing_steps(cx, None, FocusTrigger::Script);
++        }
++
+         Ok(())
+     }
+ 
+@@ -1798,6 +1820,23 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
+             std::mem::swap(&mut start_offset, &mut end_offset);
+         }
+ 
++        // A caret after the last text child is painted by that text run. Resolve only
++        // the visible boundary, leaving the DOM range on the editing host.
++        if selection.paints_caret.get() &&
++            range.collapsed() &&
++            start_container.is_editing_host() &&
++            start_offset == start_container.children_count() &&
++            let Some(last) = start_container.GetLastChild() &&
++            last.is::<Text>() &&
++            let FlatTreeParent::Parent(parent) = last.parent_in_flat_tree(no_gc) &&
++            parent == start_container
++        {
++            start_offset = last.len();
++            end_offset = start_offset;
++            start_container = UnrootedDom::from_ref(&*last, no_gc);
++            end_container = start_container.clone();
++        }
++
+         Some(FlatTreeSelection {
+             no_gc,
+             start: FlatTreeBoundary {

@@ -127,4 +127,4 @@ So most of the difference came with the one file of the build, and not with the 
 
 ## What is left
 
-Most of the rest of a frame is building the display list and WebRender's scene from scratch. About 9% goes to growing the list's buffer step by step, which starting at the size of the last list could avoid.
+Most of the rest of a frame is building the display list and WebRender's scene from scratch. About 9% goes to growing the list's buffer step by step, which [`keptlistbuilder`](kept-display-list-builder.md) avoids for lists of 8 MiB and more.

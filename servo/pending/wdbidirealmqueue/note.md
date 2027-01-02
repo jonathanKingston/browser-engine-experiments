@@ -1,0 +1,1 @@
+**WebDriver BiDi sandbox lifecycle.** Queue the confirmed sandbox name with the original context and realm ID so delayed subscribers can observe creation before destruction after the document retires. Continue to filter each delivery against current subscriptions. Preserve the live catalogue for realm lookups and initial subscription replay.

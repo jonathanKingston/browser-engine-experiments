@@ -1,0 +1,151 @@
+Subject: [PATCH] layout: shift the overflow of boxes that only move
+
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index ece2fa222f8a1a59b4f3cc4b8a277be89b851bce..d7c83893f5a04ffe3620b1543c8b9933066726db 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -49,6 +49,7 @@ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+ use crate::geom::{
+     AuOrAuto, LengthPercentageOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint,
+     PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec, SyncPhysicalRectAu, bounding_rect,
++    moved_scrollable_overflow,
+ };
+ use crate::motion::ContainingBoxes;
+ use crate::scrollbars::scrollbar_gutter_of_box;
+@@ -857,11 +858,29 @@ impl BoxFragment {
+ 
+     /// Move the content rect of a fragment that can be from an earlier layout.
+     pub(crate) fn set_content_rect(&self, rect: PhysicalRect<Au>) {
+-        // The cached overflow includes the position.
+-        if self.base.rect() != rect {
++        self.update_scrollable_overflow_for_new_rect(&rect);
++        self.base.set_rect(rect);
++    }
++
++    /// The cached overflow includes the position. Update or clear it before the content rect
++    /// changes to `new_rect`.
++    pub(crate) fn update_scrollable_overflow_for_new_rect(&self, new_rect: &PhysicalRect<Au>) {
++        let rect = self.base.rect();
++        if rect == *new_rect {
++            return;
++        }
++        if rect.size == new_rect.size &&
++            self.scrollable_overflow_is_up_to_date
++                .load(Ordering::Acquire) &&
++            let Some(overflow) = moved_scrollable_overflow(
++                self.scrollable_overflow.get(),
++                new_rect.origin - rect.origin,
++            )
++        {
++            self.scrollable_overflow.set(overflow);
++        } else {
+             self.clear_scrollable_overflow();
+         }
+-        self.base.set_rect(rect);
+     }
+ 
+     /// Clear the scrollable overflow on this [`BoxFragment`]. This is called
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 71af5d804fc988bee15cb7940d16e5bc890a245e..e0b8da711497ae5c0d6cd26cb98155982e263655 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -394,9 +394,17 @@ impl Fragment {
+ 
+     fn set_rect(&self, rect: PhysicalRect<Au>) {
+         if let Some(base) = self.base() {
+-            // The cached overflow of a fragment from an earlier layout includes its position.
+-            if base.rect() != rect {
+-                self.clear_scrollable_overflow();
++            match self {
++                Fragment::LayoutRoot(fragment) => fragment
++                    .inner_box_fragment()
++                    .update_scrollable_overflow_for_new_rect(&rect),
++                Fragment::Box(fragment) | Fragment::Float(fragment) => {
++                    fragment.update_scrollable_overflow_for_new_rect(&rect)
++                },
++                Fragment::Positioning(fragment) => {
++                    fragment.update_scrollable_overflow_for_new_rect(&rect)
++                },
++                _ => {},
+             }
+             base.set_rect(rect);
+         }
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index 69268e46e139dc3eb486f29647f5d94073ebd68c..5848ddf7cb148734974c9678a51f04494c302c2c 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -19,6 +19,7 @@ use crate::fragment_tree::debug::PrintableRect;
+ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+ use crate::geom::{
+     LogicalSides, LogicalSides1D, LogicalVec2, PhysicalRect, PhysicalSize, SyncPhysicalRectAu,
++    moved_scrollable_overflow,
+ };
+ use crate::motion::ContainingBoxes;
+ 
+@@ -204,6 +205,27 @@ impl PositioningFragment {
+             .store(false, Ordering::Release);
+     }
+ 
++    /// The cached overflow includes the position. Update or clear it before the rect changes to
++    /// `new_rect`.
++    pub(crate) fn update_scrollable_overflow_for_new_rect(&self, new_rect: &PhysicalRect<Au>) {
++        let rect = self.base.rect();
++        if rect == *new_rect {
++            return;
++        }
++        if rect.size == new_rect.size &&
++            self.scrollable_overflow_is_up_to_date
++                .load(Ordering::Acquire) &&
++            let Some(overflow) = moved_scrollable_overflow(
++                self.scrollable_overflow.get(),
++                new_rect.origin - rect.origin,
++            )
++        {
++            self.scrollable_overflow.set(overflow);
++        } else {
++            self.clear_scrollable_overflow();
++        }
++    }
++
+     fn calculate_scrollable_overflow(&self) -> PhysicalRect<Au> {
+         let rect = self.base.rect();
+         let mut overflow = self
+diff --git a/components/layout/geom.rs b/components/layout/geom.rs
+index b811a9032c4e5ec8a3d0d1a0f0d3eff380b3251a..9de9a0463fc0b45cbc74237425d5e319a6cfd589 100644
+--- a/components/layout/geom.rs
++++ b/components/layout/geom.rs
+@@ -7,7 +7,7 @@ use std::fmt;
+ use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
+ use std::sync::atomic::{AtomicI32, Ordering};
+ 
+-use app_units::Au;
++use app_units::{Au, MAX_AU};
+ use euclid::{Point2D, Size2D};
+ use layout_api::WritingModeExt;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -34,6 +34,25 @@ pub(crate) fn bounding_rect(a: &PhysicalRect<Au>, b: &PhysicalRect<Au>) -> Physi
+     PhysicalRect::from_points([a.min(), a.max(), b.min(), b.max()])
+ }
+ 
++/// The cached scrollable overflow of a fragment after its position changed by `offset`, and nothing
++/// else. This is [`None`] if it has to be calculated again: it is empty, so it might not be at the
++/// position of the fragment, or it is so far away that [`Au`] could have cut it off.
++pub(crate) fn moved_scrollable_overflow(
++    overflow: PhysicalRect<Au>,
++    offset: PhysicalVec<Au>,
++) -> Option<PhysicalRect<Au>> {
++    const LIMIT: Au = Au(MAX_AU.0 / 4);
++    let is_near = |length: Au| length.abs() <= LIMIT;
++    let can_move = !overflow.is_empty() &&
++        is_near(overflow.origin.x) &&
++        is_near(overflow.origin.y) &&
++        is_near(overflow.size.width) &&
++        is_near(overflow.size.height) &&
++        is_near(offset.x) &&
++        is_near(offset.y);
++    can_move.then(|| overflow.translate(offset))
++}
++
+ /// Resolve left/right before applying flex or grid placement reversals.
+ /// On the inline axis these are line-relative. On the block axis only
+ /// a vertical writing mode has physical left and right edges.

@@ -1,0 +1,1 @@
+**Keep the parsed SVG viewBox on a clone.** Update the cached geometry on mutation of the unqualified attribute. This includes copies of already parsed attributes. Ignore other namespaces and clear the cache on removal. Drop the patch when Servo preserves the geometry through cloning.

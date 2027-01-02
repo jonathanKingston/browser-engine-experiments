@@ -1,0 +1,1 @@
+**Keep the order of outdented items (after `sublistitems`).** `outdent` with the last items of an editable list selected put them after the list in reverse order. Each node was inserted right before the same sibling, from the last to the first. [Cause and checks](notes/order-of-outdented-items.md). Drop this when upstream inserts them after the parent.

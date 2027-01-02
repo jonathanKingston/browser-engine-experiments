@@ -1,0 +1,280 @@
+diff --git a/components/script/dom/svg/textlayout.rs b/components/script/dom/svg/textlayout.rs
+index ec5030715..f05f1d80a 100644
+--- a/components/script/dom/svg/textlayout.rs
++++ b/components/script/dom/svg/textlayout.rs
+@@ -17,6 +17,7 @@ use js::context::NoGC;
+ use kurbo::{Affine, BezPath, Point, Rect, Shape};
+ use malloc_size_of_derive::MallocSizeOf;
+ use resvg::usvg;
++use servo_base::id::PipelineId;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+ use style::properties::{ComputedValues, LonghandId};
+ use style::values::computed::TextTransform;
+@@ -33,6 +34,7 @@ use crate::dom::svg::svgtextcontentelement::{Character, is_rendered_text_child};
+ use crate::dom::svg::svgtextelement::SVGTextElement;
+ use crate::dom::svg::svgtextpathelement::SVGTextPathElement;
+ use crate::dom::text::Text;
++use crate::dom::window::LayoutValue;
+ use crate::event_loop::svg_font::SvgFontResolver;
+ 
+ /// The default font size of images.
+@@ -94,6 +96,33 @@ pub(super) struct CachedPositions {
+     font_generation: usize,
+     #[conditional_malloc_size_of]
+     positions: Rc<Positions>,
++    prepared: Option<PreparedRun>,
++}
++
++/// A single text node can reuse its preparation without retaining any DOM references in
++/// the untraced position cache. The caller roots its current text node on every hit.
++#[derive(MallocSizeOf)]
++struct PreparedRun {
++    layout: LayoutValue<PipelineId>,
++    version: u64,
++    viewport: (f32, f32),
++    #[conditional_malloc_size_of]
++    data: Rc<RunText>,
++}
++
++#[derive(Clone, Default, MallocSizeOf)]
++struct RunText {
++    text: String,
++    /// The offset in the node of each UTF-16 code unit in `text`.
++    offsets: Vec<u32>,
++}
++
++impl RunText {
++    fn push(&mut self, ch: char, offset: u32) {
++        self.text.push(ch);
++        self.offsets
++            .extend((0..ch.len_utf16() as u32).map(|unit| offset + unit));
++    }
+ }
+ 
+ /// The characters that layout keeps from a text node.
+@@ -101,9 +130,7 @@ pub(super) struct TextRun {
+     node: DomRoot<Text>,
+     /// The element that the node is a child of.
+     pub(super) element: DomRoot<Element>,
+-    text: String,
+-    /// The offset in the node of each UTF-16 code unit in `text`.
+-    offsets: Vec<u32>,
++    data: Rc<RunText>,
+ }
+ 
+ pub(super) struct TextLayout {
+@@ -149,7 +176,7 @@ impl TextLayout {
+     pub(super) fn elements_at(&self, point: Point) -> impl Iterator<Item = &DomRoot<Element>> {
+         let mut start = 0;
+         self.runs.iter().filter_map(move |run| {
+-            let range = start..start + run.offsets.len();
++            let range = start..start + run.data.offsets.len();
+             start = range.end;
+             self.positions[range]
+                 .iter()
+@@ -172,12 +199,12 @@ impl TextLayout {
+         let mut areas: Vec<Rect> = Vec::new();
+         let mut start = 0;
+         for run in &self.runs {
+-            let positions = &self.positions[start..start + run.offsets.len()];
+-            start += run.offsets.len();
++            let positions = &self.positions[start..start + run.data.offsets.len()];
++            start += run.data.offsets.len();
+             if *run.node != *node {
+                 continue;
+             }
+-            for (offset, position) in run.offsets.iter().zip(positions) {
++            for (offset, position) in run.data.offsets.iter().zip(positions) {
+                 let Some(position) = position else {
+                     continue;
+                 };
+@@ -211,10 +238,10 @@ impl TextLayout {
+     pub(super) fn node_and_offset(&self, index: usize) -> Option<(&Text, u32)> {
+         let mut index = self.target.start + index;
+         for run in &self.runs {
+-            if let Some(offset) = run.offsets.get(index) {
++            if let Some(offset) = run.data.offsets.get(index) {
+                 return Some((&run.node, *offset));
+             }
+-            index -= run.offsets.len();
++            index -= run.data.offsets.len();
+         }
+         None
+     }
+@@ -379,19 +406,15 @@ impl Builder {
+         let index = self.runs.len();
+         let data = node.data().to_string();
+         self.insertions.push(self.markup.len());
+-        self.runs.push(TextRun {
+-            node: node.clone(),
+-            element: DomRoot::from_ref(element),
+-            text: String::new(),
+-            offsets: Vec::new(),
+-        });
++        // Keep this node's data owned while collapsing, then share it once complete.
++        let mut run_text = RunText::default();
+         let mut offset = 0;
+         for ch in data.chars() {
+             match Character::of(ch, whitespace) {
+                 Character::Break => {
+                     self.pending_space = None;
+                     self.line_has_text = false;
+-                    self.push(index, ch, offset);
++                    run_text.push(ch, offset);
+                 },
+                 Character::Space => {
+                     if self.line_has_text {
+@@ -400,21 +423,23 @@ impl Builder {
+                 },
+                 Character::Text => {
+                     if let Some((run, offset)) = self.pending_space.take() {
+-                        self.push(run, ' ', offset);
++                        if run == index {
++                            run_text.push(' ', offset);
++                        } else {
++                            Rc::make_mut(&mut self.runs[run].data).push(' ', offset);
++                        }
+                     }
+-                    self.push(index, ch, offset);
++                    run_text.push(ch, offset);
+                     self.line_has_text = true;
+                 },
+             }
+             offset += ch.len_utf16() as u32;
+         }
+-    }
+-
+-    fn push(&mut self, run: usize, ch: char, offset: u32) {
+-        let run = &mut self.runs[run];
+-        run.text.push(ch);
+-        run.offsets
+-            .extend((0..ch.len_utf16() as u32).map(|unit| offset + unit));
++        self.runs.push(TextRun {
++            node: node.clone(),
++            element: DomRoot::from_ref(element),
++            data: Rc::new(run_text),
++        });
+     }
+ 
+     fn finish(
+@@ -434,7 +459,7 @@ impl Builder {
+             position = insertion;
+             push_escaped(
+                 &mut document,
+-                transform(run).as_deref().unwrap_or(&run.text),
++                transform(run).as_deref().unwrap_or(&run.data.text),
+             );
+         }
+         document.push_str(&self.markup[position..]);
+@@ -473,6 +498,46 @@ impl SVGTextElement {
+     /// something inside it. The styles must be up to date.
+     pub(super) fn text_layout(&self, no_gc: &NoGC, target: &Node) -> Option<TextLayout> {
+         let root = self.upcast::<Node>();
++        let window = self.owner_window();
++        let font_generation = window.font_context().web_font_generation();
++        // A restyle token covers inherited and stylesheet styles. SMIL can change geometry
++        // between restyles, so leave animated SVGs on the serialization path. Restrict this
++        // cache to the root's only text node: no descendant styles, target ranges or text paths.
++        let plain_text = if target == root &&
++            root.is_connected() &&
++            root.children_count() == 1 &&
++            self.upcast::<SVGElement>()
++                .outermost_svg()
++                .is_some_and(|svg| svg.animations().borrow().is_none())
++        {
++            root.get_first_child_unrooted(no_gc)
++                .and_then(|node| node.downcast::<Text>().map(DomRoot::from_ref))
++        } else {
++            None
++        };
++        let prepared_viewport = plain_text
++            .as_ref()
++            .map(|_| self.upcast::<SVGElement>().animation_viewport_size(no_gc));
++        if let Some(node) = &plain_text {
++            let cache = self.cached_positions().borrow();
++            if let Some(cached) = cache.as_ref() &&
++                let Some(prepared) = cached.prepared.as_ref() &&
++                cached.font_generation == font_generation &&
++                prepared.layout.get() == Ok(window.pipeline_id()) &&
++                prepared.version == root.inclusive_descendants_version() &&
++                Some(prepared.viewport) == prepared_viewport
++            {
++                return Some(TextLayout {
++                    runs: vec![TextRun {
++                        node: node.clone(),
++                        element: DomRoot::from_ref(self.upcast()),
++                        data: prepared.data.clone(),
++                    }],
++                    target: 0..prepared.data.offsets.len(),
++                    positions: cached.positions.clone(),
++                });
++            }
++        }
+         let mut builder = Builder::default();
+         let mut target_runs = 0..0;
+         let mut traversal = root.following_flat_tree_nodes_unrooted(no_gc);
+@@ -520,8 +585,8 @@ impl SVGTextElement {
+             }
+         }
+ 
+-        let window = self.owner_window();
+-        let viewport = self.upcast::<SVGElement>().animation_viewport_size(no_gc);
++        let viewport = prepared_viewport
++            .unwrap_or_else(|| self.upcast::<SVGElement>().animation_viewport_size(no_gc));
+         let (markup, runs) = builder.finish(viewport, |run| {
+             let style = run.element.style_without_reflow()?;
+             let transform = style.get_inherited_text().text_transform;
+@@ -529,15 +594,14 @@ impl SVGTextElement {
+                 return None;
+             }
+             // The characters of the node are the ones that script counts.
+-            Some(window.layout().transform_text(&run.text, &style))
+-                .filter(|text| text.chars().count() == run.text.chars().count())
++            Some(window.layout().transform_text(&run.data.text, &style))
++                .filter(|text| text.chars().count() == run.data.text.chars().count())
+         });
+ 
+-        let count = |runs: &[TextRun]| runs.iter().map(|run| run.offsets.len()).sum::<usize>();
++        let count = |runs: &[TextRun]| runs.iter().map(|run| run.data.offsets.len()).sum::<usize>();
+         let start = count(&runs[..target_runs.start]);
+         let target = start..start + count(&runs[target_runs]);
+ 
+-        let font_generation = window.font_context().web_font_generation();
+         let mut cache = self.cached_positions().borrow_mut();
+         let cached = cache
+             .as_ref()
+@@ -546,7 +610,7 @@ impl SVGTextElement {
+         let positions = cached.unwrap_or_else(|| {
+             let mut drawn = lay_out(&markup, window.svg_font_resolver()).into_iter();
+             let mut positions = Positions::with_capacity(count(&runs));
+-            for ch in runs.iter().flat_map(|run| run.text.chars()) {
++            for ch in runs.iter().flat_map(|run| run.data.text.chars()) {
+                 let position = drawn.next().flatten().map(CharacterPosition::from);
+                 positions.push(position);
+                 if ch.len_utf16() == 2 {
+@@ -562,9 +626,25 @@ impl SVGTextElement {
+                 markup,
+                 font_generation,
+                 positions: positions.clone(),
++                prepared: None,
+             });
+             positions
+         });
++        // Refresh even when serialized markup matched: collapsed white space can keep the
++        // positions unchanged while changing the offsets used by selection.
++        if let Some(cached) = cache.as_mut() {
++            cached.prepared = plain_text.and_then(|_| {
++                let [run] = runs.as_slice() else {
++                    return None;
++                };
++                Some(PreparedRun {
++                    layout: window.cache_layout_value(window.pipeline_id()),
++                    version: root.inclusive_descendants_version(),
++                    viewport,
++                    data: run.data.clone(),
++                })
++            });
++        }
+         Some(TextLayout {
+             runs,
+             target,

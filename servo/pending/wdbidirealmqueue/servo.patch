@@ -1,0 +1,307 @@
+Subject: [PATCH] servo: Keep sandbox creation metadata on the BiDi broadcast queue
+
+diff --git a/components/webdriver_server/bidi.rs b/components/webdriver_server/bidi.rs
+index b15dd9725f625986691a9442fb156068d0fef741..039b8a15bf5e6ab0a9ba5f755d965f7bdecc5aee 100644
+--- a/components/webdriver_server/bidi.rs
++++ b/components/webdriver_server/bidi.rs
+@@ -47,6 +47,14 @@ type Params = Map<String, Value>;
+ type Context = WebDriverBrowsingContext;
+ type Result<T> = std::result::Result<T, Error>;
+ type Event = (WebDriverBiDiEvent, Context);
++
++/// Capture the name when Script confirms creation. A socket can drain its
++/// queue after the document and its live catalogue entry have been retired.
++#[derive(Clone)]
++struct Notification {
++    event: Event,
++    sandbox_name: Option<String>,
++}
+ #[derive(Debug, PartialEq)]
+ struct Error(&'static str, &'static str);
+ 
+@@ -91,10 +99,7 @@ impl Listener {
+         let notify = browser.events.clone();
+         let callback = GenericCallback::new(move |event| {
+             if let Ok(event) = event {
+-                for change in sandboxes.observe(&event) {
+-                    let _ = notify.send(change);
+-                }
+-                let _ = notify.send(event);
++                sandboxes.publish(event, &notify);
+             }
+         })
+         .map_err(|_| io::Error::other("Cannot create BiDi observer"))?;
+@@ -255,7 +260,7 @@ struct Browser {
+     sandboxes: Arc<sandboxes::Sandboxes>,
+     sender: Sender<WebDriverCommandMsg>,
+     waker: Box<dyn EventLoopWaker>,
+-    events: broadcast::Sender<Event>,
++    events: broadcast::Sender<Notification>,
+ }
+ 
+ impl Drop for Browser {
+diff --git a/components/webdriver_server/bidi/contexts.rs b/components/webdriver_server/bidi/contexts.rs
+index 50d04f685afa0f60c0a3ee9a5336273359b52ace..b8ed9a28c42a58afca555c0a69e7618abf443cd0 100644
+--- a/components/webdriver_server/bidi/contexts.rs
++++ b/components/webdriver_server/bidi/contexts.rs
+@@ -73,7 +73,7 @@ impl Browser {
+         }
+         let result = timeout(Duration::from_secs(10), async {
+             loop {
+-                let (kind, context) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                let (kind, context) = events.recv().await.map_err(|_| UNAVAILABLE)?.event;
+                 if context.webview_id == view && context.parent.is_none() {
+                     match kind {
+                         Kind::Created => return Ok(json!({"context": view.to_string()})),
+@@ -126,7 +126,7 @@ impl Browser {
+             // retirement and publishes the final tree before close completes.
+             timeout(Duration::from_secs(5), async {
+                 loop {
+-                    let (kind, removed) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                    let (kind, removed) = events.recv().await.map_err(|_| UNAVAILABLE)?.event;
+                     if removed.id == c.id && matches!(kind, Kind::Destroyed(_)) {
+                         return Ok::<(), Error>(());
+                     }
+@@ -211,7 +211,7 @@ impl Browser {
+             let mut started = None;
+             let mut committed = None;
+             loop {
+-                let (kind, next) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                let (kind, next) = events.recv().await.map_err(|_| UNAVAILABLE)?.event;
+                 if let Kind::Destroyed(descendants) = &kind {
+                     if c.id == next.id || descendants.iter().any(|child| child.id == c.id) {
+                         return Err(NO_FRAME);
+diff --git a/components/webdriver_server/bidi/sandboxes.rs b/components/webdriver_server/bidi/sandboxes.rs
+index ef72d8bece733196b87f0ce06a427320a89f0f74..b6c3fd1535434399115bfc5a428373747262f338 100644
+--- a/components/webdriver_server/bidi/sandboxes.rs
++++ b/components/webdriver_server/bidi/sandboxes.rs
+@@ -61,19 +61,36 @@ impl Sandboxes {
+             .unwrap_or_default()
+     }
+ 
++    pub(super) fn info(c: &Context, name: &str, id: &str) -> Value {
++        let mut info = subscriptions::realm_info(c);
++        info["realm"] = json!(id);
++        info["sandbox"] = json!(name);
++        info
++    }
++
+     pub(super) fn infos(&self, c: &Context) -> Vec<Value> {
+         self.list(c.pipeline_id)
+             .into_iter()
+-            .map(|(name, id)| {
+-                let mut info = subscriptions::realm_info(c);
+-                info["realm"] = json!(id);
+-                info["sandbox"] = json!(name);
+-                info
+-            })
++            .map(|(name, id)| Self::info(c, &name, &id))
+             .collect()
+     }
+ 
+-    pub(super) fn observe(&self, (kind, c): &Event) -> Vec<Event> {
++    pub(super) fn publish(&self, event: Event, notify: &broadcast::Sender<Notification>) {
++        let (changes, sandbox_name) = self.observe(&event);
++        for change in changes {
++            let _ = notify.send(Notification {
++                event: change,
++                sandbox_name: None,
++            });
++        }
++        let _ = notify.send(Notification {
++            event,
++            sandbox_name,
++        });
++    }
++
++    fn observe(&self, (kind, c): &Event) -> (Vec<Event>, Option<String>) {
++        let mut sandbox_name = None;
+         let mut changes = Vec::new();
+         match kind {
+             Kind::SandboxCreated(id) => {
+@@ -83,6 +100,7 @@ impl Sandboxes {
+                         .and_then(|all| all.iter_mut().find(|r| r.id == *id))
+                 {
+                     realm.live = true;
++                    sandbox_name = Some(realm.name.clone());
+                 }
+             },
+             Kind::RealmDestroyed | Kind::Destroyed(_) => {
+@@ -104,7 +122,7 @@ impl Sandboxes {
+             },
+             _ => {},
+         }
+-        changes
++        (changes, sandbox_name)
+     }
+ }
+ 
+@@ -164,13 +182,14 @@ mod tests {
+             catalogue.observe(&(Kind::SandboxCreated(id), c.clone()));
+             catalogue.reserve(c.pipeline_id, "pending").unwrap();
+         }
+-        let dead = catalogue.observe(&(Kind::Destroyed(vec![b.clone()]), a.clone()));
++        let (dead, _) = catalogue.observe(&(Kind::Destroyed(vec![b.clone()]), a.clone()));
+         assert_eq!(dead.len(), 2);
+         assert_eq!(dead[0].1.pipeline_id, b.pipeline_id);
+         assert_eq!(dead[1].1.pipeline_id, a.pipeline_id);
+         assert!(
+             catalogue
+                 .observe(&(Kind::RealmDestroyed, b.clone()))
++                .0
+                 .is_empty()
+         );
+         assert!(catalogue.infos(&a).is_empty() && catalogue.infos(&b).is_empty());
+@@ -188,7 +207,10 @@ mod tests {
+         assert!(catalogue.reserve(a.pipeline_id, "overflow").is_err());
+         assert_eq!(catalogue.reserve(a.pipeline_id, "0"), Ok(id.clone()));
+         assert_eq!(
+-            catalogue.observe(&(Kind::RealmDestroyed, a.clone())).len(),
++            catalogue
++                .observe(&(Kind::RealmDestroyed, a.clone()))
++                .0
++                .len(),
+             1
+         );
+         let next = catalogue.reserve(a.pipeline_id, "0").unwrap();
+diff --git a/components/webdriver_server/bidi/script.rs b/components/webdriver_server/bidi/script.rs
+index e662e6e81e684eb983e717fd6345844548290ab6..644444d40539d1a382a00fbe85511df8e2304828 100644
+--- a/components/webdriver_server/bidi/script.rs
++++ b/components/webdriver_server/bidi/script.rs
+@@ -596,7 +596,7 @@ impl Client {
+                         result = Some(value);
+                     }
+                     change = events.recv() => {
+-                        let (kind, old) = change.map_err(|_| UNAVAILABLE)?;
++                        let (kind, old) = change.map_err(|_| UNAVAILABLE)?.event;
+                         let removed = match kind {
+                             WebDriverBiDiEvent::ScriptEventsFlushed(id) => {
+                                 if old.pipeline_id == c.pipeline_id && marker.as_ref() == Some(&id) {
+diff --git a/components/webdriver_server/bidi/subscriptions.rs b/components/webdriver_server/bidi/subscriptions.rs
+index 8f87b5af0789827f25a1108fccbdbfe3083d9b9a..6b4c51d31da1ef89eb099c66bbf66ea46d8a9d9a 100644
+--- a/components/webdriver_server/bidi/subscriptions.rs
++++ b/components/webdriver_server/bidi/subscriptions.rs
+@@ -239,7 +239,8 @@ impl Client {
+         Ok(json!({}))
+     }
+ 
+-    pub(super) async fn messages(&self, (kind, c): Event) -> Vec<Value> {
++    pub(super) async fn messages(&self, notice: Notification) -> Vec<Value> {
++        let (kind, c) = notice.event;
+         let subs = self.subscriptions.lock().await;
+         let mut messages = Vec::new();
+         if let Kind::Console(entry) = kind {
+@@ -295,16 +296,10 @@ impl Client {
+             let params = match &kind {
+                 Kind::RealmCreated => realm_info(&c),
+                 Kind::SandboxCreated(id) => {
+-                    let Some(info) = self
+-                        .browser
+-                        .sandboxes
+-                        .infos(&c)
+-                        .into_iter()
+-                        .find(|info| info["realm"] == *id)
+-                    else {
++                    let Some(name) = notice.sandbox_name else {
+                         return messages;
+                     };
+-                    info
++                    sandboxes::Sandboxes::info(&c, &name, id)
+                 },
+                 Kind::SandboxDestroyed(id) => json!({"realm":id}),
+                 Kind::RealmDestroyed => json!({"realm":realm(&c)}),
+@@ -403,3 +398,94 @@ mod tests {
+         assert_eq!(filters(missing.as_object().unwrap(), &[]), Err(NO_FRAME));
+     }
+ }
++
++#[cfg(test)]
++mod sandbox_delivery {
++    use servo_base::id::{
++        Index, PipelineId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_WEBVIEW_ID,
++    };
++
++    use super::*;
++
++    struct NoopWaker;
++    impl EventLoopWaker for NoopWaker {
++        fn clone_box(&self) -> Box<dyn EventLoopWaker> {
++            Box::new(Self)
++        }
++        fn wake(&self) {}
++    }
++
++    fn check(delayed: bool, close: bool, unsubscribe: bool) {
++        let runtime = Builder::new_current_thread().build().unwrap();
++        runtime.block_on(async {
++            let doc=Context{
++                id:TEST_BROWSING_CONTEXT_ID,
++                pipeline_id:PipelineId{namespace_id:PipelineNamespaceId(1),index:Index::new(1).unwrap()},
++                webview_id: TEST_WEBVIEW_ID,
++                parent:None,opener:None,origin:"https://example.test".into(),url:"about:blank".into(),has_planned_navigation:false,
++            };
++            let sandboxes=Arc::new(sandboxes::Sandboxes::default());
++            let (notify,mut incoming)=broadcast::channel(8);
++            let (sender,_)=crossbeam_channel::unbounded();
++            let client=Client{
++                browser:Arc::new(Browser{ ownership:Uuid::new_v4(), sandboxes:sandboxes.clone(),sender,waker:Box::new(NoopWaker),events:notify.clone()}),
++                subscriptions:Mutex::new(vec![Subscription{id:"events".into(), filters:HashSet::from([(REALM_CREATED,None),(REALM_DESTROYED,None)])}]),
++                log:Mutex::new(Default::default()),
++            };
++            let publish=|event:Event|{
++                sandboxes.publish(event,&notify);
++            };
++            let id=sandboxes.reserve(doc.pipeline_id,"local").unwrap();
++            let mut messages=Vec::new();
++            publish((Kind::SandboxCreated(id.clone()),doc.clone()));
++            let expected=event(REALM_CREATED,json!({"type":"window","sandbox":"local","origin":doc.origin,"context":handle(&doc),"realm":id}));
++            assert_eq!(sandboxes.infos(&doc),[expected["params"].clone()]);
++            if !delayed {
++                messages.extend(client.messages(incoming.try_recv().unwrap()).await);
++                assert_eq!(messages,[expected.clone()]);
++            }
++            if unsubscribe {
++                client.unsubscribe(json!({"subscriptions":["events"]}).as_object().unwrap()).await.unwrap();
++            }
++            publish((if close {Kind::Destroyed(vec![])}else{Kind::RealmDestroyed},doc.clone()));
++            assert!(sandboxes.infos(&doc).is_empty());
++            // Exercise the real broadcast receiver only after retirement. No timer,
++            // network backpressure or artificial sleep is needed.
++            while let Ok(next)=incoming.try_recv() {
++                messages.extend(client.messages(next).await);
++            }
++            messages.retain(|m|m["params"]["realm"]==id);
++            if unsubscribe {
++                if delayed {assert!(messages.is_empty());}else{assert_eq!(messages,[expected]);}
++            }else{
++                let order:Vec<_>=messages.iter().map(|item|item["method"].as_str().unwrap()).collect();
++                assert_eq!(order,[REALM_CREATED,REALM_DESTROYED]);
++                assert_eq!(messages,[expected,event(REALM_DESTROYED,json!({"realm":id}))]);
++            }
++        });
++    }
++    #[test]
++    fn ordinary_delivery() {
++        check(false, false, false);
++    }
++    #[test]
++    fn ordinary_close() {
++        check(false, true, false);
++    }
++    #[test]
++    fn delayed_navigation() {
++        check(true, false, false);
++    }
++    #[test]
++    fn delayed_close() {
++        check(true, true, false);
++    }
++    #[test]
++    fn unsubscribed_before_retirement() {
++        check(false, false, true);
++    }
++    #[test]
++    fn unsubscribed_before_delivery() {
++        check(true, true, true);
++    }
++}

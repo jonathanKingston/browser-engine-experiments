@@ -1,0 +1,393 @@
+Subject: [PATCH] canvas: drop the canvases of processes that ended
+
+diff --git a/components/canvas/canvas_paint_thread.rs b/components/canvas/canvas_paint_thread.rs
+index e828d0a176ea4636c722fa9cfb6a51fdbc2f361e..d6f5467feeed33dc77dc6351a0ff793f017ef120 100644
+--- a/components/canvas/canvas_paint_thread.rs
++++ b/components/canvas/canvas_paint_thread.rs
+@@ -23,7 +23,8 @@ use webrender_api::ImageKey;
+ use crate::canvas_data::*;
+ 
+ pub struct CanvasPaintThread {
+-    canvases: FxHashMap<CanvasId, Canvas>,
++    /// Each canvas, with the id of the process that asked for it.
++    canvases: FxHashMap<CanvasId, (Canvas, u32)>,
+     next_canvas_id: CanvasId,
+     paint_api: CrossProcessPaintApi,
+ }
+@@ -75,11 +76,14 @@ impl CanvasPaintThread {
+                         }
+                         recv(create_receiver) -> msg => {
+                             match msg {
+-                                Ok(ConstellationCanvasMsg::Create { sender: creator, size, color_space }) => {
+-                                    if let Err(error) = creator.send(canvas_paint_thread.create_canvas(size, color_space)) {
++                                Ok(ConstellationCanvasMsg::Create { sender: creator, size, color_space, process_id }) => {
++                                    if let Err(error) = creator.send(canvas_paint_thread.create_canvas(size, color_space, process_id)) {
+                                         warn!("Create canvas response failed ({error})");
+                                     }
+                                 },
++                                Ok(ConstellationCanvasMsg::ClientProcessEnded(process_id)) => {
++                                    canvas_paint_thread.canvases.retain(|_, (_, owner)| *owner != process_id);
++                                },
+                                 Ok(ConstellationCanvasMsg::CollectMemoryReport(sender)) => {
+                                     canvas_paint_thread.collect_memory_reports(sender);
+                                 },
+@@ -106,12 +110,13 @@ impl CanvasPaintThread {
+         &mut self,
+         size: Size2D<u64>,
+         color_space: PixelColorSpace,
++        process_id: u32,
+     ) -> Option<CanvasId> {
+         let canvas_id = self.next_canvas_id;
+         self.next_canvas_id.0 += 1;
+ 
+         let canvas = Canvas::new(size, color_space, self.paint_api.clone())?;
+-        self.canvases.insert(canvas_id, canvas);
++        self.canvases.insert(canvas_id, (canvas, process_id));
+ 
+         Some(canvas_id)
+     }
+@@ -121,7 +126,7 @@ impl CanvasPaintThread {
+             let reports = self
+                 .canvases
+                 .iter()
+-                .flat_map(|(canvas_id, canvas)| canvas.collect_memory_report(*canvas_id, ops))
++                .flat_map(|(canvas_id, (canvas, _))| canvas.collect_memory_report(*canvas_id, ops))
+                 .collect();
+             sender.send(ProcessReports::new(reports));
+         });
+@@ -132,6 +137,20 @@ impl CanvasPaintThread {
+         fields(message = message.to_string())
+     )]
+     fn process_command(&mut self, message: CanvasCommand, canvas_id: CanvasId) {
++        // The last commands of a process can arrive after its canvases are gone.
++        if !self.canvases.contains_key(&canvas_id) {
++            match message {
++                // A frame may wait for this image.
++                CanvasCommand::SetImageKey(image_key) => self.paint_api.delete_image(image_key),
++                CanvasCommand::ProcessBatchMessages(messages) => {
++                    for message in messages {
++                        self.process_command(message, canvas_id);
++                    }
++                },
++                _ => {},
++            }
++            return;
++        }
+         match message {
+             CanvasCommand::Recreate(size) => self.canvas(canvas_id).recreate(size),
+             CanvasCommand::Destroy => {
+@@ -293,6 +312,9 @@ impl CanvasPaintThread {
+                 composition_options,
+                 transform,
+             ) => {
++                if !self.canvases.contains_key(&other_canvas_id) {
++                    return;
++                }
+                 let snapshot = self
+                     .canvas(canvas_id)
+                     .read_pixels(Some(source_rect.to_u32()));
+@@ -329,7 +351,11 @@ impl CanvasPaintThread {
+     }
+ 
+     fn canvas(&mut self, canvas_id: CanvasId) -> &mut Canvas {
+-        self.canvases.get_mut(&canvas_id).expect("Bogus canvas id")
++        &mut self
++            .canvases
++            .get_mut(&canvas_id)
++            .expect("Bogus canvas id")
++            .0
+     }
+ }
+ 
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e27b1862ec6e2e9a931b8af3cea141b0647f8a1d..73e53f0b4ee886f137b54ee7189934d25acb7d49 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -168,7 +168,7 @@ use servo_base::threadboost::{BoostAffinity, ThreadPriority};
+ use servo_bluetooth_traits::BluetoothRequest;
+ use servo_canvas::canvas_paint_thread::CanvasPaintThread;
+ use servo_canvas_traits::ConstellationCanvasMsg;
+-use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
++use servo_canvas_traits::canvas::{CanvasCommand, CanvasId, CanvasMsg};
+ use servo_config::{compat, opts, pref};
+ use servo_constellation_traits::{
+     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
+@@ -1756,7 +1756,8 @@ where
+                         },
+                         #[cfg(feature = "multiprocess")]
+                         SharedWorkerManagerHost::Process(process) => {
+-                            self.process_manager.reap(process)
++                            let process_id = self.process_manager.reap(process);
++                            self.drop_canvases_of_process(process_id);
+                         },
+                     }
+                 }
+@@ -2693,8 +2694,14 @@ where
+             ScriptToConstellationMessage::CreateCanvasPaintThread(
+                 size,
+                 color_space,
++                process_id,
+                 response_sender,
+-            ) => self.handle_create_canvas_paint_thread_msg(size, color_space, response_sender),
++            ) => self.handle_create_canvas_paint_thread_msg(
++                size,
++                color_space,
++                process_id,
++                response_sender,
++            ),
+             ScriptToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
+                 self.handle_log_entry(event_loop_id, thread_name, entry);
+             },
+@@ -5125,14 +5132,33 @@ where
+         }
+     }
+ 
++    /// Drop the canvases of a content process that is gone. One that crashed could not do that.
++    #[cfg(feature = "multiprocess")]
++    fn drop_canvases_of_process(&self, process_id: Option<u32>) {
++        let Some(process_id) = process_id else {
++            return;
++        };
++        #[cfg(feature = "webgl")]
++        if let Some(webgl_threads) = &self.webgl_threads {
++            webgl_threads.client_process_ended(process_id);
++        }
++        if let Some((canvas_sender, _)) = self.canvas.get() &&
++            let Err(error) =
++                canvas_sender.send(ConstellationCanvasMsg::ClientProcessEnded(process_id))
++        {
++            warn!("Could not drop the canvases of a process: {error}");
++        }
++    }
++
+     /// Clean up after a content process, which either exited after its last document or crashed.
+     #[cfg(feature = "multiprocess")]
+     #[servo_tracing::instrument(skip_all)]
+     fn handle_content_process_ended(&mut self, process_index: usize) {
+-        let content = self.process_manager.remove(process_index);
++        let (process_id, content) = self.process_manager.remove(process_index);
+         if self.shutting_down {
+             return;
+         }
++        self.drop_canvases_of_process(process_id);
+         match content {
+             ProcessContent::ScriptEventLoop(event_loop_id) => {
+                 // The constellation drops an event loop to make its process exit, so one that it
+@@ -8707,6 +8733,7 @@ where
+         &mut self,
+         size: UntypedSize2D<u64>,
+         color_space: PixelColorSpace,
++        process_id: u32,
+         response_sender: GenericSender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
+     ) {
+         let (canvas_data_sender, canvas_data_receiver) = unbounded();
+@@ -8718,6 +8745,7 @@ where
+             sender: canvas_data_sender,
+             size,
+             color_space,
++            process_id,
+         }) {
+             warn!("Create canvas paint thread failed ({})", e);
+             None
+@@ -8731,8 +8759,15 @@ where
+                 },
+             }
+         };
++        let canvas_id = response.as_ref().map(|(_, canvas_id)| *canvas_id);
+         if let Err(e) = response_sender.send(response) {
+             warn!("Create canvas paint thread response failed ({})", e);
++            // The process that asked is gone, and nothing else would drop this canvas.
++            if let Some(canvas_id) = canvas_id &&
++                let Err(e) = canvas_ipc_sender.send((canvas_id, CanvasCommand::Destroy))
++            {
++                warn!("Could not drop a canvas ({e})");
++            }
+         }
+     }
+ 
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index 1a7fcd1912cfc6686b5289f54a800c04e915a745..babd31e99140a946af40f6f5ccd9451785cb8810 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -114,18 +114,16 @@ impl ProcessManager {
+         receiver
+     }
+ 
+-    /// Forget a process that has ended or is about to, and return what it ran.
++    /// Forget a process that has ended or is about to, and return its id and what it ran.
+     #[servo_tracing::instrument(skip_all)]
+-    pub(crate) fn remove(&mut self, index: usize) -> ProcessContent {
++    pub(crate) fn remove(&mut self, index: usize) -> (Option<u32>, ProcessContent) {
+         let (process, _, content) = self.processes.swap_remove(index);
+-        self.reap(process);
+-        content
++        (self.reap(process), content)
+     }
+ 
+-    pub(crate) fn reap(&self, mut process: Process) {
+-        let Some(pid) = process.pid() else {
+-            return;
+-        };
++    /// Wait for a process to end, and return its id.
++    pub(crate) fn reap(&self, mut process: Process) -> Option<u32> {
++        let pid = process.pid()?;
+         debug!("Removing process pid={pid}");
+         // Unregister this process system memory profiler
+         self.mem_profiler_chan
+@@ -143,5 +141,6 @@ impl ProcessManager {
+             }
+         }
+         process.wait();
++        Some(pid)
+     }
+ }
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index b61c148fd20cb9b6a1d68b81d09b228bf09585a1..055e4574da8efc40f2897199d3899be01b4d0c5a 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -346,6 +346,7 @@ impl CanvasState {
+             .send(ScriptToConstellationMessage::CreateCanvasPaintThread(
+                 size,
+                 color_space.convert(),
++                std::process::id(),
+                 sender,
+             ))
+             .unwrap();
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 451466f85525f5abf06d05345aeae560efe8b4e0..7afa8f1f330d1632c1a4e8da7043cfaa0d7ed172 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -331,6 +331,7 @@ impl WebGLRenderingContext {
+                 webgl_version,
+                 size,
+                 attrs,
++                std::process::id(),
+                 sender,
+             ))
+             .unwrap();
+diff --git a/components/shared/canvas/lib.rs b/components/shared/canvas/lib.rs
+index 50ec364fe8ee74c9d7284b135169cfe8c82a12e7..439c6748b8578bbaf53ad2c53d1d143905638739 100644
+--- a/components/shared/canvas/lib.rs
++++ b/components/shared/canvas/lib.rs
+@@ -22,7 +22,11 @@ pub enum ConstellationCanvasMsg {
+         sender: Sender<Option<CanvasId>>,
+         size: Size2D<u64>,
+         color_space: PixelColorSpace,
++        /// The id of the process that asks for the canvas.
++        process_id: u32,
+     },
++    /// Drops the canvases of a content process that is gone.
++    ClientProcessEnded(u32),
+     CollectMemoryReport(ReportsChan),
+     Exit(Sender<()>),
+ }
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index 76b4bf5f29a61d2571d097912fef32d682a8c179..c2985bc07ffa420809e4fc1cec34f41828503205 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -90,6 +90,13 @@ impl WebGLThreads {
+         }
+     }
+ 
++    /// Sends a message to drop the contexts of a content process that is gone.
++    pub fn client_process_ended(&self, process_id: u32) {
++        if let Err(error) = self.0.send(WebGLMsg::ClientProcessEnded(process_id)) {
++            warn!("Could not drop the WebGL contexts of a process: {error}");
++        }
++    }
++
+     /// Sends a message to remove the resources for a `Painter` with the given [`PainterId`].
+     /// Returns `true` if clearing resources was successful and `false` otherwise.
+     pub fn clear_painter_resources(&self, painter_id: PainterId) -> bool {
+@@ -120,8 +127,12 @@ pub enum WebGLMsg {
+         WebGLVersion,
+         Size2D<u32>,
+         GLContextAttributes,
++        /// The id of the process that asks for the context.
++        u32,
+         GenericSender<Result<WebGLCreateContextResult, String>>,
+     ),
++    /// Drops the contexts of a content process that is gone.
++    ClientProcessEnded(u32),
+     /// Set an [`ImageKey`] on a `WebGLContext`.
+     SetImageKey(WebGLContextId, ImageKey),
+     /// Resizes a WebGLContext.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index c82012f99549332bc0f8f8c003a902aa249f5db7..0967bbe5b7db4d317b74ecf2311cc8215cb31974 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1351,6 +1351,8 @@ pub enum ScriptToConstellationMessage {
+     CreateCanvasPaintThread(
+         UntypedSize2D<u64>,
+         PixelColorSpace,
++        /// The id of the process that asks for the canvas.
++        u32,
+         GenericSender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
+     ),
+     /// Notifies the constellation that this pipeline is requesting focus.
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index c85a8f274d8457fee777e10b2e79c9c144474b7a..c663fcec69457a0c99e4f42bc37da6955b78e5cd 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -84,6 +84,8 @@ pub(crate) struct GLContextData {
+     device: Rc<Device>,
+     state: GLState,
+     attributes: GLContextAttributes,
++    /// The id of the process that asked for the context.
++    process_id: u32,
+     /// The context should be removed, but the [`WebGLThread`] is currently waiting on
+     /// WebRender to finish rendering to the context in order to delete it.
+     marked_for_deletion: bool,
+@@ -713,8 +715,16 @@ impl WebGLThread {
+     fn handle_msg(&mut self, msg: WebGLMsg, webgl_chan: &WebGLChan) -> bool {
+         trace!("processing {:?}", msg);
+         match msg {
+-            WebGLMsg::CreateContext(painter_id, version, size, attributes, result_sender) => {
+-                let result = self.create_webgl_context(painter_id, version, size, attributes);
++            WebGLMsg::CreateContext(
++                painter_id,
++                version,
++                size,
++                attributes,
++                process_id,
++                result_sender,
++            ) => {
++                let result =
++                    self.create_webgl_context(painter_id, version, size, attributes, process_id);
+ 
+                 let _ = result_sender.send(result.map(|(id, limits, size)| {
+                     let data = self
+@@ -740,6 +750,17 @@ impl WebGLThread {
+                     }
+                 }));
+             },
++            WebGLMsg::ClientProcessEnded(process_id) => {
++                let context_ids: Vec<WebGLContextId> = self
++                    .contexts
++                    .iter()
++                    .filter(|(_, data)| data.process_id == process_id)
++                    .map(|(id, _)| *id)
++                    .collect();
++                for id in context_ids {
++                    self.remove_webgl_context(id);
++                }
++            },
+             WebGLMsg::SetImageKey(ctx_id, image_key) => {
+                 self.handle_set_image_key(ctx_id, image_key);
+             },
+@@ -891,6 +912,7 @@ impl WebGLThread {
+         webgl_version: WebGLVersion,
+         requested_size: Size2D<u32>,
+         attributes: GLContextAttributes,
++        process_id: u32,
+     ) -> Result<(WebGLContextId, webgl::GLLimits, Size2D<u32>), String> {
+         debug!(
+             "WebGLThread::create_webgl_context({:?}, {:?}, {:?})",
+@@ -1112,6 +1134,7 @@ impl WebGLThread {
+                 gl,
+                 state,
+                 attributes,
++                process_id,
+                 marked_for_deletion: false,
+             },
+         );

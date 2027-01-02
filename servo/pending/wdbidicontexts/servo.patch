@@ -1,0 +1,1897 @@
+Subject: [PATCH] servo: Connect WebDriver BiDi context commands to document lifecycle events
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 92b2830b4403f80d798c129b1bba06cb6c48d0da..7a4d9fa632a4f755d812c0a3a4c1a659d6b60cf6 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -118,8 +118,8 @@ use embedder_traits::{
+     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
+     MediaCaptureState, MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState,
+     MouseButtonAction, MouseButtonEvent, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId,
+-    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverBrowsingContext, WebDriverCommandMsg,
+-    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
++    ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverBiDiEvent, WebDriverBrowsingContext,
++    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+ };
+ use euclid::default::Size2D as UntypedSize2D;
+ use fonts::SystemFontServiceProxy;
+@@ -637,6 +637,13 @@ pub struct Constellation<STF, SWF> {
+     /// The top-level browsing contexts with a navigation in progress, as last reported to
+     /// WebDriver.
+     webdriver_navigating_webviews: FxHashMap<WebViewId, WebDriverLoadStatus>,
++    webdriver_bidi: Option<GenericCallback<(WebDriverBiDiEvent, WebDriverBrowsingContext)>>,
++    /// Creation identity for WebDriver. This must never grant DOM access to a
++    /// noopener window, or change when the script-visible opener is cleared.
++    webdriver_original_openers: FxHashMap<WebViewId, WebViewId>,
++    /// The shell loads about:blank as a regular document when opening a tab.
++    /// Track just that pipeline so an explicit later about:blank still reports.
++    webdriver_initial_blank: FxHashSet<PipelineId>,
+ 
+     /// Are we shutting down?
+     shutting_down: bool,
+@@ -954,6 +961,9 @@ where
+                     media_device_ids: Default::default(),
+                     webdriver_load_status_senders: Default::default(),
+                     webdriver_navigating_webviews: Default::default(),
++                    webdriver_bidi: None,
++                    webdriver_original_openers: Default::default(),
++                    webdriver_initial_blank: Default::default(),
+                     #[cfg(feature = "webgpu")]
+                     webrender_wgpu,
+                     shutting_down: false,
+@@ -1604,6 +1614,7 @@ where
+         is_private: bool,
+         inherited_secure_context: Option<bool>,
+         inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
++        has_planned_navigation: bool,
+     ) {
+         debug!("{browsing_context_id}: Creating new browsing context");
+         let Some(webview) = self.webviews.get_mut(&webview_id) else {
+@@ -1640,6 +1651,15 @@ where
+         {
+             parent.add_child(browsing_context_id);
+         }
++        if let Some(sender) = &self.webdriver_bidi &&
++            let Some(mut context) = self.webdriver_context(pipeline_id)
++        {
++            if context.url == "about:blank" {
++                self.webdriver_initial_blank.insert(pipeline_id);
++            }
++            context.has_planned_navigation = has_planned_navigation;
++            let _ = sender.send((WebDriverBiDiEvent::Created, context));
++        }
+     }
+ 
+     /// Handles loading pages, navigation, and granting access to `Paint`.
+@@ -2292,11 +2312,11 @@ where
+             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load_info) => {
+                 self.handle_script_loaded_url_in_iframe_msg(load_info);
+             },
+-            ScriptToConstellationMessage::ScriptNewIFrame(load_info) => {
+-                self.handle_script_new_iframe(load_info);
++            ScriptToConstellationMessage::ScriptNewIFrame(load_info, planned) => {
++                self.handle_script_new_iframe(load_info, planned);
+             },
+-            ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info) => {
+-                self.handle_script_new_auxiliary(load_info);
++            ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info, planned) => {
++                self.handle_script_new_auxiliary(load_info, planned);
+             },
+             ScriptToConstellationMessage::SetIsPopup => {
+                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
+@@ -2611,6 +2631,24 @@ where
+                     self.set_webview_load_status(webview_id, LoadStatus::HeadParsed);
+                 }
+             },
++            ScriptToConstellationMessage::WebDriverHistoryChange(url, fragment) => {
++                if let Some(sender) = &self.webdriver_bidi &&
++                    let Some(mut context) = self.webdriver_context(source_pipeline_id)
++                {
++                    context.url = url;
++                    let kind = fragment.map_or(
++                        WebDriverBiDiEvent::HistoryUpdated,
++                        WebDriverBiDiEvent::Fragment,
++                    );
++                    let _ = sender.send((kind, context));
++                }
++            },
++            ScriptToConstellationMessage::WebDriverDocumentOpened => {
++                self.webdriver_initial_blank.remove(&source_pipeline_id);
++            },
++            ScriptToConstellationMessage::WebDriverDomContentLoaded => {
++                self.send_bidi_event(WebDriverBiDiEvent::Interactive, source_pipeline_id);
++            },
+             ScriptToConstellationMessage::TopLevelDocumentInteractive => {
+                 // The previous document can finish parsing while its replacement is pending.
+                 // Ignore its own unfinished resources, but not a pending navigation or traversal.
+@@ -5049,6 +5087,7 @@ where
+         }
+         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
+ 
++        self.webdriver_initial_blank.remove(&pipeline_id);
+         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
+             return;
+         };
+@@ -5901,6 +5940,7 @@ where
+             name,
+         );
+ 
++        self.send_bidi_event(WebDriverBiDiEvent::Started, new_pipeline_id);
+         let Some(webview) = self.webviews.get_mut(&webview_id) else {
+             warn!("Could not find WebView for script-loaded iframe: ({webview_id:?})");
+             return;
+@@ -5927,7 +5967,11 @@ where
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+-    fn handle_script_new_iframe(&mut self, load_info: IFrameLoadInfoWithData) {
++    fn handle_script_new_iframe(
++        &mut self,
++        load_info: IFrameLoadInfoWithData,
++        has_planned_navigation: bool,
++    ) {
+         let IFrameLoadInfo {
+             parent_pipeline_id,
+             new_pipeline_id,
+@@ -5998,6 +6042,7 @@ where
+             is_private,
+             is_parent_secure,
+             parent_upgrade_insecure_navigations_set,
++            has_planned_navigation,
+         );
+ 
+         // The initial `about:blank` document is active without a navigation, so nothing else
+@@ -6006,7 +6051,11 @@ where
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+-    fn handle_script_new_auxiliary(&mut self, load_info: AuxiliaryWebViewCreationRequest) {
++    fn handle_script_new_auxiliary(
++        &mut self,
++        load_info: AuxiliaryWebViewCreationRequest,
++        has_planned_navigation: bool,
++    ) {
+         let AuxiliaryWebViewCreationRequest {
+             load_data,
+             opener_webview_id,
+@@ -6122,6 +6171,8 @@ where
+         // we want to set the session history entry directly instead of adding
+         // a pending operation.
+         self.webviews.insert(new_webview_id, new_webview);
++        self.webdriver_original_openers
++            .insert(new_webview_id, opener_webview_id);
+         self.new_browsing_context(
+             new_browsing_context_id,
+             new_webview_id,
+@@ -6131,6 +6182,7 @@ where
+             is_opener_private,
+             is_opener_secure,
+             opener_upgrade_insecure_navigations_set,
++            has_planned_navigation,
+         );
+         if !noopener &&
+             source_sandboxing_flags
+@@ -6688,6 +6740,7 @@ where
+                     window_name,
+                 );
+ 
++                self.send_bidi_event(WebDriverBiDiEvent::Started, new_pipeline_id);
+                 let Some(webview) = self.webviews.get_mut(&webview_id) else {
+                     warn!("Could not find WebView for URL load: ({webview_id:?})");
+                     return Some(new_pipeline_id);
+@@ -6738,6 +6791,9 @@ where
+             return;
+         };
+ 
++        // A response without a document, including a 204 or 205, cannot commit.
++        // Retain the previous document and report the failed pipeline's own ID.
++        self.send_bidi_event(WebDriverBiDiEvent::Failed, new_pipeline_id);
+         let is_top_level = change.browsing_context_id == BrowsingContextId::from(webview_id);
+         if !is_top_level {
+             // A response without a document (204 or 205) will never send LoadFinished.
+@@ -6858,6 +6914,14 @@ where
+                 pipeline.completely_loaded = true;
+             }
+         }
++        if !self.webdriver_initial_blank.remove(&pipeline_id) && !initial_about_blank {
++            let event = if aborted {
++                WebDriverBiDiEvent::Aborted
++            } else {
++                WebDriverBiDiEvent::Loaded
++            };
++            self.send_bidi_event(event, pipeline_id);
++        }
+         let is_top_level_pipeline = self.is_top_level_pipeline_in_webview(webview_id, pipeline_id);
+         if is_top_level_pipeline {
+             self.finish_webview_navigation_if_idle(webview_id, aborted);
+@@ -8084,6 +8148,7 @@ where
+             },
+         };
+ 
++        self.webdriver_before_document_change(browsing_context_id, new_pipeline_id);
+         let (old_pipeline_id, parent_pipeline_id, webview_id) =
+             match self.browsing_contexts.get_mut(&browsing_context_id) {
+                 Some(browsing_context) => {
+@@ -8156,6 +8221,18 @@ where
+             self.get_activity(new_pipeline_id),
+             Some(HistoryReactivation { previous, state }),
+         );
++        if self.webdriver_bidi.is_some() &&
++            old_pipeline_id != new_pipeline_id &&
++            self.get_activity(new_pipeline_id) == DocumentActivity::FullyActive
++        {
++            // Traversal can restore a cached document without re-creating its frames.
++            for child in self
++                .fully_active_descendant_browsing_contexts_iter(browsing_context_id)
++                .skip(1)
++            {
++                self.send_bidi_event(WebDriverBiDiEvent::Created, child.pipeline_id);
++            }
++        }
+         if !keep_old_document {
+             self.handle_discard_document(webview_id, old_pipeline_id);
+         }
+@@ -8743,6 +8820,82 @@ where
+         }
+     }
+ 
++    fn webdriver_context(&self, pipeline_id: PipelineId) -> Option<WebDriverBrowsingContext> {
++        let pipeline = self.pipelines.get(&pipeline_id)?;
++        let context = self.browsing_contexts.get(&pipeline.browsing_context_id)?;
++        let webview = self.webviews.get(&context.webview_id)?;
++        let parent = context
++            .parent_pipeline_id
++            .and_then(|id| self.pipelines.get(&id))
++            .map(|parent| parent.browsing_context_id);
++        Some(WebDriverBrowsingContext {
++            id: context.id,
++            pipeline_id,
++            webview_id: context.webview_id,
++            parent,
++            opener: if context.is_top_level() {
++                self.webdriver_original_openers
++                    .get(&context.webview_id)
++                    .copied()
++            } else {
++                None
++            },
++            url: pipeline.url.to_string(),
++            has_planned_navigation: webview
++                .pending_changes
++                .iter()
++                .any(|change| change.browsing_context_id == context.id),
++        })
++    }
++
++    /// <https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextDestroyed>
++    /// Take the snapshot while parent links and the active document are still available.
++    /// A discarded subtree raises a single event, even if it contains further frames.
++    fn webdriver_context_destroyed(&self, id: BrowsingContextId) {
++        let Some(sender) = &self.webdriver_bidi else {
++            return;
++        };
++        let mut tree = self.fully_active_descendant_browsing_contexts_iter(id);
++        let Some(root) = tree.next() else { return };
++        if self.get_activity(root.pipeline_id) != DocumentActivity::FullyActive {
++            return;
++        }
++        if let Some(context) = self.webdriver_context(root.pipeline_id) {
++            let children = tree
++                .filter_map(|child| self.webdriver_context(child.pipeline_id))
++                .collect();
++            let _ = sender.send((WebDriverBiDiEvent::Destroyed(children), context));
++        }
++    }
++
++    /// Replacing a document retires its immediate child trees from getTree even
++    /// if the old document stays alive in session history. Do this before changing
++    /// the active entry, independently of when the old pipelines are released.
++    fn webdriver_before_document_change(&self, id: BrowsingContextId, next: PipelineId) {
++        if self.webdriver_bidi.is_some() &&
++            let Some(ctx) = self.browsing_contexts.get(&id) &&
++            ctx.pipeline_id != next &&
++            let Some(document) = self.pipelines.get(&ctx.pipeline_id)
++        {
++            for &child in &document.children {
++                self.webdriver_context_destroyed(child);
++            }
++        }
++    }
++
++    fn send_bidi_event(&self, kind: WebDriverBiDiEvent, pipeline_id: PipelineId) {
++        if self.webdriver_initial_blank.contains(&pipeline_id) &&
++            kind == WebDriverBiDiEvent::Interactive
++        {
++            return;
++        }
++        if let Some(sender) = &self.webdriver_bidi &&
++            let Some(context) = self.webdriver_context(pipeline_id)
++        {
++            let _ = sender.send((kind, context));
++        }
++    }
++
+     /// Report a navigation status to the WebDriver server for `webview_id`, if registered.
+     fn send_webdriver_load_status(&mut self, webview_id: WebViewId, status: WebDriverLoadStatus) {
+         match status {
+@@ -8807,35 +8960,58 @@ where
+                     response_sender,
+                 ));
+             },
++            WebDriverCommandMsg::ObserveBiDi(sender) => {
++                self.webdriver_initial_blank.clear();
++                self.webdriver_bidi = sender;
++            },
++            WebDriverCommandMsg::BiDiNavigate(id, expected, url, reply) => {
++                let Some(context) = self
++                    .browsing_contexts
++                    .get(&id)
++                    .filter(|c| self.webdriver_bidi.is_some() && c.pipeline_id == expected)
++                else {
++                    let _ = reply.send(Err(()));
++                    return;
++                };
++                let Some(document) = self.pipelines.get(&expected) else {
++                    let _ = reply.send(Err(()));
++                    return;
++                };
++                // Recheck the target at the point of use after beforeunload.
++                // Navigating the same address replaces the history entry but
++                // creates a fresh document. Fragment changes stay in script.
++                let view = context.webview_id;
++                let initial = document.url.as_str() == "about:blank" &&
++                    self.webviews
++                        .get(&view)
++                        .is_some_and(|v| v.session_history.history_length() == 1);
++                let url = ServoUrl::from_url(url);
++                let behavior = if initial || document.url == url {
++                    NavigationHistoryBehavior::Replace
++                } else if context.parent_pipeline_id.is_some() {
++                    NavigationHistoryBehavior::Auto
++                } else {
++                    NavigationHistoryBehavior::Push
++                };
++                let started = self.load_url(
++                    view,
++                    expected,
++                    LoadData::new_for_new_unrelated_webview(url),
++                    behavior,
++                    TargetSnapshotParams::default(),
++                );
++                // A child starts in its parent's script thread. A top-level
++                // navigation instead gives us the exact pipeline to await.
++                let _ = reply.send(Ok(started));
++            },
+             WebDriverCommandMsg::GetBrowsingContexts(webviews, sender) => {
+                 let mut contexts = Vec::new();
+                 for webview_id in webviews {
+-                    let Some(webview) = self.webviews.get(&webview_id) else {
+-                        continue;
+-                    };
+-                    for context in self.fully_active_browsing_contexts_iter(webview_id) {
+-                        let Some(pipeline) = self.pipelines.get(&context.pipeline_id) else {
+-                            continue;
+-                        };
+-                        let parent = context
+-                            .parent_pipeline_id
+-                            .and_then(|id| self.pipelines.get(&id))
+-                            .map(|parent| parent.browsing_context_id);
+-                        let opener = pipeline
+-                            .opener
+-                            .and_then(|id| self.browsing_contexts.get(&id))
+-                            .map(|opener| opener.webview_id);
+-                        contexts.push(WebDriverBrowsingContext {
+-                            id: context.id,
+-                            webview_id,
+-                            parent,
+-                            opener,
+-                            url: pipeline.url.to_string(),
+-                            has_planned_navigation: webview
+-                                .pending_changes
+-                                .iter()
+-                                .any(|change| change.browsing_context_id == context.id),
+-                        });
++                    if self.webviews.contains_key(&webview_id) {
++                        contexts.extend(
++                            self.fully_active_browsing_contexts_iter(webview_id)
++                                .filter_map(|ctx| self.webdriver_context(ctx.pipeline_id)),
++                        );
+                     }
+                 }
+                 let _ = sender.send(contexts);
+@@ -8883,6 +9059,7 @@ where
+             },
+             WebDriverCommandMsg::CloseWebView(..) |
+             WebDriverCommandMsg::NewWindow(..) |
++            WebDriverCommandMsg::BiDiActivate(..) |
+             WebDriverCommandMsg::SelectWebViewForInteraction(..) |
+             WebDriverCommandMsg::IsWebViewOpen(..) |
+             WebDriverCommandMsg::GetWindowRect(..) |
+@@ -9073,6 +9250,7 @@ where
+             webview.focused_browsing_context_id = change.browsing_context_id;
+         }
+ 
++        self.webdriver_before_document_change(change.browsing_context_id, change.new_pipeline_id);
+         let (old_pipeline_id, webview_id) =
+             match self.browsing_contexts.get_mut(&change.browsing_context_id) {
+                 Some(browsing_context) => {
+@@ -9139,6 +9317,7 @@ where
+                     new_context_info.is_private,
+                     new_context_info.inherited_secure_context,
+                     new_context_info.upgrade_insecure_navigations_set,
++                    false,
+                 );
+                 self.update_activity(change.new_pipeline_id);
+             },
+@@ -9188,6 +9367,9 @@ where
+             self.trim_history(webview_id);
+         }
+ 
++        if old_pipeline_id.is_some() {
++            self.send_bidi_event(WebDriverBiDiEvent::Committed, change.new_pipeline_id);
++        }
+         self.notify_focus_state(change.new_pipeline_id);
+ 
+         self.notify_history_changed(change.webview_id);
+@@ -9641,8 +9823,23 @@ where
+         webview_id: WebViewId,
+         browsing_context_id: BrowsingContextId,
+     ) -> Option<BrowsingContext> {
+-        debug!("{}: Closing", browsing_context_id);
++        if let Some(ctx) = self.browsing_contexts.get(&browsing_context_id) {
++            self.webdriver_context_destroyed(browsing_context_id);
++            if ctx.is_top_level() {
++                self.webdriver_original_openers.remove(&webview_id);
++            }
++        }
++        self.discard_browsing_context_subtree(webview_id, browsing_context_id)
++    }
+ 
++    // The initiating close or navigation already reported the disappearing tree.
++    // Recursing through physical pipeline teardown must not publish it again.
++    fn discard_browsing_context_subtree(
++        &mut self,
++        webview_id: WebViewId,
++        browsing_context_id: BrowsingContextId,
++    ) -> Option<BrowsingContext> {
++        debug!("{}: Closing", browsing_context_id);
+         self.close_browsing_context_children(
+             webview_id,
+             browsing_context_id,
+@@ -9899,7 +10096,7 @@ where
+ 
+         // Remove any child browsing contexts
+         for child_browsing_context in &browsing_contexts_to_close {
+-            self.close_browsing_context(webview_id, *child_browsing_context);
++            self.discard_browsing_context_subtree(webview_id, *child_browsing_context);
+         }
+ 
+         // Note, we don't remove the pipeline now, we wait for the message to come back from
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 48b5cfa45268ba0d484c79f6a86011fa2ecce51a..69b2644313bb252cb7aea9b0eae573f1c30e0223 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -223,6 +223,9 @@ mod from_script {
+                 Self::ActivateDocument { .. } => target!("ActivateDocument"),
+                 Self::TopLevelHeadParsed => target!("TopLevelHeadParsed"),
+                 Self::TopLevelDocumentInteractive => target!("TopLevelDocumentInteractive"),
++                Self::WebDriverDocumentOpened => target!("WebDriverDocumentOpened"),
++                Self::WebDriverHistoryChange(..) => target!("WebDriverHistoryChange"),
++                Self::WebDriverDomContentLoaded => target!("WebDriverDomContentLoaded"),
+                 Self::NavigatedServiceWorkerClient(..) => target!("NavigatedServiceWorkerClient"),
+                 Self::UpdateWorkerClient(..) => target!("UpdateWorkerClient"),
+                 Self::SetFinalUrl(..) => target!("SetFinalUrl"),
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d52a85b649c9fffba4f4019767aaa7e22540d67a..0e56083d86a4960cd5d5c0b0fa53c5b1cf75411e 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5206,6 +5206,9 @@ impl Document {
+                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
+                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
+                 document.set_target_element_from_url(cx);
++                if document.has_browsing_context() && ScriptThread::webdriver_active() {
++                    document.window.send_to_constellation(ScriptToConstellationMessage::WebDriverDomContentLoaded);
++                }
+                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
+                 // Step 6.3. Set the Document's load timing info's DOM content loaded event end time to
+                 // the current high resolution time given the Document's relevant global object.
+@@ -11319,6 +11322,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             // Step 12.3. Run the URL and history update steps with document and newURL.
+             // TODO: https://github.com/servo/servo/issues/21939
+             self.change_url(cx, new_url);
++            if ScriptThread::webdriver_active() {
++                self.window.send_to_constellation(
++                    ScriptToConstellationMessage::WebDriverHistoryChange(
++                        self.url().into_string(),
++                        None,
++                    ),
++                );
++            }
+         }
+ 
+         // Step 13. Set document's is initial about:blank to false.
+@@ -11327,6 +11338,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+                 .send_to_constellation(ScriptToConstellationMessage::ClearIsInitialAboutBlank);
+         }
+ 
++        // Script reopens this pipeline for a new document stream. Its later
++        // readiness events are no longer part of the synthetic initial load.
++        if self.has_browsing_context() && ScriptThread::webdriver_active() {
++            self.window()
++                .send_to_constellation(ScriptToConstellationMessage::WebDriverDocumentOpened);
++        }
++
+         // Step 14. If document's iframe load in progress flag is set, then set document's mute
+         // iframe load flag.
+         if self.iframe_load_in_progress.get() {
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index f6dd0f58cea5498a5730a5ba0b7f09222143de7d..6296a73f465a9a32bfcc84ea909dd92568a4ec98 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -4733,6 +4733,7 @@ impl DocumentEventHandler {
+             &browsing_context,
+             &DOMString::from_static("_blank"),
+             true, /* noopener */
++            !url.matches_about_blank(),
+         );
+         let Some(browsing_context) = browsing_context else {
+             return;
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index aa6f9a002c90fcc34dab167b30711b84c95b50fd..7603bfae081f8f58afe00ddca9dc779e533998e9 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -1269,10 +1269,36 @@ impl HTMLElement {
+             old_pipeline_id: None,
+             viewport_details,
+         };
++        // Report navigation intent with the initial about:blank document. The
++        // followup navigation can be deferred by lazy loading or queued in script.
++        let element = self.upcast::<Element>();
++        let has_planned_navigation = if self.is::<HTMLIFrameElement>() &&
++            element.has_attribute(&local_name!("srcdoc"))
++        {
++            true
++        } else {
++            let attribute = if self.is::<HTMLObjectElement>() {
++                local_name!("data")
++            } else {
++                local_name!("src")
++            };
++            element
++                .get_attribute_string_value(&attribute)
++                .filter(|src| !src.is_empty())
++                .and_then(|src| self.owner_document().encoding_parse_a_url(&src).ok())
++                .is_some_and(|url| {
++                    !url.matches_about_blank() &&
++                        !(url.as_str() == "about:" && compat!(compat_empty_about_url_enabled)) &&
++                        !self.is_embedded_in_document_at(&url)
++                })
++        };
+         window
+             .as_global_scope()
+             .script_to_constellation_chan()
+-            .send(ScriptToConstellationMessage::ScriptNewIFrame(load_info))
++            .send(ScriptToConstellationMessage::ScriptNewIFrame(
++                load_info,
++                has_planned_navigation,
++            ))
+             .unwrap();
+ 
+         // Step 3. Let browsingContext and document be the result of creating a new browsing context
+diff --git a/components/script/dom/html/form_controls/htmlformelement.rs b/components/script/dom/html/form_controls/htmlformelement.rs
+index 13246db21cd48aac15256d47fce6f56f5c8fe411..988db717289c4202192d217325ab26e3c85ce8b7 100644
+--- a/components/script/dom/html/form_controls/htmlformelement.rs
++++ b/components/script/dom/html/form_controls/htmlformelement.rs
+@@ -1028,7 +1028,13 @@ impl HTMLFormElement {
+         // for choosing a navigable given target, form's node navigable, and noopener.
+         let Some(chosen) = doc.browsing_context().and_then(|source| {
+             source
+-                .choose_a_navigable(cx, &source, &target.unwrap_or_default(), noopener)
++                .choose_a_navigable(
++                    cx,
++                    &source,
++                    &target.unwrap_or_default(),
++                    noopener,
++                    !action_components.matches_about_blank(),
++                )
+                 .0
+         }) else {
+             // Step 23. If targetNavigable is null, then return.
+diff --git a/components/script/dom/html/links/relations.rs b/components/script/dom/html/links/relations.rs
+index 2aea82bd08526e6743e64e2174d05e32070b7316..f80cfc823eacdf85507e04281659d2e2b0bd6742 100644
+--- a/components/script/dom/html/links/relations.rs
++++ b/components/script/dom/html/links/relations.rs
+@@ -460,7 +460,7 @@ pub(crate) fn follow_hyperlink(
+     let (maybe_chosen, history_handling) = match target_attribute_value {
+         Some(name) => {
+             let (maybe_chosen, window_open_type) =
+-                source.choose_a_navigable(cx, &source, &name, noopener);
++                source.choose_a_navigable(cx, &source, &name, noopener, !url.matches_about_blank());
+             let history_handling = if window_open_type != WindowOpenType::ExistingOrNone {
+                 NavigationHistoryBehavior::Replace
+             } else {
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 3d9c03154dbf8883c0bd3bfe8ec0bdec5419b2f4..e496ce5e22ded470adcac10f0b39f440f367e8e8 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -342,6 +342,7 @@ impl History {
+         let document = self.window.Document();
+         let old_url = document.url();
+         document.change_url(cx, url.clone());
++        self.notify_webdriver_history(&url, false);
+         document.visit_own_url(cx.no_gc());
+         // A traversal restores the scroll position. It never looks for text.
+         document.clear_text_directives();
+@@ -478,9 +479,19 @@ impl History {
+             return false;
+         }
+         self.commit_navigation(cx, url, replace);
++        self.notify_webdriver_history(url, true);
+         true
+     }
+ 
++    fn notify_webdriver_history(&self, url: &ServoUrl, fragment: bool) {
++        if crate::event_loop::script_thread::ScriptThread::webdriver_active() {
++            let id = fragment.then(|| uuid::Uuid::new_v4().to_string());
++            self.window.send_to_constellation(
++                ScriptToConstellationMessage::WebDriverHistoryChange(url.as_str().into(), id),
++            );
++        }
++    }
++
+     /// Initial about:blank URL updates and intercepted navigations do not
+     /// run the normal fragment scrolling, popstate or hashchange steps.
+     pub(crate) fn commit_navigation(&self, cx: &mut JSContext, url: &ServoUrl, replace: bool) {
+@@ -681,6 +692,7 @@ impl History {
+ 
+         // Step 10
+         document.change_url(cx, new_url.clone());
++        self.notify_webdriver_history(&new_url, false);
+         document.visit_own_url(cx.no_gc());
+ 
+         // Step 11
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index 542a91fee3831c7ea82ac3dccd6139ccb00451da..3033ff1a7eee9c4e18010a84dc1e1dca35dca7c4 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -351,6 +351,7 @@ impl WindowProxy {
+         name: DOMString,
+         document: &Document,
+         sandboxing_flag_set: SandboxingFlagSet,
++        has_planned_navigation: bool,
+     ) -> Option<DomRoot<WindowProxy>> {
+         // A document that is unloaded for one in another browsing context group can still run script.
+         if self.discarded.get() {
+@@ -386,7 +387,8 @@ impl WindowProxy {
+             source_sandboxing_flags: document.active_sandboxing_flag_set(),
+             response_sender,
+         };
+-        let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
++        let constellation_msg =
++            ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info, has_planned_navigation);
+         window.send_to_constellation(constellation_msg);
+ 
+         let response = response_receiver.recv().unwrap()?;
+@@ -711,6 +713,9 @@ impl WindowProxy {
+             &source_browsing_context,
+             &non_empty_target,
+             noopener,
++            url_record
++                .as_ref()
++                .is_some_and(|url| !url.matches_about_blank()),
+         ) {
+             (Some(chosen), window_type) => (chosen, window_type),
+             // Step 14. If targetNavigable is null, then return null.
+@@ -934,6 +939,7 @@ impl WindowProxy {
+         current_navigable: &WindowProxy,
+         name: &DOMString,
+         noopener: bool,
++        has_planned_navigation: bool,
+     ) -> (Option<DomRoot<WindowProxy>>, WindowOpenType) {
+         // Step 3. Let sandboxingFlagSet be currentNavigable's active document's active
+         // sandboxing flag set.
+@@ -1069,6 +1075,7 @@ impl WindowProxy {
+                 target_name,
+                 &current_document,
+                 sandboxing_flag_set,
++                has_planned_navigation,
+             )
+         } else {
+             // Substep 8. Otherwise:
+@@ -1081,6 +1088,7 @@ impl WindowProxy {
+                 target_name,
+                 &current_document,
+                 sandboxing_flag_set,
++                has_planned_navigation,
+             )
+ 
+             // Substep 8.2. If sandboxingFlagSet's sandboxed navigation browsing context flag is set,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index fe8844f90207116adf17e974a354521933b4eca0..9e71c3ff0f99843986c438fe32dee13be4e2f67a 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3116,6 +3116,57 @@ impl ScriptThread {
+     ) {
+         let documents = self.documents.borrow();
+         match msg {
++            WebDriverScriptCommand::BiDiCheckUnload(expected, reply) => {
++                let window = documents
++                    .find_window(pipeline_id)
++                    .filter(|_| pipeline_id == expected);
++                drop(documents);
++                let Some(window) = window.filter(|w| w.Document().is_fully_active()) else {
++                    reply.send_or_ignore(false);
++                    return;
++                };
++                let mut realm = enter_auto_realm(cx, window.as_global_scope());
++                let allowed = window
++                    .Document()
++                    .check_if_unloading_is_cancelled(&mut realm.current_realm());
++                reply.send_or_ignore(allowed);
++            },
++            WebDriverScriptCommand::BiDiDocumentNavigation(expected, url, reply) => {
++                let window = documents
++                    .find_window(pipeline_id)
++                    .filter(|_| pipeline_id == expected);
++                drop(documents);
++                let Some(window) = window.filter(|w| w.Document().is_fully_active()) else {
++                    reply.send_or_ignore(false);
++                    return;
++                };
++                if let Some(url) = url {
++                    let url = ServoUrl::from_url(url);
++                    // The original context may have navigated after lookup.
++                    // Recheck the same-document condition at the point of use.
++                    if url.fragment().is_none() ||
++                        !url.is_equal_excluding_fragments(&window.Document().url())
++                    {
++                        reply.send_or_ignore(false);
++                        return;
++                    }
++                    let mut realm = enter_auto_realm(cx, window.as_global_scope());
++                    let cx = &mut realm.current_realm();
++                    let load = window.load_data_for_document(url.clone(), pipeline_id);
++                    crate::navigation::navigate(
++                        cx,
++                        &window,
++                        NavigationHistoryBehavior::Auto,
++                        false,
++                        load,
++                    );
++                    reply
++                        .send_or_ignore(window.Document().url().is_equal_excluding_fragments(&url));
++                } else {
++                    self.handle_reload(cx, pipeline_id);
++                    reply.send_or_ignore(true);
++                }
++            },
+             WebDriverScriptCommand::AddCookie(params, reply) => {
+                 webdriver_handlers::handle_add_cookie(&documents, pipeline_id, params, reply)
+             },
+diff --git a/components/shared/base/generic_channel/oneshot.rs b/components/shared/base/generic_channel/oneshot.rs
+index 9d1acd6b0adbe460008d132bd53d4a5912d08e18..6ae7fcc637cce17e24bb4476172bd4781af8bad5 100644
+--- a/components/shared/base/generic_channel/oneshot.rs
++++ b/components/shared/base/generic_channel/oneshot.rs
+@@ -51,6 +51,12 @@ impl<T> GenericOneshotReceiver<T>
+ where
+     T: for<'de> Deserialize<'de> + Serialize,
+ {
++    #[inline]
++    /// Wait at most `timeout` for the single reply and drop the receiver on timeout.
++    pub fn try_recv_timeout(self, timeout: std::time::Duration) -> super::TryReceiveResult<T> {
++        super::GenericReceiver(self.0).try_recv_timeout(timeout)
++    }
++
+     #[inline]
+     /// Receive a message across the channel
+     pub fn recv(self) -> ReceiveResult<T> {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index c82012f99549332bc0f8f8c003a902aa249f5db7..ee820fb17dfc2b701e267343ef56583be52cb0fd 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1521,12 +1521,13 @@ pub enum ScriptToConstellationMessage {
+     /// A load has been requested in an IFrame.
+     ScriptLoadedURLInIFrame(IFrameLoadInfoWithData),
+     /// A load of the initial `about:blank` has been completed in an IFrame.
+-    ScriptNewIFrame(IFrameLoadInfoWithData),
++    // Whether a navigation is already planned is known when the container is created.
++    ScriptNewIFrame(IFrameLoadInfoWithData, bool),
+     /// The permission to capture from these kinds of devices was revoked for an origin, so its other
+     /// documents have to stop too.
+     RevokeMediaCapture(ImmutableOrigin, MediaCaptureState),
+     /// Script has opened a new auxiliary browsing context.
+-    CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
++    CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest, bool),
+     /// Set the opener policy of the document of the sending pipeline, which is in a top-level
+     /// browsing context.
+     SetOpenerPolicy(DocumentOpenerPolicy),
+@@ -1562,6 +1563,13 @@ pub enum ScriptToConstellationMessage {
+     TopLevelHeadParsed,
+     /// The top-level document reached the interactive readiness state during automation.
+     TopLevelDocumentInteractive,
++    /// The document is dispatching DOMContentLoaded. Deferred script can run
++    /// between the readiness transition and this event.
++    WebDriverDomContentLoaded,
++    /// A document stream replaced the initial blank document.
++    WebDriverDocumentOpened,
++    /// Same-document URL, with a navigation ID for a fragment navigation.
++    WebDriverHistoryChange(String, Option<String>),
+     /// The answer to `ScriptThreadMessage::NavigateServiceWorkerClient`: whether the document
+     /// could be navigated. If that loads a new document, `LoadUrl` was sent before.
+     NavigatedServiceWorkerClient(bool),
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index f891d66075f936135a2f93f1716eadb30bfff111..c66ef13c52d285864b4b6ba02461b20366deff6f 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -87,8 +87,9 @@ pub enum NewWindowTypeHint {
+ }
+ 
+ /// A fully active context from a single snapshot of the WebDriver browsing context tree.
+-#[derive(Debug, Deserialize, Serialize)]
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+ pub struct WebDriverBrowsingContext {
++    pub pipeline_id: PipelineId,
+     pub id: BrowsingContextId,
+     pub webview_id: WebViewId,
+     pub parent: Option<BrowsingContextId>,
+@@ -97,6 +98,24 @@ pub struct WebDriverBrowsingContext {
+     pub has_planned_navigation: bool,
+ }
+ 
++/// Ordered observations from the constellation. A pipeline identifies one document,
++/// even after a redirect or while another navigation is in progress.
++#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub enum WebDriverBiDiEvent {
++    Created,
++    /// The affected root travels with the event. Keep a flat snapshot of its
++    /// active descendants so a listener can report the complete subtree once.
++    Destroyed(Vec<WebDriverBrowsingContext>),
++    Started,
++    Committed,
++    Interactive,
++    Failed,
++    Loaded,
++    Aborted,
++    Fragment(String),
++    HistoryUpdated,
++}
++
+ /// Messages to the constellation originating from the WebDriver server.
+ #[derive(Debug)]
+ pub enum WebDriverCommandMsg {
+@@ -161,6 +180,17 @@ pub enum WebDriverCommandMsg {
+     GetWebViewSelectedForInteraction(GenericOneshotSender<Option<WebViewId>>),
+     /// Get webviews state
+     GetAllWebViews(GenericOneshotSender<Vec<WebViewId>>),
++    /// The upgraded session owns a separate observer. Never replace a Classic load waiter.
++    ObserveBiDi(Option<GenericCallback<(WebDriverBiDiEvent, WebDriverBrowsingContext)>>),
++    /// Revalidate the document before navigating. Frame loads start in the parent Script thread.
++    BiDiNavigate(
++        BrowsingContextId,
++        PipelineId,
++        Url,
++        GenericOneshotSender<Result<Option<PipelineId>, ()>>,
++    ),
++    /// Change the active tab without changing the Classic session's current handle.
++    BiDiActivate(WebViewId, GenericOneshotSender<bool>),
+     /// The embedder supplies its open WebViews before forwarding to the constellation.
+     GetBrowsingContexts(
+         Vec<WebViewId>,
+@@ -205,6 +235,10 @@ pub enum WebDriverCommandMsg {
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverScriptCommand {
++    /// A fragment or frame reload must be carried out in the expected document.
++    BiDiDocumentNavigation(PipelineId, Option<Url>, GenericOneshotSender<bool>),
++    /// Run the document's ordinary beforeunload steps before replacing it.
++    BiDiCheckUnload(PipelineId, GenericOneshotSender<bool>),
+     AddCookie(
+         #[serde(
+             deserialize_with = "::hyper_serde::deserialize",
+diff --git a/components/webdriver_server/bidi.rs b/components/webdriver_server/bidi.rs
+index 3a0fac0cf65d3cb483c7f9747d21785d47771c88..0cddbe59c092905dc9d6b2844adf3cc8c5b370f5 100644
+--- a/components/webdriver_server/bidi.rs
++++ b/components/webdriver_server/bidi.rs
+@@ -4,6 +4,9 @@
+ 
+ //! The WebSocket upgrade of an existing WebDriver HTTP session.
+ //! <https://w3c.github.io/webdriver-bidi/#establishing>
++mod contexts;
++mod subscriptions;
++
+ use std::io;
+ use std::net::Ipv4Addr;
+ use std::sync::Arc;
+@@ -14,17 +17,21 @@ use async_tungstenite::tokio::accept_hdr_async;
+ use async_tungstenite::tungstenite::Message;
+ use async_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+ use crossbeam_channel::Sender;
+-use embedder_traits::{EventLoopWaker, WebDriverBrowsingContext, WebDriverCommandMsg};
++use embedder_traits::{
++    EventLoopWaker, WebDriverBiDiEvent, WebDriverBrowsingContext, WebDriverCommandMsg,
++};
+ use futures_util::StreamExt;
+ use http::StatusCode;
+ use http::header::{HOST, ORIGIN};
+ use rustc_hash::FxHashMap;
+-use serde_json::{Value, json};
+-use servo_base::generic_channel::GenericCallback;
++use serde::Serialize;
++use serde::de::DeserializeOwned;
++use serde_json::{Map, Value, json};
++use servo_base::generic_channel::{self, GenericCallback, GenericOneshotSender};
+ use servo_base::id::{BrowsingContextId, PainterId};
+ use tokio::net::{TcpListener, TcpStream};
+ use tokio::runtime::Builder;
+-use tokio::sync::{oneshot, watch};
++use tokio::sync::{Mutex, broadcast, oneshot, watch};
+ use tokio::task::JoinSet;
+ use tokio::time::timeout;
+ use uuid::Uuid;
+@@ -32,6 +39,30 @@ use uuid::Uuid;
+ use crate::{MAXIMUM_SAFE_INTEGER, session_status};
+ 
+ const MAX_CONNECTIONS: usize = 16;
++const MAX_PENDING: usize = 32;
++
++type Params = Map<String, Value>;
++type Context = WebDriverBrowsingContext;
++type Result<T> = std::result::Result<T, Error>;
++type Event = (WebDriverBiDiEvent, Context);
++#[derive(Debug, PartialEq)]
++struct Error(&'static str, &'static str);
++
++const INVALID: Error = Error("invalid argument", "Invalid command parameters");
++const NO_FRAME: Error = Error("no such frame", "Unknown browsing context");
++const NO_USER: Error = Error("no such user context", "Unknown user context");
++const UNAVAILABLE: Error = Error("unknown error", "Browser did not respond");
++const UNSUPPORTED: Error = Error("unsupported operation", "Unsupported by this embedder");
++
++fn string<'a>(params: &'a Params, name: &str) -> Result<&'a str> {
++    params.get(name).and_then(Value::as_str).ok_or(INVALID)
++}
++
++fn boolean(params: &Params, name: &str, default: bool) -> Result<bool> {
++    params
++        .get(name)
++        .map_or(Ok(default), |v| v.as_bool().ok_or(INVALID))
++}
+ 
+ /// Owned by the HTTP session. Closing a socket leaves the session available
+ /// for another connection. Dropping the session closes all of its sockets.
+@@ -46,7 +77,19 @@ impl Listener {
+         sender: Sender<WebDriverCommandMsg>,
+         waker: Box<dyn EventLoopWaker>,
+     ) -> io::Result<(Self, String)> {
+-        let browser = Arc::new(Browser { sender, waker });
++        let (events, _) = broadcast::channel(512);
++        let browser = Arc::new(Browser {
++            sender,
++            waker,
++            events,
++        });
++        let notify = browser.events.clone();
++        let callback = GenericCallback::new(move |event| {
++            if let Ok(event) = event {
++                let _ = notify.send(event);
++            }
++        })
++        .map_err(|_| io::Error::other("Cannot create BiDi observer"))?;
+         let runtime = Builder::new_current_thread()
+             .enable_io()
+             .enable_time()
+@@ -56,6 +99,9 @@ impl Listener {
+         let resource = format!("/session/{id}");
+         let url = format!("ws://{host}{resource}");
+         let (stop, mut stopped) = watch::channel(());
++        browser
++            .send(WebDriverCommandMsg::ObserveBiDi(Some(callback)))
++            .map_err(|_| io::Error::other("Cannot observe browser events"))?;
+         let thread = thread::Builder::new()
+             .name("WebDriverBiDi".into())
+             .spawn(move || {
+@@ -85,6 +131,7 @@ impl Listener {
+                     })
+                     .await;
+                 });
++                runtime.shutdown_background();
+             })?;
+         Ok((
+             Self {
+@@ -141,45 +188,110 @@ async fn serve(
+             _ => return,
+         },
+     };
++    let mut events = browser.events.subscribe();
++    let client = Arc::new(Client {
++        browser,
++        subscriptions: Mutex::new(Vec::new()),
++    });
++    let mut pending = JoinSet::<Vec<Value>>::new();
+     loop {
+-        let message = tokio::select! {
++        let messages = tokio::select! {
+             biased;
+             _ = stopped.changed() => {
+                 let _ = socket.close(None).await;
+                 return;
+             }
+-            message = socket.next() => message,
+-        };
+-        let command = match message {
+-            Some(Ok(Message::Text(text))) => serde_json::from_str(&text).unwrap_or(Value::Null),
+-            Some(Ok(Message::Binary(_))) => Value::Null,
+-            // Tungstenite responds to ping and close frames.
+-            Some(Ok(_)) => continue,
+-            _ => return,
+-        };
+-        let response = tokio::select! {
+-            biased;
+-            _ = stopped.changed() => return,
+-            response = reply(command, browser.contexts()) => response,
++            event = events.recv() => {
++                // Do not silently drop lifecycle events on a stalled connection.
++                let Ok(event) = event else { return };
++                client.messages(event).await
++            }
++            result = pending.join_next(), if !pending.is_empty() => {
++                let Some(Ok(messages)) = result else { return };
++                messages
++            }
++            message = socket.next(), if pending.len() < MAX_PENDING => {
++                let command = match message {
++                    Some(Ok(Message::Text(text))) => serde_json::from_str(&text).unwrap_or(Value::Null),
++                    Some(Ok(Message::Binary(_))) => Value::Null,
++                    Some(Ok(_)) => continue,
++                    _ => return,
++                };
++                let client = client.clone();
++                pending.spawn(async move { client.reply(command).await });
++                continue;
++            }
+         };
+-        if socket
+-            .send(Message::text(response.to_string()))
+-            .await
+-            .is_err()
+-        {
+-            return;
++        for message in messages {
++            if socket
++                .send(Message::text(message.to_string()))
++                .await
++                .is_err()
++            {
++                return;
++            }
+         }
+     }
+ }
+ 
++struct Client {
++    browser: Arc<Browser>,
++    subscriptions: Mutex<Vec<subscriptions::Subscription>>,
++}
++
+ struct Browser {
+     sender: Sender<WebDriverCommandMsg>,
+     waker: Box<dyn EventLoopWaker>,
++    events: broadcast::Sender<Event>,
++}
++
++impl Drop for Browser {
++    fn drop(&mut self) {
++        let _ = self.send(WebDriverCommandMsg::ObserveBiDi(None));
++    }
+ }
+ 
+ impl Browser {
++    fn send(&self, command: WebDriverCommandMsg) -> Result<()> {
++        self.sender.send(command).map_err(|_| UNAVAILABLE)?;
++        self.waker.wake();
++        Ok(())
++    }
++
++    async fn request<T: Serialize + DeserializeOwned + Send + 'static>(
++        &self,
++        command: impl FnOnce(GenericOneshotSender<T>) -> WebDriverCommandMsg,
++    ) -> Result<T> {
++        self.request_with_timeout(Duration::from_secs(5), command)
++            .await
++    }
++
++    async fn request_with_timeout<T: Serialize + DeserializeOwned + Send + 'static>(
++        &self,
++        duration: Duration,
++        command: impl FnOnce(GenericOneshotSender<T>) -> WebDriverCommandMsg,
++    ) -> Result<T> {
++        let (tx, rx) = generic_channel::oneshot().ok_or(UNAVAILABLE)?;
++        self.send(command(tx))?;
++        // Bound both the pending task and the blocking transport receive.
++        // Closing a WebSocket can cancel the task while its worker is running.
++        let deadline = std::time::Instant::now() + duration;
++        let worker = tokio::task::spawn_blocking(move || {
++            rx.try_recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
++        });
++        let expired = || Error("timeout", "Timed out waiting for a browser response");
++        timeout(duration, worker)
++            .await
++            .map_err(|_| expired())?
++            .map_err(|_| UNAVAILABLE)?
++            .map_err(|e| match e {
++                generic_channel::TryReceiveError::Empty => expired(),
++                generic_channel::TryReceiveError::ReceiveError(_) => UNAVAILABLE,
++            })
++    }
++
+     /// Wait asynchronously so another connection can still issue session.status.
+-    async fn contexts(&self) -> Option<Vec<WebDriverBrowsingContext>> {
++    async fn contexts(&self) -> Result<Vec<Context>> {
+         let (sender, receiver) = oneshot::channel();
+         let mut sender = Some(sender);
+         let callback = GenericCallback::new(move |result| {
+@@ -187,19 +299,16 @@ impl Browser {
+                 let _ = sender.send(result);
+             }
+         })
+-        .ok()?;
+-        self.sender
+-            .send(WebDriverCommandMsg::GetBrowsingContexts(
+-                Vec::new(),
+-                callback,
+-            ))
+-            .ok()?;
+-        self.waker.wake();
++        .map_err(|_| UNAVAILABLE)?;
++        self.send(WebDriverCommandMsg::GetBrowsingContexts(
++            Vec::new(),
++            callback,
++        ))?;
+         timeout(Duration::from_secs(5), receiver)
+             .await
+-            .ok()?
+-            .ok()?
+-            .ok()
++            .map_err(|_| UNAVAILABLE)?
++            .map_err(|_| UNAVAILABLE)?
++            .map_err(|_| UNAVAILABLE)
+     }
+ }
+ 
+@@ -268,60 +377,86 @@ fn context_tree(
+ }
+ 
+ /// <https://w3c.github.io/webdriver-bidi/#handle-an-incoming-message>
+-async fn reply(
+-    command: Value,
+-    contexts: impl Future<Output = Option<Vec<WebDriverBrowsingContext>>>,
+-) -> Value {
++fn parse_command(command: &Value) -> Result<(u64, &str, &Params)> {
+     let id = command
+         .get("id")
+         .and_then(Value::as_u64)
+-        .filter(|id| *id <= MAXIMUM_SAFE_INTEGER);
+-    let error = |code: &str, message: &str| json!({"type": "error", "id": id, "error": code, "message": message});
+-    let Some(method) = command.get("method").and_then(Value::as_str) else {
+-        return error("invalid argument", "Expected a BiDi command with a method");
+-    };
+-    let Some(params) = command.get("params").and_then(Value::as_object) else {
+-        return error("invalid argument", "Expected a parameter object");
+-    };
+-    if id.is_none() {
+-        return error("invalid argument", "Expected an unsigned command ID");
++        .filter(|id| *id <= MAXIMUM_SAFE_INTEGER)
++        .ok_or(INVALID)?;
++    let method = command
++        .get("method")
++        .and_then(Value::as_str)
++        .ok_or(INVALID)?;
++    let params = command
++        .get("params")
++        .and_then(Value::as_object)
++        .ok_or(INVALID)?;
++    Ok((id, method, params))
++}
++
++impl Client {
++    async fn reply(&self, command: Value) -> Vec<Value> {
++        let mut messages = Vec::new();
++        let result = match parse_command(&command) {
++            Ok((_, method, params)) => self.dispatch(method, params, &mut messages).await,
++            Err(error) => Err(error),
++        };
++        let id = command
++            .get("id")
++            .and_then(Value::as_u64)
++            .filter(|id| *id <= MAXIMUM_SAFE_INTEGER);
++        messages.push(match result {
++            Ok(value) => json!({"id":id, "type":"success", "result":value}),
++            Err(Error(code, message)) => {
++                json!({"id":id, "type":"error", "error":code, "message":message})
++            },
++        });
++        messages
+     }
+-    match method {
+-        // Only an active HTTP session has this resource. Servo accepts one session at a time.
+-        "session.status" => json!({"type": "success", "id": id, "result": session_status(false)}),
+-        "session.new" if !params.get("capabilities").is_some_and(Value::is_object) => {
+-            error("invalid argument", "Missing capabilities")
+-        },
+-        "session.new" => error("session not created", "Session already created"),
+-        "session.end" => error("unsupported operation", "Use HTTP Delete Session"),
+-        "browsingContext.getTree" => {
+-            let root = match params.get("root") {
+-                None => None,
+-                Some(Value::String(id)) => Some(id.as_str()),
+-                _ => return error("invalid argument", "Expected a browsing context ID"),
+-            };
+-            let max_depth = match params.get("maxDepth") {
+-                None => MAXIMUM_SAFE_INTEGER,
+-                Some(value) => {
+-                    let Some(depth) = value
+-                        .as_u64()
+-                        .filter(|depth| *depth <= MAXIMUM_SAFE_INTEGER)
+-                    else {
+-                        return error("invalid argument", "Expected an unsigned maximum depth");
+-                    };
+-                    depth
+-                },
+-            };
+-            let Some(contexts) = contexts.await else {
+-                return error("unknown error", "Could not retrieve browsing contexts");
+-            };
+-            let tree = context_tree(contexts, root, max_depth);
+-            if root.is_some() && tree.is_empty() {
+-                return error("no such frame", "Unknown browsing context");
+-            }
+-            json!({"type": "success", "id": id, "result": {"contexts": tree}})
+-        },
+-        _ => error("unknown command", "Unknown BiDi command"),
++
++    async fn dispatch(
++        &self,
++        method: &str,
++        params: &Params,
++        messages: &mut Vec<Value>,
++    ) -> Result<Value> {
++        match method {
++            "session.status" => Ok(json!(session_status(false))),
++            "session.new" if !params.get("capabilities").is_some_and(Value::is_object) => {
++                Err(INVALID)
++            },
++            "session.new" => Err(Error("session not created", "Session already created")),
++            "session.end" => Err(Error("unsupported operation", "Use HTTP Delete Session")),
++            "session.subscribe" => self.subscribe(params, messages).await,
++            "session.unsubscribe" => self.unsubscribe(params).await,
++            "browser.getUserContexts" => Ok(json!({"userContexts":[{"userContext":"default"}]})),
++            "browsingContext.getTree" => {
++                let root = params
++                    .get("root")
++                    .map(|v| v.as_str().ok_or(INVALID))
++                    .transpose()?;
++                let max_depth = params
++                    .get("maxDepth")
++                    .map_or(Ok(MAXIMUM_SAFE_INTEGER), |v| {
++                        v.as_u64()
++                            .filter(|n| *n <= MAXIMUM_SAFE_INTEGER)
++                            .ok_or(INVALID)
++                    })?;
++                let tree = context_tree(self.browser.contexts().await?, root, max_depth);
++                if root.is_some() && tree.is_empty() {
++                    return Err(NO_FRAME);
++                }
++                Ok(json!({"contexts": tree}))
++            },
++            "browsingContext.create" => self.browser.create(params).await,
++            "browsingContext.close" | "browsingContext.activate" => {
++                self.browser.select(method, params).await
++            },
++            "browsingContext.navigate" | "browsingContext.reload" => {
++                self.browser.navigate(method, params).await
++            },
++            _ => Err(Error("unknown command", "Unknown BiDi command")),
++        }
+     }
+ }
+ 
+@@ -347,22 +482,15 @@ mod tests {
+         assert!(!allowed(&request, host, resource));
+     }
+ 
+-    #[tokio::test(flavor = "current_thread")]
+-    async fn invalid_commands_do_not_report_success() {
+-        let invalid = reply(
+-            json!({"id": 1, "method": "session.status", "params": null}),
+-            std::future::ready(None),
+-        )
+-        .await;
+-        assert_eq!(invalid["id"], 1);
+-        assert_eq!(invalid["error"], "invalid argument");
+-        let invalid = reply(
+-            json!({"id": -1, "method": "session.status", "params": {}}),
+-            std::future::ready(None),
+-        )
+-        .await;
+-        assert!(invalid["id"].is_null());
+-        assert_eq!(invalid["error"], "invalid argument");
++    #[test]
++    fn invalid_commands_do_not_report_success() {
++        for command in [
++            json!({"id":1,"method":"session.status","params":null}),
++            json!({"id":-1,"method":"session.status","params":{}}),
++            json!({"id":9007199254740992u64,"method":"session.status","params":{}}),
++        ] {
++            assert_eq!(parse_command(&command), Err(INVALID));
++        }
+     }
+ 
+     #[test]
+@@ -375,6 +503,7 @@ mod tests {
+         let webview = WebViewId::mock_for_testing(id(1));
+         let context = |n, parent| WebDriverBrowsingContext {
+             id: id(n),
++            pipeline_id: servo_base::id::TEST_PIPELINE_ID,
+             webview_id: webview,
+             parent,
+             opener: None,
+diff --git a/components/webdriver_server/bidi/contexts.rs b/components/webdriver_server/bidi/contexts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f4955ebdec660ae262b64d195f1aa5a9543ff8c
+--- /dev/null
++++ b/components/webdriver_server/bidi/contexts.rs
+@@ -0,0 +1,261 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Context operations address the supplied id without switching the Classic session.
++use embedder_traits::{NewWindowTypeHint, WebDriverBiDiEvent as Kind, WebDriverCommandMsg as Cmd};
++use servo_url::ServoUrl;
++
++use super::*;
++
++pub(super) fn handle(c: &Context) -> String {
++    if c.id == c.webview_id {
++        c.webview_id.to_string()
++    } else {
++        c.id.to_string()
++    }
++}
++
++pub(super) fn navigation(c: &Context) -> String {
++    format!("navigation-{}", c.pipeline_id)
++}
++
++impl Browser {
++    pub(super) async fn context(&self, id: &str) -> Result<Context> {
++        self.contexts()
++            .await?
++            .into_iter()
++            .find(|c| handle(c) == id)
++            .ok_or(NO_FRAME)
++    }
++
++    async fn top(&self, id: &str) -> Result<Context> {
++        let c = self.context(id).await?;
++        if c.parent.is_some() {
++            return Err(INVALID);
++        }
++        Ok(c)
++    }
++
++    /// Wait for the constellation to publish the initial document, not just the shell's WebView.
++    pub(super) async fn create(&self, p: &Params) -> Result<Value> {
++        let hint = match string(p, "type")? {
++            "tab" => NewWindowTypeHint::Tab,
++            "window" => NewWindowTypeHint::Window,
++            _ => return Err(INVALID),
++        };
++        let background = boolean(p, "background", false)?;
++        let user = p
++            .get("userContext")
++            .map(|v| v.as_str().ok_or(INVALID))
++            .transpose()?;
++        if let Some(reference) = p.get("referenceContext") {
++            self.top(reference.as_str().ok_or(INVALID)?).await?;
++        }
++        if user.is_some_and(|id| id != "default") {
++            return Err(NO_USER);
++        }
++        let previous = if background {
++            self.request(Cmd::GetWebViewSelectedForInteraction).await?
++        } else {
++            None
++        };
++        let mut events = self.events.subscribe();
++        let (view, _) = self.request(|reply| Cmd::NewWindow(hint, reply)).await?;
++        let selected = previous.unwrap_or(view);
++        if !self.request(|tx| Cmd::BiDiActivate(selected, tx)).await? {
++            let _ = self.request(|reply| Cmd::CloseWebView(view, reply)).await;
++            return Err(NO_FRAME);
++        }
++        let result = timeout(Duration::from_secs(10), async {
++            loop {
++                let (kind, context) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                if context.webview_id == view && context.parent.is_none() {
++                    match kind {
++                        Kind::Created => return Ok(json!({"context": view.to_string()})),
++                        Kind::Destroyed(_) => return Err(NO_FRAME),
++                        _ => {},
++                    }
++                }
++            }
++        })
++        .await;
++        match result {
++            Ok(result) => result,
++            Err(_) => {
++                let _ = self.request(|reply| Cmd::CloseWebView(view, reply)).await;
++                Err(UNAVAILABLE)
++            },
++        }
++    }
++
++    async fn allow_unload(&self, c: &Context) -> Result<()> {
++        let allowed = self
++            .request_with_timeout(Duration::from_secs(30), |reply| {
++                Cmd::ScriptCommand(
++                    c.id,
++                    embedder_traits::WebDriverScriptCommand::BiDiCheckUnload(c.pipeline_id, reply),
++                )
++            })
++            .await?;
++        if !allowed {
++            return Err(Error("unknown error", "Document unload cancelled"));
++        }
++        if self.context(&handle(c)).await?.pipeline_id != c.pipeline_id {
++            return Err(Error("unknown error", "Navigation superseded"));
++        }
++        Ok(())
++    }
++
++    pub(super) async fn select(&self, method: &str, p: &Params) -> Result<Value> {
++        let close = method == "browsingContext.close";
++        let prompt = close && boolean(p, "promptUnload", false)?;
++        let c = self.top(string(p, "context")?).await?;
++        if prompt {
++            self.allow_unload(&c).await?;
++        }
++        if close {
++            let mut events = self.events.subscribe();
++            self.request(|reply| Cmd::CloseWebView(c.webview_id, reply))
++                .await?;
++            // The shell acknowledges initiating closure. The constellation owns
++            // retirement and publishes the final tree before close completes.
++            timeout(Duration::from_secs(5), async {
++                loop {
++                    let (kind, removed) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                    if removed.id == c.id && matches!(kind, Kind::Destroyed(_)) {
++                        return Ok::<(), Error>(());
++                    }
++                }
++            })
++            .await
++            .map_err(|_| Error("timeout", "Closing context timed out"))??;
++        } else if !self
++            .request(|tx| Cmd::BiDiActivate(c.webview_id, tx))
++            .await?
++        {
++            return Err(NO_FRAME);
++        }
++        Ok(json!({}))
++    }
++
++    pub(super) async fn navigate(&self, method: &str, p: &Params) -> Result<Value> {
++        let wait = match p.get("wait") {
++            None => "none",
++            Some(v) => v
++                .as_str()
++                .filter(|s| matches!(*s, "none" | "interactive" | "complete"))
++                .ok_or(INVALID)?,
++        };
++        let reload = method == "browsingContext.reload";
++        let requested = if reload {
++            if boolean(p, "ignoreCache", false)? {
++                return Err(UNSUPPORTED);
++            }
++            None
++        } else {
++            Some(string(p, "url")?)
++        };
++        let c = self.context(string(p, "context")?).await?;
++        let url = requested
++            .map(|requested| {
++                ServoUrl::parse(requested)
++                    .or_else(|_| ServoUrl::parse(&c.url)?.join(requested))
++                    .map(ServoUrl::into_url)
++                    .map_err(|_| INVALID)
++            })
++            .transpose()?;
++        let mut events = self.events.subscribe();
++        let fragment = url.as_ref().is_some_and(|target| {
++            target.fragment().is_some() &&
++                ServoUrl::parse(&c.url).is_ok_and(|old| {
++                    old.is_equal_excluding_fragments(&ServoUrl::from_url(target.clone()))
++                })
++        });
++        let mut expected = None;
++        if fragment || (reload && c.parent.is_some()) {
++            if !self
++                .request(|reply| {
++                    Cmd::ScriptCommand(
++                        c.id,
++                        embedder_traits::WebDriverScriptCommand::BiDiDocumentNavigation(
++                            c.pipeline_id,
++                            url,
++                            reply,
++                        ),
++                    )
++                })
++                .await?
++            {
++                return Err(NO_FRAME);
++            }
++        } else if let Some(url) = url {
++            self.allow_unload(&c).await?;
++            expected = self
++                .request(|tx| Cmd::BiDiNavigate(c.id, c.pipeline_id, url, tx))
++                .await?
++                .map_err(|_| NO_FRAME)?;
++            if expected.is_none() && c.parent.is_none() {
++                return Err(Error("unknown error", "Navigation did not start"));
++            }
++        } else {
++            self.send(Cmd::Refresh(c.webview_id))?;
++        }
++        // A second navigation can start in this same context. Never allow its load
++        // event, or a delayed completion from the previous document, to satisfy this wait.
++        timeout(Duration::from_secs(30), async {
++            let mut started = None;
++            let mut committed = None;
++            loop {
++                let (kind, next) = events.recv().await.map_err(|_| UNAVAILABLE)?;
++                if let Kind::Destroyed(descendants) = &kind {
++                    if c.id == next.id || descendants.iter().any(|child| child.id == c.id) {
++                        return Err(NO_FRAME);
++                    }
++                    continue;
++                }
++                if c.id != next.id {
++                    continue;
++                }
++                if fragment &&
++                    next.pipeline_id == c.pipeline_id &&
++                    let Kind::Fragment(id) = &kind
++                {
++                    return Ok(json!({"navigation":id,"url":next.url}));
++                }
++                if kind == Kind::Started {
++                    if started.is_none() && expected.is_some_and(|id| id != next.pipeline_id) {
++                        continue;
++                    }
++                    if started.is_some() {
++                        // A document can navigate itself during parsing. Return
++                        // the first navigation's result, never its successor's URL.
++                        return committed.ok_or(Error("unknown error", "Navigation superseded"));
++                    }
++                    started = Some(next.pipeline_id);
++                }
++                if started != Some(next.pipeline_id) {
++                    continue;
++                }
++                if kind == Kind::Failed {
++                    return Err(Error("unknown error", "Navigation failed"));
++                }
++                if kind == Kind::Aborted {
++                    return committed.ok_or(Error("unknown error", "Navigation aborted"));
++                }
++                let result = || json!({"navigation":navigation(&next),"url":next.url});
++                if kind == Kind::Committed {
++                    if wait == "none" {
++                        return Ok(result());
++                    }
++                    committed = Some(result());
++                }
++                if kind == Kind::Loaded || (wait == "interactive" && kind == Kind::Interactive) {
++                    return Ok(result());
++                }
++            }
++        })
++        .await
++        .map_err(|_| Error("timeout", "Navigation timed out"))?
++    }
++}
+diff --git a/components/webdriver_server/bidi/subscriptions.rs b/components/webdriver_server/bidi/subscriptions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15a33b4fd41cfcb0fa9cb56eb619f63e2783162b
+--- /dev/null
++++ b/components/webdriver_server/bidi/subscriptions.rs
+@@ -0,0 +1,253 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Subscriptions are owned by a connection. Each event is delivered at most once,
++//! including when an explicit subscription overlaps a module subscription.
++use std::collections::HashSet;
++use std::time::SystemTime;
++
++use embedder_traits::WebDriverBiDiEvent as Kind;
++use servo_base::id::WebViewId;
++
++use super::contexts::{handle, navigation};
++use super::*;
++
++const CREATED: &str = "browsingContext.contextCreated";
++const DESTROYED: &str = "browsingContext.contextDestroyed";
++const EVENTS: &[&str] = &[
++    CREATED,
++    DESTROYED,
++    "browsingContext.navigationStarted",
++    "browsingContext.navigationCommitted",
++    "browsingContext.navigationAborted",
++    "browsingContext.navigationFailed",
++    "browsingContext.domContentLoaded",
++    "browsingContext.load",
++    "browsingContext.historyUpdated",
++    "browsingContext.fragmentNavigated",
++];
++
++type Filter = (&'static str, Option<WebViewId>);
++
++pub(super) struct Subscription {
++    id: String,
++    filters: HashSet<Filter>,
++}
++
++fn strings(value: &Value) -> Result<HashSet<&str>> {
++    let items = value.as_array().filter(|v| !v.is_empty()).ok_or(INVALID)?;
++    items.iter().map(|v| v.as_str().ok_or(INVALID)).collect()
++}
++
++fn names(value: &Value) -> Result<HashSet<&'static str>> {
++    let mut names = HashSet::new();
++    for requested in strings(value)? {
++        let mut found = false;
++        for &event in EVENTS {
++            if requested == event ||
++                event
++                    .split_once('.')
++                    .is_some_and(|(module, _)| requested == module)
++            {
++                names.insert(event);
++                found = true;
++            }
++        }
++        if !found {
++            return Err(INVALID);
++        }
++    }
++    Ok(names)
++}
++
++fn interested(subs: &[Subscription], name: &'static str, view: WebViewId) -> bool {
++    subs.iter()
++        .any(|s| s.filters.contains(&(name, None)) || s.filters.contains(&(name, Some(view))))
++}
++
++fn event(name: &str, params: Value) -> Value {
++    json!({"type":"event","method":name,"params":params})
++}
++
++fn context_info(c: &Context, depth: u64) -> Value {
++    context_tree(vec![c.clone()], Some(&handle(c)), depth).remove(0)
++}
++
++fn filters(params: &Params, contexts: &[Context]) -> Result<HashSet<Filter>> {
++    let requested = params.get("events").ok_or(INVALID)?;
++    let mut views = HashSet::new();
++    if let Some(ids) = params.get("contexts") {
++        if params.contains_key("userContexts") {
++            return Err(INVALID);
++        }
++        for id in strings(ids)? {
++            let c = contexts.iter().find(|c| handle(c) == id).ok_or(NO_FRAME)?;
++            views.insert(Some(c.webview_id));
++        }
++    } else {
++        if let Some(users) = params.get("userContexts") &&
++            strings(users)?.iter().any(|&id| id != "default")
++        {
++            return Err(NO_USER);
++        }
++        views.insert(None);
++    }
++    let requested = names(requested)?;
++    if requested.len().saturating_mul(views.len()) > 4096 {
++        return Err(UNAVAILABLE);
++    }
++    Ok(requested
++        .into_iter()
++        .flat_map(|n| views.iter().map(move |&v| (n, v)))
++        .collect())
++}
++
++impl Client {
++    pub(super) async fn subscribe(
++        &self,
++        params: &Params,
++        messages: &mut Vec<Value>,
++    ) -> Result<Value> {
++        let contexts = self.browser.contexts().await?;
++        let filters = filters(params, &contexts)?;
++        let id = Uuid::new_v4().to_string();
++        let mut subs = self.subscriptions.lock().await;
++        if subs.len() >= 4096 {
++            return Err(UNAVAILABLE);
++        }
++        let subscription = Subscription {
++            id: id.clone(),
++            filters,
++        };
++        for context in &contexts {
++            if !interested(&subs, CREATED, context.webview_id) &&
++                interested(
++                    std::slice::from_ref(&subscription),
++                    CREATED,
++                    context.webview_id,
++                )
++            {
++                messages.push(event(CREATED, context_info(context, 0)));
++            }
++        }
++        subs.push(subscription);
++        Ok(json!({"subscription":id}))
++    }
++
++    pub(super) async fn unsubscribe(&self, p: &Params) -> Result<Value> {
++        if let Some(ids) = p.get("subscriptions") {
++            // The ID form takes precedence over other fields.
++            let ids = strings(ids)?;
++            let mut subs = self.subscriptions.lock().await;
++            if !ids.iter().all(|&id| subs.iter().any(|s| s.id == id)) {
++                return Err(INVALID);
++            }
++            subs.retain(|s| !ids.contains(s.id.as_str()));
++        } else {
++            let remove = filters(p, &self.browser.contexts().await?)?;
++            let mut subs = self.subscriptions.lock().await;
++            // Validate the entire operation before changing any subscription.
++            if !remove
++                .iter()
++                .all(|key| subs.iter().any(|s| s.filters.contains(key)))
++            {
++                return Err(INVALID);
++            }
++            for sub in &mut *subs {
++                sub.filters.retain(|key| !remove.contains(key));
++            }
++            // A later explicit unsubscribe can still use the original ID.
++        }
++        Ok(json!({}))
++    }
++
++    pub(super) async fn messages(&self, (kind, c): Event) -> Vec<Value> {
++        let subs = self.subscriptions.lock().await;
++        let mut messages = Vec::new();
++        if subs.is_empty() {
++            return messages;
++        }
++        let name = match &kind {
++            Kind::Created => CREATED,
++            Kind::Destroyed(_) => DESTROYED,
++            Kind::Started => "browsingContext.navigationStarted",
++            Kind::Committed => "browsingContext.navigationCommitted",
++            Kind::Failed => "browsingContext.navigationFailed",
++            Kind::Interactive => "browsingContext.domContentLoaded",
++            Kind::Loaded => "browsingContext.load",
++            Kind::Aborted => "browsingContext.navigationAborted",
++            Kind::HistoryUpdated => "browsingContext.historyUpdated",
++            Kind::Fragment(_) => "browsingContext.fragmentNavigated",
++        };
++        if interested(&subs, name, c.webview_id) {
++            let timestamp = SystemTime::now()
++                .duration_since(SystemTime::UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_millis() as u64;
++            let params = match &kind {
++                Kind::Created => context_info(&c, 0),
++                Kind::Destroyed(descendants) => {
++                    let tree = std::iter::once(c.clone())
++                        .chain(descendants.iter().cloned())
++                        .collect();
++                    context_tree(tree, Some(&handle(&c)), MAXIMUM_SAFE_INTEGER).remove(0)
++                },
++                Kind::Fragment(id) => json!({"context":handle(&c),"navigation":id,"url":c.url,
++                    "timestamp":timestamp}),
++                Kind::HistoryUpdated => {
++                    json!({"context":handle(&c), "url":c.url,"timestamp":timestamp})
++                },
++                _ => json!({"context":handle(&c),"navigation":navigation(&c),"url":c.url,
++                    "timestamp":timestamp}),
++            };
++            messages.push(event(name, params));
++        }
++        messages
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn subscription_lists_are_atomic_and_deduplicated() {
++        assert!(names(&json!([])).is_err());
++        assert!(names(&json!(["browsingContext.load", null])).is_err());
++        assert!(names(&json!(["browsingContext", "browsingContext.noSuchEvent"])).is_err());
++        assert_eq!(
++            names(&json!(["browsingContext"])).unwrap(),
++            names(&json!(["browsingContext", CREATED, CREATED])).unwrap()
++        );
++    }
++
++    #[test]
++    fn subscription_scope_and_overlap() {
++        use servo_base::id::{BrowsingContextId, Index, PipelineNamespaceId};
++        let view = |index| {
++            WebViewId::mock_for_testing(BrowsingContextId {
++                namespace_id: PipelineNamespaceId(1),
++                index: Index::new(index).unwrap(),
++            })
++        };
++        let scoped = Subscription {
++            id: "one".into(),
++            filters: HashSet::from([(CREATED, Some(view(1)))]),
++        };
++        let global = Subscription {
++            id: "all".into(),
++            filters: HashSet::from([(CREATED, None)]),
++        };
++        let mut list = vec![scoped];
++        assert!(interested(&list, CREATED, view(1)));
++        assert!(!interested(&list, CREATED, view(2)));
++        list.push(global);
++        assert!(interested(&list, CREATED, view(2)));
++        assert!(!interested(&list, DESTROYED, view(1)));
++        let invalid = json!({"events":[CREATED],"contexts":["missing"],"userContexts":["default"]});
++        assert_eq!(filters(invalid.as_object().unwrap(), &[]), Err(INVALID));
++        let missing = json!({"events":[CREATED],"contexts":["missing"]});
++        assert_eq!(filters(missing.as_object().unwrap(), &[]), Err(NO_FRAME));
++    }
++}
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index 62ddb2562e1fb2248259b4a4f2995654875fd9ff..9a7fb9b784c984bf653e2dd5ef9dea957170ff06 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -147,6 +147,8 @@ impl RunningAppState {
+                     let context = self.webview_by_id(webview_id);
+                     sender.send_or_warn(context.is_some());
+                 },
++                WebDriverCommandMsg::ObserveBiDi(..) |
++                WebDriverCommandMsg::BiDiNavigate(..) |
+                 WebDriverCommandMsg::SetWebDriverActive(_) |
+                 WebDriverCommandMsg::IsBrowsingContextOpen(..) |
+                 WebDriverCommandMsg::MapPointToWebView(..) |
+@@ -205,6 +207,20 @@ impl RunningAppState {
+                         warn!("Failed to send response of CloseWebView: {error}");
+                     }
+                 },
++                WebDriverCommandMsg::BiDiActivate(id, reply) => {
++                    let Some(webview) = self.webview_by_id(id) else {
++                        reply.send_or_ignore(false);
++                        continue;
++                    };
++                    let window = self.window_for_webview(&webview);
++                    window.activate_webview(id);
++                    // Headless windows have no platform focus event to follow
++                    // selection. Leave Classic's selection behavior unchanged.
++                    if !window.platform_window().platform_manages_focus() {
++                        self.set_window_has_focus(window.clone(), true);
++                    }
++                    reply.send_or_ignore(window.active_webview().is_some_and(|v| v.id() == id));
++                },
+                 WebDriverCommandMsg::SelectWebViewForInteraction(webview_id) => {
+                     let Some(webview) = self.webview_by_id(webview_id) else {
+                         continue;

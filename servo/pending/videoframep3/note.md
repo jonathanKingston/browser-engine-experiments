@@ -1,0 +1,1 @@
+**Keep wide-gamut video colors when drawing to a Display P3 canvas.** Convert a `VideoFrame` directly to Display P3 so an intermediate sRGB snapshot cannot clip its colors. Ordinary snapshots and linear canvases keep their existing conversion path.

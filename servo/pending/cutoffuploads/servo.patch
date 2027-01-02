@@ -1,0 +1,466 @@
+Subject: [PATCH] net: fail requests whose body is cut off
+
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 2cbe8b5bab1357be58629204308aa9f3f3edfa21..62116d4172736f524a02d220e09998c4a3fcc893 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -840,6 +840,20 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
+ 
+ pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
+ 
++/// The error of a request body that ended before all of it was there.
++#[derive(Debug)]
++pub struct RequestBodyCutOff;
++
++impl fmt::Display for RequestBodyCutOff {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str("The request body was cut off")
++    }
++}
++
++impl Error for RequestBodyCutOff {}
++
++pub type BoxedRequestBody = BoxBody<Bytes, RequestBodyCutOff>;
++
+ #[derive(Debug)]
+ /// The error type for the MaybeProxyConnector
+ pub enum ConnectionError {
+@@ -1014,12 +1028,12 @@ fn origin_of_url(url: &Destination) -> Option<Destination> {
+ }
+ 
+ pub struct ServoClient {
+-    client: Client<PreconnectingConnector, BoxedBody>,
++    client: Client<PreconnectingConnector, BoxedRequestBody>,
+     connector: PreconnectingConnector,
+ }
+ 
+ impl ServoClient {
+-    pub fn request(&self, request: hyper::Request<BoxedBody>) -> ResponseFuture {
++    pub fn request(&self, request: hyper::Request<BoxedRequestBody>) -> ResponseFuture {
+         self.client.request(request)
+     }
+ 
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7ff407f8c71edb74b4a0fef507cdc1c18fe46da1..ce3d56a272a20d0fcdf5f3776246317dffd8a10f 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -9,6 +9,7 @@ use std::pin::Pin;
+ use std::str::FromStr;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc as StdArc, OnceLock};
++use std::task::{Context, Poll, ready};
+ use std::time::{Duration, SystemTime};
+ 
+ use async_recursion::async_recursion;
+@@ -33,10 +34,9 @@ use http::header::{
+     WWW_AUTHENTICATE,
+ };
+ use http::{HeaderMap, Method, Request as HyperRequest, StatusCode, Version};
+-use http_body_util::combinators::BoxBody;
+ use http_body_util::{BodyExt, Full};
+ use hyper::Response as HyperResponse;
+-use hyper::body::{Bytes, Frame, Incoming};
++use hyper::body::{Body, Bytes, Frame, Incoming};
+ use hyper::ext::{HeaderCaseMap, LowStatusCode, ReasonPhrase, on_informational};
+ use hyper::header::{CONNECTION, HeaderName, TRANSFER_ENCODING};
+ use hyper_util::client::legacy::Error as HyperError;
+@@ -87,15 +87,14 @@ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::futures::OwnedNotified;
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ use tokio::sync::{oneshot, watch};
+-use tokio_stream::wrappers::UnboundedReceiverStream;
+ #[cfg(feature = "tracing")]
+ use tracing::Instrument;
+ use uuid::Uuid;
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::connector::{
+-    BoxedBody, CertificateErrorOverrideManager, ResponseStartTime, ServoClient, TlsHandshakeInfo,
+-    create_tls_config,
++    BoxedRequestBody, CertificateErrorOverrideManager, RequestBodyCutOff, ResponseStartTime,
++    ServoClient, TlsHandshakeInfo, create_tls_config,
+ };
+ use crate::cookie::ServoCookie;
+ use crate::cookie_storage::CookieStorage;
+@@ -509,6 +508,7 @@ fn auth_from_cache(
+ 
+ /// Messages from the IPC route to the fetch worker,
+ /// used to fill the body with bytes coming-in over IPC.
++/// The body is cut off if its channel closes before it is done.
+ enum BodyChunk {
+     /// A chunk of bytes.
+     Chunk(GenericSharedMemory),
+@@ -516,45 +516,24 @@ enum BodyChunk {
+     Done,
+ }
+ 
+-/// The stream side of the body passed to hyper.
+-enum BodyStream {
+-    /// A receiver that can be used in Body::wrap_stream,
+-    /// for streaming the request over the network.
+-    Chunked(UnboundedReceiver<Result<Frame<Bytes>, hyper::Error>>),
+-    /// A body whose bytes are buffered
+-    /// and sent in one chunk over the network.
+-    Buffered(UnboundedReceiver<BodyChunk>),
+-}
+-
+-/// The sink side of the body passed to hyper,
+-/// used to enqueue chunks.
+-enum BodySink {
+-    /// A Tokio sender used to feed chunks to the network stream.
+-    Chunked(UnboundedSender<Result<Frame<Bytes>, hyper::Error>>),
+-    /// A Crossbeam sender used to send chunks to the fetch worker,
+-    /// where they will be buffered
+-    /// in order to ensure they are not streamed them over the network.
+-    Buffered(UnboundedSender<BodyChunk>),
+-}
+-
+-impl BodySink {
+-    fn transmit_bytes(&self, bytes: GenericSharedMemory) {
+-        match self {
+-            BodySink::Chunked(sender) => {
+-                let _ = sender.send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))));
+-            },
+-            BodySink::Buffered(sender) => {
+-                let _ = sender.send(BodyChunk::Chunk(bytes));
+-            },
+-        }
+-    }
++/// The body of a request that is streamed over the network. If it is cut off, it ends with an
++/// error, so that the server doesn't take what it has for a complete body.
++struct StreamedBody(UnboundedReceiver<BodyChunk>);
++
++impl Body for StreamedBody {
++    type Data = Bytes;
++    type Error = RequestBodyCutOff;
+ 
+-    fn close(self) {
+-        match self {
+-            BodySink::Chunked(_) => {},
+-            BodySink::Buffered(sender) => {
+-                let _ = sender.send(BodyChunk::Done);
++    fn poll_frame(
++        mut self: Pin<&mut Self>,
++        context: &mut Context<'_>,
++    ) -> Poll<Option<Result<Frame<Bytes>, RequestBodyCutOff>>> {
++        match ready!(self.0.poll_recv(context)) {
++            Some(BodyChunk::Chunk(bytes)) => {
++                Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(&bytes)))))
+             },
++            Some(BodyChunk::Done) => Poll::Ready(None),
++            None => Poll::Ready(Some(Err(RequestBodyCutOff))),
+         }
+     }
+ }
+@@ -629,7 +608,7 @@ fn is_retryable_http2_error(error: &HyperError) -> bool {
+ /// HTTP/2 server closes the connection without processing it.
+ async fn send_request(
+     client: &ServoClient,
+-    request: HyperRequest<BoxedBody>,
++    request: HyperRequest<BoxedRequestBody>,
+     can_retry: bool,
+ ) -> Result<HyperResponse<Incoming>, HyperError> {
+     if !can_retry {
+@@ -705,23 +684,12 @@ async fn obtain_response(
+ 
+     let has_body = body_sender.is_some();
+     let request = if let Some(chunk_requester) = body_sender {
+-        let (sink, stream) = if source_is_null {
++        if source_is_null {
+             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+             // TODO: this should not be set for HTTP/2(currently not supported?).
+             headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+-
+-            let (sender, receiver) = unbounded_channel();
+-            (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
+-        } else {
+-            // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
+-            // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
+-            //
+-            // However since this doesn't appear documented, and we're using an ancient version,
+-            // for now we buffer manually to ensure we don't stream requests
+-            // to servers that might not know how to handle them.
+-            let (sender, receiver) = unbounded_channel();
+-            (BodySink::Buffered(sender), BodyStream::Buffered(receiver))
+-        };
++        }
++        let (sink, mut receiver) = unbounded_channel();
+ 
+         #[cfg(feature = "devtools")]
+         obtain_response_setup_router_callback(
+@@ -734,25 +702,26 @@ async fn obtain_response(
+         #[cfg(not(feature = "devtools"))]
+         obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
+ 
+-        let body = match stream {
+-            BodyStream::Chunked(receiver) => {
+-                let stream = UnboundedReceiverStream::new(receiver);
+-                BoxBody::new(http_body_util::StreamBody::new(stream))
+-            },
+-            BodyStream::Buffered(mut receiver) => {
+-                // Accumulate bytes received over IPC into a vector.
+-                let mut body = vec![];
+-                loop {
+-                    match receiver.recv().await {
+-                        Some(BodyChunk::Chunk(bytes)) => {
+-                            body.extend_from_slice(&bytes);
+-                        },
+-                        Some(BodyChunk::Done) => break,
+-                        None => warn!("Failed to read all chunks from request body."),
+-                    }
++        let body = if source_is_null {
++            StreamedBody(receiver).boxed()
++        } else {
++            // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
++            // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
++            //
++            // However since this doesn't appear documented, and we're using an ancient version,
++            // for now we buffer manually to ensure we don't stream requests
++            // to servers that might not know how to handle them.
++            let mut body = vec![];
++            loop {
++                match receiver.recv().await {
++                    Some(BodyChunk::Chunk(bytes)) => body.extend_from_slice(&bytes),
++                    Some(BodyChunk::Done) => break,
++                    None => {
++                        return Err(NetworkError::HttpError(RequestBodyCutOff.to_string()));
++                    },
+                 }
+-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+-            },
++            }
++            Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+         };
+         HyperRequest::builder()
+             .method(method)
+@@ -989,7 +958,7 @@ fn coarsen_time(time: CrossProcessInstant) -> CrossProcessInstant {
+ fn obtain_response_setup_router_callback(
+     devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
+     chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
+-    sink: BodySink,
++    sink: UnboundedSender<BodyChunk>,
+     fetch_terminated: UnboundedSender<bool>,
+ ) -> Result<(), NetworkError> {
+     let (body_chan, body_port) = ipc::channel().unwrap();
+@@ -1041,7 +1010,7 @@ fn obtain_response_setup_router_callback(
+                         );
+                     }
+                     if let Some(sink) = sink.take() {
+-                        sink.close();
++                        let _ = sink.send(BodyChunk::Done);
+                     }
+ 
+                     return;
+@@ -1056,9 +1025,7 @@ fn obtain_response_setup_router_callback(
+                             "handling request body stream error",
+                         );
+                     }
+-                    if let Some(sink) = sink.take() {
+-                        sink.close();
+-                    }
++                    sink.take();
+ 
+                     return;
+                 },
+@@ -1075,7 +1042,7 @@ fn obtain_response_setup_router_callback(
+                 let Some(sink) = sink.as_ref() else {
+                     return;
+                 };
+-                sink.transmit_bytes(bytes);
++                let _ = sink.send(BodyChunk::Chunk(bytes));
+             }
+ 
+             // Step 5.1.2.3
+@@ -1093,9 +1060,7 @@ fn obtain_response_setup_router_callback(
+                             "handling failure to request the next request body chunk",
+                         );
+                     }
+-                    if let Some(sink) = sink.take() {
+-                        sink.close();
+-                    }
++                    sink.take();
+                 }
+             } else {
+                 log_request_body_stream_closed("request the next request body chunk", None);
+@@ -1105,9 +1070,7 @@ fn obtain_response_setup_router_callback(
+                         "handling a closed request body stream while requesting the next chunk",
+                     );
+                 }
+-                if let Some(sink) = sink.take() {
+-                    sink.close();
+-                }
++                sink.take();
+             }
+         }),
+     );
+@@ -2626,7 +2589,10 @@ async fn http_network_fetch(
+     match fetch_terminated_receiver.recv().await {
+         Some(true) => return Response::network_error(NetworkError::ConnectionFailure),
+         Some(false) => {},
+-        _ => warn!("Failed to receive confirmation request was streamed without error."),
++        None => {
++            warn!("Failed to receive confirmation request was streamed without error.");
++            return Response::network_error(NetworkError::ConnectionFailure);
++        },
+     }
+     fetch_params
+         .is_request_transmitted
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 8266b38a8dd3d481f47e9cb91acea1a94bb3d7a5..3e8ff3b176dff2b4c72e89633a787f7a8ac7a086 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -28,6 +28,7 @@ use http::header::{self, HeaderMap, HeaderValue, WWW_AUTHENTICATE};
+ use http::uri::Authority;
+ use http::{HeaderName, Method, StatusCode};
+ use http_body_util::combinators::BoxBody;
++use http_body_util::{BodyExt, Empty};
+ use hyper::body::{Body, Bytes, Incoming};
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use ipc_channel::ipc::{self, IpcSender};
+@@ -372,6 +373,66 @@ fn test_streamed_request_body_keeps_the_order_of_its_chunks() {
+     let _ = server.close();
+ }
+ 
++/// Send a body that ends after its first chunk, and return whether the server got a complete one.
++fn send_request_body_that_ends_with(
++    source: BodySource,
++    end: Option<BodyChunkResponse>,
++) -> (bool, Option<bool>) {
++    let (complete_sender, complete_receiver) = unbounded();
++    let handler =
++        move |request: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            let complete_sender = complete_sender.clone();
++            spawn_task(async move {
++                let _ = complete_sender.send(request.into_body().collect().await.is_ok());
++            });
++            *response.body_mut() = make_body(vec![]);
++        };
++    let (server, url) = make_server(handler);
++
++    let (sender, receiver) = ipc::channel().unwrap();
++    std::thread::spawn(move || {
++        let Ok(BodyChunkRequest::Connect(sender)) = receiver.recv() else {
++            unreachable!("The body is connected first.");
++        };
++        let chunk = BodyChunkResponse::Chunk(GenericSharedMemory::from_bytes(b"chunk"));
++        for response in [Some(chunk), end].into_iter().flatten() {
++            assert!(matches!(receiver.recv(), Ok(BodyChunkRequest::Chunk)));
++            sender.send(response).unwrap();
++        }
++        // Dropping the channels is what the end of a process does.
++    });
++
++    let length = (source != BodySource::Null).then_some(5);
++    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++        .method(Method::POST)
++        .body(Some(RequestBody::new(sender, source, length)))
++        .origin(url.origin())
++        .policy_container(Default::default())
++        .build();
++    let response = fetch(request, None);
++    let complete = complete_receiver.recv_timeout(Duration::from_secs(1)).ok();
++
++    let _ = server.close();
++    (response.is_network_error(), complete)
++}
++
++#[test]
++fn test_request_body_that_is_cut_off_is_not_complete() {
++    for source in [BodySource::Null, BodySource::Object] {
++        assert_eq!(
++            send_request_body_that_ends_with(source.clone(), Some(BodyChunkResponse::Done)),
++            (false, Some(true)),
++        );
++        for end in [Some(BodyChunkResponse::Error), None] {
++            let (is_network_error, complete) =
++                send_request_body_that_ends_with(source.clone(), end);
++            assert!(is_network_error);
++            assert_ne!(complete, Some(true));
++        }
++    }
++}
++
+ #[test]
+ fn test_request_and_response_data_with_network_messages() {
+     let handler =
+@@ -2812,7 +2873,9 @@ fn test_limit_connections_per_origin() {
+         let context = new_fetch_context(None, None, None);
+         let (sender, receiver) = unbounded();
+         for _ in 0..32 {
+-            let request = HyperRequest::get(&url).body(make_body(vec![])).unwrap();
++            let request = HyperRequest::get(&url)
++                .body(Empty::new().map_err(|_| unreachable!()).boxed())
++                .unwrap();
+             let response = context.state.client.request(request);
+             let sender = sender.clone();
+             spawn_task(async move {
+diff --git a/components/script/dom/stream/readablestream.rs b/components/script/dom/stream/readablestream.rs
+index 5a8fa3021b1e277f56ba1c226300810b2c2c49a9..4bf3541eda72790d9a5628a7e23660e14780c963 100644
+--- a/components/script/dom/stream/readablestream.rs
++++ b/components/script/dom/stream/readablestream.rs
+@@ -919,6 +919,9 @@ pub(crate) struct ReadableStream {
+     /// <https://streams.spec.whatwg.org/#readablestream-disturbed>
+     disturbed: Cell<bool>,
+ 
++    /// Whether the stream was closed by canceling it, so that it may not have had all its data.
++    canceled: Cell<bool>,
++
+     /// <https://streams.spec.whatwg.org/#readablestream-reader>
+     reader: RefCell<Option<ReaderType>>,
+ 
+@@ -934,6 +937,7 @@ impl ReadableStream {
+             controller: RefCell::new(None),
+             stored_error: Heap::default(),
+             disturbed: Default::default(),
++            canceled: Default::default(),
+             reader: RefCell::new(None),
+             state: Cell::new(Default::default()),
+         }
+@@ -1424,6 +1428,10 @@ impl ReadableStream {
+         self.disturbed.set(disturbed);
+     }
+ 
++    pub(crate) fn is_canceled(&self) -> bool {
++        self.canceled.get()
++    }
++
+     pub(crate) fn is_closed(&self) -> bool {
+         self.state.get() == ReadableStreamState::Closed
+     }
+@@ -1643,6 +1651,7 @@ impl ReadableStream {
+             return promise;
+         }
+         // Perform ! ReadableStreamClose(stream).
++        self.canceled.set(true);
+         self.close(cx);
+ 
+         // If reader is not undefined and reader implements ReadableStreamBYOBReader,
+diff --git a/components/script/fetch/body.rs b/components/script/fetch/body.rs
+index 7ddfa26e0984426cfd74dae362adcd6e341e6c05..3841c699aab8a683452f9ff4a76ac929768e9b0e 100644
+--- a/components/script/fetch/body.rs
++++ b/components/script/fetch/body.rs
+@@ -366,8 +366,7 @@ impl Callback for TransmitBodyPromiseHandler {
+             Ok(is_done) => is_done,
+             Err(_) => {
+                 // Step 5.5, the "otherwise" steps.
+-                // TODO: terminate fetch.
+-                let _ = self.bytes_sender.send(BodyChunkResponse::Done);
++                let _ = self.bytes_sender.send(BodyChunkResponse::Error);
+                 return self.stream.stop_reading(cx);
+             },
+         };
+@@ -375,7 +374,12 @@ impl Callback for TransmitBodyPromiseHandler {
+         if is_done {
+             // Step 5.3, the "done" steps.
+             // TODO: queue a fetch task on request to process request end-of-body.
+-            let _ = self.bytes_sender.send(BodyChunkResponse::Done);
++            // Note: aborting a fetch cancels the stream, which closes it before its end.
++            let _ = self.bytes_sender.send(if self.stream.is_canceled() {
++                BodyChunkResponse::Error
++            } else {
++                BodyChunkResponse::Done
++            });
+             return self.stream.stop_reading(cx);
+         }
+ 
