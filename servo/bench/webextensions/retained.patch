@@ -1,0 +1,250 @@
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 9fa08c3c7a797e2c14bdf4701f0abeb1eafce146..58b696db4a8d01b4f0f44e46f56c122e83200cf9 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -629,7 +629,17 @@ impl ServiceWorkerManager {
+         let mut messages = messages;
+         let generation = Arc::new(AtomicBool::new(false));
+         if worker.fixture_registration == Some(registration.id) {
+-            messages.push(worker.fixture_message(registration.id, generation.clone()));
++            let mut message = worker.fixture_message(registration.id, generation.clone());
++            // Negative control only. Substitute the stopped execution's spent
++            // token, without rearming it or adding a second event.
++            if std::env::var("SERVO_TEST_STALE_DELIVERY").as_deref() == Ok("1") &&
++                std::env::var("SERVO_TEST_FIXTURE_ROUTE").as_deref() == Ok("allow") &&
++                worker.scripts.pinned_runtime.get().is_some() &&
++                let ServiceWorkerScriptMsg::FixtureMessage(delivery) = &mut message
++            {
++                delivery.execution = worker.execution.clone();
++            }
++            messages.push(message);
+         }
+         eprintln!("ECHO_FIXTURE wake {:?} {:?}", registration.id, id);
+         let mut next = update_serviceworker(
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 8893c00a44d89e3fc330148211a0832f8be47132..552ef885932b57beecb547097e91dff9fa0f128b 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -253,7 +253,7 @@ pub(crate) enum MixedMessage {
+ /// <https://w3c.github.io/ServiceWorker/#dfn-script-resource-map>
+ #[derive(Default)]
+ pub(crate) struct ScriptResourceMap {
+-    pinned_runtime: OnceLock<()>,
++    pub(super) pinned_runtime: OnceLock<()>,
+     install_sent: OnceLock<()>,
+     /// The bytes of the main script, set once it has been loaded.
+     main: OnceLock<Box<[u8]>>,
+@@ -585,6 +585,22 @@ impl ServiceWorkerGlobalScope {
+             ServiceWorkerType::Module => WorkerType::Module,
+         };
+ 
++        // Keep the registering client's request and referrer off the thread
++        // for a previously verified pinned response. Web creation still owns
++        // the view, pipeline, registration and other WorkerGlobalScopeInit data.
++        let WorkerScriptLoadOrigin {
++            referrer_url,
++            pipeline_id,
++            ..
++        } = worker_load_origin;
++        let web_load = if matches!(worker_type, WorkerType::Classic) &&
++            scripts.own.pinned_runtime.get().is_some()
++        {
++            None
++        } else {
++            Some((request_client, referrer_url))
++        };
++
+         thread::Builder::new()
+             .name(format!("SW:{}", script_url.debug_compact()))
+             .spawn(move || {
+@@ -609,12 +625,6 @@ impl ServiceWorkerGlobalScope {
+                 let context_for_interrupt = runtime.thread_safe_js_context();
+                 let _ = context_sender.send(context_for_interrupt);
+ 
+-                let WorkerScriptLoadOrigin {
+-                    referrer_url,
+-                    pipeline_id,
+-                    ..
+-                } = worker_load_origin;
+-
+                 #[cfg(feature = "devtools")]
+                 let debugger_global = DebuggerGlobalScope::new_if_needed(
+                     cx,
+@@ -688,6 +698,12 @@ impl ServiceWorkerGlobalScope {
+                     );
+                 }
+ 
++                let Some((request_client, referrer_url)) = web_load else {
++                    service_worker_global_scope.start_retained_response(cx);
++                    service_worker_global_scope.run_until_closed(cx);
++                    return;
++                };
++
+                 let referrer = referrer_url
+                     .map(Referrer::ReferrerUrl)
+                     .unwrap_or_else(|| global_scope.get_referrer());
+@@ -717,8 +733,6 @@ impl ServiceWorkerGlobalScope {
+                             &request_client,
+                         ) {
+                             worker_global_scope.on_complete(cx, None);
+-                        } else if service_worker_global_scope.pinned_runtime() {
+-                            service_worker_global_scope.queue_pinned_start();
+                         } else {
+                             worker_global_scope
+                                 .run_classic_response(cx, installed.main.get().unwrap());
+@@ -774,6 +788,25 @@ impl ServiceWorkerGlobalScope {
+             .expect("Thread spawning failed")
+     }
+ 
++    // No fallback to a fetch or client policy if the pin or response is lost.
++    fn start_retained_response(&self, cx: &mut JSContext) {
++        let worker = self.upcast::<WorkerGlobalScope>();
++        if worker.is_closing() {
++            return;
++        }
++        if let Some(metadata) = self.scripts.own.echo_response.get() &&
++            self.service_worker
++                .get()
++                .is_some_and(|sw| sw.script_url() == metadata.final_url) &&
++            worker.prepare_pinned_response(cx, metadata)
++        {
++            eprintln!("RETAINED_START response {:?}", self.worker_id);
++            self.queue_pinned_start();
++        } else {
++            worker.on_complete(cx, None);
++        }
++    }
++
+     // Only for the pinned cold execution, after web response policy has passed.
+     // The task captures the actual scope, never a client, URL or caller script.
+     // on_complete reports evaluation to the manager. Queueing is not readiness.
+@@ -868,11 +901,20 @@ impl ServiceWorkerGlobalScope {
+             !self
+                 .registration
+                 .get()
+-                .is_some_and(|reg| reg.registration_id() == delivery.registration) ||
+-            !Arc::ptr_eq(&self.scripts.execution, &delivery.execution) ||
+-            !delivery
+-                .execution
+-                .swap(false, std::sync::atomic::Ordering::SeqCst)
++                .is_some_and(|reg| reg.registration_id() == delivery.registration)
++        {
++            return Some(false);
++        }
++        if !Arc::ptr_eq(&self.scripts.execution, &delivery.execution) {
++            eprintln!(
++                "RETAINED_START stale {:032x}",
++                u128::from_be_bytes(delivery.nonce)
++            );
++            return Some(false);
++        }
++        if !delivery
++            .execution
++            .swap(false, std::sync::atomic::Ordering::SeqCst)
+         {
+             return Some(false);
+         }
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 102104d194ee6ad15f0ab5ad378415b3e87cf519..e4ef96de7ac618e243a3f34da7586bf6f57973c7 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -877,6 +877,10 @@ impl WorkerGlobalScope {
+             );
+             return;
+         }
++        self.initialize_network_response_policy(metadata);
++    }
++
++    fn initialize_network_response_policy(&self, metadata: &Metadata) {
+         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
+         self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+         // Step 4. If environment is non-null, then set result's embedder policy to the result of
+@@ -1072,12 +1076,7 @@ impl WorkerGlobalScope {
+         metadata: &Metadata,
+         request_client: &RequestClient,
+     ) -> bool {
+-        // Step 1. Set worker global scope's url to response's url.
+-        self.set_url(metadata.final_url.clone());
+-
+-        // Step 2. Set inside settings's creation URL to response's url.
+-        self.globalscope
+-            .set_creation_url(metadata.final_url.clone());
++        self.set_response_urls(metadata);
+ 
+         // Step 3. Initialize worker global scope's policy container given worker global scope, response, and inside settings.
+         self.initialize_policy_container_for_worker_global_scope(
+@@ -1099,6 +1098,36 @@ impl WorkerGlobalScope {
+             return false;
+         }
+ 
++        self.finish_response_policy(cx, metadata);
++
++        let Some(container) = self.set_up_service_worker_client(cx) else {
++            return true;
++        };
++
++        // <https://w3c.github.io/ServiceWorker/#control-and-use-worker-client>
++        // The active service worker comes from handle fetch, or from the creator if the URL of
++        // the worker is a blob URL.
++        let controller = if metadata.final_url.scheme() == "blob" {
++            self.inherited_service_worker_controller.clone()
++        } else {
++            metadata.service_worker_controller.clone()
++        };
++        if let Some(controller) = controller {
++            container.set_up_controller(cx, controller);
++        }
++        true
++    }
++
++    fn set_response_urls(&self, metadata: &Metadata) {
++        // Step 1. Set worker global scope's url to response's url.
++        self.set_url(metadata.final_url.clone());
++
++        // Step 2. Set inside settings's creation URL to response's url.
++        self.globalscope
++            .set_creation_url(metadata.final_url.clone());
++    }
++
++    fn finish_response_policy(&self, cx: &mut JSContext, metadata: &Metadata) {
+         // <https://html.spec.whatwg.org/multipage/#run-a-worker>
+         // A shared worker or a service worker is in an agent cluster of its own, whose
+         // cross-origin isolation mode depends on the embedder policy of the worker.
+@@ -1116,22 +1145,23 @@ impl WorkerGlobalScope {
+             &metadata.final_url,
+             &metadata.headers,
+         ));
++    }
+ 
+-        let Some(container) = self.set_up_service_worker_client(cx) else {
+-            return true;
+-        };
+-
+-        // <https://w3c.github.io/ServiceWorker/#control-and-use-worker-client>
+-        // The active service worker comes from handle fetch, or from the creator if the URL of
+-        // the worker is a blob URL.
+-        let controller = if metadata.final_url.scheme() == "blob" {
+-            self.inherited_service_worker_controller.clone()
+-        } else {
+-            metadata.service_worker_controller.clone()
+-        };
+-        if let Some(controller) = controller {
+-            container.set_up_controller(cx, controller);
++    // Service workers do not become service worker clients. Only the pinned
++    // non-local response may reuse its own policy without an owner policy.
++    // Dedicated workers still require the caller's embedder-policy check.
++    pub(crate) fn prepare_pinned_response(&self, cx: &mut JSContext, metadata: &Metadata) -> bool {
++        if !self
++            .downcast::<ServiceWorkerGlobalScope>()
++            .is_some_and(|sw| sw.pinned_runtime()) ||
++            metadata.final_url.is_local_scheme() ||
++            metadata.final_url.scheme() != "http"
++        {
++            return false;
+         }
++        self.set_response_urls(metadata);
++        self.initialize_network_response_policy(metadata);
++        self.finish_response_policy(cx, metadata);
+         true
+     }
+ 

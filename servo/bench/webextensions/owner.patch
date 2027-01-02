@@ -1,0 +1,448 @@
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 1df47edfa004d6ede07b324f65cbdb1a7ed725ce..26cdb2c89eda74ba234839228bbafa340e68d8f8 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -268,6 +268,9 @@ pub struct PendingHandledInputEvent {
+     pub webview_id: WebViewId,
+ }
+ 
++#[path = "worker_owner.rs"]
++mod worker_owner;
++
+ struct ServoInner {
+     delegate: RefCell<Rc<dyn ServoDelegate>>,
+     paint: Rc<RefCell<Paint>>,
+@@ -317,6 +320,7 @@ struct ServoInner {
+     /// This thread needs to be joined when exiting to prevent us initializing the RNG
+     /// during shutdown, which caused aborts.
+     tls_prewarm_thread: Option<JoinHandle<()>>,
++    worker_owner: Option<worker_owner::Owner>,
+ }
+ 
+ impl ServoInner {
+@@ -357,6 +361,9 @@ impl ServoInner {
+ 
+     #[servo_tracing::instrument(level = "debug", skip_all)]
+     fn spin_event_loop(&self) -> bool {
++        if let Some(owner) = &self.worker_owner {
++            owner.check();
++        }
+         if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
+             return false;
+         }
+@@ -1150,7 +1157,16 @@ impl Servo {
+     #[servo_tracing::instrument(name = "Servo::new", skip(builder))]
+     fn new(builder: ServoBuilder) -> Self {
+         // Global configuration options, parsed from the command line.
+-        let opts = builder.opts.map(|opts| *opts).unwrap_or_default();
++        let mut opts = builder.opts.map(|opts| *opts).unwrap_or_default();
++        let worker_owner = if builder.worker_owner_check {
++            assert!(opts.storage_directory.is_some());
++            let owner = worker_owner::Owner::checked_fixture();
++            opts.storage_directory = Some(owner.root.path().join("data"));
++            opts.cache_directory = Some(owner.root.path().join("cache"));
++            Some(owner)
++        } else {
++            None
++        };
+         opts::initialize_options(opts);
+         let opts = opts::get();
+ 
+@@ -1338,6 +1354,7 @@ impl Servo {
+             event_loop_waker,
+             geolocation_watches: Default::default(),
+             tls_prewarm_thread,
++            worker_owner,
+         }))
+     }
+ 
+@@ -1854,6 +1871,7 @@ impl EventLoopWaker for DefaultEventLoopWaker {
+ 
+ /// Builder for [`Servo`].
+ pub struct ServoBuilder {
++    worker_owner_check: bool,
+     opts: Option<Box<Opts>>,
+     preferences: Option<Box<Preferences>>,
+     event_loop_waker: Box<dyn EventLoopWaker>,
+@@ -1864,6 +1882,7 @@ pub struct ServoBuilder {
+ impl Default for ServoBuilder {
+     fn default() -> Self {
+         Self {
++            worker_owner_check: false,
+             opts: Default::default(),
+             preferences: Default::default(),
+             event_loop_waker: Box::new(DefaultEventLoopWaker),
+@@ -1874,6 +1893,12 @@ impl Default for ServoBuilder {
+ }
+ 
+ impl ServoBuilder {
++    /// Opt into the isolated browser registration test with a fresh profile.
++    pub fn with_worker_owner_check(mut self) -> Self {
++        self.worker_owner_check = true;
++        self
++    }
++
+     pub fn build(self) -> Servo {
+         Servo::new(self)
+     }
+diff --git a/components/servo/worker-owner/echo.js b/components/servo/worker-owner/echo.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..869238fef6e6c2456571a2ca59ef60fa97002ad6
+--- /dev/null
++++ b/components/servo/worker-owner/echo.js
+@@ -0,0 +1,33 @@
++const useCache = false;
++const boot = crypto.randomUUID();
++let installed;
++let installs = 0;
++let messages = 0;
++
++browser.runtime.onInstalled.addListener(async details => {
++  if (details.reason !== "install" || ++installs !== 1) throw Error("install");
++  installed = crypto.randomUUID();
++  if (useCache) {
++    const cache = await caches.open("synthetic-install");
++    await cache.put(self.location.href, new Response(installed));
++  }
++});
++
++browser.runtime.onMessage.addListener(async (message, sender) => {
++  if (sender.id !== browser.runtime.id || ++messages !== 1) throw Error("sender");
++  await new Promise(resolve => setTimeout(resolve, 10));
++  let value = installed;
++  if (useCache) {
++    const cache = await caches.open("synthetic-install");
++    value = await (await cache.match(self.location.href)).text();
++  }
++  return {nonce: message.nonce, boot, value: value ?? "missing", installs};
++});
++
++// Ordinary client messages can only observe execution identity and counts.
++self.addEventListener("message", event => {
++  if (event.origin === self.location.origin && event.ports.length === 1 &&
++      event.data?.type === "echo") {
++    event.ports[0].postMessage({boot, installs, messages});
++  }
++});
+diff --git a/components/servo/worker-owner/manifest.json b/components/servo/worker-owner/manifest.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..38666f1c651320e0f25c52e11890cc2172f2572e
+--- /dev/null
++++ b/components/servo/worker-owner/manifest.json
+@@ -0,0 +1,6 @@
++{
++  "manifest_version": 3,
++  "name": "Async worker fixture",
++  "version": "1.0",
++  "background": {"service_worker": "echo.js"}
++}
+diff --git a/components/servo/worker_owner.rs b/components/servo/worker_owner.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34aff6be3e3f223cedb858689592bf12929efb48
+--- /dev/null
++++ b/components/servo/worker_owner.rs
+@@ -0,0 +1,273 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Browser-process experiment. No URL lookup, IPC endpoint or web storage key.
++use std::rc::Rc;
++
++use net_traits::storage_key::StorageKey;
++use servo_url::{ImmutableOrigin, ServoUrl};
++use storage::DataDirectory;
++
++const ID: &str = "worker-lifecycle-fixture";
++const MANIFEST: &[u8] = include_bytes!("worker-owner/manifest.json");
++const SCRIPT: &[u8] = include_bytes!("worker-owner/echo.js");
++const MANIFEST_DIGEST: &str = "d29d0fe189b0a723cbc077b06dc2045f8eb798786534188026b3b000a7a8d09e";
++const SCRIPT_DIGEST: &str = "f4c04b5f7b516913e3de9f580e20ca9c8e5d7253a53bb968a4b0159594f3201c";
++
++#[derive(Clone, Copy, PartialEq)]
++struct Package<'a> {
++    id: &'a str,
++    manifest_digest: &'a str,
++    script_digest: &'a str,
++    manifest: &'a [u8],
++    script: &'a [u8],
++}
++
++const PIN: Package<'static> = Package {
++    id: ID,
++    manifest_digest: MANIFEST_DIGEST,
++    script_digest: SCRIPT_DIGEST,
++    manifest: MANIFEST,
++    script: SCRIPT,
++};
++
++// Process-local identities are never serialized or addressed by origin text.
++// The host owns one registration slot for the lifetime of the profile.
++struct Registration {
++    generation: u64,
++    package: Package<'static>,
++    principal: ImmutableOrigin,
++    enabled: bool,
++    grant: Option<Rc<()>>,
++    pending: Option<Rc<()>>,
++}
++
++struct Review {
++    profile: Rc<()>,
++    generation: u64,
++    epoch: u64,
++}
++
++struct Startup {
++    review: Review,
++    grant: Rc<()>,
++    execution: Rc<()>,
++}
++
++#[derive(Default)]
++struct Slot {
++    profile: Rc<()>,
++    generation: u64,
++    registration: Option<Registration>,
++    epoch: u64,
++}
++
++impl Slot {
++    fn install(&mut self, package: Package<'_>) -> Option<()> {
++        // Compare both digests and the complete byte slices. Never store caller buffers.
++        if self.registration.is_some() || package != PIN {
++            return None;
++        }
++        self.generation = self.generation.checked_add(1)?;
++        self.registration = Some(Registration {
++            generation: self.generation,
++            package: PIN,
++            principal: ImmutableOrigin::new_opaque(),
++            enabled: true,
++            grant: None,
++            pending: None,
++        });
++        Some(())
++    }
++
++    fn review(&self) -> Option<Review> {
++        let registration = self.registration.as_ref()?;
++        registration.enabled.then(|| Review {
++            profile: self.profile.clone(),
++            generation: registration.generation,
++            epoch: self.epoch,
++        })
++    }
++
++    fn matches(&self, review: &Review) -> bool {
++        Rc::ptr_eq(&self.profile, &review.profile) &&
++            self.epoch == review.epoch &&
++            self.registration.as_ref().is_some_and(|r| {
++                r.enabled && r.generation == review.generation && r.package == PIN
++            })
++    }
++
++    fn approve(&mut self, review: Review) -> Option<()> {
++        if !self.matches(&review) {
++            return None;
++        }
++        let registration = self.registration.as_mut()?;
++        if registration.grant.is_some() {
++            return None;
++        }
++        registration.grant = Some(Rc::new(()));
++        Some(())
++    }
++
++    fn reserve(&mut self) -> Option<Startup> {
++        let review = self.review()?;
++        let registration = self.registration.as_mut()?;
++        if registration.pending.is_some() {
++            return None;
++        }
++        let grant = registration.grant.clone()?;
++        let execution = Rc::new(());
++        registration.pending = Some(execution.clone());
++        Some(Startup {
++            review,
++            grant,
++            execution,
++        })
++    }
++
++    // Validate on the owner thread just before handoff. Nothing is sent to a client.
++    fn claim(&mut self, request: Startup) -> Option<&Registration> {
++        if !self.matches(&request.review) {
++            return None;
++        }
++        let registration = self.registration.as_mut()?;
++        if !Rc::ptr_eq(registration.grant.as_ref()?, &request.grant) ||
++            !Rc::ptr_eq(registration.pending.as_ref()?, &request.execution)
++        {
++            return None;
++        }
++        registration.pending = None;
++        Some(registration)
++    }
++
++    fn revoke(&mut self) {
++        let Some(epoch) = self.epoch.checked_add(1) else {
++            self.registration = None;
++            return;
++        };
++        self.epoch = epoch;
++        if let Some(r) = &mut self.registration {
++            r.pending = None;
++            r.grant = None;
++        }
++    }
++
++    fn remove(&mut self) {
++        self.registration = None;
++    }
++
++    fn disable(&mut self) {
++        self.revoke();
++        if let Some(r) = &mut self.registration {
++            r.enabled = false;
++        }
++    }
++}
++
++pub(super) struct Owner {
++    slot: Slot,
++    principal: ImmutableOrigin,
++    pub(super) root: DataDirectory,
++}
++
++impl Owner {
++    pub(super) fn checked_fixture() -> Self {
++        let root = DataDirectory::temporary_with_fallback(None);
++        let mut slot = Slot::default();
++        for mismatch in [
++            Package {
++                id: "another",
++                ..PIN
++            },
++            Package {
++                manifest_digest: "",
++                ..PIN
++            },
++            Package {
++                script_digest: "",
++                ..PIN
++            },
++            Package {
++                manifest: b"{}",
++                ..PIN
++            },
++            Package { script: b"", ..PIN },
++        ] {
++            assert!(slot.install(mismatch).is_none());
++        }
++        slot.install(PIN).unwrap();
++        assert!(slot.install(PIN).is_none() && slot.reserve().is_none());
++        let mut other = Slot::default();
++        other.install(PIN).unwrap();
++        assert!(slot.approve(other.review().unwrap()).is_none());
++        other.approve(other.review().unwrap()).unwrap();
++        let foreign = other.reserve().unwrap();
++        let stale = slot.review().unwrap();
++        slot.approve(slot.review().unwrap()).unwrap();
++        let pending = slot.reserve().unwrap();
++        assert!(slot.claim(foreign).is_none());
++        assert!(slot.reserve().is_none());
++        slot.revoke();
++        assert!(slot.approve(stale).is_none());
++        slot.approve(slot.review().unwrap()).unwrap();
++        let current = slot.reserve().unwrap();
++        assert!(slot.claim(pending).is_none());
++        let old = slot.claim(current).unwrap().principal.clone();
++        let pending = slot.reserve().unwrap();
++
++        slot.disable();
++        assert!(slot.claim(pending).is_none() && slot.review().is_none());
++        slot.remove();
++        slot.install(PIN).unwrap();
++        let previous = slot.review().unwrap();
++        slot.approve(slot.review().unwrap()).unwrap();
++        let removed = slot.reserve().unwrap();
++        slot.remove();
++        slot.install(PIN).unwrap();
++        assert!(slot.approve(previous).is_none());
++        slot.approve(slot.review().unwrap()).unwrap();
++        let pending = slot.reserve().unwrap();
++        assert!(slot.claim(removed).is_none());
++        let principal = slot.claim(pending).unwrap().principal.clone();
++        assert_ne!(principal, old);
++        assert_ne!(principal, other.registration.unwrap().principal);
++        assert!(StorageKey::new(principal.clone()).is_none());
++        let web = ServoUrl::parse("http://one.localhost/background/echo.js")
++            .unwrap()
++            .origin();
++        assert!(StorageKey::new(web.clone()).is_some());
++        assert_ne!(principal, web);
++        eprintln!("OWNER_FIXTURE installed generation=3 web_key=none checks=passed");
++        Self {
++            slot,
++            principal,
++            root,
++        }
++    }
++}
++
++impl Owner {
++    pub(super) fn check(&self) {
++        let registration = self
++            .slot
++            .registration
++            .as_ref()
++            .expect("retained registration");
++        assert_eq!(registration.principal, self.principal);
++        assert!(
++            registration.package == PIN &&
++                registration.generation == 3 &&
++                registration.enabled &&
++                registration.grant.is_some() &&
++                registration.pending.is_none()
++        );
++    }
++}
++
++impl Drop for Owner {
++    fn drop(&mut self) {
++        self.slot.remove();
++        eprintln!("OWNER_FIXTURE removed generation=3");
++    }
++}
+diff --git a/ports/servoshell/desktop/app.rs b/ports/servoshell/desktop/app.rs
+index 8088080ba7c1bf75a088273632e0be7ee0ca826e..7e86f1cf1872951355e49bfe0a0864f185646231 100644
+--- a/ports/servoshell/desktop/app.rs
++++ b/ports/servoshell/desktop/app.rs
+@@ -91,6 +91,26 @@ impl App {
+ 
+         let url = self.initial_url.as_url().clone();
+ 
++        let servo_builder = if self.servoshell_preferences.headless &&
++            std::env::var("SERVO_TEST_WORKER_OWNER").as_deref() == Ok("reviewed")
++        {
++            if self.opts.storage_directory.is_some() &&
++                [
++                    "SERVO_TEST_ECHO_PORT",
++                    "SERVO_TEST_FIXTURE_ROUTE",
++                    "SERVO_TEST_PINNED_PACKAGE",
++                ]
++                .iter()
++                .all(|key| std::env::var_os(key).is_none())
++            {
++                servo_builder.with_worker_owner_check()
++            } else {
++                eprintln!("OWNER_FIXTURE refused");
++                servo_builder
++            }
++        } else {
++            servo_builder
++        };
+         let servo = servo_builder.build();
+         let platform_window = self.create_platform_window(url, active_event_loop);
+ 

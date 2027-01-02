@@ -1,0 +1,364 @@
+diff --git a/components/script/dom/serviceworker/fixture-listener.js b/components/script/dom/serviceworker/fixture-listener.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..54cebb1b7578d0c30d45327a8fb3e82a92c4b3f2
+--- /dev/null
++++ b/components/script/dom/serviceworker/fixture-listener.js
+@@ -0,0 +1,29 @@
++
++// Companion for the opt-in echo fixture. No binding on self or in the client.
++const receiveFixtureMessage = (() => {
++  let listener;
++  const runtime = Object.freeze({
++    onMessage: Object.freeze({
++      addListener(callback) {
++        if (listener) throw Error("duplicate fixture listener");
++        listener = callback;
++      }
++    })
++  });
++  runtime.onMessage.addListener((message, sender, respond) => {
++    if (sender.id === "worker-lifecycle-fixture" &&
++        self instanceof ServiceWorkerGlobalScope) {
++      respond({nonce: message.nonce, boot});
++    }
++  });
++  return nonce => {
++    let reply;
++    let count = 0;
++    listener({nonce}, {id: "worker-lifecycle-fixture"}, result => {
++      count++;
++      reply = result;
++    });
++    if (count !== 1 || reply.nonce !== nonce) throw Error("wrong acknowledgement");
++    return reply.boot;
++  };
++})();
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 957255a681ed216e56158fceb67ddec4e67d8753..9fa08c3c7a797e2c14bdf4701f0abeb1eafce146 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -105,6 +105,8 @@ pub(crate) struct ServiceWorker {
+     scope_things: ScopeThings,
+     scripts: Arc<ScriptResourceMap>,
+     echo: EchoExecution,
++    execution: Arc<AtomicBool>,
++    fixture_registration: Option<ServiceWorkerRegistrationId>,
+ }
+ 
+ // Test-only. The installed worker remains in the registration throughout.
+@@ -118,6 +120,27 @@ enum EchoExecution {
+ }
+ 
+ impl ServiceWorker {
++    fn fixture_message(
++        &self,
++        registration: ServiceWorkerRegistrationId,
++        execution: Arc<AtomicBool>,
++    ) -> ServiceWorkerScriptMsg {
++        let nonce: [u8; 16] = rand::random();
++        execution.store(true, Ordering::SeqCst);
++        eprintln!(
++            "ECHO_FIXTURE queued {:?} {:?} {:032x}",
++            registration,
++            self.info.id,
++            u128::from_be_bytes(nonce)
++        );
++        ServiceWorkerScriptMsg::FixtureMessage(super::serviceworkerglobalscope::FixtureDelivery {
++            registration,
++            worker: self.info.id,
++            execution,
++            nonce,
++        })
++    }
++
+     /// Send a message to the running service worker scope.
+     fn send_message(&self, msg: ServiceWorkerScriptMsg) {
+         let _ = self.sender.send(msg);
+@@ -156,6 +179,7 @@ impl ServiceWorker {
+     /// Returns the handle of the worker thread, which can take a while to stop: script is
+     /// interrupted, but a blocking load is not.
+     fn terminate(self) -> JoinHandle<()> {
++        self.execution.store(false, Ordering::SeqCst);
+         if matches!(
+             self.echo,
+             EchoExecution::Stopping(_) | EchoExecution::Stopped
+@@ -602,6 +626,11 @@ impl ServiceWorkerManager {
+             &self.paint_api,
+             Arc::new(SvgFontResolver::new(self.font_context.clone())),
+         );
++        let mut messages = messages;
++        let generation = Arc::new(AtomicBool::new(false));
++        if worker.fixture_registration == Some(registration.id) {
++            messages.push(worker.fixture_message(registration.id, generation.clone()));
++        }
+         eprintln!("ECHO_FIXTURE wake {:?} {:?}", registration.id, id);
+         let mut next = update_serviceworker(
+             self.registration_info(registration),
+@@ -611,8 +640,9 @@ impl ServiceWorkerManager {
+             self.font_context.clone(),
+             cache,
+             None,
+-            Some((worker.info.clone(), worker.scripts.clone())),
++            Some((worker.info.clone(), worker.scripts.clone(), generation)),
+         );
++        next.fixture_registration = worker.fixture_registration;
+         next.echo = EchoExecution::Starting(messages);
+         if let Some(old) = self.workers.insert(id, next) {
+             self.terminated_workers.push(old.join_handle);
+@@ -958,6 +988,25 @@ impl ServiceWorkerManager {
+             // Step 11: Run the Update Worker State algorithm passing registration’s active worker and "activated" as the arguments.
+             ExtendableEventKind::Activate => {
+                 self.update_worker_state(worker_id, ServiceWorkerState::Activated);
++                if succeeded &&
++                    matches!(
++                        std::env::var("SERVO_TEST_FIXTURE_ROUTE").as_deref(),
++                        Ok("allow" | "revoke")
++                    ) &&
++                    let Some(reg) = self.registrations.get(&scope_url) &&
++                    reg.active_worker == Some(worker_id) &&
++                    let Some(active) = self.workers.get_mut(&worker_id) &&
++                    let Some(response) = active.scripts.echo_response.get() &&
++                    active.info.script_url == response.final_url &&
++                    active.info.scope_url.as_str().strip_suffix("background/") ==
++                        response
++                            .final_url
++                            .as_str()
++                            .strip_suffix("background/echo.js")
++                {
++                    active.fixture_registration = Some(reg.id);
++                    active.send_event(active.fixture_message(reg.id, active.execution.clone()));
++                }
+             },
+             ExtendableEventKind::Other => {
+                 if succeeded &&
+@@ -1003,7 +1052,7 @@ impl ServiceWorkerManager {
+             if let Some(registration) = self.registrations.get(&worker.info.scope_url) {
+                 eprintln!("ECHO_FIXTURE stopped {:?} {:?}", registration.id, worker_id);
+             }
+-            if !messages.is_empty() {
++            if !messages.is_empty() || worker.fixture_registration.is_some() {
+                 self.wake_echo(worker_id, messages);
+             }
+             return;
+@@ -2107,7 +2156,29 @@ impl ServiceWorkerManager {
+                     worker_id,
+                     messages.len()
+                 );
++                // Hold the queue through evaluation. Revoke synchronously on
++                // the manager before any pending fixture delivery is released.
++                if worker.fixture_registration.is_some() &&
++                    std::env::var("SERVO_TEST_FIXTURE_ROUTE").as_deref() == Ok("revoke")
++                {
++                    worker.fixture_registration = None;
++                    worker.execution.store(false, Ordering::SeqCst);
++                    eprintln!("ECHO_FIXTURE revoked {:?}", worker_id);
++                }
+                 for message in messages {
++                    if let ServiceWorkerScriptMsg::FixtureMessage(ref delivery) = message &&
++                        (worker.fixture_registration != Some(delivery.registration) ||
++                            !self
++                                .registrations
++                                .get(&scope_url)
++                                .is_some_and(|reg| reg.id == delivery.registration))
++                    {
++                        eprintln!(
++                            "ECHO_FIXTURE discarded {:032x}",
++                            u128::from_be_bytes(delivery.nonce)
++                        );
++                        continue;
++                    }
+                     worker.send_event(message);
+                 }
+             } else {
+@@ -2191,7 +2262,7 @@ fn update_serviceworker(
+     font_context: Arc<FontContext>,
+     image_cache: Arc<dyn ImageCache>,
+     previous_scripts: Option<Arc<ScriptResourceMap>>,
+-    installed: Option<(ServiceWorkerInfo, Arc<ScriptResourceMap>)>,
++    installed: Option<(ServiceWorkerInfo, Arc<ScriptResourceMap>, Arc<AtomicBool>)>,
+ ) -> ServiceWorker {
+     let scope_things_for_update = scope_things.clone();
+     let (sender, receiver) = unbounded();
+@@ -2230,22 +2301,28 @@ fn update_serviceworker(
+     #[cfg(not(feature = "devtools"))]
+     let devtools_receiver = None;
+ 
+-    let (info, scripts) = installed.unwrap_or_else(|| {
+-        (
+-            ServiceWorkerInfo {
+-                id: ServiceWorkerId::new(),
+-                script_url: scope_things.script_url.clone(),
+-                scope_url: registration.scope_url.clone(),
+-                state: ServiceWorkerState::Parsed,
+-            },
+-            Arc::default(),
+-        )
+-    });
++    let generation = installed
++        .as_ref()
++        .map(|(_, _, generation)| generation.clone());
++    let (info, scripts) = installed
++        .map(|(info, scripts, _)| (info, scripts))
++        .unwrap_or_else(|| {
++            (
++                ServiceWorkerInfo {
++                    id: ServiceWorkerId::new(),
++                    script_url: scope_things.script_url.clone(),
++                    scope_url: registration.scope_url.clone(),
++                    state: ServiceWorkerState::Parsed,
++                },
++                Arc::default(),
++            )
++        });
+ 
+     let (control_sender, control_receiver) = unbounded();
+     let (context_sender, context_receiver) = unbounded();
+     let closing = Arc::new(AtomicBool::new(false));
+ 
++    let execution = generation.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+     let join_handle = ServiceWorkerGlobalScope::run_serviceworker_scope(
+         registration,
+         worker_type,
+@@ -2261,6 +2338,7 @@ fn update_serviceworker(
+         image_cache,
+         info.id,
+         ServiceWorkerScripts {
++            execution: execution.clone(),
+             own: scripts.clone(),
+             previous: previous_scripts,
+         },
+@@ -2287,6 +2365,8 @@ fn update_serviceworker(
+         has_exited: false,
+         scope_things: scope_things_for_update,
+         scripts,
++        execution,
++        fixture_registration: None,
+         echo: EchoExecution::Initial,
+     }
+ }
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 14d0518a0475d652126beedca12f0543cd6b244e..6a8b1f5b2697331914bd1b48c1e2f86f4e766a7b 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -104,9 +104,19 @@ pub(crate) enum PostMessageSource {
+     ServiceWorker(ServiceWorkerInfo),
+ }
+ 
++// Host metadata is never derived from a client message. The per-execution
++// handle is process-local to the manager and its service worker thread.
++pub(crate) struct FixtureDelivery {
++    pub(crate) registration: servo_base::id::ServiceWorkerRegistrationId,
++    pub(crate) worker: ServiceWorkerId,
++    pub(crate) execution: Arc<AtomicBool>,
++    pub(crate) nonce: [u8; 16],
++}
++
+ /// Messages used to control service worker event loop
+ #[derive(MallocSizeOf)]
+ pub(crate) enum ServiceWorkerScriptMsg {
++    FixtureMessage(#[ignore_malloc_size_of = "shared with the manager"] FixtureDelivery),
+     /// A message sent with <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
+     PostMessage {
+         message: DOMMessage,
+@@ -233,6 +243,7 @@ impl ScriptResourceMap {
+ 
+ /// Scripts to compare in <https://w3c.github.io/ServiceWorker/#update-algorithm>
+ pub(crate) struct ServiceWorkerScripts {
++    pub(crate) execution: Arc<AtomicBool>,
+     /// The scripts of the worker itself.
+     pub(crate) own: Arc<ScriptResourceMap>,
+     /// The scripts of the newest worker, if this worker has the same script url and type.
+@@ -767,10 +778,71 @@ impl ServiceWorkerGlobalScope {
+         false
+     }
+ 
++    pub(crate) fn fixture_enabled(&self) -> bool {
++        self.scripts.own.echo_response.get().is_some() &&
++            matches!(
++                std::env::var("SERVO_TEST_FIXTURE_ROUTE").as_deref(),
++                Ok("allow" | "revoke")
++            )
++    }
++
++    fn dispatch_fixture(&self, cx: &mut JSContext, delivery: FixtureDelivery) -> bool {
++        if !self.fixture_enabled() ||
++            delivery.worker != self.worker_id ||
++            !self
++                .registration
++                .get()
++                .is_some_and(|reg| reg.registration_id() == delivery.registration) ||
++            !Arc::ptr_eq(&self.scripts.execution, &delivery.execution) ||
++            !delivery
++                .execution
++                .swap(false, std::sync::atomic::Ordering::SeqCst)
++        {
++            return false;
++        }
++        // Only a host-generated fixed-width hex value enters this script.
++        let nonce = format!("{:032x}", u128::from_be_bytes(delivery.nonce));
++        let mut realm = enter_auto_realm(cx, self.upcast::<WorkerGlobalScope>());
++        let cx = &mut realm.current_realm();
++        rooted!(&in(cx) let mut reply = UndefinedValue());
++        if self
++            .upcast::<GlobalScope>()
++            .evaluate_js_on_global(
++                cx,
++                format!("receiveFixtureMessage('{nonce}')").into(),
++                "fixture-event",
++                None,
++                Some(reply.handle_mut()),
++            )
++            .is_err() ||
++            !reply.get().is_string()
++        {
++            eprintln!("ECHO_FIXTURE failed {nonce}");
++            return false;
++        }
++        use crate::dom::bindings::conversions::{
++            ConversionResult, FromJSValConvertible, StringificationBehavior,
++        };
++        let Ok(ConversionResult::Success(boot)) =
++            DOMString::from_jsval(cx, reply.handle(), StringificationBehavior::Default)
++        else {
++            return false;
++        };
++        eprintln!(
++            "ECHO_FIXTURE ack {:?} {:?} {nonce} {boot}",
++            delivery.registration, self.worker_id
++        );
++        true
++    }
++
+     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
+         use self::ServiceWorkerScriptMsg::*;
+ 
+         match msg {
++            FixtureMessage(delivery) => {
++                let ok = self.dispatch_fixture(cx, delivery);
++                self.extendable_event_done(ExtendableEventKind::Other, ok);
++            },
+             PostMessage { message, source } => {
+                 let scope = self.upcast::<WorkerGlobalScope>();
+ 
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 08730c402dd728c4efc2a779bb91221d387910a7..d565976f5a903a4de43c9b986a4a6f531a53293c 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -1674,7 +1674,16 @@ impl CspViolationsProcessor for WorkerCspProcessor {
+ impl WorkerGlobalScope {
+     pub(crate) fn run_classic_response(&self, cx: &mut JSContext, bytes: &[u8]) {
+         let global = self.upcast::<GlobalScope>();
+-        let (source, _) = UTF_8.decode_with_bom_removal(bytes);
++        let (mut source, _) = UTF_8.decode_with_bom_removal(bytes);
++        if self
++            .downcast::<ServiceWorkerGlobalScope>()
++            .is_some_and(|scope| scope.fixture_enabled()) &&
++            bytes == include_bytes!("../serviceworker/echo-fixture.js")
++        {
++            source
++                .to_mut()
++                .push_str(include_str!("../serviceworker/fixture-listener.js"));
++        }
+ 
+         // Step 5 Let script be the result of creating a classic script using
+         // sourceText, settingsObject, response's URL, and the default script fetch options.
