@@ -1,0 +1,1 @@
+**Capture typed BiDi values and uncaught errors.** Share a bounded serializer between script results and window console arguments. Report unhandled window exceptions after page error handling. Keep command exceptions in their evaluation response. This experimental stage keeps the Classic JSON clone and the active pin unchanged.

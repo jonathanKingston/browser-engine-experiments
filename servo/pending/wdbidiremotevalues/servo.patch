@@ -1,0 +1,1206 @@
+Subject: [PATCH] servo: Capture typed BiDi values and uncaught errors
+
+diff --git a/components/script/dom/console.rs b/components/script/dom/console.rs
+index 02e3b86627fefbd180a2022a8ab77e49c6525269..a6c1b94e04e755343758f76c9c6cc895c813fc9a 100644
+--- a/components/script/dom/console.rs
++++ b/components/script/dom/console.rs
+@@ -61,59 +61,7 @@ const MAX_LOG_CHILDREN: usize = 15;
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct Console;
+ 
+-/// Typed console arguments are captured on the originating script thread.
+-/// Do not enumerate properties or invoke getters as a side effect of logging.
+-#[expect(unsafe_code)]
+-fn webdriver_argument(
+-    cx: &mut JSContext,
+-    value: HandleValue,
+-) -> embedder_traits::WebDriverLogArgument {
+-    use embedder_traits::{JSValue, WebDriverLogArgument as Entry};
+-    use js::jsapi::ESClass;
+-    if value.is_string() || value.is_bigint() {
+-        // SAFETY: primitive conversion only. Copy the result before the next
+-        // operation that can run script.
+-        if let Some(string) = ptr::NonNull::new(unsafe { ToString(cx, value) }) {
+-            let text = unsafe { jsstr_to_string(cx, string) };
+-            if value.is_bigint() {
+-                return Entry::BigInt(text);
+-            }
+-            return Entry::Atom(JSValue::String(text));
+-        }
+-    } else if value.is_number() {
+-        return Entry::Atom(JSValue::Number(value.to_number()));
+-    } else if value.is_boolean() {
+-        return Entry::Atom(JSValue::Boolean(value.to_boolean()));
+-    } else if value.is_null() {
+-        return Entry::Atom(JSValue::Null);
+-    } else if value.is_symbol() {
+-        return Entry::Tag("symbol".into());
+-    } else if value.is_object() {
+-        rooted!(&in(cx) let object=value.to_object());
+-        let mut class = ESClass::Other;
+-        // SAFETY: the object is rooted and no properties are read here.
+-        if !unsafe { GetBuiltinClass(cx, object.handle(), &mut class) } {
+-            unsafe { JS_ClearPendingException(cx) };
+-        }
+-        let name = match class {
+-            ESClass::Array => "array",
+-            ESClass::ArrayBuffer | ESClass::SharedArrayBuffer => "arraybuffer",
+-            ESClass::Promise => "promise",
+-            ESClass::Function => "function",
+-            ESClass::Set => "set",
+-            ESClass::Map => "map",
+-            ESClass::Error => "error",
+-            ESClass::RegExp => "regexp",
+-            ESClass::Date => "date",
+-            _ if unsafe { js::jsapi::JS_IsTypedArrayObject(object.get()) } => "typedarray",
+-            _ if unsafe { js::jsapi::IsWeakMapObject(object.get()) } => "weakmap",
+-            _ => "object",
+-        };
+-        return Entry::Tag(name.into());
+-    }
+-    Entry::Atom(JSValue::Undefined)
+-}
+-
++/// Snapshot data before leaving the originating window.
+ fn webdriver_log(
+     cx: &mut JSContext,
+     global: &GlobalScope,
+@@ -130,11 +78,7 @@ fn webdriver_log(
+     {
+         return;
+     }
+-    let args = messages
+-        .iter()
+-        .take(128)
+-        .map(|m| webdriver_argument(cx, *m))
+-        .collect();
++    let args = crate::event_loop::webdriver_handlers::bidi_log_arguments(cx, messages);
+     #[cfg(feature = "devtools")]
+     let frames = get_js_stack(cx)
+         .into_iter()
+@@ -151,8 +95,7 @@ fn webdriver_log(
+     #[cfg(not(feature = "devtools"))]
+     let frames = Vec::new();
+     let entry = embedder_traits::WebDriverLogEntry {
+-        method: method.to_owned(),
+-        args,
++        source: embedder_traits::WebDriverLogSource::Console(method.to_owned(), args),
+         text: text.to_string(),
+         frames,
+         timestamp: std::time::SystemTime::now()
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 936884c5af2f4a4bac693447824b6ec64affff26..0f75b6ad4e4a0ff4807ccddc886c1bfb9abd2cb4 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -3321,6 +3321,27 @@ impl GlobalScope {
+             if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
+                 dedicated.forward_error_to_worker_object(error_info);
+             } else if self.is::<Window>() {
++                // Publish only unhandled exceptions, using the same information
++                // (including muted errors) that the error event received.
++                if ScriptThread::webdriver_bidi_active() {
++                    let text = if value.is_object() {
++                        ErrorInfo::from_value(cx, value).message
++                    } else {
++                        error_info.message.clone()
++                    };
++                    let entry = embedder_traits::WebDriverLogEntry {
++                        source: embedder_traits::WebDriverLogSource::JavaScript,
++                        text,
++                        frames: Vec::new(),
++                        timestamp: std::time::SystemTime::now()
++                            .duration_since(std::time::UNIX_EPOCH)
++                            .unwrap_or_default()
++                            .as_millis() as u64,
++                    };
++                    let _ = self
++                        .script_to_constellation_chan()
++                        .send(ScriptToConstellationMessage::WebDriverConsole(entry));
++                }
+                 // Step 7.3. Otherwise, the user agent may report exception to a developer console.
+                 #[cfg(feature = "devtools")]
+                 if let Some(ref chan) = self.devtools_chan {
+@@ -3506,7 +3527,6 @@ impl GlobalScope {
+     }
+ 
+     /// Evaluate JS code on this global scope.
+-    #[expect(unsafe_code)]
+     pub(crate) fn evaluate_js_on_global(
+         &self,
+         cx: &mut CurrentRealm,
+@@ -3514,6 +3534,49 @@ impl GlobalScope {
+         filename: &str,
+         introduction_type: Option<&'static CStr>,
+         rval: Option<MutableHandleValue>,
++    ) -> Result<(), JavaScriptEvaluationError> {
++        self.evaluate_with_reporting(cx, code, filename, introduction_type, rval, true)
++    }
++
++    /// The command consumes its own exception. Nested page scripts still
++    /// report unhandled errors, including while this evaluation is running.
++    pub(crate) fn evaluate_bidi_command(
++        &self,
++        cx: &mut CurrentRealm,
++        code: Cow<'_, str>,
++        rval: MutableHandleValue,
++    ) -> Result<(), JavaScriptEvaluationError> {
++        self.evaluate_with_reporting(cx, code, "", None, Some(rval), false)
++    }
++
++    /// Consume a pending command exception before the microtask checkpoint.
++    /// The BiDi reply uses the error location and text. Reading a user-defined
++    /// stack property here could execute more script before that reply.
++    pub(crate) fn take_bidi_exception(
++        cx: &mut CurrentRealm,
++    ) -> Option<embedder_traits::JavaScriptErrorInfo> {
++        use crate::dom::bindings::error::error_info_from_pending_exception;
++        rooted!(&in(cx) let mut thrown=UndefinedValue());
++        error_info_from_pending_exception(cx, thrown.handle_mut()).map(|info| {
++            embedder_traits::JavaScriptErrorInfo {
++                message: info.message,
++                filename: info.filename,
++                line_number: u64::from(info.lineno),
++                column: u64::from(info.column),
++                stack: None,
++            }
++        })
++    }
++
++    #[expect(unsafe_code)]
++    fn evaluate_with_reporting(
++        &self,
++        cx: &mut CurrentRealm,
++        code: Cow<'_, str>,
++        filename: &str,
++        introduction_type: Option<&'static CStr>,
++        rval: Option<MutableHandleValue>,
++        report_to_page: bool,
+     ) -> Result<(), JavaScriptEvaluationError> {
+         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+             let url = self.api_base_url();
+@@ -3535,7 +3598,12 @@ impl GlobalScope {
+ 
+             if compiled_script.is_null() {
+                 debug!("error compiling Dom string");
+-                report_pending_exception(cx);
++                if report_to_page {
++                    report_pending_exception(cx);
++                } else {
++                    // SAFETY: discard only the compilation exception for this command.
++                    unsafe { js::rust::wrappers2::JS_ClearPendingException(cx) };
++                }
+                 return Err(JavaScriptEvaluationError::CompilationFailure);
+             }
+ 
+@@ -3545,7 +3613,11 @@ impl GlobalScope {
+             maybe_associate_with_script(cx, compiled_script.handle(), url, fetch_options);
+ 
+             if unsafe { !JS_ExecuteScript(cx, compiled_script.handle(), rval) } {
+-                let error_info = take_and_report_pending_exception_for_api(cx);
++                let error_info = if report_to_page {
++                    take_and_report_pending_exception_for_api(cx)
++                } else {
++                    Self::take_bidi_exception(cx)
++                };
+                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
+             }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index b539de89033787b18edab553ec890e2f0cd8f273..def531e13bf1511fb78b3edd4dc24f04eb0f6c14 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3518,13 +3518,28 @@ impl ScriptThread {
+                 drop(documents);
+                 webdriver_handlers::handle_execute_script(cx, window, script, reply);
+             },
+-            WebDriverScriptCommand::EvaluateBiDi(expected, source, await_promise, reply, flush) => {
++            WebDriverScriptCommand::EvaluateBiDi(
++                expected,
++                source,
++                await_promise,
++                options,
++                reply,
++                flush,
++            ) => {
+                 // A realm target must never run in the replacement document after a navigation.
+                 let window = documents
+                     .find_window(pipeline_id)
+                     .filter(|_| pipeline_id == expected);
+                 drop(documents);
+-                webdriver_handlers::evaluate_bidi(cx, window, source, await_promise, reply, flush);
++                webdriver_handlers::evaluate_bidi(
++                    cx,
++                    window,
++                    source,
++                    await_promise,
++                    options,
++                    reply,
++                    flush,
++                );
+             },
+             WebDriverScriptCommand::GetDisplayListEpoch(sender) => {
+                 self.handle_get_display_list_epoch(cx.no_gc(), pipeline_id, sender)
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 56443a1556f25c039b79253799f82361101d5849..f1102cbabe3e061b855dc43e84ac18135b7800ef 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -13,7 +13,7 @@ use embedder_traits::virtual_authenticator::{
+ use embedder_traits::{
+     CustomHandlersAutomationMode, EmbedderMsg, JSValue, JavaScriptEvaluationError,
+     JavaScriptEvaluationResultSerializationError, WebDriverBiDiResult, WebDriverBiDiValue,
+-    WebDriverFrameId, WebDriverJSResult, WebDriverSendKeysReply,
++    WebDriverFrameId, WebDriverJSResult, WebDriverRemoteEntry, WebDriverSendKeysReply,
+ };
+ use euclid::default::{Point2D, Rect, Size2D};
+ use hyper_serde::Serde;
+@@ -707,31 +707,523 @@ pub(crate) fn handle_execute_script(
+     promise.append_native_handler(cx, &handler);
+ }
+ 
+-/// Primitive distinctions that would be lost by Classic's JSON clone.
++// Limit recursion and the total number of serialized nodes independently of
++// the protocol's safe integer range and the size of the document.
++fn bidi_node(
++    node: &Node,
++    pipeline: PipelineId,
++    options: embedder_traits::WebDriverDomOptions,
++    depth: usize,
++    remaining: &mut usize,
++) -> Result<embedder_traits::WebDriverBiDiNode, ErrorStatus> {
++    use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMode;
++    if depth > 32 || *remaining == 0 {
++        return Err(ErrorStatus::UnsupportedOperation);
++    }
++    *remaining -= 1;
++    let mut result = embedder_traits::WebDriverBiDiNode {
++        shared_id: node.unique_id(pipeline),
++        node_type: node.NodeType(),
++        node_value: node.GetNodeValue().map(|v| v.to_string()),
++        child_count: node.children_count(),
++        local_name: None,
++        namespace: None,
++        attributes: vec![],
++        children: None,
++        shadow_root: None,
++        mode: None,
++    };
++    let include = if let Some(root) = node.downcast::<ShadowRoot>() {
++        let open = root.shadow_root_mode() == ShadowRootMode::Open;
++        result.mode = Some(if open { "open" } else { "closed" }.to_owned());
++        if open {
++            options.include_open
++        } else {
++            options.include_closed
++        }
++    } else {
++        true
++    };
++    if let Some(attr) = node.downcast::<crate::dom::attr::Attr>() {
++        result.local_name = Some(attr.local_name().to_string());
++        let namespace = attr.namespace().to_string();
++        result.namespace = (!namespace.is_empty()).then_some(namespace);
++    }
++    if let Some(element) = node.downcast::<Element>() {
++        result.local_name = Some(element.local_name().to_string());
++        result.namespace = Some(element.namespace().to_string());
++        *remaining = remaining
++            .checked_sub(element.attrs().borrow().len())
++            .ok_or(ErrorStatus::UnsupportedOperation)?;
++        for attr in element.attrs().borrow().iter() {
++            result
++                .attributes
++                .push((attr.name().to_string(), String::from(&**attr.value())));
++        }
++        if let Some(root) = element.shadow_root() {
++            result.shadow_root = Some(Box::new(bidi_node(
++                root.upcast::<Node>(),
++                pipeline,
++                options,
++                depth + 1,
++                remaining,
++            )?));
++        }
++    }
++    if include && options.depth > 0 && matches!(result.node_type, 1 | 9 | 11) {
++        let mut next = options;
++        next.depth -= 1;
++        result.children = Some(
++            node.children()
++                .map(|child| bidi_node(&child, pipeline, next, depth + 1, remaining))
++                .collect::<Result<Vec<_>, _>>()?,
++        );
++    }
++    Ok(result)
++}
++
++fn collect_map_entry(cx: &mut JSContext, args: js::jsapi::CallArgs) -> bool {
++    // forEach supplies (value, key). Preserve insertion order as key, value.
++    collect_entries(cx, args, &[1, 0])
++}
++
++fn collect_set_entry(cx: &mut JSContext, args: js::jsapi::CallArgs) -> bool {
++    collect_entries(cx, args, &[0])
++}
++
+ #[expect(unsafe_code)]
+-fn bidi_value(cx: &mut CurrentRealm, value: HandleValue) -> WebDriverBiDiResult {
+-    use embedder_traits::WebDriverBiDiValue as Remote;
+-    if value.is_symbol() {
+-        return Ok(Remote::Symbol);
+-    }
+-    if value.is_bigint() {
+-        // SAFETY: value is a rooted BigInt. Consume the result before re-entering JS.
+-        let text = NonNull::new(unsafe { js::rust::ToString(cx, value) })
+-            .ok_or(JavaScriptEvaluationError::InternalError)?;
+-        return Ok(Remote::BigInt(unsafe { jsstr_to_string(cx, text) }));
+-    }
+-    if value.is_object() {
+-        rooted!(&in(cx) let object = value.to_object());
+-        // SAFETY: Both handles are rooted in the current realm.
+-        if unsafe { js::rust::wrappers2::IsPromiseObject(object.handle()) } {
+-            return Ok(Remote::Promise);
++fn collect_entries(cx: &mut JSContext, args: js::jsapi::CallArgs, indices: &[u32]) -> bool {
++    use js::rust::wrappers2::{GetArrayLength, JS_DefineElement};
++    // SAFETY: this native callback is private to the collection snapshot.
++    // Its receiver is our new array, and all values are rooted across GC.
++    let target = args.thisv().get();
++    if !target.is_object() {
++        return false;
++    }
++    rooted!(&in(cx) let array=target.to_object());
++    let mut length = 0;
++    if !unsafe { GetArrayLength(cx, array.handle(), &mut length) } {
++        return false;
++    }
++    for &index in indices {
++        rooted!(&in(cx) let item=args.get(index).get());
++        if !unsafe { JS_DefineElement(cx, array.handle(), length, item.handle(), 0) } {
++            return false;
++        }
++        length += 1;
++    }
++    args.rval().set(UndefinedValue());
++    true
++}
++
++/// Keep JS objects rooted until traversal completes. IPC receives a flat graph,
++/// so a cycle or a nested value cannot recurse through the transport codec.
++struct BiDiGraph {
++    entries: Vec<WebDriverRemoteEntry>,
++    positions: Vec<usize>,
++    options: embedder_traits::WebDriverDomOptions,
++    remaining: usize,
++    logging: bool,
++}
++
++impl BiDiGraph {
++    fn reserve(&mut self) -> Result<usize, ()> {
++        self.remaining = self.remaining.checked_sub(1).ok_or(())?;
++        let id = self.entries.len();
++        self.entries
++            .push(WebDriverRemoteEntry::Atom(JSValue::Undefined));
++        Ok(id)
++    }
++
++    #[expect(unsafe_code)]
++    fn visit(
++        &mut self,
++        cx: &mut JSContext,
++        value: HandleValue,
++        level: u64,
++        seen: &mut RootedVec<'_, Box<Heap<JSVal>>>,
++    ) -> Result<usize, ()> {
++        use embedder_traits::WebDriverRemoteEntry as Entry;
++        if level > 110 {
++            return Err(());
++        }
++        let index = self.reserve()?;
++        let entry = if value.is_object() {
++            rooted!(&in(cx) let object = value.to_object());
++            // Window proxies carry a context identifier even on repeated visits.
++            // SAFETY: the object remains rooted across each DOM lookup.
++            if let Ok(window) = unsafe { root_from_object::<Window>(cx, *object) } {
++                let proxy = window.window_proxy();
++                if proxy.is_browsing_context_discarded() {
++                    return Err(());
++                }
++                let id = if proxy.browsing_context_id() == proxy.webview_id() {
++                    window.webview_id().to_string()
++                } else {
++                    proxy.browsing_context_id().to_string()
++                };
++                Entry::Atom(JSValue::Window(id))
++            } else if let Some(pos) = seen
++                .iter()
++                .position(|v| v.get().asBits_ == value.get().asBits_)
++            {
++                Entry::Repeat(self.positions[pos])
++            } else {
++                seen.push(Heap::boxed(value.get()));
++                self.positions.push(index);
++                self.object(cx, value, object.handle(), level, seen)?
++            }
++        } else if value.is_symbol() {
++            Entry::Tag("symbol".into())
++        } else if value.is_bigint() || value.is_string() {
++            // SAFETY: the value is rooted and primitive. Copy the result before
++            // invoking any further JS operation.
++            let string = NonNull::new(unsafe { js::rust::ToString(cx, value) }).ok_or(())?;
++            let text = unsafe { jsstr_to_string(cx, string) };
++            if value.is_bigint() {
++                Entry::BigInt(text)
++            } else {
++                Entry::Atom(JSValue::String(text))
++            }
++        } else if value.is_number() {
++            Entry::Atom(JSValue::Number(value.to_number()))
++        } else if value.is_boolean() {
++            Entry::Atom(JSValue::Boolean(value.to_boolean()))
++        } else if value.is_null() {
++            Entry::Atom(JSValue::Null)
++        } else {
++            Entry::Atom(JSValue::Undefined)
++        };
++        self.entries[index] = entry;
++        Ok(index)
++    }
++
++    // In a log, inspecting an argument must not call its getters or read
++    // inherited values through holes in an array.
++    fn property(
++        &mut self,
++        cx: &mut JSContext,
++        object: HandleObject,
++        id: js::rust::HandleId,
++        level: u64,
++        seen: &mut RootedVec<'_, Box<Heap<JSVal>>>,
++    ) -> Result<usize, ()> {
++        rooted!(&in(cx) let mut item = UndefinedValue());
++        if self.logging {
++            rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
++            let mut absent = false;
++            if !JS_GetOwnPropertyDescriptorById(cx, object, id, desc.handle_mut(), &mut absent) {
++                return Err(());
++            }
++            if !absent && desc.hasValue_() {
++                item.set(desc.value_);
++            }
++        } else if !JS_GetPropertyById(cx, object, id, item.handle_mut()) {
++            return Err(());
++        }
++        self.visit(cx, item.handle(), level + 1, seen)
++    }
++
++    #[expect(unsafe_code)]
++    fn object(
++        &mut self,
++        cx: &mut JSContext,
++        value: HandleValue,
++        object: HandleObject,
++        level: u64,
++        seen: &mut RootedVec<'_, Box<Heap<JSVal>>>,
++    ) -> Result<WebDriverRemoteEntry, ()> {
++        use embedder_traits::WebDriverRemoteEntry as Entry;
++        use js::jsapi::ESClass;
++        use js::rust::wrappers2::{
++            DateGetMsecSinceEpoch, GetArrayLength, GetBuiltinClass, GetRegExpSource, JS_GetElement,
++            JS_GetRegExpFlags, JS_IndexToId,
++        };
++
++        // SAFETY: all SpiderMonkey operations here receive handles in the
++        // evaluation realm. DOM roots and temporary values live across GC.
++        if let Ok(node) = unsafe { root_from_object::<Node>(cx, object.get()) } {
++            let pipeline = node.owner_window().pipeline_id();
++            let node =
++                bidi_node(&node, pipeline, self.options, 0, &mut self.remaining).map_err(|_| ())?;
++            return Ok(Entry::Node(Box::new(node)));
++        }
++        let collection = if unsafe { root_from_object::<NodeList>(cx, object.get()) }.is_ok() {
++            Some("nodelist")
++        } else if unsafe {
++            root_from_object::<crate::dom::html::htmlcollection::HTMLCollection>(cx, object.get())
++        }
++        .is_ok()
++        {
++            Some("htmlcollection")
++        } else {
++            None
++        };
++        if let Some(kind) = collection {
++            if self.logging || level >= self.options.object_depth {
++                return Ok(Entry::Tag(kind.into()));
++            }
++            let length = get_property::<u32>(cx, object, c"length", ConversionBehavior::Default)
++                .map_err(|_| ())?
++                .ok_or(())?;
++            if length as usize > self.remaining {
++                return Err(());
++            }
++            let mut children = Vec::new();
++            for i in 0..length {
++                rooted!(&in(cx) let mut item = UndefinedValue());
++                if !unsafe { JS_GetElement(cx, object, i, item.handle_mut()) } {
++                    return Err(());
++                }
++                children.push(self.visit(cx, item.handle(), level + 1, seen)?);
++            }
++            return Ok(Entry::Collection(kind.into(), children));
++        }
++        if unsafe { root_from_object::<crate::dom::domexception::DOMException>(cx, object.get()) }
++            .is_ok()
++        {
++            return Ok(Entry::Tag("error".into()));
++        }
++        if unsafe { script_bindings::conversions::get_dom_class(object.get()) }.is_ok() {
++            return Ok(Entry::Tag("object".into()));
++        }
++        // JSClass metadata is stable for a rooted object. Avoid reading a
++        // user-defined @@toStringTag or triggering a Proxy trap.
++        let clasp = unsafe { &*js::rust::get_object_class(object.get()) };
++        if clasp.flags & js::jsapi::JSCLASS_IS_PROXY != 0 {
++            return Ok(Entry::Tag("proxy".into()));
++        }
++        if !clasp.name.is_null() {
++            let tag = match unsafe { std::ffi::CStr::from_ptr(clasp.name) }.to_bytes() {
++                b"WeakSet" => Some("weakset"),
++                b"Generator" | b"AsyncGenerator" => Some("generator"),
++                _ => None,
++            };
++            if let Some(name) = tag {
++                return Ok(Entry::Tag(name.into()));
++            }
++        }
++        if unsafe { js::jsapi::JS_IsTypedArrayObject(object.get()) } {
++            return Ok(Entry::Tag("typedarray".into()));
++        }
++        if unsafe { js::jsapi::IsWeakMapObject(object.get()) } {
++            return Ok(Entry::Tag("weakmap".into()));
+         }
+         if unsafe { JS_TypeOfValue(cx, value) } == JSType::JSTYPE_FUNCTION {
+-            return Ok(Remote::Function);
++            return Ok(Entry::Tag("function".into()));
++        }
++        let mut class = ESClass::Other;
++        if !unsafe { GetBuiltinClass(cx, object, &mut class) } {
++            return Err(());
++        }
++        let kind = match class {
++            ESClass::Promise => return Ok(Entry::Tag("promise".into())),
++            ESClass::Error => return Ok(Entry::Tag("error".into())),
++            ESClass::ArrayBuffer | ESClass::SharedArrayBuffer => {
++                return Ok(Entry::Tag("arraybuffer".into()));
++            },
++            ESClass::RegExp => {
++                let source = NonNull::new(unsafe { GetRegExpSource(cx, object) }).ok_or(())?;
++                let pattern = unsafe { jsstr_to_string(cx, source) };
++                use js::jsapi as api;
++                let mut raw = api::RegExpFlags {
++                    flags_: api::RegExpFlag_NoFlags,
++                };
++                unsafe { JS_GetRegExpFlags(cx, object, &mut raw) };
++                // RegExp.prototype.flags order, without looking up JS properties.
++                let flags = [
++                    (api::RegExpFlag_HasIndices, 'd'),
++                    (api::RegExpFlag_Global, 'g'),
++                    (api::RegExpFlag_IgnoreCase, 'i'),
++                    (api::RegExpFlag_Multiline, 'm'),
++                    (api::RegExpFlag_DotAll, 's'),
++                    (api::RegExpFlag_Unicode, 'u'),
++                    (api::RegExpFlag_UnicodeSets, 'v'),
++                    (api::RegExpFlag_Sticky, 'y'),
++                ]
++                .into_iter()
++                .filter_map(|(mask, flag)| (raw.flags_ & mask != 0).then_some(flag))
++                .collect();
++                return Ok(Entry::RegExp(pattern, flags));
++            },
++            ESClass::Date => {
++                let mut ms = f64::NAN;
++                if !unsafe { DateGetMsecSinceEpoch(cx, object, &mut ms) } || !ms.is_finite() {
++                    return Err(());
++                }
++                let date =
++                    time::OffsetDateTime::from_unix_timestamp_nanos((ms as i128) * 1_000_000)
++                        .map_err(|_| ())?;
++                let (year, month, day) = date.to_calendar_date();
++                let (hour, minute, second, millis) = date.to_hms_milli();
++                if !(0..=9999).contains(&year) {
++                    return Err(());
++                }
++                return Ok(Entry::Date(format!(
++                    "{year:04}-{:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z",
++                    month as u8
++                )));
++            },
++            ESClass::Array => "array",
++            ESClass::Set => "set",
++            ESClass::Map => "map",
++            _ => "object",
++        };
++        if level >= self.options.object_depth {
++            return Ok(Entry::Tag(kind.into()));
+         }
++        let mut children = Vec::new();
++        match kind {
++            "array" => {
++                let mut length = 0;
++                if !unsafe { GetArrayLength(cx, object, &mut length) } ||
++                    length as usize > self.remaining
++                {
++                    return Err(());
++                }
++                for i in 0..length {
++                    rooted!(&in(cx) let mut key = js::jsapi::PropertyKey::default());
++                    if !unsafe { JS_IndexToId(cx, i, key.handle_mut()) } {
++                        return Err(());
++                    }
++                    children.push(self.property(cx, object, key.handle(), level, seen)?);
++                }
++            },
++            "map" | "set" => {
++                use js::jsapi::CallArgs;
++                use js::jsval::ObjectValue;
++                use js::rust::wrappers2::{
++                    MapForEach, MapSize, NewArrayObject1, SetForEach, SetSize,
++                };
++                // Native forEach bypasses the page's iterator, next and
++                // forEach properties. Collect into a fresh rooted array.
++                let map = kind == "map";
++                let length = if map {
++                    unsafe { MapSize(cx, object) }.checked_mul(2).ok_or(())?
++                } else {
++                    unsafe { SetSize(cx, object) }
++                };
++                if length as usize > self.remaining {
++                    return Err(());
++                }
++                rooted!(&in(cx) let array = unsafe {NewArrayObject1(cx,0)});
++                if array.is_null() {
++                    return Err(());
++                }
++                rooted!(&in(cx) let target = ObjectValue(array.get()));
++                let callback = if map {
++                    crate::native_raw_obj_fn!(cx, collect_map_entry, c"collectMapEntry", 2, 0)
++                } else {
++                    crate::native_raw_obj_fn!(cx, collect_set_entry, c"collectSetEntry", 1, 0)
++                };
++                rooted!(&in(cx) let callback = ObjectValue(callback));
++                let ok = if map {
++                    unsafe { MapForEach(cx, object, callback.handle(), target.handle()) }
++                } else {
++                    unsafe { SetForEach(cx, object, callback.handle(), target.handle()) }
++                };
++                let mut actual = 0;
++                if !ok ||
++                    !unsafe { GetArrayLength(cx, array.handle(), &mut actual) } ||
++                    actual != length
++                {
++                    return Err(());
++                }
++                for i in 0..length {
++                    rooted!(&in(cx) let mut item = UndefinedValue());
++                    if !unsafe { JS_GetElement(cx, array.handle(), i, item.handle_mut()) } {
++                        return Err(());
++                    }
++                    children.push(self.visit(cx, item.handle(), level + 1, seen)?);
++                }
++            },
++            _ => {
++                let mut keys = IdVector::new(cx);
++                if !GetPropertyKeys(cx, object, JSITER_OWNONLY, keys.handle_mut()) ||
++                    keys.len() > self.remaining / 2
++                {
++                    return Err(());
++                }
++                for key in keys.iter() {
++                    rooted!(&in(cx) let key = *key);
++                    let name = jsid_to_string(cx, key.handle()).ok_or(())?;
++                    let key_index = self.reserve()?;
++                    self.entries[key_index] = Entry::Atom(JSValue::String(name.into()));
++                    children.push(key_index);
++                    children.push(self.property(cx, object, key.handle(), level, seen)?);
++                }
++            },
++        }
++        Ok(Entry::Collection(kind.into(), children))
++    }
++}
++
++#[expect(unsafe_code)]
++fn snapshot(
++    cx: &mut JSContext,
++    value: HandleValue,
++    options: embedder_traits::WebDriverDomOptions,
++    remaining: &mut usize,
++    logging: bool,
++) -> Result<Vec<WebDriverRemoteEntry>, JavaScriptEvaluationError> {
++    if JS_IsExceptionPending(cx) {
++        return Err(JavaScriptEvaluationError::InternalError);
+     }
++    rooted_vec!(let mut seen);
++    let mut graph = BiDiGraph {
++        entries: Vec::new(),
++        positions: Vec::new(),
++        remaining: *remaining,
++        options,
++        logging,
++    };
++    let result = graph.visit(cx, value, 0, &mut seen);
++    *remaining = graph.remaining;
++    if result.is_err() {
++        if JS_IsExceptionPending(cx) {
++            // A failed snapshot is reported to the client. It is not an
++            // uncaught page error. Do not dispatch a new error event here.
++            // SAFETY: no exception was pending on entry.
++            unsafe { js::rust::wrappers2::JS_ClearPendingException(cx) };
++        }
++        return Err(JavaScriptEvaluationError::InternalError);
++    }
++    Ok(graph.entries)
++}
++
++fn bidi_value(
++    cx: &mut CurrentRealm,
++    value: HandleValue,
++    options: embedder_traits::WebDriverDomOptions,
++) -> Result<Vec<WebDriverRemoteEntry>, JavaScriptEvaluationError> {
+     let global = GlobalScope::from_current_realm(cx);
+-    jsval_to_webdriver(cx, &global, value).map(Remote::Data)
++    run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
++        let mut budget = 10_000;
++        snapshot(cx, value, options, &mut budget, false)
++    })
++}
++
++pub(crate) fn bidi_log_arguments(
++    cx: &mut JSContext,
++    messages: &[HandleValue],
++) -> Vec<Vec<WebDriverRemoteEntry>> {
++    let options = embedder_traits::WebDriverDomOptions {
++        depth: 0,
++        object_depth: 64,
++        include_open: false,
++        include_closed: false,
++    };
++    let mut remaining = 4096;
++    let mut args = Vec::new();
++    for &value in messages.iter().take(128) {
++        if remaining == 0 {
++            break;
++        }
++        let arg = snapshot(cx, value, options, &mut remaining, true)
++            .unwrap_or_else(|_| vec![WebDriverRemoteEntry::Tag("object".into())]);
++        args.push(arg);
++    }
++    args
+ }
+ 
+ /// The result and the event observer use independent transports. Mark the
+@@ -740,6 +1232,7 @@ fn bidi_value(cx: &mut CurrentRealm, value: HandleValue) -> WebDriverBiDiResult
+ #[derive(Clone, MallocSizeOf)]
+ struct BiDiReply {
+     callback: GenericCallback<WebDriverBiDiResult>,
++    options: embedder_traits::WebDriverDomOptions,
+     flush: Option<(
+         servo_constellation_traits::ScriptToConstellationChan,
+         String,
+@@ -777,11 +1270,10 @@ impl Callback for BiDiPromiseHandler {
+         let result = if self.rejected {
+             let info = ErrorInfo::from_value(cx, value);
+             let error = javascript_error_info_from_error_info(cx, &info, value);
+-            let global = GlobalScope::from_current_realm(cx);
+-            jsval_to_webdriver(cx, &global, value)
++            bidi_value(cx, value, self.reply.options)
+                 .map(|v| WebDriverBiDiValue::Rejection(v, error.message))
+         } else {
+-            bidi_value(cx, value)
++            bidi_value(cx, value, self.reply.options).map(WebDriverBiDiValue::Data)
+         };
+         self.reply.send(result);
+     }
+@@ -792,6 +1284,7 @@ pub(crate) fn evaluate_bidi(
+     window: Option<DomRoot<Window>>,
+     source: String,
+     await_promise: bool,
++    options: embedder_traits::WebDriverDomOptions,
+     callback: GenericCallback<WebDriverBiDiResult>,
+     flush: Option<String>,
+ ) {
+@@ -802,20 +1295,19 @@ pub(crate) fn evaluate_bidi(
+     let global = window.as_global_scope();
+     let reply = BiDiReply {
+         callback,
++        options,
+         flush: flush.map(|id| (global.script_to_constellation_chan(), id)),
+     };
+     let mut realm = enter_auto_realm(cx, global);
+     let mut current = realm.current_realm();
+     let cx = &mut current;
+     rooted!(&in(cx) let mut value = UndefinedValue());
+-    if let Err(error) =
+-        global.evaluate_js_on_global(cx, source.into(), "", None, Some(value.handle_mut()))
+-    {
++    if let Err(error) = global.evaluate_bidi_command(cx, source.into(), value.handle_mut()) {
+         reply.send(Err(error));
+         return;
+     }
+     if !await_promise {
+-        reply.send(bidi_value(cx, value.handle()));
++        reply.send(bidi_value(cx, value.handle(), options).map(WebDriverBiDiValue::Data));
+         return;
+     }
+     let promise = Promise::new_resolved(cx, global, value.handle());
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 6121a0f2acd00143a3793d7d8328ef7709bde912..acffd2b9200a3d03182d82c09fe1bd9ae07cb252 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -99,19 +99,54 @@ pub struct WebDriverBrowsingContext {
+     pub origin: String,
+ }
+ 
+-/// Console objects are reported by type without walking their properties.
++/// Limits are checked by the WebDriver server and applied while reading
++/// the result, before crossing the script thread boundary.
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct WebDriverDomOptions {
++    pub object_depth: u64,
++    pub depth: u64,
++    pub include_open: bool,
++    pub include_closed: bool,
++}
++
++#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
++pub struct WebDriverBiDiNode {
++    pub shared_id: String,
++    pub node_type: u16,
++    pub node_value: Option<String>,
++    pub child_count: u32,
++    pub local_name: Option<String>,
++    pub namespace: Option<String>,
++    pub attributes: Vec<(String, String)>,
++    pub children: Option<Vec<WebDriverBiDiNode>>,
++    pub shadow_root: Option<Box<WebDriverBiDiNode>>,
++    pub mode: Option<String>,
++}
++
++/// Keep object edges local to the current result. A repeat points at an
++/// earlier entry, never at a JS object or a persistent remote handle.
+ #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+-pub enum WebDriverLogArgument {
++pub enum WebDriverRemoteEntry {
+     Atom(JSValue),
+-    BigInt(String),
+     Tag(String),
++    Node(Box<WebDriverBiDiNode>),
++    BigInt(String),
++    Date(String),
++    RegExp(String, String),
++    Collection(String, Vec<usize>),
++    Repeat(usize),
++}
++
++#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
++pub enum WebDriverLogSource {
++    Console(String, Vec<Vec<WebDriverRemoteEntry>>),
++    JavaScript,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+ pub struct WebDriverLogEntry {
+-    pub method: String,
++    pub source: WebDriverLogSource,
+     pub text: String,
+-    pub args: Vec<WebDriverLogArgument>,
+     pub timestamp: u64,
+     pub frames: Vec<(String, String, u32, u32)>,
+ }
+@@ -301,6 +336,7 @@ pub enum WebDriverScriptCommand {
+         PipelineId,
+         String,
+         bool,
++        WebDriverDomOptions,
+         GenericCallback<WebDriverBiDiResult>,
+         Option<String>,
+     ),
+@@ -406,12 +442,8 @@ pub type WebDriverJSResult = Result<JSValue, JavaScriptEvaluationError>;
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum WebDriverBiDiValue {
+-    Data(JSValue),
+-    BigInt(String),
+-    Symbol,
+-    Function,
+-    Promise,
+-    Rejection(JSValue, String),
++    Data(Vec<WebDriverRemoteEntry>),
++    Rejection(Vec<WebDriverRemoteEntry>, String),
+ }
+ 
+ pub type WebDriverBiDiResult = Result<WebDriverBiDiValue, JavaScriptEvaluationError>;
+diff --git a/components/webdriver_server/bidi/script.rs b/components/webdriver_server/bidi/script.rs
+index 5ffc2a9cb22209fc2d82798e9821694ccbc2a37e..b5729089e5258241a3c9b5e6fccccaaab582bb81 100644
+--- a/components/webdriver_server/bidi/script.rs
++++ b/components/webdriver_server/bidi/script.rs
+@@ -31,6 +31,132 @@ fn depth(p: &Params) -> Result<u64> {
+     limit("maxObjectDepth")
+ }
+ 
++fn dom_options(p: &Params, object_depth: u64) -> embedder_traits::WebDriverDomOptions {
++    let options = p.get("serializationOptions");
++    let shadow = options
++        .and_then(|v| v.get("includeShadowTree"))
++        .and_then(Value::as_str);
++    let depth = options
++        .and_then(|v| v.get("maxDomDepth"))
++        .map_or(0, |v| v.as_u64().unwrap_or(MAXIMUM_SAFE_INTEGER));
++    embedder_traits::WebDriverDomOptions {
++        depth,
++        object_depth,
++        include_open: matches!(shadow, Some("open" | "all")),
++        include_closed: shadow == Some("all"),
++    }
++}
++
++fn node_json(node: embedder_traits::WebDriverBiDiNode) -> Value {
++    let mut info = json!({"nodeType":node.node_type,"childNodeCount":node.child_count});
++    if let Some(value) = node.node_value {
++        info["nodeValue"] = json!(value);
++    }
++    if let Some(name) = node.local_name {
++        info["localName"] = json!(name);
++        info["namespaceURI"] = json!(node.namespace);
++    }
++    if node.node_type == 1 {
++        info["attributes"] = Value::Object(
++            node.attributes
++                .into_iter()
++                .map(|(k, v)| (k, Value::String(v)))
++                .collect(),
++        );
++        info["shadowRoot"] = node
++            .shadow_root
++            .map_or(Value::Null, |root| node_json(*root));
++    }
++    if let Some(children) = node.children {
++        info["children"] = Value::Array(children.into_iter().map(node_json).collect());
++    }
++    if let Some(mode) = node.mode {
++        info["mode"] = json!(mode);
++    }
++    json!({"type":"node","sharedId":node.shared_id,"value":info})
++}
++
++/// Each child occurs after its parent. Assemble from the leaves, moving each
++/// value only once. Repeat entries refer to a type and a local ID, never a
++/// second copy of the original object's properties.
++pub(super) fn graph(entries: Vec<embedder_traits::WebDriverRemoteEntry>) -> Result<Value> {
++    use embedder_traits::WebDriverRemoteEntry as Entry;
++    let mut ids = std::collections::HashMap::new();
++    let mut repeats = std::collections::HashMap::new();
++    for (i, entry) in entries.iter().enumerate() {
++        let Entry::Repeat(target) = entry else {
++            continue;
++        };
++        if *target >= i {
++            return Err(UNAVAILABLE);
++        }
++        let id = ids
++            .entry(*target)
++            .or_insert_with(|| Uuid::new_v4().to_string());
++        let result = match &entries[*target] {
++            Entry::Collection(kind, _) | Entry::Tag(kind) => json!({"type":kind,"internalId":id}),
++            Entry::Node(node) => json!({"type":"node","internalId":id,"sharedId":node.shared_id}),
++            Entry::Date(_) => json!({"type":"date","internalId":id}),
++            Entry::RegExp(..) => json!({"type":"regexp","internalId":id}),
++            _ => return Err(UNAVAILABLE),
++        };
++        repeats.insert(i, result);
++    }
++    let mut values = vec![None; entries.len()];
++    for (i, entry) in entries.into_iter().enumerate().rev() {
++        let mut take = |index| {
++            values
++                .get_mut(index)
++                .and_then(Option::take)
++                .ok_or(UNAVAILABLE)
++        };
++        let mut result = match entry {
++            Entry::Node(node) => node_json(*node),
++            Entry::Atom(v) => remote(v, 0),
++            Entry::BigInt(n) => json!({"type":"bigint","value":n}),
++            Entry::Tag(kind) => json!({"type":kind}),
++            Entry::RegExp(pattern, flags) => {
++                json!({"type":"regexp","value":{"pattern":pattern,"flags":flags}})
++            },
++            Entry::Date(date) => json!({"type":"date","value":date}),
++            Entry::Repeat(_) => repeats.remove(&i).ok_or(UNAVAILABLE)?,
++            Entry::Collection(kind, children) => {
++                let mut result = json!({"type":kind});
++                let mut items = Vec::new();
++                if matches!(kind.as_str(), "object" | "map") {
++                    if children.len() % 2 != 0 {
++                        return Err(UNAVAILABLE);
++                    }
++                    for pair in children.chunks_exact(2) {
++                        let mut key: Value = take(pair[0])?;
++                        if key["type"] == "string" {
++                            key = key["value"].take();
++                        }
++                        items.push(Value::Array(vec![key, take(pair[1])?]));
++                    }
++                } else {
++                    for child in children {
++                        items.push(take(child)?);
++                    }
++                }
++                result["value"] = Value::Array(items);
++                result
++            },
++        };
++        if let Some(id) = ids.remove(&i) {
++            result["internalId"] = Value::String(id);
++        }
++        values[i] = Some(result);
++    }
++    let Some((first, rest)) = values.split_first_mut() else {
++        return Err(UNAVAILABLE);
++    };
++    if rest.iter().any(Option::is_some) {
++        return Err(UNAVAILABLE);
++    }
++    first.take().ok_or(UNAVAILABLE)
++}
++
+ pub(super) fn remote(value: JSValue, depth: u64) -> Value {
+     match value {
+         JSValue::Null => json!({"type":"null"}),
+@@ -274,6 +400,7 @@ impl Client {
+                 c.pipeline_id,
+                 source,
+                 await_promise,
++                dom_options(p, depth),
+                 callback,
+                 marker.clone(),
+             ),
+@@ -317,13 +444,9 @@ impl Client {
+         }).await.map_err(|_| Error("timeout", "Script did not complete"))??;
+         let id = realm(&c);
+         let result = match reply {
+-            Ok(WebDriverBiDiValue::Data(v)) => remote(v, depth),
+-            Ok(WebDriverBiDiValue::BigInt(n)) => json!({"type":"bigint","value":n}),
+-            Ok(WebDriverBiDiValue::Symbol) => json!({"type":"symbol"}),
+-            Ok(WebDriverBiDiValue::Function) => json!({"type":"function"}),
+-            Ok(WebDriverBiDiValue::Promise) => json!({"type":"promise"}),
++            Ok(WebDriverBiDiValue::Data(v)) => graph(v)?,
+             Ok(WebDriverBiDiValue::Rejection(v, text)) => {
+-                return Ok(exception(&id, &text, remote(v, depth), 0, 0));
++                return Ok(exception(&id, &text, graph(v)?, 0, 0));
+             },
+             Err(
+                 JavaScriptEvaluationError::DocumentNotFound |
+@@ -360,6 +483,49 @@ impl Client {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn typed_results_preserve_references_and_map_key_types() {
++        use embedder_traits::WebDriverRemoteEntry as Entry;
++        let value = graph(vec![
++            Entry::Collection("map".into(), vec![1, 2, 3, 4]),
++            Entry::Atom(JSValue::String("x".into())),
++            Entry::RegExp("x".into(), "iu".into()),
++            Entry::Atom(JSValue::Number(3.0)),
++            Entry::Repeat(0),
++        ])
++        .unwrap();
++        assert_eq!(
++            value["value"][0],
++            json!(["x",{"type":"regexp","value":{"pattern":"x","flags":"iu"}}])
++        );
++        assert_eq!(value["value"][1][0], json!({"type":"number","value":3}));
++        assert!(value["internalId"].is_string());
++        assert_eq!(value["internalId"], value["value"][1][1]["internalId"]);
++        assert!(value["value"][1][1].get("value").is_none());
++    }
++
++    #[test]
++    fn malformed_graphs_are_rejected() {
++        use embedder_traits::WebDriverRemoteEntry as Entry;
++        assert!(graph(vec![]).is_err());
++        assert!(graph(vec![Entry::Repeat(0)]).is_err());
++        assert!(graph(vec![Entry::Collection("object".into(), vec![1])]).is_err());
++        assert!(
++            graph(vec![
++                Entry::Collection("array".into(), vec![1, 1]),
++                Entry::Tag("error".into())
++            ])
++            .is_err()
++        );
++        assert!(
++            graph(vec![
++                Entry::Tag("object".into()),
++                Entry::Tag("object".into())
++            ])
++            .is_err()
++        );
++    }
++
+     #[test]
+     fn data_arguments_are_literals() {
+         let text = "'); throw new Error(1); //";
+diff --git a/components/webdriver_server/bidi/subscriptions.rs b/components/webdriver_server/bidi/subscriptions.rs
+index 05044b6f50e214d222cb0de4178c702fb7722dfc..7ab1f2af41babfe3275ab05a486fcc6e129fa9e5 100644
+--- a/components/webdriver_server/bidi/subscriptions.rs
++++ b/components/webdriver_server/bidi/subscriptions.rs
+@@ -96,24 +96,33 @@ pub(super) fn realm_info(c: &Context) -> Value {
+ }
+ 
+ fn console_entry(entry: embedder_traits::WebDriverLogEntry, c: &Context) -> Value {
+-    use embedder_traits::WebDriverLogArgument;
+-    let level = match entry.method.as_str() {
+-        "debug" | "trace" => "debug",
+-        "warn" => "warn",
+-        "assert" | "error" => "error",
+-        _ => "info",
+-    };
+-    let args = entry
+-        .args
+-        .into_iter()
+-        .map(|argument| match argument {
+-            WebDriverLogArgument::Atom(value) => super::script::remote(value, 0),
+-            WebDriverLogArgument::Tag(kind) => json!({"type":kind}),
+-            WebDriverLogArgument::BigInt(value) => json!({"type":"bigint","value":value}),
+-        })
+-        .collect::<Vec<_>>();
+-    let mut params = json!({"type":"console","method":entry.method,"level":level,"text":entry.text,
+-        "source":{"context":handle(c),"realm":realm(c)},"timestamp":entry.timestamp,"args":args});
++    use embedder_traits::WebDriverLogSource;
++    let mut params = json!({"text":entry.text,
++        "source":{"context":handle(c),"realm":realm(c)},"timestamp":entry.timestamp});
++    match entry.source {
++        WebDriverLogSource::Console(method, args) => {
++            let level = match method.as_str() {
++                "debug" | "trace" => "debug",
++                "warn" => "warn",
++                "assert" | "error" => "error",
++                _ => "info",
++            };
++            params["type"] = json!("console");
++            params["level"] = json!(level);
++            params["method"] = json!(method);
++            params["args"] = Value::Array(
++                args.into_iter()
++                    .map(|arg| {
++                        super::script::graph(arg).unwrap_or_else(|_| json!({"type":"object"}))
++                    })
++                    .collect(),
++            );
++        },
++        WebDriverLogSource::JavaScript => {
++            params["type"] = json!("javascript");
++            params["level"] = json!("error");
++        },
++    }
+     if !entry.frames.is_empty() {
+         let frames = entry.frames.into_iter().map(|(name,url,line,column)| {
+             let name=if name=="<anonymous>" {""} else {name.as_str()};

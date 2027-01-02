@@ -1,0 +1,330 @@
+Subject: [PATCH] servo: Order BiDi script replies after subscribed events
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 63794ce99071374ca8ffe6fff88380bb5e5cd8f2..a038f3e8e20adeb4a358b0d4e3c73576a1662e3b 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2631,6 +2631,12 @@ where
+                     self.set_webview_load_status(webview_id, LoadStatus::HeadParsed);
+                 }
+             },
++            ScriptToConstellationMessage::WebDriverScriptEventsFlushed(id) => {
++                self.send_bidi_event(
++                    WebDriverBiDiEvent::ScriptEventsFlushed(id),
++                    source_pipeline_id,
++                );
++            },
+             ScriptToConstellationMessage::WebDriverHistoryChange(url, fragment) => {
+                 if let Some(sender) = &self.webdriver_bidi &&
+                     let Some(mut context) = self.webdriver_context(source_pipeline_id)
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index d9e602f20271b02ef4aab8e2736a9cce249a06d7..8a9880ad46df0877c560f7fe4e21819788fcb7fd 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -224,6 +224,7 @@ mod from_script {
+                 Self::TopLevelHeadParsed => target!("TopLevelHeadParsed"),
+                 Self::TopLevelDocumentInteractive => target!("TopLevelDocumentInteractive"),
+                 Self::WebDriverDocumentOpened => target!("WebDriverDocumentOpened"),
++                Self::WebDriverScriptEventsFlushed(..) => target!("WebDriverScriptEventsFlushed"),
+                 Self::WebDriverHistoryChange(..) => target!("WebDriverHistoryChange"),
+                 Self::WebDriverDomContentLoaded => target!("WebDriverDomContentLoaded"),
+                 Self::WebDriverConsole(..) => target!("WebDriverConsole"),
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 2ee1dd9f7e49b9f1620f48b99f90e840100b3ac4..b539de89033787b18edab553ec890e2f0cd8f273 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3518,13 +3518,13 @@ impl ScriptThread {
+                 drop(documents);
+                 webdriver_handlers::handle_execute_script(cx, window, script, reply);
+             },
+-            WebDriverScriptCommand::EvaluateBiDi(expected, source, await_promise, reply) => {
++            WebDriverScriptCommand::EvaluateBiDi(expected, source, await_promise, reply, flush) => {
+                 // A realm target must never run in the replacement document after a navigation.
+                 let window = documents
+                     .find_window(pipeline_id)
+                     .filter(|_| pipeline_id == expected);
+                 drop(documents);
+-                webdriver_handlers::evaluate_bidi(cx, window, source, await_promise, reply);
++                webdriver_handlers::evaluate_bidi(cx, window, source, await_promise, reply, flush);
+             },
+             WebDriverScriptCommand::GetDisplayListEpoch(sender) => {
+                 self.handle_get_display_list_epoch(cx.no_gc(), pipeline_id, sender)
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 0e4b6c1a70ca49253f38c1ec26a7039da076ad20..56443a1556f25c039b79253799f82361101d5849 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -734,10 +734,41 @@ fn bidi_value(cx: &mut CurrentRealm, value: HandleValue) -> WebDriverBiDiResult
+     jsval_to_webdriver(cx, &global, value).map(Remote::Data)
+ }
+ 
++/// The result and the event observer use independent transports. Mark the
++/// event stream from the original pipeline after serialization, including
++/// when a pending promise settles on a later turn. Never wait on Script.
++#[derive(Clone, MallocSizeOf)]
++struct BiDiReply {
++    callback: GenericCallback<WebDriverBiDiResult>,
++    flush: Option<(
++        servo_constellation_traits::ScriptToConstellationChan,
++        String,
++    )>,
++}
++
++impl BiDiReply {
++    fn send(&self, value: WebDriverBiDiResult) {
++        use servo_constellation_traits::ScriptToConstellationMessage;
++        if let Some((channel, id)) = &self.flush &&
++            channel
++                .send(ScriptToConstellationMessage::WebDriverScriptEventsFlushed(
++                    id.clone(),
++                ))
++                .is_err()
++        {
++            let _ = self
++                .callback
++                .send(Err(JavaScriptEvaluationError::WebViewNotReady));
++            return;
++        }
++        let _ = self.callback.send(value);
++    }
++}
++
+ #[derive(MallocSizeOf, JSTraceable)]
+ struct BiDiPromiseHandler {
+     #[no_trace]
+-    reply: GenericCallback<WebDriverBiDiResult>,
++    reply: BiDiReply,
+     rejected: bool,
+ }
+ 
+@@ -752,7 +783,7 @@ impl Callback for BiDiPromiseHandler {
+         } else {
+             bidi_value(cx, value)
+         };
+-        let _ = self.reply.send(result);
++        self.reply.send(result);
+     }
+ }
+ 
+@@ -761,13 +792,18 @@ pub(crate) fn evaluate_bidi(
+     window: Option<DomRoot<Window>>,
+     source: String,
+     await_promise: bool,
+-    reply: GenericCallback<WebDriverBiDiResult>,
++    callback: GenericCallback<WebDriverBiDiResult>,
++    flush: Option<String>,
+ ) {
+     let Some(window) = window else {
+-        let _ = reply.send(Err(JavaScriptEvaluationError::DocumentNotFound));
++        let _ = callback.send(Err(JavaScriptEvaluationError::DocumentNotFound));
+         return;
+     };
+     let global = window.as_global_scope();
++    let reply = BiDiReply {
++        callback,
++        flush: flush.map(|id| (global.script_to_constellation_chan(), id)),
++    };
+     let mut realm = enter_auto_realm(cx, global);
+     let mut current = realm.current_realm();
+     let cx = &mut current;
+@@ -775,11 +811,11 @@ pub(crate) fn evaluate_bidi(
+     if let Err(error) =
+         global.evaluate_js_on_global(cx, source.into(), "", None, Some(value.handle_mut()))
+     {
+-        let _ = reply.send(Err(error));
++        reply.send(Err(error));
+         return;
+     }
+     if !await_promise {
+-        let _ = reply.send(bidi_value(cx, value.handle()));
++        reply.send(bidi_value(cx, value.handle()));
+         return;
+     }
+     let promise = Promise::new_resolved(cx, global, value.handle());
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e89302ad4a2be5fc67cff950c10de8bfc8c8b065..3999bce9d0669924c243dc9661811823f9374c51 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1566,6 +1566,8 @@ pub enum ScriptToConstellationMessage {
+     /// The document is dispatching DOMContentLoaded. Deferred script can run
+     /// between the readiness transition and this event.
+     WebDriverDomContentLoaded,
++    /// All prior notifications from this evaluation have entered the script event stream.
++    WebDriverScriptEventsFlushed(String),
+     /// A console entry produced in the sending pipeline.
+     WebDriverConsole(embedder_traits::WebDriverLogEntry),
+     /// A document stream replaced the initial blank document.
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 11f8ac075b8c33e21d1a26fd2db676f97452a02c..6121a0f2acd00143a3793d7d8328ef7709bde912 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -120,6 +120,8 @@ pub struct WebDriverLogEntry {
+ /// even after a redirect or while another navigation is in progress.
+ #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+ pub enum WebDriverBiDiEvent {
++    /// Private completion marker for earlier notifications from one script invocation.
++    ScriptEventsFlushed(String),
+     Console(Box<WebDriverLogEntry>),
+     RealmCreated,
+     RealmDestroyed,
+@@ -300,6 +302,7 @@ pub enum WebDriverScriptCommand {
+         String,
+         bool,
+         GenericCallback<WebDriverBiDiResult>,
++        Option<String>,
+     ),
+     FindElementsCSSSelector(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
+     FindElementsLinkText(
+diff --git a/components/webdriver_server/bidi.rs b/components/webdriver_server/bidi.rs
+index 3169ec6ade87a9f7689a2c79b0f687e9145d1c89..c44fe6a6a637f7b2821ff0ae1a5c66292bfe1062 100644
+--- a/components/webdriver_server/bidi.rs
++++ b/components/webdriver_server/bidi.rs
+@@ -431,9 +431,7 @@ impl Client {
+             "session.new" => Err(Error("session not created", "Session already created")),
+             "session.end" => Err(Error("unsupported operation", "Use HTTP Delete Session")),
+             "script.getRealms" => self.browser.realms(params).await,
+-            "script.evaluate" | "script.callFunction" => {
+-                self.browser.evaluate(method, params).await
+-            },
++            "script.evaluate" | "script.callFunction" => self.evaluate(method, params).await,
+             "session.subscribe" => self.subscribe(params, messages).await,
+             "session.unsubscribe" => self.unsubscribe(params).await,
+             "browser.getUserContexts" => Ok(json!({"userContexts":[{"userContext":"default"}]})),
+diff --git a/components/webdriver_server/bidi/script.rs b/components/webdriver_server/bidi/script.rs
+index c3dc031288a334dd9042ae65b2daf3074baead79..5ffc2a9cb22209fc2d82798e9821694ccbc2a37e 100644
+--- a/components/webdriver_server/bidi/script.rs
++++ b/components/webdriver_server/bidi/script.rs
+@@ -224,7 +224,9 @@ impl Browser {
+         }
+         self.context(string(target, "context")?).await
+     }
++}
+ 
++impl Client {
+     pub(super) async fn evaluate(&self, method: &str, p: &Params) -> Result<Value> {
+         let await_promise = p
+             .get("awaitPromise")
+@@ -245,7 +247,7 @@ impl Browser {
+         } else {
+             function(p)?
+         };
+-        let c = self.target(p).await?;
++        let c = self.browser.target(p).await?;
+         if activate || own {
+             return Err(UNSUPPORTED);
+         }
+@@ -257,20 +259,47 @@ impl Browser {
+             }
+         })
+         .map_err(|_| UNAVAILABLE)?;
+-        let mut events = self.events.subscribe();
+-        self.send(WebDriverCommandMsg::ScriptCommand(
++        // Register before dispatch. The socket gives queued events priority
++        // over completed commands. Do not hold the subscription lock while
++        // Script runs, especially if another command must settle its promise.
++        let mut marker = {
++            let filters = self.subscriptions.lock().await;
++            subscriptions::observes_script_events(&filters, c.webview_id)
++                .then(|| Uuid::new_v4().to_string())
++        };
++        let mut events = self.browser.events.subscribe();
++        self.browser.send(WebDriverCommandMsg::ScriptCommand(
+             c.id,
+-            WebDriverScriptCommand::EvaluateBiDi(c.pipeline_id, source, await_promise, callback),
++            WebDriverScriptCommand::EvaluateBiDi(
++                c.pipeline_id,
++                source,
++                await_promise,
++                callback,
++                marker.clone(),
++            ),
+         ))?;
+-        // Never keep a blocking receiver alive for a JavaScript promise. Its
+-        // target can go away while other commands use the same socket.
++        // Receipt of a result and its event marker may occur in either order.
++        // The same deadline covers both and the target can disappear at any time.
+         let reply = timeout(Duration::from_secs(30), async {
++            let mut result = None;
+             loop {
+                 tokio::select! {
+-                    response = &mut rx => return response.map_err(|_| NO_FRAME)?.map_err(|_| UNAVAILABLE),
++                    response = &mut rx, if result.is_none() => {
++                        let value = response.map_err(|_| NO_FRAME)?.map_err(|_| UNAVAILABLE)?;
++                        if matches!(value, Err(JavaScriptEvaluationError::DocumentNotFound | JavaScriptEvaluationError::WebViewNotReady)) {
++                            return Err(NO_FRAME);
++                        }
++                        result = Some(value);
++                    }
+                     change = events.recv() => {
+                         let (kind, old) = change.map_err(|_| UNAVAILABLE)?;
+                         let removed = match kind {
++                            WebDriverBiDiEvent::ScriptEventsFlushed(id) => {
++                                if old.pipeline_id == c.pipeline_id && marker.as_ref() == Some(&id) {
++                                    marker = None;
++                                }
++                                false
++                            },
+                             WebDriverBiDiEvent::Destroyed(children) => old.pipeline_id == c.pipeline_id ||
+                                 children.iter().any(|child| child.pipeline_id == c.pipeline_id),
+                             WebDriverBiDiEvent::RealmDestroyed => old.pipeline_id == c.pipeline_id,
+@@ -281,6 +310,9 @@ impl Browser {
+                         }
+                     }
+                 }
++                if marker.is_none() && let Some(value) = result.take() {
++                    return Ok(value);
++                }
+             }
+         }).await.map_err(|_| Error("timeout", "Script did not complete"))??;
+         let id = realm(&c);
+diff --git a/components/webdriver_server/bidi/subscriptions.rs b/components/webdriver_server/bidi/subscriptions.rs
+index 39655d7f0db89fec390817360862c1ad7d8b9182..05044b6f50e214d222cb0de4178c702fb7722dfc 100644
+--- a/components/webdriver_server/bidi/subscriptions.rs
++++ b/components/webdriver_server/bidi/subscriptions.rs
+@@ -72,6 +72,17 @@ fn interested(subs: &[Subscription], name: &'static str, view: WebViewId) -> boo
+         .any(|s| s.filters.contains(&(name, None)) || s.filters.contains(&(name, Some(view))))
+ }
+ 
++/// Script may synchronously publish these notifications before its reply.
++pub(super) fn observes_script_events(subs: &[Subscription], view: WebViewId) -> bool {
++    [
++        LOG,
++        "browsingContext.historyUpdated",
++        "browsingContext.fragmentNavigated",
++    ]
++    .into_iter()
++    .any(|name| interested(subs, name, view))
++}
++
+ fn event(name: &str, params: Value) -> Value {
+     json!({"type":"event","method":name,"params":params})
+ }
+@@ -247,7 +258,7 @@ impl Client {
+             return messages;
+         }
+         let name = match &kind {
+-            Kind::Console(_) => return messages,
++            Kind::Console(_) | Kind::ScriptEventsFlushed(_) => return messages,
+             Kind::RealmCreated => REALM_CREATED,
+             Kind::RealmDestroyed => REALM_DESTROYED,
+             Kind::Created => CREATED,
+@@ -338,6 +349,20 @@ mod tests {
+             id: "all".into(),
+             filters: HashSet::from([(CREATED, None)]),
+         };
++        assert!(!observes_script_events(&[], view(1)));
++        let listener = Subscription {
++            id: "history".into(),
++            filters: HashSet::from([("browsingContext.historyUpdated", Some(view(1)))]),
++        };
++        assert!(observes_script_events(
++            std::slice::from_ref(&listener),
++            view(1)
++        ));
++        assert!(!observes_script_events(
++            std::slice::from_ref(&listener),
++            view(2)
++        ));
++        assert!(names(&json!(["script.eventsFlushed"])).is_err());
+         let mut list = vec![scoped];
+         assert!(interested(&list, CREATED, view(1)));
+         assert!(!interested(&list, CREATED, view(2)));
