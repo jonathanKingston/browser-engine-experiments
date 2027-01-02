@@ -1,0 +1,222 @@
+Subject: [PATCH] Only take HSTS policies from the top-level site
+
+diff --git a/components/config/compat/compat_first_party_hsts_enabled.md b/components/config/compat/compat_first_party_hsts_enabled.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddcb36a98abf07be60d696c63d75d882a4fe1c8d
+--- /dev/null
++++ b/components/config/compat/compat_first_party_hsts_enabled.md
+@@ -0,0 +1,3 @@
++Ignore `Strict-Transport-Security` in a response unless its site is that of the top-level document.
++Otherwise a third party can recognize a user on every site by the hosts that are upgraded. RFC 6797
++has no such exception, but Safari limits these policies too.
+diff --git a/components/net/hsts.rs b/components/net/hsts.rs
+index 4485ebfa6753efb40dcf848ead60acc71b34f7c6..39fcdc8c520cfa85ba3a711e1582e826a651ee05 100644
+--- a/components/net/hsts.rs
++++ b/components/net/hsts.rs
+@@ -16,9 +16,10 @@ use log::{debug, error, info};
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::IncludeSubdomains;
+-use net_traits::pub_domains::reg_suffix;
++use net_traits::cookie_context::CookieContext;
++use net_traits::pub_domains::{Site, reg_suffix};
+ use serde::{Deserialize, Serialize};
+-use servo_config::pref;
++use servo_config::{compat, pref};
+ use servo_url::{Host, ServoUrl};
+ use time::UtcDateTime;
+ 
+@@ -77,6 +78,24 @@ impl HstsEntry {
+     }
+ }
+ 
++/// Whether the response from `url` to a request with this context can change the policy of its host.
++///
++/// The schemes don't matter, so that an insecure page of a site can still make the site secure.
++pub fn can_change_hsts_policy(url: &ServoUrl, context: &CookieContext) -> bool {
++    if !compat!(compat_first_party_hsts_enabled) {
++        return true;
++    }
++    match (context.top_level_site(url), Site::from_url(url)) {
++        (
++            Site::Tuple {
++                host: top_level, ..
++            },
++            Some(Site::Tuple { host, .. }),
++        ) => top_level == host,
++        _ => false,
++    }
++}
++
+ #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+ pub struct HstsList {
+     // Map from base domains to a list of entries that are subdomains of base domain
+@@ -254,13 +273,19 @@ impl HstsList {
+         }
+     }
+ 
+-    pub fn update_hsts_list_from_response(&mut self, url: &ServoUrl, headers: &HeaderMap) {
++    pub fn update_hsts_list_from_response(
++        &mut self,
++        url: &ServoUrl,
++        headers: &HeaderMap,
++        context: &CookieContext,
++    ) {
+         if url.scheme() != "https" && url.scheme() != "wss" {
+             return;
+         }
+ 
+         if let Some(header) = headers.typed_get::<StrictTransportSecurity>() &&
+-            let Some(host) = url.domain()
++            let Some(host) = url.domain() &&
++            can_change_hsts_policy(url, context)
+         {
+             let include_subdomains = if header.include_subdomains() {
+                 IncludeSubdomains::Included
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7ff407f8c71edb74b4a0fef507cdc1c18fe46da1..800ea904698e6e9418875e97aceccc470dfc358c 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -120,7 +120,7 @@ use crate::fetch::methods::{
+ use crate::fetch::opaque_response_blocking::{
+     MediaUrls, opaque_response_safelist_check, remove_body, stop_loading_body,
+ };
+-use crate::hsts::HstsList;
++use crate::hsts::{HstsList, can_change_hsts_policy};
+ use crate::http_cache::{
+     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
+     invalidate_cached_resources, refresh,
+@@ -2705,7 +2705,8 @@ async fn http_network_fetch(
+         if url.scheme() == "https" &&
+             let Some(strict_transport_security) = response_stream
+                 .headers()
+-                .typed_get::<StrictTransportSecurity>()
++                .typed_get::<StrictTransportSecurity>() &&
++            can_change_hsts_policy(&url, &request.cookie_context())
+         {
+             // max-age > 0 enables HSTS, max-age = 0 disables it (RFC 6797 Section 6.1.1)
+             hsts_enabled = strict_transport_security.max_age().as_secs() > 0;
+@@ -2881,7 +2882,7 @@ async fn http_network_fetch(
+         .state
+         .hsts_list
+         .write()
+-        .update_hsts_list_from_response(&url, &response.headers);
++        .update_hsts_list_from_response(&url, &response.headers, &request.cookie_context());
+ 
+     // TODO these steps
+     // Step 16
+diff --git a/components/net/tests/hsts.rs b/components/net/tests/hsts.rs
+index 95052f28bbce61b1d1ef6415b665cab5eb190127..f87a38a1d7107b44f2a4231f710b5f62ebfb2ec4 100644
+--- a/components/net/tests/hsts.rs
++++ b/components/net/tests/hsts.rs
+@@ -8,8 +8,13 @@ use std::time::Duration as StdDuration;
+ 
+ use base64::Engine;
+ use embedder_traits::resources::ResourceBytes;
++use headers::{HeaderMapExt, StrictTransportSecurity};
++use http::HeaderMap;
+ use net::hsts::{HstsEntry, HstsList, HstsPreloadList};
+ use net_traits::IncludeSubdomains;
++use net_traits::cookie_context::CookieContext;
++use net_traits::storage_key::AncestorSites;
++use servo_url::ServoUrl;
+ 
+ #[test]
+ fn test_hsts_entry_is_not_expired_when_it_has_no_expires_at() {
+@@ -427,3 +432,76 @@ fn test_preload_hsts_domains_well_formed() {
+     let hsts_list = HstsPreloadList::from_servo_preload();
+     assert_ne!(hsts_list.len(), 0);
+ }
++
++/// The context of a request of the innermost of these documents. A navigation at the top level has
++/// none.
++fn context(documents: &[&str]) -> CookieContext {
++    let ancestors = documents.iter().fold(None, |ancestors, document| {
++        let origin = ServoUrl::parse(document).unwrap().origin();
++        Some(AncestorSites::for_child_of(&origin, ancestors.as_ref()))
++    });
++    CookieContext::with_ancestors(ancestors)
++}
++
++fn receive_policy(list: &mut HstsList, url: &str, max_age: u64, documents: &[&str]) {
++    let mut headers = HeaderMap::new();
++    headers.typed_insert(StrictTransportSecurity::including_subdomains(
++        StdDuration::from_secs(max_age),
++    ));
++    let url = ServoUrl::parse(url).unwrap();
++    list.update_hsts_list_from_response(&url, &headers, &context(documents));
++}
++
++#[test]
++fn test_hsts_policies_are_only_stored_for_the_top_level_site() {
++    let is_stored = |url, documents: &[&str]| {
++        let mut list = HstsList::default();
++        receive_policy(&mut list, url, 60, documents);
++        list.is_host_secure("a.example.com")
++    };
++    let url = "https://a.example.com/";
++    assert!(is_stored(url, &[]));
++    assert!(is_stored(url, &["https://a.example.com/"]));
++    assert!(is_stored(url, &["https://b.example.com:8443/"]));
++    assert!(is_stored("wss://a.example.com/", &["https://example.com/"]));
++    // An insecure page can make its own site secure.
++    assert!(is_stored(url, &["http://example.com/"]));
++    // Only the top-level document counts.
++    assert!(is_stored(
++        url,
++        &["https://example.com/", "https://example.org/"]
++    ));
++
++    assert!(!is_stored(url, &["https://example.org/"]));
++    assert!(!is_stored(
++        url,
++        &["https://example.org/", "https://a.example.com/"]
++    ));
++    assert!(!is_stored(
++        "wss://a.example.com/",
++        &["https://example.org/"]
++    ));
++    // This has an opaque origin.
++    assert!(!is_stored(url, &["data:text/html,"]));
++    assert!(!is_stored("http://a.example.com/", &[]));
++}
++
++#[test]
++fn test_third_parties_do_not_remove_hsts_policies() {
++    let mut list = HstsList::default();
++    receive_policy(&mut list, "https://example.com/", 60, &[]);
++    receive_policy(
++        &mut list,
++        "https://example.com/",
++        0,
++        &["https://example.org/"],
++    );
++    assert!(list.is_host_secure("example.com"));
++    receive_policy(
++        &mut list,
++        "https://example.com/",
++        0,
++        &["https://example.com/"],
++    );
++    assert!(!list.is_host_secure("example.com"));
++}
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 9ccde0d15f36a1864098e2b6928329451d504a8a..1287195d4b5065f6a5801c528637604042a74af3 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -172,10 +172,11 @@ fn process_ws_response(
+         }
+     }
+ 
+-    http_state
+-        .hsts_list
+-        .write()
+-        .update_hsts_list_from_response(resource_url, response.headers());
++    http_state.hsts_list.write().update_hsts_list_from_response(
++        resource_url,
++        response.headers(),
++        cookie_context,
++    );
+ 
+     Ok(protocol_in_use)
+ }

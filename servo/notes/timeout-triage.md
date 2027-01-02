@@ -133,7 +133,7 @@ I confirmed the listed step with a small page, except for the service worker pag
 | 2 | Early Hints. I found no handling of 103 responses in `components/net` | The server holds its response until the preload arrives | `loading/early-hints/preload-finished-before-final-response.h2.window.html`<br>`loading/early-hints/preload-finished-while-receiving-final-response-body.h2.window.html` |
 | 2 | No JPEG XL decoder. A small page confirms that a still `.jxl` image fires `error` | Waiting for the image's `load` | `jpegxl/animated-img-timeout.html`<br>`jpegxl/html-embed-object-iframe.html` |
 | 1 | No AVIF decoder is enabled in `Cargo.toml` | Waiting for the image's `load` | `avif/animated-avif-timeout.html` |
-| 1 | HSTS upgrades a third-party frame, which other browsers don't do. `load` fires but no message arrives | Waiting for the frame's message | `hsts/third-party-subframe-hsts-upgrade.tentative.sub.html` |
+| 1 | HSTS upgrades a third-party frame, which other browsers don't do. `load` fires but no message arrives. The pending `firstpartyhsts` fixes it | Waiting for the frame's message | `hsts/third-party-subframe-hsts-upgrade.tentative.sub.html` |
 | 1 | `<a ping>` is reflected but I found no code that sends it | Waiting for the server to see the ping | `fetch/orb/tentative/ping.optional.html` |
 | 1 | WebDriver treats `<input type=button>` as a field that can't be typed in. A `<button>` works | Waiting for `click` after a key press | `uievents/interface/keyboard-click-event.html` |
 ## Follow-ups, in order
